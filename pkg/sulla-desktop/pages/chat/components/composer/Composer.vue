@@ -89,6 +89,15 @@
       </div>
       <div class="composer-card">
         <div class="composer-top">
+          <MacLinkStatusBanner
+            v-if="macLinkBannerState && activeMacLinkDevice"
+            :state="macLinkBannerState"
+            :device-name="activeMacLinkDevice.name"
+            :last-seen="lastSeenLabel(activeMacLinkDevice.lastSeenAt)"
+            :messages="activeMacLinkDevice.catchUpMessages"
+            :tool-cards="activeMacLinkDevice.catchUpToolCards"
+            @retry="remoteChat.refresh(true)"
+          />
           <div v-if="remoteChat.bound.value" class="remote-chat-status" role="status">
             <strong>{{ remoteChat.bound.value.name }}</strong> ·
             <span class="remote-chat-dot" :class="{ live: remoteChat.status.value.startsWith('Connected') }" aria-hidden="true" />
@@ -241,6 +250,7 @@ import ComposerSend       from './ComposerSend.vue';
 import ComposerVoicePanel from './ComposerVoicePanel.vue';
 import { ComposerGlow }    from './ComposerGlow';
 import EnvironmentPicker from './EnvironmentPicker.vue';
+import MacLinkStatusBanner from './MacLinkStatusBanner.vue';
 import FilesAttachMenu, { type FilesReference } from './FilesAttachMenu.vue';
 import HeartbeatControl   from './HeartbeatControl.vue';
 import QueueStrip         from './QueueStrip.vue';
@@ -267,6 +277,7 @@ import { AttachmentService } from '../../services/AttachmentService';
 import { VoiceSessionAdapter } from '../../services/VoiceSessionAdapter';
 import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
 import { RemoteChatSession, type RemoteChatTransport, type RemoteDevice, type RemoteModel } from '../../services/RemoteChatSession';
+import type { MacLinkRoute } from '../../services/MacLinkPeersClient';
 import { PENDING_THREAD_RESTORE } from '../../services/ThreadDbRestore';
 import { useBrowserTabs } from '@pkg/composables/useBrowserTabs';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
@@ -414,6 +425,38 @@ const glowSubscriptions = [
 const modelKey = (model: RemoteModel) => JSON.stringify([model.providerId, model.modelId]);
 const remoteModelKey = computed(() => remoteChat.model.value ? modelKey(remoteChat.model.value) : '');
 const remoteDevices = remoteChat.pickerDevices;
+type MacLinkUiDevice = RemoteDevice & {
+  online: boolean;
+  route?: MacLinkRoute;
+  lastSeenAt?: string | number;
+  rttMs?: number;
+  source?: 'mac-link' | 'cloud';
+  linkState?: 'reconnecting' | 'catching-up' | 'caught-up' | 'asleep';
+  catchUpMessages?: number;
+  catchUpToolCards?: number;
+};
+const activeMacLinkDevice = computed(() => {
+  const deviceId = remoteChat.bound.value?.deviceId ?? remoteChat.selected.value?.id;
+  return remoteDevices.value.find(device => device.id === deviceId) as MacLinkUiDevice | undefined;
+});
+const macLinkBannerState = computed<MacLinkUiDevice['linkState'] | 'fallback' | 'offline' | undefined>(() => {
+  const device = activeMacLinkDevice.value;
+  if (!device || device.source !== 'mac-link') return undefined;
+  if (device.linkState) return device.linkState;
+  if (device.route === 'cloud') return 'fallback';
+  if (!device.online || device.route === 'offline') return 'offline';
+  return undefined;
+});
+function lastSeenLabel(value?: string | number): string | undefined {
+  if (value === undefined) return undefined;
+  const timestamp = typeof value === 'number' ? value : Date.parse(value);
+  if (!Number.isFinite(timestamp)) return undefined;
+  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (seconds < 60) return 'just now';
+  const units: [number, Intl.RelativeTimeFormatUnit][] = [[86_400, 'day'], [3_600, 'hour'], [60, 'minute']];
+  const [divisor, unit] = units.find(([size]) => seconds >= size) ?? [60, 'minute'];
+  return new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }).format(-Math.floor(seconds / divisor), unit);
+}
 const showEnvironmentPicker = computed(() => remoteDevices.value.length > 0 || remoteChat.remote.value);
 const remoteSelected = computed<RemoteDevice | undefined>(() => {
   const id = remoteChat.bound.value?.deviceId ?? remoteChat.selected.value?.id;
@@ -495,6 +538,7 @@ const filesImportError = ref('');
 
 // ─── Placeholder ────────────────────────────────────────────────────
 const placeholder = computed(() => {
+  if (remoteChat.remote.value) return `Message Sulla on ${ remoteSelected.value?.name ?? 'this Mac' }…`;
   return statusRunActive.value
     ? 'send while Sulla is working — queued'
     : 'Ask Sulla anything…';
