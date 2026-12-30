@@ -35,6 +35,7 @@ class FakeChatInterface {
   readonly messagesRevision = ref(0);
   readonly graphRunning = ref(true);
   readonly threadId = ref(THREAD_ID);
+  async requestResumeSnapshot() { return []; }
   readonly hasMessages = computed(() => this.messages.value.length > 0);
   readonly showContinueButton = ref(false);
   readonly query = ref('');

@@ -5,12 +5,12 @@ name: Package runner retry
 # no runner picks up is cancelled after ~15 minutes ("The job was not acquired
 # by Runner of type hosted even after multiple attempts"), which fails the whole
 # scheduled nightly. This re-runs only the failed/cancelled jobs of a scheduled
-# Package run on main, keeping the jobs that already succeeded. When the re-run
+# or manually dispatched (nightly-staged) Package run on main, keeping the jobs that already succeeded. When the re-run
 # finishes, Update feed's workflow_run trigger evaluates it again as usual. A
 # cancelled runtime host can make the package's explicit runtime guard fail too;
 # that single known dependent failure is safe to retry.
 #
-# Limits: scheduled runs on main only, at most 2 extra attempts, and only when
+# Limits: scheduled or manually dispatched runs on main only, at most 2 extra attempts, and only when
 # at least one job was cancelled (capacity). Any failure must be the explicit
 # downstream runtime-unavailable guard; real build failures are not retried.
 
@@ -26,7 +26,8 @@ permissions:
 jobs:
   retry:
     if: >-
-      ${{ github.event.workflow_run.event == 'schedule'
+      ${{ (github.event.workflow_run.event == 'schedule'
+      || github.event.workflow_run.event == 'workflow_dispatch')
       && github.event.workflow_run.head_branch == 'main'
       && github.event.workflow_run.conclusion != 'success'
       && github.event.workflow_run.run_attempt < 3 }}

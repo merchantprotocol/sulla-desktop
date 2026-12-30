@@ -1,10 +1,10 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { ChatController } from '@pkg/pages/chat/controller/ChatController';
+import { ChatController, type SendHandler } from '@pkg/pages/chat/controller/ChatController';
 import type { ResumeSnapshotTurn } from '@pkg/shared/ChatTurnResume';
 
 const flush = async() => {
@@ -34,7 +34,7 @@ describe('ChatController restart-resume entry points', () => {
   // Asked: 2026-12-23 · Source: A9-PREMORTEM.md T1 / acceptance A9
   // Catches: the renderer failing to pull durable rows on mount or dispatching the pulled row twice.
   it('T1 pulls on mount and drains the recovered row once', async() => {
-    const send = vi.fn(async() => {});
+    const send = vi.fn<SendHandler>(async() => {});
     const controller = new ChatController({ threadId: 'restart-thread' as any, sendHandler: send });
     const request = vi.fn(async() => [resumed('t1-renderer', 1)]);
 
@@ -55,7 +55,7 @@ describe('ChatController restart-resume entry points', () => {
     original.queueMessage('restored message', [], { sendId: 't2-renderer' });
     const saved = original.serialize();
     original.dispose();
-    const send = vi.fn(async() => {});
+    const send = vi.fn<SendHandler>(async() => {});
     const controller = new ChatController({ hydrateFrom: saved, sendHandler: send });
 
     controller.setResumeSnapshotRequester(async() => [resumed('t2-renderer', 2)]);
@@ -71,7 +71,7 @@ describe('ChatController restart-resume entry points', () => {
   // Asked: 2026-12-23 · Source: A9 review finding MF3 / acceptance A9
   // Catches: Stop omitting a resumed sendId so the durable row runs again after restart.
   it('MF3 Stop cancels the running resumed sendId and a refresh does not dispatch it again', async() => {
-    const send = vi.fn(() => new Promise<void>(() => {}));
+    const send = vi.fn<SendHandler>(() => new Promise<void>(() => {}));
     const stopped = vi.fn();
     const controller = new ChatController({ threadId: 'restart-thread' as any, sendHandler: send });
     controller.setRunHandlers({ onStop: stopped });
@@ -93,7 +93,7 @@ describe('ChatController restart-resume entry points', () => {
   // Asked: 2026-12-23 · Source: A9 review finding MF4 / acceptance A9
   // Catches: Retry reopening the cancelled durable id or a racing snapshot restoring it beside the fresh retry.
   it('MF4 retires the stopped resume id before Retry and ignores it in later snapshots', async() => {
-    const send = vi.fn(() => new Promise<void>(() => {}));
+    const send = vi.fn<SendHandler>(() => new Promise<void>(() => {}));
     const cancel = vi.fn(async() => true);
     const controller = new ChatController({ threadId: 'restart-thread' as any, sendHandler: send });
     controller.setRunHandlers({ onStop: vi.fn(), onCancelSends: cancel });
@@ -120,7 +120,7 @@ describe('ChatController restart-resume entry points', () => {
   // Asked: 2026-12-23 · Source: A9-PREMORTEM.md T8 / acceptance A9
   // Catches: stale or attempt-exhausted rows dispatching behind the human's back.
   it('T8 holds stale and failed recovery rows instead of auto-running them', async() => {
-    const send = vi.fn(async() => {});
+    const send = vi.fn<SendHandler>(async() => {});
     const controller = new ChatController({ threadId: 'restart-thread' as any, sendHandler: send });
     controller.setResumeSnapshotRequester(async() => [
       resumed('t8-stale', 1, { stale: true }),
@@ -140,7 +140,7 @@ describe('ChatController restart-resume entry points', () => {
   // Asked: 2026-12-23 · Source: A9-PREMORTEM.md T9 / acceptance A9
   // Catches: confirmation manufacturing a second id or a fresh composer send overtaking recovery.
   it('T9 confirms a stale recovered row with its sendId ahead of a newly typed message', async() => {
-    const send = vi.fn(() => new Promise<void>(() => {}));
+    const send = vi.fn<SendHandler>(() => new Promise<void>(() => {}));
     const controller = new ChatController({ threadId: 'restart-thread' as any, sendHandler: send });
     controller.setResumeSnapshotRequester(async() => [resumed('t9-waiting', 1, { stale: true })]);
     await flush();

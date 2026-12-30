@@ -344,6 +344,7 @@ describe('Question card chat-sync UI & bidirectional sync', () => {
     const ci = {
       messages: ref([]), messagesRevision: ref(0), hasMessages: ref(false), graphRunning: ref(false), showContinueButton: ref(false),
       threadId: ref('thread-sync'), loading: ref(false),
+      requestResumeSnapshot: async() => [],
       totalTokensUsed: ref(0), totalPromptTokens: ref(0), totalCompletionTokens: ref(0),
       totalInputCost: ref(0), totalOutputCost: ref(0), totalCost: ref(0),
       responseCount: ref(0), averageResponseTime: ref(0), tokensPerSecond: ref(0),

@@ -148,6 +148,7 @@ describe('legacy ChatInterface human send receipts', () => {
 
   it('makes a stale-state route rejection visible instead of dropping the fresh send', async() => {
     // risk: a backend-active turn must not be replaced if this renderer reports idle
+    // The rejection is terminal for this sendId, so an explicit retry must use a fresh id.
     const { chat, graphRunning } = createLegacyHarness();
     graphRunning.value = false;
     await chat.send({ agentId: 'analyst' });
@@ -160,7 +161,10 @@ describe('legacy ChatInterface human send receipts', () => {
     });
 
     expect(chat.messageQueue.visiblePendingMessages.value).toMatchObject([
-      { content: 'legacy message', metadata: { deliveryStatus: 'pending', cancelledByStop: false, route: 'new_turn', path: 'queued' } },
+      { content: 'legacy message', metadata: {
+        deliveryStatus: 'pending', cancelledByStop: true, route: 'new_turn', path: 'queued',
+        deliveryError: 'the agent didn\'t accept it',
+      } },
     ]);
   });
 
