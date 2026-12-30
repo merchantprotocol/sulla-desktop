@@ -106,6 +106,7 @@ import type { ModelDecision } from '../../languagemodels/modelPrecedence';
 import type { RoutableAgent } from '../../services/ChatAgentRouting';
 import { ModelOverrideRefusal } from '../../languagemodels/ModelOverrideRefusal';
 import { DelegatedTurnScope } from '../../services/AmbientAgentScope';
+import { HiddenTaskLauncher, type HiddenTaskLaunchRequest } from '../../app/Services/HiddenTaskLauncher';
 
 export function childAbortForJob(asyncJob: boolean, parentAbort: any, taskAbortSignal?: AbortSignal) {
   return asyncJob ? combineAborts(undefined, taskAbortSignal) : combineAborts(parentAbort, taskAbortSignal);
@@ -124,7 +125,7 @@ const CONTRACT_REMINDER = '[Return contract reminder]\nYou ended your turn witho
 
 type DelegatedWorkflowStep = import('../../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
 
-interface SpawnTask {
+export interface SpawnTask {
   inputProducerId?: string;
   workflowStep?: DelegatedWorkflowStep;
   followUpOf?:    ResultReference;
@@ -883,6 +884,24 @@ export class SpawnAgentWorker extends BaseTool {
 
   /** Background children: one job for the batch, each child a full graph run. */
   private async launchHidden(tasks: SpawnTask[], input: any, parentDepth: number, decisions: TabVisibilityDecision[]): Promise<ToolResponse> {
+    const metadata = (this.state as any)?.metadata ?? {};
+    const request: HiddenTaskLaunchRequest<SpawnTask, any, TabVisibilityDecision> = {
+      tasks,
+      input,
+      parent: {
+        parentChannel: metadata.wsChannel || 'sulla-desktop',
+        parentThreadId: metadata.threadId,
+        parentAgentId: resolveAgentIdentity(metadata) || undefined,
+        parentDepth,
+      },
+      decisions,
+    };
+    return HiddenTaskLauncher.launch(request, value => this.runHiddenTasks(value));
+  }
+
+  private async runHiddenTasks(request: HiddenTaskLaunchRequest<SpawnTask, any, TabVisibilityDecision>): Promise<ToolResponse> {
+    const { tasks, input, parent: parentContext, decisions } = request;
+    const { parentChannel, parentThreadId, parentAgentId, parentDepth } = parentContext;
     // ── Options ───────────────────────────────────────────────────
     const parallel: boolean = input.parallel !== false; // default true
     const async_: boolean = input.async !== false;       // default true
@@ -892,9 +911,6 @@ export class SpawnAgentWorker extends BaseTool {
     const { captureProviderCliSnapshot } = await import('../../../backend/providerCliUpdates');
     const providerCliSnapshot = await captureProviderCliSnapshot();
 
-    const parentChannel = (this.state)?.metadata?.wsChannel || 'sulla-desktop';
-    const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
-    const parentAgentId = resolveAgentIdentity((this.state as any)?.metadata) || undefined;
     const contracts: AgentContractSpec[] = tasks.map(task => normalizeContract(task.contract));
     const taskWorkspaceInfo = await Promise.all(tasks.map(async task => {
       const selector = taskAgentSelector(task);
