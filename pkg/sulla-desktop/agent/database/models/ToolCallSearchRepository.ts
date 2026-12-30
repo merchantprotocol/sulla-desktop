@@ -691,10 +691,27 @@ export class ToolCallSearchRepository {
         ORDER BY cm.seq ASC LIMIT 1
       ) cu ON TRUE
       LEFT JOIN LATERAL (
-        SELECT left(raw_event->'event'->>'prompt', 400) AS prompt
-        FROM agent_transcript_messages
-        WHERE thread_id = k.tkey AND event_type = 'cli_event' AND raw_event->>'direction' = 'prompt'
-        ORDER BY COALESCE(event_at, ingested_at) ASC, id ASC LIMIT 1
+        SELECT left(COALESCE(
+          cli.raw_event->'event'->>'prompt',
+          (
+            SELECT prompt_snapshot.raw_event->'payload'->>'prompt'
+            FROM agent_transcript_messages prompt_snapshot
+            WHERE prompt_snapshot.thread_id = cli.thread_id
+              AND prompt_snapshot.event_type = 'prompt_snapshot'
+              AND prompt_snapshot.raw_event->>'snapshotSource' = 'cli_event_prompt'
+              AND (prompt_snapshot.raw_event->>'snapshotField' = 'prompt'
+                OR prompt_snapshot.raw_event->>'snapshotField' IS NULL)
+              AND prompt_snapshot.raw_event->>'snapshotId' = COALESCE(
+                NULLIF(cli.raw_event->>'promptRef', ''),
+                NULLIF(cli.raw_event->'promptFieldRefs'->>'prompt', '')
+              )
+            ORDER BY prompt_snapshot.id DESC
+            LIMIT 1
+          )
+        ), 400) AS prompt
+        FROM agent_transcript_messages cli
+        WHERE cli.thread_id = k.tkey AND cli.event_type = 'cli_event' AND cli.raw_event->>'direction' = 'prompt'
+        ORDER BY COALESCE(cli.event_at, cli.ingested_at) ASC, cli.id ASC LIMIT 1
       ) cp ON TRUE
     `, [ids], timeoutMs);
     return new Map(rows.map(row => [row.key, {

@@ -7,6 +7,7 @@ import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 import { PromptSnapshotDeduplicator } from '../PromptSnapshotDeduplicator';
+import { PromptSnapshotReferenceResolver } from '../PromptSnapshotReferenceResolver';
 
 /** One model call's full prompt, rebuilt from a training-log export. */
 export interface RebuiltPrompt {
@@ -68,6 +69,7 @@ export class TrainingLogPromptReplay {
   }
 
   private storeSnapshot(record: Record<string, unknown>): void {
+    if (record.snapshotSource === 'cli_event_prompt') return;
     if (typeof record.snapshotId !== 'string' || !Array.isArray(record.messages)) {
       throw new Error(`Line ${ this.lineNumber }: prompt_snapshot without snapshotId or messages`);
     }
@@ -158,6 +160,21 @@ export class TrainingLogPromptRebuilder {
     }
   }
 
+  /** Full CLI prompt events from the same export, restored from their prompt_snapshot rows. */
+  async *cliPrompts(filePath: string): AsyncGenerator<Record<string, unknown>> {
+    const replay = new TrainingLogCliPromptReplay();
+    const lines = createInterface({ input: createReadStream(filePath, { encoding: 'utf-8' }), crlfDelay: Infinity });
+
+    try {
+      for await (const line of lines) {
+        const event = replay.accept(line);
+        if (event) yield event;
+      }
+    } finally {
+      lines.close();
+    }
+  }
+
   /** The full prompt of the call at callIndex (0-based), or null when the file has fewer calls. */
   async rebuildCall(filePath: string, callIndex: number): Promise<RebuiltPrompt | null> {
     for await (const prompt of this.prompts(filePath)) {
@@ -176,5 +193,59 @@ export class TrainingLogPromptRebuilder {
       if (prompt) prompts.push(prompt);
     }
     return prompts;
+  }
+}
+
+/** Resolves the new lossless CLI-prompt records in one training-log file. */
+class TrainingLogCliPromptReplay {
+  private readonly snapshots = new Map<string, Record<string, unknown>>();
+  private readonly resolver = new PromptSnapshotReferenceResolver();
+
+  accept(rawLine: string): Record<string, unknown> | null {
+    const text = rawLine.trim();
+    if (!text) return null;
+    let event: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      event = parsed as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+
+    if (event.type === 'prompt_snapshot' && event.snapshotSource === 'cli_event_prompt'
+      && typeof event.snapshotId === 'string') {
+      this.snapshots.set(event.snapshotId, event);
+      return null;
+    }
+    const inner = event.event && typeof event.event === 'object' && !Array.isArray(event.event)
+      ? event.event as Record<string, unknown>
+      : null;
+    if (event.type !== 'cli_event' || inner?.type !== 'prompt') return null;
+    const snapshotIds = this.snapshotIds(event);
+    if (snapshotIds.length === 0 && event.stdinForm !== 'same-as-prompt' && event.stdinForm !== 'claude-stream-json') return event;
+
+    const snapshots = snapshotIds
+      .map(snapshotId => this.snapshots.get(snapshotId))
+      .filter((snapshot): snapshot is Record<string, unknown> => snapshot !== undefined)
+      .map(snapshot => ({ threadId: '', event: snapshot }));
+    const [resolved] = this.resolver.resolve(
+      [{ threadId: '', event }],
+      snapshots,
+    );
+    return resolved?.event && typeof resolved.event === 'object' && !Array.isArray(resolved.event)
+      ? resolved.event as Record<string, unknown>
+      : null;
+  }
+
+  private snapshotIds(event: Record<string, unknown>): string[] {
+    const ids = new Set<string>();
+    if (typeof event.promptRef === 'string') ids.add(event.promptRef);
+    if (event.promptFieldRefs && typeof event.promptFieldRefs === 'object' && !Array.isArray(event.promptFieldRefs)) {
+      for (const value of Object.values(event.promptFieldRefs as Record<string, unknown>)) {
+        if (typeof value === 'string') ids.add(value);
+      }
+    }
+    return [...ids];
   }
 }
