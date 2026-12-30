@@ -28,6 +28,7 @@ import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
 import { SlackWorkspaceSigningSecretVaultRule } from './SlackWorkspaceSigningSecretVaultRule.js';
+import { SlackWorkspaceBotTokenVaultRule } from './SlackWorkspaceBotTokenVaultRule.js';
 
 /**
  * The owner's Sulla Cloud session inside the vault: token adoption and sign-out, refresh-ahead
@@ -155,15 +156,20 @@ export class SullaCloudService {
     const { credential, item } = await this.freshSullaCloudAccessToken(request, true);
     const headers = Object.fromEntries(Object.entries(input.headers ?? {})
       .filter(([name, value]) => name.toLowerCase() !== 'authorization' &&
-        name.toLowerCase() !== SlackWorkspaceSigningSecretVaultRule.HEADER.toLowerCase() && typeof value === 'string'));
+        name.toLowerCase() !== SlackWorkspaceSigningSecretVaultRule.HEADER.toLowerCase() &&
+        name.toLowerCase() !== SlackWorkspaceBotTokenVaultRule.HEADER.toLowerCase() && typeof value === 'string'));
     headers.authorization = `Bearer ${ credential }`;
     const signingRule = new SlackWorkspaceSigningSecretVaultRule({
       read: accountId => this.readSlackSigningSecret(accountId),
     }, configuredBase.origin);
-    await signingRule.inject({ method, url: target.toString(), accountId: input.slackSigningSecretAccountId }, headers);
+    const botTokenRule = new SlackWorkspaceBotTokenVaultRule({
+      read: accountId => this.readSlackBotToken(accountId),
+    }, configuredBase.origin);
     const body = input.bodyEncoding === 'base64' && typeof input.body === 'string' ? Buffer.from(input.body, 'base64') : input.body;
-    const pinned = await this.host.parts.upstream.validateTarget(target.toString());
     try {
+      await signingRule.inject({ method, url: target.toString(), accountId: input.slackSigningSecretAccountId }, headers);
+      await botTokenRule.inject({ method, url: target.toString(), accountId: input.slackBotTokenAccountId }, headers);
+      const pinned = await this.host.parts.upstream.validateTarget(target.toString());
       const result = await this.host.parts.upstream.send(
         pinned, method, headers, body, input.responseType ?? 'json', this.host.generation,
         target.pathname.endsWith('/bundle') ? MAX_STREAM_BYTES : /^\/files-sync\/v1\/uploads\//.test(target.pathname) ? MAX_FILES_SYNC_UPLOAD_BYTES : MAX_REQUEST_BYTES,
@@ -172,6 +178,7 @@ export class SullaCloudService {
       return result;
     } finally {
       delete headers[SlackWorkspaceSigningSecretVaultRule.HEADER];
+      delete headers[SlackWorkspaceBotTokenVaultRule.HEADER];
     }
   }
 
@@ -289,6 +296,23 @@ export class SullaCloudService {
     }
     const secret = plaintext.integration.properties?.signing_secret;
     return typeof secret === 'string' && secret.trim() ? secret.trim() : undefined;
+  }
+
+  private async readSlackBotToken(accountId: string): Promise<string | undefined> {
+    const keys = this.host.requireKeys();
+    const result = await this.host.itemRepository.findOwnedIntegrationAccount<ItemRow>([keys.userId, `slack/${ accountId }`]);
+    const item = result.rows[0];
+    if (!item) return undefined;
+    const plaintext = JSON.parse(await this.host.openItemText(
+      { version: 1, ciphertext: item.ciphertext, encryptedItemKey: item.encrypted_item_key },
+      keys.userKey,
+      { itemId: item.id, ownerId: keys.userId },
+    )) as VaultItemPlaintext;
+    if (plaintext.integration?.integrationId !== 'slack' || plaintext.integration.accountId !== accountId) {
+      throw new LocalVaultError('policy_denied', 403, 'Slack credential account does not match the Vault item');
+    }
+    const token = plaintext.integration.properties?.bot_token;
+    return typeof token === 'string' && token.trim() ? token.trim() : undefined;
   }
 
   /** Returns a usable access token, refreshing (and persisting the rotation) inside the vault. */

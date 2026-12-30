@@ -44,7 +44,10 @@ export class SlackCloudClient {
         'X-Sulla-Device-Signature': proof.signature,
       },
       body,
-      ...(method === 'POST' ? { vaultSlackSigningSecretAccountId: signingSecretAccountId } : {}),
+      ...(method === 'POST' ? {
+        vaultSlackSigningSecretAccountId: signingSecretAccountId,
+        vaultSlackBotTokenAccountId: signingSecretAccountId,
+      } : {}),
     });
     if (!response.ok) {
       const result = await response.json().catch(() => ({})) as { error?: string };

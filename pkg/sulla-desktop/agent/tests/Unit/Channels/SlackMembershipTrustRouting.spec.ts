@@ -545,6 +545,7 @@ describe('Slack Cloud workspace registration contract', () => {
     expect(result).toEqual({ ok: true, signingSecretStored: true, claimStatus: expected });
     expect(requestCloud).toHaveBeenCalledWith('POST', '/slack/workspaces?deviceId=device-1', expect.objectContaining({
       vaultSlackSigningSecretAccountId: 'slack-account-1',
+      vaultSlackBotTokenAccountId: 'slack-account-1',
     }));
   });
 
