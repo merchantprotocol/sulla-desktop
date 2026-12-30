@@ -79,6 +79,11 @@
                 class="ln-task"
                 :title="node.row.label"
               >{{ node.row.label }}</b>
+              <span
+                v-if="node.row.device"
+                class="ln-dev"
+                :class="{ warn: node.row.linkState === 'down' }"
+              ><svg class="ic" viewBox="0 0 16 16"><path d="M2 2.5h12v9H2zM8 12v2M5 14h6" /></svg>{{ node.row.device.name }}{{ node.row.linkState === 'down' ? ' · link down' : '' }}</span>
               <span class="ln-time">{{ timeText(node.row) }}</span>
               <span class="ln-acts">
                 <button
@@ -101,11 +106,12 @@
                   v-if="node.row.canStop"
                   type="button"
                   class="ln-ib ln-stop"
-                  :class="{ 'ln-confirm': confirmStop === node.row.key }"
-                  :title="confirmStop === node.row.key ? 'Click again to stop' : 'Stop this agent'"
-                  :aria-label="confirmStop === node.row.key ? 'Click again to stop' : 'Stop this agent'"
+                  :class="{ 'ln-confirm': confirmStop === node.row.key, 'ln-confirm-remote': confirmStop === node.row.key && !!node.row.device }"
+                  :disabled="node.row.stopPending"
+                  :title="stopTitle(node.row)"
+                  :aria-label="stopAriaLabel(node.row)"
                   @click.stop="stop(node.row)"
-                ><svg viewBox="0 0 24 24"><rect
+                ><span v-if="node.row.device && confirmStop === node.row.key">Stop on {{ node.row.device.name }}?</span><svg v-else viewBox="0 0 24 24"><rect
                   x="7"
                   y="7"
                   width="10"
@@ -135,7 +141,14 @@
             >
               Earlier task · {{ node.row.state === 'done' ? 'Reported done' : node.row.state }}
             </p>
-            <div class="ln-l2">
+            <p
+              v-if="remoteRowMessage(node.row)"
+              class="ln-l2 ln-remote-line"
+            >{{ remoteRowMessage(node.row) }}</p>
+            <div
+              v-else
+              class="ln-l2"
+            >
               <span
                 v-if="waitTarget(node.row) === 'github'"
                 class="ln-wait"
@@ -164,6 +177,13 @@
                   · started by {{ node.parentLabel }}
                 </template>
               </dd>
+              <template v-if="node.row.device">
+                <dt>Device</dt><dd>{{ node.row.device.name }} · its own vault and keys</dd>
+                <dt>Route</dt><dd>{{ remoteRoute(node.row) }}</dd>
+                <dt>Job</dt><dd>{{ node.row.jobId }}</dd>
+                <dt>Check-in</dt><dd>{{ remoteCheckin(node.row) }}</dd>
+                <dt>Result</dt><dd>Comes back here and wakes this chat</dd>
+              </template>
               <dt>Task</dt><dd>{{ node.row.label }}</dd>
               <template v-if="node.relationship">
                 <dt>Connection</dt><dd>{{ node.relationship }}</dd>
@@ -175,7 +195,7 @@
               <template v-if="node.row.startedAt">
                 <dt>Started</dt><dd>{{ LineTimes.shortTime(Date.parse(node.row.startedAt)) }} · {{ age(Date.parse(node.row.startedAt)) }} ago</dd>
               </template>
-              <template v-if="node.row.lastCheckinSummary">
+              <template v-if="!node.row.device && node.row.lastCheckinSummary">
                 <dt>Check-in</dt><dd>
                   {{ shortenHashes(node.row.lastCheckinSummary) }}<template v-if="node.row.lastCheckinAt">
                     · {{ age(Date.parse(node.row.lastCheckinAt)) }} ago
@@ -226,6 +246,16 @@
             :class="`ln-dot-${row.state}`"
           />
           <span class="ln-fr-label">{{ row.label }}</span>
+          <span
+            v-if="row.device"
+            class="ln-dev"
+            :class="{ warn: row.linkState === 'down' }"
+          ><svg class="ic" viewBox="0 0 16 16"><path d="M2 2.5h12v9H2zM8 12v2M5 14h6" /></svg>{{ row.device.name }}{{ row.linkState === 'down' ? ' · link down' : '' }}</span>
+          <span
+            v-if="row.stopReceipt"
+            class="ln-fr-remote-result"
+            :title="stopReceiptText(row)"
+          >{{ stopReceiptText(row) }}</span>
           <span class="ln-sp" />
           <span class="ln-time">{{ row.state === 'done' ? '' : row.state }} {{ row.endedAt ? age(Date.parse(row.endedAt)) : '' }}</span>
           <button
@@ -279,6 +309,7 @@ const messaging = reactive(new Set<string>());
 const drafts = reactive<Record<string, string>>({});
 const notice = reactive<Record<string, string>>({});
 const confirmStop = ref('');
+let confirmStopTimer: number | undefined;
 /** One lane open at a time, so the list stays compact. */
 const expanded = ref('');
 function toggleExpand(key: string): void { expanded.value = expanded.value === key ? '' : key }
@@ -306,12 +337,14 @@ const finished = computed(() => new AgentTreeBuilder([]).flatten(tree.value).map
 /** Both status surfaces use the same activity wording and heartbeat schedule. */
 const summary = computed(() => {
   const activity = deriveThreadActivity({ running: controller.isRunning.value, messages: controller.messages.value.filter(message => !['tool_question', 'tool_approval'].includes(message.kind)), agents: live.value.map(node => node.row), heartbeatMinutes: controller.heartbeat?.value.intervalMinutes ?? null });
+  const locations = remoteLocationSummary();
   if (decisionStore.openCount.value) {
     // What waits on you is listed right below; the line counts it and says what the agents are doing.
     const agents = deriveThreadActivity({ running: controller.isRunning.value, messages: [], agents: live.value.map(node => node.row), heartbeatMinutes: controller.heartbeat?.value.intervalMinutes ?? null });
     const count = needsYou.value.length;
-    return { state: 'you', lead: 'Needs you', parts: [`${ count } ${ count === 1 ? 'request' : 'requests' } in For You`, ...(agents.state === 'idle' ? [] : agents.parts)] };
+    return { state: 'you', lead: 'Needs you', parts: [`${ count } ${ count === 1 ? 'request' : 'requests' } in For You`, ...(agents.state === 'idle' ? [] : agents.parts), ...(locations ? [locations.lead, ...locations.parts] : [])] };
   }
+  if (activity.state === 'working' && locations) return { ...activity, lead: locations.lead, parts: locations.parts };
   return activity;
 });
 const decisionStore = ChatDecisions.useChatDecisions();
@@ -347,6 +380,57 @@ function timeText(row: AgentStateRow): string {
 }
 function bins(key: string): number[] { return activityMeters.value.get(key)?.values ?? [] }
 function maxBin(key: string): number { return activityMeters.value.get(key)?.max ?? 0 }
+function remoteLocationSummary(): { lead: string; parts: string[] } | undefined {
+  const workingRows = live.value.map(node => node.row).filter(row => row.state === 'working' || row.state === 'queued');
+  const remoteRows = workingRows.filter(row => row.device);
+  if (!remoteRows.length) return undefined;
+  const byDevice = new Map<string, { name: string; count: number }>();
+  for (const row of remoteRows) {
+    const key = row.device!.id;
+    const current = byDevice.get(key) ?? { name: row.device!.name, count: 0 };
+    current.count += 1;
+    byDevice.set(key, current);
+  }
+  const remoteCount = remoteRows.length;
+  const hereCount = workingRows.length - remoteCount;
+  return {
+    lead: `${ workingRows.length } working`,
+    parts: [...[...byDevice.values()].map(device => `${ device.count } on ${ device.name }`), ...(hereCount ? [`${ hereCount } here`] : [])],
+  };
+}
+function remoteRoute(row: AgentStateRow): string {
+  if (row.linkState === 'down') return 'Reconnecting… messages you send now are queued';
+  const rtt = typeof row.routeRttMs === 'number' && Number.isFinite(row.routeRttMs) && row.routeRttMs >= 0
+    ? ` · ${ Math.round(row.routeRttMs) } ms` : '';
+  return row.linkState === 'cloud' ? `Cloud relay${ rtt }` : `Direct · Tailscale${ rtt }`;
+}
+function remoteCheckin(row: AgentStateRow): string {
+  const summary = row.lastCheckinSummary ? shortenHashes(row.lastCheckinSummary) : '';
+  const ageText = row.lastCheckinAt ? `${ age(Date.parse(row.lastCheckinAt)) } ago` : 'no check-in yet';
+  return summary ? `${ summary } · ${ ageText }` : ageText;
+}
+function stopReceiptText(row: AgentStateRow): string {
+  if (!row.device || !row.stopReceipt) return '';
+  return `Stopped on ${ row.device.name } in ${ (Math.max(0, row.stopReceipt.durationMs) / 1000).toFixed(1) } s${ row.stopReceipt.partial ? ' · partial result returned' : '' }`;
+}
+function remoteRowMessage(row: AgentStateRow): string | undefined {
+  if (!row.device) return undefined;
+  if (row.stopPending) return `Stopping on ${ row.device.name }…`;
+  if (row.stopReceipt) return stopReceiptText(row);
+  if (row.linkState === 'down') {
+    const last = row.lastCheckinAt ? `last ${ age(Date.parse(row.lastCheckinAt)) } ago` : 'no check-in yet';
+    return `Still running on ${ row.device.name }. Check-ins will arrive when the link is back · ${ last }`;
+  }
+  return undefined;
+}
+function stopTitle(row: AgentStateRow): string {
+  if (row.device) return row.stopPending ? `Stopping on ${ row.device.name }…` : `Stop on ${ row.device.name }`;
+  return confirmStop.value === row.key ? 'Click again to stop' : 'Stop this agent';
+}
+function stopAriaLabel(row: AgentStateRow): string {
+  if (row.device) return `Stop on ${ row.device.name }`;
+  return confirmStop.value === row.key ? 'Click again to stop' : 'Stop this agent';
+}
 function resultMessageFor(row: AgentStateRow): string | undefined {
   return controller.messages.value.find((msg): msg is ProactiveMessage => msg.kind === 'proactive' &&
     !!msg.result?.items.some(item => item.jobId === row.jobId && item.taskIndex === row.taskIndex))?.id;
@@ -373,7 +457,17 @@ async function send(row: AgentStateRow): Promise<void> {
   } catch (error) { flash(row.key, error instanceof Error ? error.message : 'Could not deliver the message.') }
 }
 async function stop(row: AgentStateRow): Promise<void> {
-  if (confirmStop.value !== row.key) { confirmStop.value = row.key; return }
+  if (confirmStop.value !== row.key) {
+    confirmStop.value = row.key;
+    if (confirmStopTimer !== undefined) window.clearTimeout(confirmStopTimer);
+    confirmStopTimer = window.setTimeout(() => {
+      if (confirmStop.value === row.key) confirmStop.value = '';
+      confirmStopTimer = undefined;
+    }, 3000);
+    return;
+  }
+  if (confirmStopTimer !== undefined) window.clearTimeout(confirmStopTimer);
+  confirmStopTimer = undefined;
   confirmStop.value = '';
   try {
     const result = await actions.stop(row);
@@ -385,12 +479,17 @@ async function openAgent(row: AgentStateRow): Promise<void> {
   if (!opened) flash(row.key, 'Could not open it; it may have finished.');
 }
 
-function clearConfirm(): void { confirmStop.value = '' }
+function clearConfirm(): void {
+  confirmStop.value = '';
+  if (confirmStopTimer !== undefined) window.clearTimeout(confirmStopTimer);
+  confirmStopTimer = undefined;
+}
 onMounted(() => {
   window.addEventListener('click', clearConfirm);
 });
 onBeforeUnmount(() => {
   window.removeEventListener('click', clearConfirm);
+  if (confirmStopTimer !== undefined) window.clearTimeout(confirmStopTimer);
 });
 </script>
 

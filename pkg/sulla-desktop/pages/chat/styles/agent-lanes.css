@@ -53,6 +53,9 @@
 .ln-l1 b { color: var(--text-primary); font-weight: 650; white-space: nowrap; }
 .ln-task { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ln-ink-3); }
 .ln-agent .ln-task { color: var(--text-primary); font-weight: 650; }
+.ln-dev { display: inline-flex; align-items: center; gap: 4px; flex: none; height: 18px; padding: 0 6px; border-radius: 5px; background: color-mix(in srgb, var(--text-primary) 7%, transparent); color: var(--ln-ink-2); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.ln-dev svg.ic { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; }
+.ln-dev.warn { background: color-mix(in srgb, var(--status-warning) 14%, transparent); color: color-mix(in srgb, var(--status-warning) 78%, var(--text-primary)); }
 .ln-chev { width: 18px; height: 24px; padding: 0; border: 0; background: none; color: var(--ln-ink-3); font-size: 11px; cursor: pointer; transition: transform .2s cubic-bezier(.22, 1, .36, 1); }
 .ln-open .ln-chev { transform: rotate(90deg); }
 .ln-chev:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 4px; }
@@ -78,11 +81,14 @@
 .ln-stop { color: var(--status-error); }
 .ln-stop svg rect { fill: currentColor; stroke: none; }
 .ln-confirm { border-color: var(--status-error); }
+.ln-confirm-remote { width: auto; padding: 0 8px; font: 600 11px var(--font-body); white-space: nowrap; }
+.ln-confirm:disabled, .ln-stop:disabled { cursor: default; opacity: .6; }
 .ln-answer {
   height: 26px; padding: 0 10px; border: 0; border-radius: 7px; background: var(--status-warning);
   color: var(--bg-page); font: inherit; font-size: 12.5px; font-weight: 650; cursor: pointer;
 }
 .ln-l2 { display: flex; align-items: flex-end; gap: 10px; min-width: 0; }
+.ln-remote-line { display: block; margin: 0; color: var(--ln-ink-2); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 /* The latest step gets two lines before it ends in "…"; the full text is in the details. */
 .ln-step {
   flex: 1; min-width: 0; overflow: hidden; color: var(--ln-ink-2); font: 12px/1.5 var(--font-mono, ui-monospace, monospace);
@@ -104,6 +110,7 @@
 .ln-fin summary::-webkit-details-marker { display: none; }
 .ln-fr { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-top: 1px solid var(--border-default); color: var(--ln-ink-2); font-size: 12.5px; }
 .ln-fr-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ln-fr-remote-result { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ln-ink-2); font-size: 11.5px; }
 .ln-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--status-success); }
 .ln-dot-failed, .ln-dot-lost { background: var(--status-error); }
 .ln-dot-stopped { background: var(--ln-ink-3); }
