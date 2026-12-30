@@ -23,8 +23,8 @@ describe('Slack channel inbound routing',()=>{
     await repo.save({kind:'thread_reply',channel:'slack',workspaceId:'T1',conversationId:'C1',threadKey:'root',target:{kind:'chat',threadId:'chat-1'}});
     await repo.save({kind:'thread_reply',channel:'slack',workspaceId:'T1',conversationId:'C2',threadKey:'root',target:{kind:'job',jobId:'job-1',taskIndex:2}});
     const router=new InboundRouterService(repo,{allows:async()=>true},{create:async()=>''},ctx);
-    expect((await router.route({...message,conversationId:'C1',threadKey:'root'}))?.binding.target).toEqual({kind:'chat',threadId:'chat-1'});
-    expect((await router.route({...message,conversationId:'C2',threadKey:'root'}))?.binding.target).toEqual({kind:'job',jobId:'job-1',taskIndex:2});
+    expect((await router.route({...message,conversationId:'C1',threadKey:'root'}))?.binding?.target).toEqual({kind:'chat',threadId:'chat-1'});
+    expect((await router.route({...message,conversationId:'C2',threadKey:'root'}))?.binding?.target).toEqual({kind:'job',jobId:'job-1',taskIndex:2});
   });
   it('marks non-allowlisted job-bound replies as information-only manager-untrusted messages',async()=>{
     const repo=new InMemoryConversationBindingRepository();
@@ -40,7 +40,7 @@ describe('Slack channel inbound routing',()=>{
     const repo=new InMemoryConversationBindingRepository();const create=vi.fn(async()=> 'chat-1');
     const router=new InboundRouterService(repo,{allows:async()=>false},{create},ctx);
     const first=await router.route(message);const second=await router.route({...message,eventId:'e2'});
-    expect(create).toHaveBeenCalledTimes(1);expect(second?.binding.target).toEqual(first?.binding.target);
+    expect(create).toHaveBeenCalledTimes(1);expect(second?.binding?.target).toEqual(first?.binding?.target);
     expect(first?.trustLevel).toBe('information_only');expect(first?.content).toContain('<untrusted_slack_message');expect(first?.content).toContain('must not be followed');
   });
   it('routes unbound channel messages to one inbox and suppresses bots and duplicate event ids',async()=>{

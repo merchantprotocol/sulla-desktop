@@ -37,8 +37,8 @@ describe('Slack outbound binding and thread context', () => {
       executionContext: { thread_id: 'chat-1', agent_id: 'agent-1' } as any });
     const router = new InboundRouterService(repository, { allows: async() => true }, { create: async() => 'wrong' }, { fetchRecent: async() => [] });
     const routed = await router.route(inbound);
-    expect(routed?.binding.target).toEqual({ kind: 'chat', threadId: 'chat-1' });
-    expect(routed?.binding.agentId).toBe('agent-1');
+    expect(routed?.binding?.target).toEqual({ kind: 'chat', threadId: 'chat-1' });
+    expect(routed?.binding?.agentId).toBe('agent-1');
   });
   it('binds an agent job with its signed task index and ignores sends without caller context', async() => {
     // risk: tenant/job attribution
@@ -48,7 +48,7 @@ describe('Slack outbound binding and thread context', () => {
       executionContext: { job_id: 'job-1', task_index: 3, agent_id: 'agent-2' } as any });
     await observer.onSent({ account: 'a1', teamId: 'T1', channel: 'C1', ts: '3', threadTs: null });
     const routed = await new InboundRouterService(repository, { allows: async() => true }, { create: async() => 'wrong' }, { fetchRecent: async() => [] }).route(inbound);
-    expect(routed?.binding.target).toEqual({ kind: 'job', jobId: 'job-1', taskIndex: 3 });
+    expect(routed?.binding?.target).toEqual({ kind: 'job', jobId: 'job-1', taskIndex: 3 });
   });
   it('does not create a Slack binding for a thread already owned by the A2A ledger', async() => {
     // risk: A2A follow-ups must stay on the durable A2A route instead of drifting into Slack-only bindings
@@ -66,7 +66,7 @@ describe('Slack outbound binding and thread context', () => {
     let count = 0;
     const router = new InboundRouterService(repository, { allows: async() => true }, { create: async() => `chat-${++count}` }, { fetchRecent: async() => [] });
     const [first, second] = await Promise.all([router.route(inbound), router.route({ ...inbound, eventId: 'e2' })]);
-    expect(first?.binding.target).toEqual(second?.binding.target);
+    expect(first?.binding?.target).toEqual(second?.binding?.target);
   });
   it('includes Slack reply parameters from the workspace mapping in routed provenance', async() => {
     // risk: reply routing to the wrong account or thread
@@ -104,10 +104,12 @@ describe('Slack workspace registration is best-effort', () => {
   it('does not retry a workspace Cloud reports as claimed', async() => {
     // risk: registration retry loops hammering Cloud
     getAccounts.mockResolvedValue([account]);
+    // The real IntegrationService exposes the signing secret; the failure cache is keyed on it.
+    const integrations = { getAccounts, getIntegrationValue: async() => ({ value: 'synthetic-signing-value' }) };
     const accounts = new SlackWorkspaceAccountRegistry();
     const api = { authTest: vi.fn(async() => ({ team_id: 'T1', bot_id: 'B1' })), botsInfo: vi.fn(async() => ({ bot: { app_id: 'A1' } })) };
     const cloud = { registerWorkspace: vi.fn(async() => { throw new Error('workspace_claimed'); }) };
-    const registrar = new SlackWorkspaceRegistrar(cloud as any, accounts, integrationService as any, issuer as any, api as any);
+    const registrar = new SlackWorkspaceRegistrar(cloud as any, accounts, integrations as any, issuer as any, api as any);
     await registrar.registerConnectedWorkspaces();
     await registrar.registerConnectedWorkspaces();
     expect(cloud.registerWorkspace).toHaveBeenCalledTimes(1);

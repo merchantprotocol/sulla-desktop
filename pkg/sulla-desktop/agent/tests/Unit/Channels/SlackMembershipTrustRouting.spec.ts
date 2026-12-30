@@ -477,7 +477,7 @@ describe('Slack settings IPC and data sources', () => {
     expect(registrar.status()).toMatchObject({ workspaceRegistered: false, claimStatus: 'unknown', lastRegistrationError: 'workspace_claimed' });
   });
 
-  it.each([[403, 'ownership_mismatch'], [502, 'verification_unavailable']] as const)(
+  it.each([[403, 'ownership_mismatch'], [502, 'slack_verification_unavailable']] as const)(
     'maps Cloud HTTP %s to lastRegistrationError %s', async(status, reason) => {
       const requestCloud = vi.fn(async() => new Response(JSON.stringify({ error: reason }), { status }));
       const cloud = new SlackCloudClient(requestCloud as any, async() => 'device-1', async() => 'user-1',
@@ -538,6 +538,25 @@ describe('Slack settings IPC and data sources', () => {
     expect(JSON.stringify(registrar.status())).not.toContain('secret-value');
   });
 
+  // Story: Slack workspace registration backs off after a failure but retries at once when the signing secret is fixed
+  // Asked: Slack software factory epic · Source: PR #4824 brief from the Coding Manager
+  // Catches: a failing workspace hammering Cloud, or a corrected secret waiting out the backoff
+  it('skips a failed registration for the same signing secret and retries when the secret changes', async() => {
+    const secret = { value: 'old-secret-value' };
+    const cloud = { registerWorkspace: vi.fn(async() => { throw new Error('Slack workspace registration failed (500)'); }) };
+    const registrar = new SlackWorkspaceRegistrar(cloud as any, new SlackWorkspaceAccountRegistry(), {
+      getAccounts: async() => [{ account_id: 'a1', connected: true, credentialRequired: true }],
+      getIntegrationValue: async() => ({ value: secret.value }),
+    } as any, { issue: async() => ({} as any) }, { authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }),
+      botsInfo: async() => ({ bot: { app_id: 'A1' } }) } as any, { warn: vi.fn(), info: vi.fn() });
+    await registrar.registerConnectedWorkspaces();
+    await registrar.registerConnectedWorkspaces();
+    expect(cloud.registerWorkspace).toHaveBeenCalledTimes(1);
+    secret.value = 'new-secret-value';
+    await registrar.registerConnectedWorkspaces();
+    expect(cloud.registerWorkspace).toHaveBeenCalledTimes(2);
+  });
+
   it('logs a reason for accounts skipped before Slack API registration', async() => {
     // risk: unsupported accounts must not look like successful webhook registrations
     const logger = { warn: vi.fn(), info: vi.fn() };
@@ -583,12 +602,12 @@ describe('Slack Cloud workspace registration contract', () => {
   it.each([
     [403, 'ownership_mismatch', 'ownership_mismatch'],
     [409, 'workspace_claimed', 'workspace_claimed'],
-    [502, 'verification_unavailable', 'verification_unavailable'],
-    [502, 'slack_verification_unavailable', 'verification_unavailable'],
+    [502, 'verification_unavailable', 'slack_verification_unavailable'],
+    [502, 'slack_verification_unavailable', 'slack_verification_unavailable'],
   ] as const)('preserves Cloud %s error %s as %s', async(status, cloudError, expectedError) => {
     // risk: Cloud ownership outcomes must be mapped explicitly so registration status stays truthful
     const requestCloud = vi.fn(async() => new Response(JSON.stringify({ error: cloudError }), { status }));
     const cloud = new SlackCloudClient(requestCloud as any, async() => 'device-1', async() => 'user-1', async() => ({ ts: 10, signature: 'device-proof' } as any));
-    await expect(cloud.registerWorkspace('A1', 'T1', 'slack-account-1')).rejects.toThrow(expectedError);
+    await expect(cloud.registerWorkspace('A1', 'T1', 'slack-account-1')).rejects.toThrow(new RegExp(`^${ expectedError }$`));
   });
 });
