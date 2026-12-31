@@ -29,7 +29,6 @@ import { returnedJobResult } from '../../../tools/agents/jobDelivery';
 import type { AgentJob, AgentJobResult, AgentJobTask } from '../../../tools/agents/jobRegistry';
 import type { AgentJobMessage } from '../../../database/models/AgentJobMessagingModel';
 import type { AgentJobMessagingRepository } from '../../Repositories/AgentJobMessagingRepository';
-import type { AgentJobRemoteLink } from '../../Repositories/AgentJobRemoteLinkRepository';
 import type { AgentJobService } from '../AgentJobService';
 import type { AgentStateService } from '../AgentStateService';
 import type { JobCompletionDelivery } from '../../../tools/agents/jobDelivery';
@@ -43,7 +42,7 @@ export interface RemoteJobMirrorDependencies {
   processor: RemoteJobInboxProcessor;
   links: Pick<AgentJobRemoteLinkStore,
     'findByLocalTask' | 'findByRequest' | 'findByRemoteJob' | 'setAccepted' | 'setLinkState'
-    | 'bindPeerEpoch' | 'recordCheckin' | 'recordStopReceipt' | 'listForPeer' | 'listMirrors'>;
+    | 'bindPeerEpoch' | 'recordCheckin' | 'recordStopReceipt' | 'recordStopSent' | 'listForPeer' | 'listMirrors'>;
   jobs: Pick<AgentJobService, 'getJob' | 'updateJobTask' | 'recordTaskReturn' | 'recordTaskCompletionOnce' | 'completeJob'>;
   states: Pick<AgentStateService, 'mutateJob' | 'notifyPresentationChange'>;
   messaging: Pick<AgentJobMessagingRepository, 'appendRemoteCheckin' | 'messagesForTask' | 'markMessagesDelivered'>;

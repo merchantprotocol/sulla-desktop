@@ -137,7 +137,7 @@ export interface SpawnTask {
   model?: string;
   effort?:        string;
   provider?: string;
-  runLocation?: 'vm' | 'container';
+  runLocation?: 'vm' | 'container' | 'remote';
   targetDevice?: string;
   /** Per-launch "Run sandboxed" override: true = own private container, false = shared repo workspace. */
   sandboxed?: boolean;
@@ -452,8 +452,20 @@ export class SpawnAgentWorker extends BaseTool {
       if (resolution.device.self) { delete task.targetDevice; continue; }
       if (task.visibility !== undefined && task.visibility !== 'hidden') return { successBoolean: false, responseString: 'Remote targetDevice tasks must use visibility:"hidden"; paired Macs do not open local tabs.' };
       if (task.workspacePath !== undefined && !this.workspaceSeedRequest.omitted(task.workspacePath)) return { successBoolean: false, responseString: 'Remote targetDevice tasks cannot set workspacePath; the executor Mac owns its workspace.' };
-      const unsupported = ['effort', 'sandboxed', 'repo', 'branch', 'workspace', 'projectTaskId', 'workflowStep', 'followUpOf', 'implementationSource', 'foreground', 'foregroundReason', 'focus']
-        .find(key => (task as Record<string, unknown>)[key] !== undefined);
+      const unsupported = Object.entries({
+        effort: task.effort,
+        sandboxed: task.sandboxed,
+        repo: task.repo,
+        branch: task.branch,
+        workspace: task.workspace,
+        projectTaskId: task.projectTaskId,
+        workflowStep: task.workflowStep,
+        followUpOf: task.followUpOf,
+        implementationSource: task.implementationSource,
+        foreground: task.foreground,
+        foregroundReason: task.foregroundReason,
+        focus: task.focus,
+      }).find(([, value]) => value !== undefined)?.[0];
       if (unsupported) return { successBoolean: false, responseString: `Remote targetDevice tasks do not support ${unsupported}; only agentId, label, prompt, contract, model, provider and runLocation are forwarded.` };
       if (task.agentName !== undefined) {
         if (typeof task.agentName !== 'string' || !task.agentName.trim()) return { successBoolean: false, responseString: 'Remote agentName must be a non-empty string; use agentId.' };
@@ -582,7 +594,7 @@ export class SpawnAgentWorker extends BaseTool {
       } catch (error) {
         return { successBoolean: false, responseString: `Task ${ i }: ${ (error as Error).message }` };
       }
-      if (tasks[i].runLocation !== undefined && !['vm', 'container'].includes(tasks[i].runLocation!)) {
+      if (tasks[i].runLocation !== undefined && tasks[i].runLocation !== 'vm' && tasks[i].runLocation !== 'container') {
         return { successBoolean: false, responseString: `Task ${ i }: runLocation must be vm or container.` };
       }
       if (tasks[i].sandboxed !== undefined && typeof tasks[i].sandboxed !== 'boolean') {
@@ -744,7 +756,11 @@ export class SpawnAgentWorker extends BaseTool {
       const device = remoteTargets.get(task);
       if (!device) continue;
       try {
-        const result = await this.remoteSpawns.dispatch({ ...task, targetDevice: task.targetDevice! }, parentContext);
+        const result = await this.remoteSpawns.dispatch({
+          ...task,
+          targetDevice: task.targetDevice!,
+          runLocation: task.runLocation === 'vm' || task.runLocation === 'container' ? task.runLocation : undefined,
+        }, parentContext);
         remoteJobs.push({ jobId: result.job.jobId, device: result.device, requestId: result.requestId, ...(result.error ? { error: result.error } : {}) });
       } catch (error) {
         remoteJobs.push({ jobId: '', device, requestId: '', error: `Remote launch could not be recorded: ${(error as Error).message}` });
@@ -961,7 +977,12 @@ export class SpawnAgentWorker extends BaseTool {
         workflowStep:     task.workflowStep,
         providerCliSnapshot,
         heartbeatLineage: this.heartbeatLineage.inheritedMarker(metadata),
-        runOverrides: { model: task.model, provider: task.provider, effort: task.effort, runLocation: task.runLocation },
+        runOverrides: {
+          model: task.model,
+          provider: task.provider,
+          effort: task.effort,
+          runLocation: task.runLocation === 'vm' || task.runLocation === 'container' ? task.runLocation : undefined,
+        },
       });
     } catch (err) {
       this.foregroundPolicy.release(job.jobId);

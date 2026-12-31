@@ -44,7 +44,7 @@ class UnavailableMacLink implements MacLink {
     return () => undefined;
   }
 
-  onEphemeral<TBody extends LinkStreamPosition>(_channel: LinkChannel, _listener: LinkEphemeralHandler<TBody>): () => void {
+  onEphemeral<TBody>(_channel: LinkChannel, _listener: LinkEphemeralHandler<TBody>): () => void {
     return () => undefined;
   }
 
