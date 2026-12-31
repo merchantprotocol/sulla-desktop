@@ -38,6 +38,7 @@ import { initDebugErrorReporting } from './DebugErrorService';
 import { initThreadShelfIpc } from './threadShelf';
 import { initRemoteChatViewerIpc } from './cloud/remoteChat/ipc';
 import { macPairingProvider } from './macLink/pairing/MacPairingServiceProvider';
+import { networkTrustProvider } from './macLink/network/NetworkTrustServiceProvider';
 
 import { getDatabaseReadGuard } from '@pkg/main/DatabaseReadGuard';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
@@ -113,6 +114,7 @@ export function initSullaEvents(): void {
   ipcControllers.chatHeartbeat.register();
   ipcControllers.heartbeatAdmin.register();
   ipcControllers.remoteAccess.register();
+  networkTrustProvider.register();
   macPairingProvider.register();
   initClaudeOAuthEvents();
   initIntegrationOAuthEvents();
