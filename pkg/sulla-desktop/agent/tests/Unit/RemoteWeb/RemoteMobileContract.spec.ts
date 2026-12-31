@@ -47,7 +47,7 @@ afterEach(async() => {
   server = null;
 });
 
-const HOST = 'seths-mac.tail1234.ts.net:8443';
+const HOST = 'seths-mac.acct-test.n.sulladesktop.com:8443';
 const base = {
   Host:                   HOST,
   Origin:                 `https://${ HOST }`,
@@ -59,7 +59,7 @@ async function start(broker: RemoteDecisionBroker = { listPending: async() => []
   const auth = new RemoteAccessAuth(new MemoryStorage());
 
   await auth.initialize();
-  auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+  auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'seth@example.com');
   const tabs = new RemoteTabRegistry({ sendCommand: () => true });
   const channel = new FakeChannel();
   const chat = new RemoteChatBridge(
@@ -76,7 +76,7 @@ async function start(broker: RemoteDecisionBroker = { listPending: async() => []
     tabs,
     chat,
     staticDir:          path.resolve(process.cwd(), 'pkg/sulla-desktop/remote-web'),
-    getTailscaleStatus: () => ({ dnsName: 'seths-mac.tail1234.ts.net' }) as TailscaleStatusSnapshot,
+    getTailscaleStatus: () => ({ dnsName: 'seths-mac.acct-test.n.sulladesktop.com' }) as TailscaleStatusSnapshot,
     getAppVersion:      () => '1.0.0-test',
   });
   const port = await server.start(0);

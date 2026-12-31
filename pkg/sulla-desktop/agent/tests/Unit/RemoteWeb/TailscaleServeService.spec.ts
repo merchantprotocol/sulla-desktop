@@ -16,6 +16,7 @@ function bundledCliProvider(status: TailscaleCliProviderStatus = runningProvider
   return {
     cli: async() => ({ binary: '/bundle/tailscale', baseArgs: [] }),
     status: async() => status,
+    agentFor: async() => ({} as never),
   };
 }
 
@@ -145,7 +146,11 @@ describe('TailscaleServeService', () => {
     expect(enabled.serveUrl).toBe('https://seths-mac.acct-test.n.sulladesktop.com:8443');
     expect(enabled.tailscaleUserLogin).toBe('acct-test@sulla');
     expect(enabled.issues).toEqual([]);
-    expect(probeUrl).toHaveBeenCalledWith('https://seths-mac.acct-test.n.sulladesktop.com:8443/api/remote/v1/health', 6_000);
+    expect(probeUrl).toHaveBeenCalledWith(
+      'https://seths-mac.acct-test.n.sulladesktop.com:8443/api/remote/v1/health',
+      6_000,
+      expect.objectContaining({ servername: 'seths-mac.acct-test.n.sulladesktop.com' }),
+    );
     expect(calls).toContainEqual(['serve', '--bg', '--https=8443', 'http://127.0.0.1:6125']);
 
     const disabled = await svc.disableServe(8443, 6125);
