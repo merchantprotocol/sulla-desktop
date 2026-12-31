@@ -85,10 +85,15 @@ image-pin-report:
 vault-upgrade-smoke:
     node scripts/vault-upgrade-smoke/run.mjs
 
-build: runtime assets
+# Make node_modules match yarn.lock + package.json before building. Installs
+# with --frozen-lockfile only when the stamp differs; never rewrites yarn.lock.
+deps:
+    node scripts/ensure-node-dependencies.mjs
+
+build: deps runtime assets
     NODE_OPTIONS="--max-old-space-size=12288" yarn build
 
-package: vault-pin-check runtime
+package: deps vault-pin-check runtime
     yarn package
     
 # Rebuild without wiping VM (preserves cached images)

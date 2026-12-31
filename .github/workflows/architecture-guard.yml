@@ -56,6 +56,8 @@ jobs:
         run: node scripts/check-support-standalone.mjs
       - name: Support standalone import policy tests
         run: node --test scripts/check-support-standalone.test.mjs
+      - name: Local build dependency guard tests
+        run: node --test scripts/ensure-node-dependencies.test.mjs
       - name: Fetch PR base (allowlist may only shrink)
         if: github.event_name == 'pull_request'
         run: git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
