@@ -7,7 +7,7 @@ import { RemoteDeviceDirectory } from '../../app/Services/remoteJobs/RemoteDevic
 import { BaseTool, ToolResponse } from '../base';
 
 /** Lists this Mac and paired Macs without exposing keys or tailnet identity. */
-export class ListDevicesWorker extends BaseTool {
+export class ListPairedMacsWorker extends BaseTool {
   name = '';
   description = '';
 
