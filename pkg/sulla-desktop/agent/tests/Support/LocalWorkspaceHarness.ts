@@ -83,7 +83,9 @@ export class LocalWorkspaceHarness {
         self.exec(self.withLocks(locks, options, command), options),
     };
     const guest = { run: (args: string[], input?: string | Buffer) => this.exec(args, { input }) };
-    const refresher = { refresh: async(ws: SharedWorkspace) => { await this.git(this.map(ws.checkoutPath), 'fetch', '--quiet', 'origin') } };
+    // Like the real refresher, the stand-in runs no repository hook: newer Git fires
+    // `reference-transaction` even for a fetch that changes nothing.
+    const refresher = { refresh: async(ws: SharedWorkspace) => { await this.git(this.map(ws.checkoutPath), '-c', 'core.hooksPath=/dev/null', 'fetch', '--quiet', 'origin') } };
     const registry: any = {
       describe: () => this.workspace,
       invalidate: () => undefined,
