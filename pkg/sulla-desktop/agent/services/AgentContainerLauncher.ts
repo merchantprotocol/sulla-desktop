@@ -15,7 +15,9 @@ import { AgentLifecycleLivenessVerifier, ContainerOwnershipReleasePolicy, type L
 import { CapabilityRevocationDetector, CapabilityRevocationStreamObserver } from './CapabilityRevocationDetector';
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
 import { AgentContainerEventStream, GuestDockerEventSource, type AgentContainerGoneDetail } from './AgentContainerEventStream';
-import type { AgentContainerExecTarget } from './AgentContainerExecTarget';
+import { AgentContainerExecArgs, type AgentContainerExecTarget } from './AgentContainerExecTarget';
+import { AgentContainerCliSelfCheck, BackgroundAgentContainerCliSelfCheck } from './AgentContainerCliSelfCheck';
+import { StalledWorkBlockerReporter } from './StalledWorkBlockerReporter';
 import { AgentSessionDirectory } from './AgentSessionDirectory';
 import { agentExecutionReadiness } from './AgentExecutionReadiness';
 import { AgentRuntimeWorkloads } from './AgentRuntimeWorkloads';
@@ -2452,6 +2454,19 @@ export async function createAgentContainerLifecycle(
     }
     firstRunTrace('chat', 'agent container started', { provider: run.provider, ...phaseMs, totalMs: Date.now() - launchStartedAt });
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
+    new BackgroundAgentContainerCliSelfCheck(
+      new AgentContainerCliSelfCheck(preparation.guestExec),
+      new StalledWorkBlockerReporter(),
+      message => log.warn(message),
+    ).start({
+      dockerExecArgs: new AgentContainerExecArgs().dockerExecArgs(binding),
+      secrets: [toolSession!.id],
+      signal: lifecycleAbort.signal,
+      threadId: metadata.threadId,
+      containerName,
+      jobId: run.jobId,
+      taskIndex: run.taskIndex,
+    });
     const abortGraph = (reason: string) => {
       log.warn(`[AgentContainer] ${ containerName } failed: ${ reason }`);
       const graphAbort = run.state.metadata.options?.abort as { abort?: () => void } | undefined;
