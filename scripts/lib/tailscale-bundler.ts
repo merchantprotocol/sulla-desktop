@@ -8,6 +8,7 @@
 
 import { createHash } from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 import { spawnFile } from '@pkg/utils/childProcess';
@@ -50,9 +51,11 @@ export interface TailscaleGoCommandRunner {
 }
 
 class NodeTailscaleGoCommandRunner implements TailscaleGoCommandRunner {
+  constructor(private readonly goBinary = 'go') {}
+
   async run(args: string[], options: GoCommandOptions): Promise<string> {
     if (options.capture) {
-      const { stdout } = await spawnFile('go', args, {
+      const { stdout } = await spawnFile(this.goBinary, args, {
         cwd: options.cwd,
         env: options.env,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -60,9 +63,61 @@ class NodeTailscaleGoCommandRunner implements TailscaleGoCommandRunner {
 
       return stdout;
     }
-    await spawnFile('go', args, { cwd: options.cwd, env: options.env, stdio: 'inherit' });
+    await spawnFile(this.goBinary, args, { cwd: options.cwd, env: options.env, stdio: 'inherit' });
 
     return '';
+  }
+}
+
+/**
+ * Finds a Go binary whose GOVERSION exactly equals the pinned toolchain. The pin stays exact for
+ * build provenance; Homebrew tracks the latest patch release, so the official per-version SDKs
+ * (golang.org/dl) are checked before the `go` on PATH.
+ */
+export class GoToolchainLocator {
+  constructor(private readonly home = os.homedir(), private readonly searchPath = process.env.PATH ?? '') {}
+
+  candidates(goVersion: string): string[] {
+    const name = `go${ goVersion }`;
+    const fromPath = this.searchPath.split(path.delimiter).filter(Boolean).map(dir => path.join(dir, name));
+    const list = [
+      process.env.SULLA_TAILSCALE_GO ?? '',
+      path.join(this.home, 'sdk', name, 'bin', 'go'),
+      ...fromPath,
+      path.join(this.home, 'go', 'bin', name),
+      'go',
+    ].filter(Boolean);
+
+    return [...new Set(list)];
+  }
+
+  async locate(goVersion: string, env: NodeJS.ProcessEnv, cwd: string): Promise<string> {
+    const wanted = `go${ goVersion }`;
+    const seen: string[] = [];
+
+    for (const candidate of this.candidates(goVersion)) {
+      if (candidate !== 'go' && !fs.existsSync(candidate)) continue;
+      const found = await this.versionOf(candidate, env, cwd);
+
+      if (found === wanted) return candidate;
+      if (found) seen.push(`${ candidate } is ${ found }`);
+    }
+
+    throw new Error([
+      `Go toolchain mismatch: Tailscale needs exactly ${ wanted }${ seen.length ? ` (found: ${ seen.join('; ') })` : ' (no Go found)' }.`,
+      `Install it with: go install golang.org/dl/${ wanted }@latest && ${ wanted } download`,
+      `(or set SULLA_TAILSCALE_GO to a ${ wanted } binary).`,
+    ].join(' '));
+  }
+
+  private async versionOf(binary: string, env: NodeJS.ProcessEnv, cwd: string): Promise<string | undefined> {
+    try {
+      const { stdout } = await spawnFile(binary, ['env', 'GOVERSION'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+
+      return stdout.trim() || undefined;
+    } catch {
+      return undefined;
+    }
   }
 }
 
@@ -70,12 +125,16 @@ class NodeTailscaleGoCommandRunner implements TailscaleGoCommandRunner {
 export class TailscaleBinaryBundler {
   private readonly pinPath: string;
   private readonly licensePath: string;
-  private readonly runner: TailscaleGoCommandRunner;
+  private runner: TailscaleGoCommandRunner | undefined;
 
-  constructor(private readonly root = process.cwd(), runner?: TailscaleGoCommandRunner) {
+  constructor(
+    private readonly root = process.cwd(),
+    runner?: TailscaleGoCommandRunner,
+    private readonly locator = new GoToolchainLocator(),
+  ) {
     this.pinPath = path.join(root, 'packaging', 'tailscale-version.json');
     this.licensePath = path.join(root, 'LICENSES', 'Tailscale-BSD-3-Clause.txt');
-    this.runner = runner ?? new NodeTailscaleGoCommandRunner();
+    this.runner = runner;
   }
 
   async ensureBuilt(arch: string): Promise<void> {
@@ -119,15 +178,17 @@ export class TailscaleBinaryBundler {
         delete env[variable];
       }
 
-      const goVersion = (await this.runner.run(
+      this.runner ??= new NodeTailscaleGoCommandRunner(await this.locator.locate(pin.goVersion, env, moduleDirectory));
+      const runner = this.runner;
+      const goVersion = (await runner.run(
         ['env', 'GOVERSION'],
         { cwd: moduleDirectory, env, capture: true },
       )).trim();
       if (goVersion !== `go${ pin.goVersion }`) {
-        throw new Error(`Go toolchain mismatch: expected go${ pin.goVersion }, got ${ goVersion || 'no version' }.`);
+        throw new Error(`Go toolchain mismatch: expected go${ pin.goVersion }, got ${ goVersion || 'no version' }. Install it with: go install golang.org/dl/go${ pin.goVersion }@latest && go${ pin.goVersion } download`);
       }
 
-      const moduleDownload = await this.runner.run(
+      const moduleDownload = await runner.run(
         ['mod', 'download', '-json', `tailscale.com@${ pin.version }`],
         { cwd: moduleDirectory, env, capture: true },
       );
@@ -145,7 +206,7 @@ export class TailscaleBinaryBundler {
 
       // Resolve both commands' full dependency graph into the temp module. `go get` writes go.mod and
       // go.sum and verifies every module against GOSUMDB; without it the readonly build below fails.
-      await this.runner.run(
+      await runner.run(
         ['get', `tailscale.com/cmd/tailscale@${ pin.version }`, `tailscale.com/cmd/tailscaled@${ pin.version }`],
         { cwd: moduleDirectory, env, capture: false },
       );
@@ -166,7 +227,7 @@ export class TailscaleBinaryBundler {
       const ldflags = `-s -w -X tailscale.com/version.longStamp=${ longVersion } -X tailscale.com/version.shortStamp=${ shortVersion }`;
 
       for (const command of ['tailscale', 'tailscaled']) {
-        await this.runner.run(
+        await runner.run(
           ['build', '-trimpath', `-ldflags=${ ldflags }`, '-o', path.join(stage, command), `tailscale.com/cmd/${ command }`],
           { cwd: moduleDirectory, env, capture: false },
         );

@@ -94,6 +94,8 @@ Capture Studio sessions live under `~/sulla/captures` and are enrolled as the bu
 | Live Chat / LLM runs (`just chat`), OAuth integrations, Cloud/Relay sync, Org join | Yes (for full agent/tool flows) | Inside VM | **Yes** (AI provider OAuth or API key, or local `llama-server`; `SULLA_RELAY_URL` + `SULLA_RELAY_DEVICE_TOKEN` for relay; org server URL for join) |
 | Signed macOS installer (`just build-mac`, `just verify-mac-signing`) | No | No | **Yes** (Developer ID Application certificate in login keychain) |
 
+**Go toolchain for `just build-mac`:** packaging builds the bundled Tailscale binaries with the exact Go version pinned in `packaging/tailscale-version.json` (`goVersion`, currently 1.27.4). Homebrew's `go` usually tracks a newer patch, so install the pinned SDK once: `go install golang.org/dl/go1.27.4@latest && go1.27.4 download`. The bundler checks `$SULLA_TAILSCALE_GO`, then `~/sdk/go<version>/bin/go`, then `go<version>` on `PATH` or in `~/go/bin`, then plain `go`, and uses the first one whose `go env GOVERSION` matches exactly.
+
 ---
 
 ## 4. Where to verify details & key design decisions
