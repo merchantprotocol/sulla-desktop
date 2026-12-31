@@ -15,24 +15,41 @@ import { TailscaleBinaryBundler } from '../../../../../../scripts/lib/tailscale-
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
 let resources = '';
 
+function netshimSourceSha256(): string {
+  const sourceRoot = path.join(process.cwd(), 'packages', 'sulla-netshim');
+  const sourceFiles = (directory: string): string[] => fs.readdirSync(directory, { withFileTypes: true })
+    .sort((left, right) => left.name.localeCompare(right.name))
+    .flatMap(entry => {
+      const file = path.join(directory, entry.name);
+
+      return entry.isDirectory() ? sourceFiles(file) : entry.isFile() ? [file] : [];
+    });
+  const digest = createHash('sha256');
+  for (const file of sourceFiles(sourceRoot)) {
+    digest.update(path.relative(sourceRoot, file)).update('\0').update(fs.readFileSync(file)).update('\0');
+  }
+
+  return digest.digest('hex');
+}
+
 afterEach(() => fs.rmSync(resources, { recursive: true, force: true }));
 
-describe('bundled Tailscale packaging check (C1)', () => {
-  // Story: Each Mac build ships its own architecture's pinned Tailscale with the license notices
-  // Asked: 2026-12-30 · Source: Epic C brief C1
-  // Catches: packaging accepting the other architecture's binaries, tampered binaries or missing notices
-  it('accepts the pinned build for its arch and rejects wrong-arch, tampered or notice-less assets', () => {
+describe('bundled Sulla network packaging check (E1b, E4)', () => {
+  // Risk: network isolation — the bundle must contain the pinned netd and compile out external telemetry paths.
+  it('requires the pinned netd artifact and rejects wrong-arch, tampered, or notice-less assets', () => {
     const pin = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'packaging', 'tailscale-version.json'), 'utf8'));
 
     resources = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-bundle-'));
     const directory = path.join(resources, 'tailscale');
 
     fs.mkdirSync(directory);
+    fs.mkdirSync(resources, { recursive: true });
     const write = (name: string, value: string) => fs.writeFileSync(path.join(directory, name), value, { mode: 0o755 });
     const entry = (name: string) => ({ sha256: sha(`synthetic ${ name }`), sizeBytes: `synthetic ${ name }`.length });
 
     write('tailscale', 'synthetic tailscale');
     write('tailscaled', 'synthetic tailscaled');
+    fs.writeFileSync(path.join(resources, 'sulla-netd'), 'synthetic sulla-netd', { mode: 0o755 });
     write('LICENSE', 'license');
     write('NOTICE', 'notice');
     write('CHECKSUMS.json', JSON.stringify({
@@ -42,7 +59,16 @@ describe('bundled Tailscale packaging check (C1)', () => {
       goVersion:       pin.goVersion,
       target:          { os: 'darwin', arch: 'arm64' },
       source:          { module: 'tailscale.com', version: pin.version, commit: pin.commit, goModuleSum: pin.goModuleSum, goModSum: pin.goModSum },
-      preSignBinaries: { tailscale: entry('tailscale'), tailscaled: entry('tailscaled') },
+      preSignBinaries: {
+        tailscale: entry('tailscale'),
+        tailscaled: entry('tailscaled'),
+        'sulla-netd': { sha256: sha('synthetic sulla-netd'), sizeBytes: 'synthetic sulla-netd'.length },
+      },
+      netshim: {
+        module: 'github.com/praxeic/sulla-desktop/packages/sulla-netshim',
+        sourceSha256: netshimSourceSha256(),
+        tailscale: { module: 'tailscale.com', version: pin.version, commit: pin.commit, goModuleSum: pin.goModuleSum, goModSum: pin.goModSum },
+      },
       license:         { path: 'LICENSE', sha256: sha('license') },
     }));
     const bundler = new TailscaleBinaryBundler(process.cwd());
@@ -56,5 +82,17 @@ describe('bundled Tailscale packaging check (C1)', () => {
     write('tailscaled', 'synthetic tailscaled');
     fs.rmSync(path.join(directory, 'NOTICE'));
     expect(bundler.problems(resources, 'arm64').join()).toContain('NOTICE');
+
+    fs.writeFileSync(path.join(directory, 'NOTICE'), 'notice');
+    fs.writeFileSync(path.join(resources, 'sulla-netd'), 'tampered netd', { mode: 0o755 });
+    expect(bundler.problems(resources, 'arm64').join()).toContain('sulla-netd');
+  });
+
+  it('builds tailscale, tailscaled, and sulla-netd with all external Tailscale feature tags omitted', () => {
+    const bundlerSource = fs.readFileSync(path.join(process.cwd(), 'scripts', 'lib', 'tailscale-bundler.ts'), 'utf8');
+
+    expect(bundlerSource).toContain('ts_omit_captiveportal,ts_omit_clientupdate,ts_omit_logtail');
+    expect(bundlerSource).toContain("'./cmd/sulla-netd'");
+    expect(bundlerSource).toContain("path.join(resourcesDarwin, 'sulla-netd')");
   });
 });
