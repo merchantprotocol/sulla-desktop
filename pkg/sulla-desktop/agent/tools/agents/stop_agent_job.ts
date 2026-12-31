@@ -62,14 +62,21 @@ class RemoteStopFollowThrough {
   }
 
   async queue(plan: RemoteStopPlan): Promise<string | undefined> {
+    let jobIds = [...plan.jobIds];
+    if (plan.taskIndex === undefined) {
+      try { jobIds = [...new Set([...jobIds, ...(await this.cascades.cascadeJobs(jobIds[0]).then(jobs => jobs.map(job => job.jobId)))])] }
+      catch { /* The pre-stop snapshot still covers every descendant it could read. */ }
+    }
     let linkRows;
     let linkReadWarning: string | undefined;
-    try { linkRows = await this.links.listForJobs(plan.jobIds) }
+    try { linkRows = await this.links.listForJobs(jobIds) }
     catch {
       linkRows = [];
       if (plan.remoteTaskTargets.size) linkReadWarning = 'The local stop succeeded, but remote-link lookup failed; the remote stop could not be confirmed.';
     }
-    const mirrorLinks = linkRows.filter(link => link.role === 'mirror' && plan.taskTargets.has(this.key(link.localJobId, link.localTaskIndex)));
+    const mirrorLinks = linkRows.filter(link => link.role === 'mirror' && (plan.taskIndex === undefined
+      ? jobIds.includes(link.localJobId)
+      : plan.taskTargets.has(this.key(link.localJobId, link.localTaskIndex))));
     if (!mirrorLinks.length && !plan.remoteTaskTargets.size) return linkReadWarning;
 
     let startupWarning: string | undefined;

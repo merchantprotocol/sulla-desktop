@@ -8,7 +8,7 @@ import { MAX_SUBAGENT_DEPTH } from '../../../tools/agents/jobRegistry';
 import type { AgentJobService } from '../AgentJobService';
 import type { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
 import type { RemoteJobInboxRecord } from './RemoteJobInboxRepository';
-import type { RemoteJobSpawnBody, RemoteJobMessageBody, RemoteJobAcceptedBody, RemoteJobRejectedBody } from './RemoteJobProtocol';
+import type { RemoteJobSpawnBody, RemoteJobMessageBody, RemoteJobAcceptedBody, RemoteJobRejectedBody, RemoteJobSyncBody } from './RemoteJobProtocol';
 import { RemoteJobProtocol } from './RemoteJobProtocol';
 import type { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
@@ -38,8 +38,19 @@ export interface RemoteJobMessageRouter {
   route(input: { jobId: string; taskIndex?: number; messageId: string; text: string; fromLabel: string }): Promise<void>;
 }
 
+export interface RemoteJobSyncReplayer {
+  replayTerminal(job: AgentJob, taskIndex: number, link: AgentJobRemoteLink): Promise<void>;
+}
+
 export interface RemoteAgentResolver {
-  findBySlug(slug: string): Promise<unknown>;
+  findBySlug(slug: string): Promise<RemoteAgentDefinition | null>;
+}
+export interface RemoteAgentDefinition {
+  slug: string;
+  enabled: boolean;
+  status: string;
+  channel?: unknown;
+  config?: Record<string, unknown>;
 }
 
 type RemoteJobStore = Pick<AgentJobService, 'createJob' | 'getJob' | 'claimQueuedRemoteTaskLaunch' | 'ensureTaskAbortSignal' | 'failJob' | 'stopJobTask' | 'stopJobCascade'>;
@@ -65,6 +76,7 @@ export class RemoteJobExecutor {
     private readonly peerName: (deviceId: string) => string = deviceId => deviceId,
     private readonly isPeerPaired: (deviceId: string) => boolean = () => false,
     private readonly isPairBindingCurrent: (binding: RemoteJobPeerBinding) => boolean = () => false,
+    private readonly syncReplayer?: RemoteJobSyncReplayer,
   ) {}
 
   start(processor: RemoteJobInboxProcessor): void {
@@ -73,6 +85,7 @@ export class RemoteJobExecutor {
       processor.register('job.spawn', record => this.handleSpawn(record)),
       processor.register('job.message', record => this.handleMessage(record)),
       processor.register('job.stop', record => this.stops.handle(record)),
+      processor.register('job.sync', record => this.handleSync(record)),
     ];
     void this.recoverPendingLaunches().catch(error => {
       console.error('[RemoteJobExecutor] queued executor launch recovery failed:', error);
@@ -152,8 +165,10 @@ export class RemoteJobExecutor {
       await this.reject(record.peerDeviceId, body.requestId, 'depth_limit', `Maximum sub-agent depth ${ MAX_SUBAGENT_DEPTH } reached.`);
       return;
     }
-    if (body.task.agentId && !await this.agentResolver.findBySlug(body.task.agentId)) {
-      await this.reject(record.peerDeviceId, body.requestId, 'unknown_agent', `Agent "${ body.task.agentId }" is not available on the executor Mac.`);
+    const agentId = body.task.agentId?.trim() || 'sulla-desktop';
+    const admission = await this.admitAgent(agentId);
+    if (admission) {
+      await this.reject(record.peerDeviceId, body.requestId, admission.code, admission.message);
       return;
     }
     try { assertContractSchema(normalizeContract(body.task.contract)) }
@@ -226,8 +241,55 @@ export class RemoteJobExecutor {
     });
   }
 
+  private async handleSync(record: RemoteJobInboxRecord): Promise<void> {
+    if (!this.isAuthorized(record) || !RemoteJobProtocol.validate(record.type, record.body)) return;
+    const body = record.body as RemoteJobSyncBody;
+    if (body.parentDeviceId !== record.peerDeviceId) return;
+    const link = await this.links.findByRequest(record.peerDeviceId, body.requestId);
+    if (!link || link.role !== 'executor' || !this.matchesLink(record, link) ||
+      body.remoteJobId !== link.localJobId || body.parentJobId !== link.remoteJobId || body.parentTaskIndex !== link.remoteTaskIndex) return;
+    const job = await this.jobs.getJob(link.localJobId);
+    const task = job?.tasks[link.localTaskIndex];
+    if (!job || !task || !this.matchesParent(job, link.parentThreadId, record.peerDeviceId)) {
+      await this.replyUnknown(record.peerDeviceId, body);
+      return;
+    }
+    if (!this.matchesLink(record, link)) return;
+    if (this.syncReplayer && (['completed', 'failed', 'stopped'].includes(job.status) ||
+      ['completed', 'blocked', 'error', 'stopped', 'lost'].includes(task.status))) {
+      await this.syncReplayer.replayTerminal(job, link.localTaskIndex, link);
+    }
+  }
+
+  private async replyUnknown(peerDeviceId: string, body: RemoteJobSyncBody): Promise<void> {
+    await this.sender.send(peerDeviceId, 'job.sync', {
+      v: 1,
+      requestId: body.requestId,
+      remoteJobId: body.remoteJobId,
+      parentDeviceId: body.parentDeviceId,
+      parentJobId: body.parentJobId,
+      parentTaskIndex: body.parentTaskIndex,
+      known: false,
+    }, { id: this.ids.create(`${ peerDeviceId }:${ body.requestId }:sync:unknown:${ body.remoteJobId }`) });
+  }
+
   private isAuthorized(record: RemoteJobInboxRecord): boolean {
     return this.isPeerPaired(record.peerDeviceId) && this.isPairBindingCurrent(record);
+  }
+
+  private async admitAgent(slug: string): Promise<{ code: string; message: string } | undefined> {
+    if (slug.trim().toLocaleLowerCase() === 'heartbeat') {
+      return { code: 'heartbeat_singleton', message: 'Heartbeat is a singleton; a remote spawn cannot start another instance.' };
+    }
+    const definition = await this.agentResolver.findBySlug(slug);
+    if (!definition || !definition.enabled || definition.status !== 'production') {
+      return { code: 'unknown_agent', message: `Agent "${ slug }" is not enabled on the executor Mac.` };
+    }
+    const channel = definition.channel ?? definition.config?.channel;
+    if (definition.slug === 'heartbeat' || channel === 'heartbeat') {
+      return { code: 'heartbeat_singleton', message: 'Heartbeat is a singleton; a remote spawn cannot start another instance.' };
+    }
+    return undefined;
   }
 
   private matchesLink(record: RemoteJobInboxRecord, link: AgentJobRemoteLink): boolean {
@@ -241,8 +303,8 @@ export class RemoteJobExecutor {
     const taskIndex = 0;
     const threadId = `remote-agent-${ body.requestId }-${ taskIndex }`;
     return {
-      agentId: body.task.agentId || 'sulla-desktop',
-      label: body.task.label?.trim() || body.task.agentId || 'Remote agent',
+      agentId: body.task.agentId?.trim() || 'sulla-desktop',
+      label: body.task.label?.trim() || body.task.agentId?.trim() || 'Remote agent',
       prompt: body.task.prompt,
       status: 'queued',
       spawnMode: 'async',

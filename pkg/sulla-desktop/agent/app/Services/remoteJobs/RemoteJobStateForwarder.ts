@@ -65,6 +65,31 @@ export class RemoteJobStateForwarder {
     }
   }
 
+  /** Replays terminal executor state with a stable timestamp and envelope id after a parent sync. */
+  async replayTerminal(job: AgentJob, taskIndex: number, link: AgentJobRemoteLink): Promise<void> {
+    const parent = this.parents.parse(job.parentThreadId);
+    const task = job.tasks[taskIndex];
+    if (job.parentChannel !== 'remote' || !parent || parent.deviceId !== link.peerDeviceId || !task ||
+      !['completed', 'blocked', 'error', 'stopped', 'lost'].includes(task.status)) return;
+    const atMs = task.finishedAt ?? job.finishedAt ?? task.lastActivityAt ?? job.createdAt;
+    const at = new Date(atMs).toISOString();
+    const body = {
+      v: 1 as const,
+      remoteJobId: job.jobId,
+      taskIndex,
+      status: task.status,
+      lifecycleStatus: job.status,
+      ...(task.wakeAt !== undefined ? { wakeAt: new Date(task.wakeAt).toISOString() } : {}),
+      ...(task.waitReason ? { waitReason: task.waitReason } : {}),
+      ...(task.stateReason ? { stateReason: task.stateReason } : {}),
+      at,
+    };
+    await this.sender.send(link.peerDeviceId, 'job.state', body, {
+      id: this.ids.create(`${ job.jobId }:${ taskIndex }:sync-state:${ task.status }:${ job.status }:${ at }`),
+    });
+    if (task.status === 'stopped') await this.sendStopReceipt(job, taskIndex, task.stoppedBy, link);
+  }
+
   private async sendStopReceipt(job: AgentJob, taskIndex: number, stoppedBy: AgentJob['stoppedBy'] | AgentJob['tasks'][number]['stoppedBy'], link: AgentJobRemoteLink): Promise<void> {
     const component = stoppedBy && typeof stoppedBy === 'object' && 'system' in stoppedBy ? stoppedBy.system : '';
     // Revocation closes the link before local stop completes, so no authorized receipt can be sent.

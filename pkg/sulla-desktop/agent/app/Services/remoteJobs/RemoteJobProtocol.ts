@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 
 export type RemoteJobMessageType =
   | 'job.spawn' | 'job.accepted' | 'job.rejected' | 'job.state' | 'job.checkin'
-  | 'job.message' | 'job.stop' | 'job.stopped' | 'job.result' | 'job.tick' | 'job.sync';
+  | 'job.message' | 'job.stop' | 'job.stopped' | 'job.result' | 'job.sync';
 
 export interface RemoteJobParent { deviceId: string; jobId: string; taskIndex: number; threadId: string; depth: number }
 export interface RemoteSpawnTask { taskIndex: number; agentId?: string; label?: string; prompt: string; contract?: unknown; model?: string; provider?: string; runLocation?: 'vm' | 'container' }
@@ -19,12 +19,11 @@ export interface RemoteJobCheckinBody { v: 1; remoteJobId: string; taskIndex: nu
 export interface RemoteJobMessageBody { v: 1; parentDeviceId: string; requestId: string; remoteJobId?: string; taskIndex?: number; messageId: string; text: string; fromLabel: string }
 export interface RemoteJobStopBody { v: 1; stopId: string; remoteJobId?: string; requestId: string; parentDeviceId: string; taskIndex?: number; mode: 'now' | 'wrap_up'; graceMs?: number; reason: string; sentAt: string }
 export interface RemoteJobStoppedBody { v: 1; stopId: string; remoteJobId?: string; requestId: string; taskIndex?: number; receivedAt: string; stoppedAt: string; partial: boolean }
-export interface RemoteJobResultBody { v: 1; remoteJobId: string; taskIndex: number; status: string; summary: string; result?: unknown; output?: unknown; returnedAt: string; part?: { index: number; count: number } }
-export interface RemoteJobTickBody { v: 1; remoteJobId: string; taskIndex: number; lastActivityAt: string }
+export interface RemoteJobResultBody { v: 1; remoteJobId: string; taskIndex: number; status: string; summary: string; result?: unknown; output?: unknown; returnedAt: string; resultHash?: string; part?: { index: number; count: number } }
 export interface RemoteJobSyncBody { v: 1; requestId: string; remoteJobId: string; parentDeviceId: string; parentJobId: string; parentTaskIndex: number; known?: boolean }
 
 export type RemoteJobBody = RemoteJobSpawnBody | RemoteJobAcceptedBody | RemoteJobRejectedBody | RemoteJobStateBody
-  | RemoteJobCheckinBody | RemoteJobMessageBody | RemoteJobStopBody | RemoteJobStoppedBody | RemoteJobResultBody | RemoteJobTickBody | RemoteJobSyncBody;
+  | RemoteJobCheckinBody | RemoteJobMessageBody | RemoteJobStopBody | RemoteJobStoppedBody | RemoteJobResultBody | RemoteJobSyncBody;
 
 /** Versioned, closed-set validator for the jobs-channel wire protocol. */
 export class RemoteJobProtocol {
@@ -32,7 +31,7 @@ export class RemoteJobProtocol {
   private static readonly RESULT_ID_NAMESPACE = '6ba7b8109dad11d180b400c04fd430c8';
   static readonly MESSAGE_TYPES: readonly RemoteJobMessageType[] = [
     'job.spawn', 'job.accepted', 'job.rejected', 'job.state', 'job.checkin', 'job.message',
-    'job.stop', 'job.stopped', 'job.result', 'job.tick', 'job.sync',
+    'job.stop', 'job.stopped', 'job.result', 'job.sync',
   ];
 
   static parse(type: string, value: unknown): RemoteJobBody | undefined {
@@ -66,9 +65,10 @@ export class RemoteJobProtocol {
       case 'job.stopped': return string('stopId') && string('requestId') && optionalString('remoteJobId') && (body.taskIndex === undefined || index('taskIndex'))
         && string('receivedAt') && string('stoppedAt') && typeof body.partial === 'boolean' ? body as unknown as RemoteJobStoppedBody : undefined;
       case 'job.result': return string('remoteJobId') && index('taskIndex') && string('status') && typeof body.summary === 'string' && string('returnedAt')
+        && (body.resultHash === undefined || (typeof body.resultHash === 'string' && /^[a-f0-9]{64}$/.test(body.resultHash)))
+        && (body.part === undefined || typeof body.resultHash === 'string')
         && (body.part === undefined || (RemoteJobProtocol.isRecord(body.part) && RemoteJobProtocol.indexValue(body.part.index) && RemoteJobProtocol.indexValue(body.part.count) && Number(body.part.count) > 0 && Number(body.part.index) < Number(body.part.count)))
         ? body as unknown as RemoteJobResultBody : undefined;
-      case 'job.tick': return string('remoteJobId') && index('taskIndex') && string('lastActivityAt') ? body as unknown as RemoteJobTickBody : undefined;
       case 'job.sync': return string('requestId') && string('remoteJobId') && string('parentDeviceId') && string('parentJobId') && index('parentTaskIndex')
         && (body.known === undefined || typeof body.known === 'boolean') ? body as unknown as RemoteJobSyncBody : undefined;
       default: return undefined;
@@ -122,6 +122,14 @@ export class RemoteJobProtocol {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     const hex = bytes.toString('hex');
     return `${ hex.slice(0, 8) }-${ hex.slice(8, 12) }-${ hex.slice(12, 16) }-${ hex.slice(16, 20) }-${ hex.slice(20, 32) }`;
+  }
+
+  /** Identity of the original unchunked result, shared by all wire parts. */
+  static resultBodyHash(body: RemoteJobResultBody): string {
+    const result: RemoteJobResultBody = { ...body };
+    delete result.part;
+    delete result.resultHash;
+    return createHash('sha256').update(JSON.stringify(RemoteJobProtocol.canonicalValue(result)), 'utf8').digest('hex');
   }
 
   private static isRecord(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value); }
