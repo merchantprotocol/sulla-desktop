@@ -14,6 +14,7 @@ import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 import { SpreadsheetDocumentUniverAdapter } from './SpreadsheetDocumentUniverAdapter';
 
 import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
 
 type UniverWorkbook = ReturnType<ReturnType<typeof createUniver>['univerAPI']['createWorkbook']>;
 
@@ -124,6 +125,25 @@ export class SpreadsheetUniverSession {
       if (!rows && !cols) sheet.cancelFreeze();
       else sheet.setFreeze({ startRow:rows, startColumn:cols, xSplit:cols, ySplit:rows });
       return true;
+    }
+    catch (error) {
+      this.reportError(this.errorMessage(error));
+      return false;
+    }
+  }
+
+  createChart(type:SpreadsheetChartType, title:string):boolean {
+    if (this.disposed) return false;
+    const sheet = this.workbook.getActiveSheet();
+    const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+    const bounds = selected?.getRange();
+
+    if (!selected || !bounds) {
+      this.reportError('Select a data range with a header, category labels, and values before inserting a chart.');
+      return false;
+    }
+    try {
+      return this.applyEdits([this.adapter.chartEdit(sheet.getSheetId(), bounds, type, title)]);
     }
     catch (error) {
       this.reportError(this.errorMessage(error));

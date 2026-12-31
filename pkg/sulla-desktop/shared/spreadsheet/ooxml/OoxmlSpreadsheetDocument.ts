@@ -4,12 +4,14 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type {
-  CellAddress, CellRange, CellValue, PreservedFeature, SpreadsheetBlockedEdit, SpreadsheetCell,
+  CellAddress, CellRange, CellValue, PreservedFeature, SpreadsheetBlockedEdit, SpreadsheetCell, SpreadsheetChart,
+  SpreadsheetChartSeries,
   SpreadsheetColumnWidth, SpreadsheetDocument, SpreadsheetEdit, SpreadsheetFormat, SpreadsheetSaveResult,
   SpreadsheetStylePatch, SheetSummary,
 } from '../SpreadsheetContracts';
 import { FormulaTextMapper } from './FormulaTextMapper';
 import { OoxmlFormulaDependency } from './OoxmlFormulaDependency';
+import { OoxmlChartPackage } from './OoxmlChartPackage';
 import { OoxmlSpreadsheetPackageSaver } from './OoxmlSpreadsheetPackageSaver';
 import { OoxmlStylesPart } from './OoxmlStylesPart';
 import { OoxmlWorkbookIndex, type OoxmlSheetInfo } from './OoxmlWorkbookIndex';
@@ -29,6 +31,8 @@ export interface OoxmlDocumentState {
   workbookChanged: boolean;
   structureChanged: boolean;
   styles: OoxmlStylesPart | null;
+  charts: SpreadsheetChart[];
+  addedCharts: SpreadsheetChart[];
 }
 
 /** Workbook facade backed by immutable source bytes and a replayable ordered edit log. */
@@ -38,6 +42,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
   readonly preserved: readonly PreservedFeature[];
   private readonly baseState: OoxmlDocumentState;
   private readonly baseStyles: OoxmlStylesPart | null;
+  private readonly chartPackage: OoxmlChartPackage;
   private readonly saver: OoxmlSpreadsheetPackageSaver;
   private readonly dependencies = new OoxmlFormulaDependency();
   private state: OoxmlDocumentState;
@@ -51,13 +56,14 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     private readonly formulas = new FormulaTextMapper(),
   ) {
     this.format = format;
+    this.chartPackage = new OoxmlChartPackage(index, zip);
     this.preserved = index.preservedFeatures.map(feature => ({
       kind: feature.kind as PreservedFeature['kind'], sheet: feature.sheet, detail: feature.detail,
     }));
     this.baseStyles = index.parts.stylesBytes ? new OoxmlStylesPart(index.parts.stylesBytes) : null;
     this.baseState = this.createBaseState();
     this.state = this.cloneState(this.baseState);
-    this.saver = new OoxmlSpreadsheetPackageSaver(index, zip, this.baseState, bytes);
+    this.saver = new OoxmlSpreadsheetPackageSaver(index, zip, this.baseState, bytes, this.chartPackage);
   }
 
   get sheets(): readonly SheetSummary[] {
@@ -90,6 +96,10 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     for (const [col, width] of sheet.columnWidths) widths.set(col, width);
 
     return [...widths.entries()].sort((left, right) => left[0] - right[0]).map(([col, width]) => ({ col, width }));
+  }
+
+  get charts(): readonly SpreadsheetChart[] {
+    return this.state.charts.map(chart => this.copyChart(chart));
   }
 
   get edits(): readonly SpreadsheetEdit[] {
@@ -172,7 +182,10 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
     for (const sheet of sheets) sheet.freeze = { ...sheet.part.frozen };
 
-    return { sheets, workbookChanged: false, structureChanged: false, styles: this.baseStyles?.clone() ?? null };
+    return {
+      sheets, workbookChanged: false, structureChanged: false, styles: this.baseStyles?.clone() ?? null,
+      charts: this.chartPackage.readCharts(this.index.initialSheets), addedCharts: [],
+    };
   }
 
   private readableSheetPart(info: OoxmlSheetInfo): OoxmlWorksheetPart {
@@ -197,6 +210,8 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       workbookChanged: state.workbookChanged,
       structureChanged: state.structureChanged,
       styles: state.styles?.clone() ?? null,
+      charts: state.charts.map(chart => this.copyChart(chart)),
+      addedCharts: state.addedCharts.map(chart => this.copyChart(chart)),
     };
   }
 
@@ -252,6 +267,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     }
     if (edit.op === 'delete-sheet') {
       if (state.sheets.length <= 1) return this.block(edit, 'A workbook must keep at least one sheet');
+      if (state.charts.some(chart => chart.sheetId === sheet.info.id)) return this.block(edit, 'This sheet has chart drawings that cannot be safely detached', sheet.info.name);
       if (this.dependencies.referencesSheet(state, sheet.info.name) || this.index.hasPackageReferenceToSheet(sheet.info.name)) return this.block(edit, 'Deleting this sheet could break formulas, names, charts, or preserved references', sheet.info.name);
       const relationPart = this.index.relationshipTarget(sheet.info.partName);
 
@@ -277,12 +293,72 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     if (edit.op === 'set-col-width') return this.setColumnWidth(sheet, edit);
     if (edit.op === 'set-freeze') return this.setFreeze(sheet, edit);
     if (edit.op === 'merge' || edit.op === 'unmerge') return this.block(edit, 'Merged cells are blocked until the codec can prove no occupied cells or preserved references would be lost', sheet.info.name);
-    if (edit.op === 'add-chart') return this.block(edit, 'Chart creation is not supported by this OOXML package layer', sheet.info.name);
+    if (edit.op === 'add-chart') return this.addChart(state, sheet, edit);
     if (edit.op === 'insert-rows' || edit.op === 'delete-rows' || edit.op === 'insert-cols' || edit.op === 'delete-cols' || edit.op === 'sort-rows') {
       return this.block(edit, 'Structural cell moves are blocked until formulas and preserved ranges can be rewritten safely');
     }
 
     return this.block(edit, 'This OOXML package layer does not yet support the requested formatting or chart edit');
+  }
+
+  private addChart(
+    state: OoxmlDocumentState,
+    host: OoxmlSheetState,
+    edit: Extract<SpreadsheetEdit, { op: 'add-chart' }>,
+  ): { changed: boolean; blocked?: SpreadsheetBlockedEdit } {
+    if (!this.validChartRange(edit.chart.dataRange)) return this.block(edit, 'Chart data range is outside Excel worksheet limits', host.info.name);
+    if ((edit.chart.dataRange.end.row - edit.chart.dataRange.start.row + 1) * (edit.chart.dataRange.end.col - edit.chart.dataRange.start.col + 1) > 250_000) {
+      return this.block(edit, 'Chart data range exceeds the safe 250,000-cell limit', host.info.name);
+    }
+    if (!this.validAddress(edit.chart.anchor)) return this.block(edit, 'Chart anchor is outside Excel worksheet limits', host.info.name);
+    if (!['bar', 'line', 'pie'].includes(edit.chart.type)) return this.block(edit, 'Only bar, line, and pie charts are supported', host.info.name);
+    if (edit.chart.title !== undefined && (typeof edit.chart.title !== 'string' || edit.chart.title.length > 255
+      || /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(edit.chart.title))) {
+      return this.block(edit, 'Chart titles must be text with at most 255 characters', host.info.name);
+    }
+    const unsupported = this.chartPackage.canAddToSheet(host.info.id);
+
+    if (unsupported) return this.block(edit, unsupported, host.info.name);
+    const series = edit.chart.series;
+
+    if (!series?.length) return this.block(edit, 'A chart needs at least one category/value series', host.info.name);
+    if (edit.chart.type === 'pie' && series.length !== 1) return this.block(edit, 'A pie chart supports exactly one series', host.info.name);
+    if (series.length > 100) return this.block(edit, 'A chart can contain at most 100 series', host.info.name);
+    for (const item of series) {
+      const source = state.sheets.find(candidate => candidate.info.id === item.sheetId);
+
+      if (!source) return this.block(edit, 'Chart series references a sheet that no longer exists', host.info.name);
+      if (typeof item.name !== 'string' || item.name.length > 255 || /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(item.name)) {
+        return this.block(edit, 'Chart series names must be valid text of at most 255 characters', host.info.name);
+      }
+      if (!this.validChartRange(item.categoryRange) || !this.validChartRange(item.valueRange)) {
+        return this.block(edit, 'Chart category and value ranges must be valid Excel ranges', host.info.name);
+      }
+      if (this.chartRangeLength(item.categoryRange) > 250_000 || this.chartRangeLength(item.valueRange) > 250_000) {
+        return this.block(edit, 'Each chart series is limited to 250,000 points', host.info.name);
+      }
+      if (!this.chartVector(item.categoryRange) || !this.chartVector(item.valueRange)
+        || this.chartRangeLength(item.categoryRange) !== this.chartRangeLength(item.valueRange)) {
+        return this.block(edit, 'Each chart series needs matching one-dimensional category and value ranges', host.info.name);
+      }
+      if (item.titleRange && (!this.validChartRange(item.titleRange) || item.titleRange.start.row !== item.titleRange.end.row || item.titleRange.start.col !== item.titleRange.end.col)) {
+        return this.block(edit, 'Chart series title references must be one cell', host.info.name);
+      }
+    }
+    const chart: SpreadsheetChart = {
+      id: this.chartPackage.nextChartPartName(state.charts),
+      sheetId: host.info.id,
+      type: edit.chart.type,
+      ...(edit.chart.title?.trim() ? { title: edit.chart.title.trim() } : {}),
+      dataRange: this.copyRange(edit.chart.dataRange),
+      anchor: { ...edit.chart.anchor },
+      series: series.map(item => this.copyChartSeries(item)),
+    };
+
+    state.charts.push(chart);
+    state.addedCharts.push(chart);
+
+    return { changed: true };
   }
 
   private addSheet(state: OoxmlDocumentState, edit: Extract<SpreadsheetEdit, { op: 'add-sheet' }>): { changed: boolean; blocked?: SpreadsheetBlockedEdit } {
@@ -480,6 +556,45 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
   private validAddress(address: CellAddress): boolean {
     return Number.isInteger(address.row) && Number.isInteger(address.col) && address.row >= 0 && address.row < 1_048_576 && address.col >= 0 && address.col < 16_384;
+  }
+
+  private validChartRange(range: CellRange): boolean {
+    return !!range && this.validAddress(range.start) && this.validAddress(range.end)
+      && range.start.row <= range.end.row && range.start.col <= range.end.col;
+  }
+
+  private validRange(range: CellRange): boolean {
+    return this.validChartRange(range);
+  }
+
+  private chartVector(range: CellRange): boolean {
+    return range.start.row === range.end.row || range.start.col === range.end.col;
+  }
+
+  private chartRangeLength(range: CellRange): number {
+    return Math.max(range.end.row - range.start.row + 1, range.end.col - range.start.col + 1);
+  }
+
+  private copyRange(range: CellRange): CellRange {
+    return { start: { ...range.start }, end: { ...range.end } };
+  }
+
+  private copyChartSeries(series: SpreadsheetChartSeries): SpreadsheetChartSeries {
+    return {
+      ...series,
+      categoryRange: this.copyRange(series.categoryRange),
+      valueRange: this.copyRange(series.valueRange),
+      ...(series.titleRange ? { titleRange: this.copyRange(series.titleRange) } : {}),
+    };
+  }
+
+  private copyChart(chart: SpreadsheetChart): SpreadsheetChart {
+    return {
+      ...chart,
+      dataRange: this.copyRange(chart.dataRange),
+      anchor: { ...chart.anchor },
+      series: chart.series.map(item => this.copyChartSeries(item)),
+    };
   }
 
   private validSheetName(name: string): boolean {

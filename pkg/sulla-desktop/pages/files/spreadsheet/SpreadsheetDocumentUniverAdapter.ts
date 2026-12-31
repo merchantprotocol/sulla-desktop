@@ -12,6 +12,7 @@ import type {
   CellRange, CellValue, SpreadsheetCell, SpreadsheetCellStyle, SpreadsheetDocument, SpreadsheetEdit,
   SpreadsheetStylePatch, SheetSummary,
 } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import { SpreadsheetChartModelBuilder, type SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
 import type { ISheetValueChangedEventParams } from '@univerjs/sheets/lib/types/facade/f-event';
 
 /** Converts the byte-preserving spreadsheet document into a UI-only Univer snapshot and edit stream. */
@@ -36,6 +37,16 @@ export class SpreadsheetDocumentUniverAdapter {
 
   freezeEdit(sheetId:string, rows:number, cols:number):SpreadsheetEdit {
     return this.editMapper.freeze(sheetId, rows, cols);
+  }
+
+  chartEdit(sheetId:string, bounds:UniverRangeBounds, type:SpreadsheetChartType, title:string):SpreadsheetEdit {
+    const range:CellRange = {
+      start:{ row:bounds.startRow, col:bounds.startColumn },
+      end:{ row:bounds.endRow, col:bounds.endColumn },
+    };
+    const chart = new SpreadsheetChartModelBuilder(this.document).fromRange(sheetId, range, type, title);
+
+    return { op:'add-chart', sheetId, chart };
   }
 
   workbookData(fileName:string):Partial<IWorkbookData> {
