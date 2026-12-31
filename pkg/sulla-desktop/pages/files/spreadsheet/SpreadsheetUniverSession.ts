@@ -516,7 +516,7 @@ export class SpreadsheetUniverSession {
     this.commandService.syncExecuteCommand(SetRowVisibleMutation.id, {
       unitId:this.workbook.getId(),
       subUnitId:sheetId,
-      ranges:[{ startRow, endRow, startColumn:0, endColumn:Math.max(0, sheet.getColumnCount() - 1) }],
+      ranges:[{ startRow, endRow, startColumn:0, endColumn:Math.max(0, sheet.getMaxColumns() - 1) }],
     });
   }
 
@@ -529,7 +529,7 @@ export class SpreadsheetUniverSession {
     this.commandService.syncExecuteCommand(SetRowHiddenMutation.id, {
       unitId:this.workbook.getId(),
       subUnitId:sheetId,
-      ranges:[{ startRow, endRow, startColumn:0, endColumn:Math.max(0, sheet.getColumnCount() - 1) }],
+      ranges:[{ startRow, endRow, startColumn:0, endColumn:Math.max(0, sheet.getMaxColumns() - 1) }],
     });
   }
 
