@@ -7,18 +7,25 @@
  * Chat over the Mac-to-Mac link (Epic A): the viewer, chat host and relay request handlers on two loopback
  * links. The agent run, transcript store and dispatch queue are in-memory fakes. Synthetic data only.
  */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DesktopRelayRequestHandlers } from '@pkg/main/cloud/relay/DesktopRelayRequestHandlers';
 import { MacLinkChatViewer } from '@pkg/main/cloud/remoteChat/MacLinkChatViewer';
 import { RemoteChatTransportRouter } from '@pkg/main/cloud/remoteChat/RemoteChatTransportRouter';
 import { LoopbackMacLink } from '@pkg/main/macLink/LoopbackMacLink';
+import type { MacLink } from '@pkg/main/macLink/MacLinkContract';
 import { MacLinkChatEgressGuard } from '@pkg/main/macLink/chat/MacLinkChatEgressGuard';
 import { MacLinkChatHistoryRedactor } from '@pkg/main/macLink/chat/MacLinkChatHistoryRedactor';
 import { MacLinkChatHost } from '@pkg/main/macLink/chat/MacLinkChatHost';
 import { MacLinkChatMetrics } from '@pkg/main/macLink/chat/MacLinkChatMetrics';
+import { LinkJournal } from '@pkg/main/macLink/link/LinkJournal';
+import { RealMacLink } from '@pkg/main/macLink/link/RealMacLink';
 
-import { MemoryPeerDirectory, peerRecord, settle, until } from './MacLinkTestKit';
+import { ManualClock, MemoryPeerDirectory, MemoryRoute, fakeAuthenticator, peerRecord, settle, until } from './MacLinkTestKit';
 
 vi.mock('@pkg/utils/logging', () => {
   const log = { log: () => undefined, debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
@@ -28,8 +35,7 @@ vi.mock('@pkg/utils/logging', () => {
 const THREAD = 'remote_thread_000000000001';
 
 /** One Mac: real handlers, host and viewer around a fake agent run. */
-function machine(link: LoopbackMacLink, peerId: string) {
-  const directory = new MemoryPeerDirectory([peerRecord(peerId)]);
+function machine<L extends MacLink = LoopbackMacLink>(link: L, peerId: string, directory = new MemoryPeerDirectory([peerRecord(peerId)]), history: unknown = {}) {
   const active = new Map<string, string>();
   const replies = new Map<string, (frame: any) => unknown>();
   const agentMessages: any[] = [];
@@ -76,7 +82,7 @@ function machine(link: LoopbackMacLink, peerId: string) {
   const guard = new MacLinkChatEgressGuard();
   const viewer = new MacLinkChatViewer(link, frame => received.push(frame), guard, new MacLinkChatMetrics(() => Date.now(), () => undefined),
     () => undefined, id => handlers.pairedPeerAuthorized(id));
-  const host = new MacLinkChatHost(link, handlers as any, {} as any, viewer, guard, new MacLinkChatHistoryRedactor(guard));
+  const host = new MacLinkChatHost(link, handlers as any, history as any, viewer, guard, new MacLinkChatHistoryRedactor(guard));
   viewer.start();
   host.start();
   return { link, directory, handlers, viewer, host, received, agentMessages, replies, accepted, scopedReplies, control };
@@ -222,6 +228,70 @@ describe('Mac-to-Mac chat', () => {
     const router = new RemoteChatTransportRouter(cloud as any, () => undefined, { resolveLink: () => mac.link, resolveRelay: () => relay as any });
     await expect(router.send(command('m2'))).resolves.toBe(false);
     expect(cloud.send).not.toHaveBeenCalled();
+  });
+});
+
+describe('Mac-to-Mac chat with a one-way grant', () => {
+  let root: string;
+  let routes: ReturnType<typeof MemoryRoute.pair>;
+  let mac: ReturnType<typeof machine<RealMacLink>>;
+  let imac: ReturnType<typeof machine<RealMacLink>>;
+  const page = { messages: [{ id: 'h1', role: 'assistant', content: 'earlier reply' }], nextCursor: 'next', hasMore: false };
+
+  /** mac may use imac; imac may not use mac. */
+  beforeEach(async() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'maclink-oneway-'));
+    routes = MemoryRoute.pair('direct', 'mac', 'imac');
+    const boot = async(side: 'mac' | 'imac', peerId: string, useThisMac: boolean) => {
+      const journal = new LinkJournal(path.join(root, side, 'link.journal'));
+      await journal.initialize();
+      const end = side === 'mac' ? 0 : 1;
+      routes[1 - end].incarnation = journal.incarnationId;
+      const directory = new MemoryPeerDirectory([peerRecord(peerId, { grants: { useThisMac, thisMacCanUse: !useThisMac } })]);
+      const link = new RealMacLink(directory, fakeAuthenticator, () => side, journal, new ManualClock(), [routes[end]]);
+      return machine(link, peerId, directory, { page: async() => page });
+    };
+    mac = await boot('mac', 'imac', false);
+    imac = await boot('imac', 'mac', true);
+    MemoryRoute.up(...routes);
+    await settle();
+  });
+  afterEach(async() => {
+    MemoryRoute.down(...routes);
+    await settle();
+    for (const side of [mac, imac]) { side.viewer.dispose(); side.host.dispose(); await side.link.close() }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  // Story G1: A Mac that was only given one-way access still gets the replies to what it asks
+  // Asked: 2026-12-30 · Source: Coding Manager brief from the Epic A cross-company review (one-way grants)
+  // Catches: the replies, live text and history coming back being refused as if the iMac were commanding this Mac
+  it('returns the acknowledgement, live reply, final reply and history to the Mac that may use the other', async() => {
+    await mac.viewer.send(command('m1'));
+    await until(() => runs(imac).length === 1 && mac.received.some(frame => frame.type === 'ack'), 1_000);
+    const reply = imac.replies.get(THREAD)!;
+    await reply({ type: 'activity', conversationId: THREAD, clientRunId: 'm1', message: 'working on it' });
+    await reply({ type: 'done', conversationId: THREAD, clientRunId: 'm1', id: 'a1', content: 'all done' });
+    await until(() => mac.received.some(frame => frame.type === 'done'), 1_000);
+
+    expect(mac.received).toContainEqual(expect.objectContaining({ type: 'activity', message: 'working on it' }));
+    await expect(mac.viewer.history(THREAD, 'start', [], false)).resolves.toMatchObject({ status: 200, page: { messages: [{ id: 'h1' }] } });
+  });
+
+  // Story G1: The one-way grant does not work in the other direction
+  // Asked: 2026-12-30 · Source: Coding Manager brief from the Epic A cross-company review (one-way grants)
+  // Catches: the iMac running commands on this Mac, including when its own record wrongly says it may
+  it('never runs a command sent by the Mac that was given no access', async() => {
+    const back = { ...command('b1'), targetDeviceId: 'mac' };
+    await expect(imac.viewer.send(back)).resolves.toBe(false);
+
+    (imac.directory.records[0] as any).grants = { useThisMac: true, thisMacCanUse: true };
+    await settle();
+    await imac.viewer.send({ ...back, userMessageId: 'b2' });
+    await settle(50);
+
+    expect(mac.accepted).toEqual([]);
+    expect(runs(mac)).toEqual([]);
   });
 });
 
