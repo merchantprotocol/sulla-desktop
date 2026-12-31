@@ -199,7 +199,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     useThisMac = new Map();
     withGrants(executor);
     LoopbackMacLink.connect(parent, executor);
-    parent.handle('jobs', async(envelope: any) => { received.push({ type: envelope.type, id: envelope.id, body: envelope.body }) });
+    parent.handle('jobs.reply', async(envelope: any) => { received.push({ type: envelope.type, id: envelope.id, body: envelope.body }) });
   });
   afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup() });
   afterAll(async() => database.dispose());
@@ -296,7 +296,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
   it('stops the jobs of a revoked Mac only', async() => {
     const other = new LoopbackMacLink('X');
     LoopbackMacLink.connect(other, executor);
-    other.handle('jobs', async() => {});
+    other.handle('jobs.reply', async() => {});
     await boot();
     await spawn('req-p');
     await vi.waitFor(() => expect(launched).toHaveLength(1));
