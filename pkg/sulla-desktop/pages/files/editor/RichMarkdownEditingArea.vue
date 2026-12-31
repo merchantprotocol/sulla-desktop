@@ -58,6 +58,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import type { EditorState } from 'prosemirror-state';
+import type { EditorView } from 'prosemirror-view';
 import { Decoration, DecorationSet } from 'prosemirror-view';
 import type { FilesItem } from '../types';
 import type { EditorCollaboration } from './codeMirror';
@@ -126,6 +127,37 @@ const uiState=ref<RichEditorUiState>({active:{},styleLabel:'Normal text',selecte
 const candidateFactory=new RichFileLinkCandidateFactory();
 const linkCandidates=computed<readonly RichLinkCandidate[]>(()=>candidateFactory.create(props.filePath,props.files));
 const quoteAttributions=new RichQuoteAttributionDecorations();
+class RichHiddenTitleGuard{
+  // The shell shows the document's leading H1 as the paper title and hides it in the editor body.
+  // Keep the caret and Backspace out of that hidden heading so body text never merges into the title.
+  handleKeyDown(view:EditorView,event:KeyboardEvent):boolean{
+    if(!['Backspace','ArrowUp','ArrowLeft'].includes(event.key)||event.shiftKey||event.altKey||event.metaKey||event.ctrlKey)return false;
+    if(!view.dom.closest('.has-markdown-heading'))return false;
+    const titleIndex=this.hiddenTitleIndex(view.state);
+    if(titleIndex===undefined)return false;
+    const {selection}=view.state;
+    if(!selection.empty)return false;
+    const $from=selection.$from;
+    if($from.index(0)!==titleIndex+1)return false;
+    const firstTextblock=$from.start()-$from.start(1)===$from.depth-1;
+    if(!firstTextblock)return false;
+    if(event.key==='ArrowUp')return view.endOfTextblock('up');
+    if(event.key==='ArrowLeft')return $from.parentOffset===0;
+    return $from.parentOffset===0&&$from.depth===1;
+  }
+
+  private hiddenTitleIndex(state:EditorState):number|undefined{
+    for(let index=0;index<state.doc.childCount;index+=1){
+      const child=state.doc.child(index);
+      if(child.type.name==='frontMatter')continue;
+      return child.type.name==='heading'&&Number(child.attrs.level)===1?index:undefined;
+    }
+    return undefined;
+  }
+}
+
+const hiddenTitleGuard=new RichHiddenTitleGuard();
+
 let localCollaboration:RichLocalCollaboration|undefined;
 let session:RichDocumentSession|undefined;
 
@@ -185,7 +217,7 @@ function createSession():void{
 }
 
 function refreshEditorDecorations():void{
-  session?.editorView?.setProps({decorations:state=>quoteAttributions.create(state,linkOpen.value)});
+  session?.editorView?.setProps({decorations:state=>quoteAttributions.create(state,linkOpen.value),handleKeyDown:(view,event)=>hiddenTitleGuard.handleKeyDown(view,event)});
 }
 
 onMounted(createSession);
