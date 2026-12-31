@@ -46,12 +46,17 @@ export class FileWriteRoutes {
     app.post('/v1/files/empty', async(request:RequestWithIdentity,response,next)=>{ try {
       const collectionId=String(request.body.collectionId??''); const filePath=cleanPath(request.body.path,false);
       await this.access.requirePath(request,collectionId,filePath,'edit'); const actor=this.access.identity(request);
-      const bytes=Buffer.alloc(0); const staged=await this.versions.stage(collectionId,bytes);
+      const contentBase64=request.body.contentBase64;
+      if(contentBase64!==undefined&&typeof contentBase64!=='string') throw new HttpError(400,'contentBase64 must be a base64-encoded string');
+      if(typeof contentBase64==='string'&&contentBase64.length>16*1024*1024) throw new HttpError(413,'new file content exceeds the 12 MiB limit');
+      const bytes=typeof contentBase64==='string'?Buffer.from(contentBase64,'base64'):Buffer.alloc(0);
+      if(typeof contentBase64==='string'&&bytes.toString('base64')!==contentBase64) throw new HttpError(400,'contentBase64 must be a valid base64-encoded string');
+      const staged=await this.versions.stage(collectionId,bytes);
       const file=await this.transactions.run('create-empty',async client=>{
       await this.access.requirePath(request,collectionId,filePath,'edit',client); await lockStoredNamespace(client,collectionId);
       if(await this.writes.pathOccupied(client,collectionId,filePath)) throw new HttpError(409,'A file or folder already exists at that Files path.');
-      const file=await this.versions.insert(client,{collectionId,path:filePath,mime:'text/plain',bytes,staged,actor,message:'Created empty file'});
-      await this.audit.record(request,'create-empty-file',file,{},client); return file;
+      const file=await this.versions.insert(client,{collectionId,path:filePath,mime:'text/plain',bytes,staged,actor,message:bytes.length?'Created file':'Created empty file'});
+      await this.audit.record(request,bytes.length?'create-file':'create-empty-file',file,{},client); return file;
       }); response.status(201).json(file);
     } catch(error){next(error)} });
     app.delete('/v1/folders', async(request:RequestWithIdentity, response, next) => { try {

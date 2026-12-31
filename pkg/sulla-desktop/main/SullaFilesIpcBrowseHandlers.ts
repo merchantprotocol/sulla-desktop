@@ -88,8 +88,12 @@ export class SullaFilesIpcBrowseHandlers {
     ipc.handle('sulla-files:recent', (_event, input:{ collectionId:string; limit?:number; createdByType?:string }) => json(`/v1/files/recent?${ new URLSearchParams({ collectionId:input.collectionId, limit:String(input.limit ?? 50), ...(input.createdByType ? { createdByType:input.createdByType } : {}) }) }`));
     ipc.handle('sulla-files:stats', (_event, input:{ collectionId:string }) => json(`/v1/files/stats?collectionId=${ encodeURIComponent(input.collectionId) }`));
     ipc.handle('sulla-files:folder-summary', (_event, input:{ collectionId:string; path?:string }) => json(`/v1/folders/summary?${ new URLSearchParams({ collectionId:input.collectionId, path:input.path ?? '' }) }`));
-    ipc.handle('sulla-files:create-empty-file', async(_event, input:{ collectionId:string; path:string }) => {
-      const result = await json('/v1/files/empty', { method: 'POST', body: JSON.stringify(input) });
+    ipc.handle('sulla-files:create-empty-file', async(_event, input:{ collectionId:string; path:string; bytes?:Uint8Array }) => {
+      const { bytes, ...file } = input;
+      const result = await json('/v1/files/empty', {
+        method: 'POST',
+        body: JSON.stringify({ ...file, ...(bytes === undefined ? {} : { contentBase64: Buffer.from(bytes).toString('base64') }) }),
+      });
       this.previewFolderCache?.invalidateFolder(input.collectionId, FilesPreviewFolderIndexCache.parentFolder(input.path));
       return result;
     });

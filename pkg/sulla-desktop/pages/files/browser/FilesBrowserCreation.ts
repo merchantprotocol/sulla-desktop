@@ -5,8 +5,12 @@
 
 import { nextTick, ref } from 'vue';
 
+import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetCodec';
+import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
+
 import { supportsDocumentEditor } from '../editor/editorTypes';
 import { SpreadsheetFileType } from '../SpreadsheetFileType';
+import { SpreadsheetCodecRegistry } from '../spreadsheet/SpreadsheetCodecRegistry';
 import { FilesDropTargets } from './FilesDropTargets';
 import { FilesNameRules } from './FilesNameRules';
 
@@ -32,7 +36,10 @@ export class FilesBrowserCreation {
   readonly newMenuButton = ref<HTMLButtonElement | null>(null);
   readonly newActionMenu = ref<HTMLElement | null>(null);
 
-  constructor(private readonly browser:FilesBrowserController) {}
+  constructor(
+    private readonly browser:FilesBrowserController,
+    private readonly spreadsheetCodecs = new SpreadsheetCodecRegistry([new CsvSpreadsheetCodec(), new OoxmlSpreadsheetCodec()]),
+  ) {}
 
   readonly askName = async(title:string, label:string, confirm:string, value = '', allowEmpty = false):Promise<string | null> => {
     this.namePrompt.value?.resolve(null);
@@ -74,7 +81,7 @@ export class FilesBrowserCreation {
 
     if (!FilesNameRules.isSingleSegment(name)) { state.operationError.value = FilesNameRules.FILE_INVALID; return }
     const path = FilesDropTargets.joinPath(folder, name);
-    const created = await this.browser.refresher.runMutation(() => state.props.dataSource.createFile!(path));
+    const created = await this.browser.refresher.runMutation(() => this.createFile(path));
     // Like Google Drive: a new document opens straight into the editor.
     const file = created && (supportsDocumentEditor(path) || SpreadsheetFileType.formatForPath(path)) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
 
@@ -100,7 +107,7 @@ export class FilesBrowserCreation {
     if (!name) return;
     if (!FilesNameRules.isSingleSegment(name)) { state.operationError.value = FilesNameRules.FILE_INVALID; return }
     const path = FilesDropTargets.joinPath(folder, `${name}.${prompt.format}`);
-    const created = await this.browser.refresher.runMutation(() => source.createFile!(path));
+    const created = await this.browser.refresher.runMutation(() => this.createFile(path));
     const file = created && SpreadsheetFileType.formatForPath(path) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
     if (file) state.emit('open-editor', file, state.snapshot.value?.collection.id);
   };
@@ -119,4 +126,13 @@ export class FilesBrowserCreation {
   readonly upload = async():Promise<void> => { const state = this.browser.state; if (!state.props.dataSource.capabilities.upload || state.section.value !== 'files') return; const destination = state.currentPath.value; await this.browser.refresher.runMutation(async() => { await state.props.dataSource.chooseUpload(destination) }) };
 
   readonly chooseNativeSource = async():Promise<void> => { const source = this.browser.state.props.dataSource; if (source.chooseNativeSource) await this.browser.refresher.runMutation(async() => { await source.chooseNativeSource!() }) };
+
+  private createFile(path:string):Promise<void> {
+    const source = this.browser.state.props.dataSource;
+    if (!source.createFile) throw new Error('Files cannot create files in this location.');
+    const format = SpreadsheetFileType.formatForPath(path);
+    const bytes = format === 'csv' || format === 'xlsx' ? this.spreadsheetCodecs.createNewFile(path) : undefined;
+
+    return source.createFile(path, bytes);
+  }
 }
