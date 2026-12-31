@@ -67,6 +67,11 @@ describe('InternalTabViewManager.createAgentFilesSurface', () => {
     expect(view.options.webPreferences.backgroundThrottling).toBe(false);
     expect(view.setBounds).toHaveBeenLastCalledWith({ x: -490, y: 0, width: 390, height: 844 });
     expect(owner.contentView.addChildView).toHaveBeenCalledWith(view);
+    // The renderer must not navigate until the pre-navigation safety shim is installed.
+    expect(view.webContents.loadURL).not.toHaveBeenCalled();
+    instance.startAgentFilesSurface('surface-1');
+    instance.startAgentFilesSurface('surface-1');
+    expect(view.webContents.loadURL).toHaveBeenCalledTimes(1);
     expect(String(view.webContents.loadURL.mock.calls[0][0])).toContain('tabHost=1&tabId=surface-1&windowKey=main');
     expect(owner.focus).not.toHaveBeenCalled();
     expect(owner.show).not.toHaveBeenCalled();

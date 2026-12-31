@@ -27,6 +27,11 @@ vi.mock('@pkg/window', () => ({ openUrlInApp: vi.fn() }));
 vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), error: vi.fn(), log: vi.fn() } } }));
 vi.mock('./sullaFilesWatcher', () => ({ getSullaFilesWatcher: vi.fn() }));
 vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: vi.fn() }));
+// Hidden Files surfaces are marked by a test flag; the real channel allowlist is kept.
+vi.mock('@pkg/window/agentWindowTrust', async(importOriginal) => ({
+  ...(await importOriginal<typeof import('@pkg/window/agentWindowTrust')>()),
+  isAgentFilesSurfaceSender: (sender: any) => sender?.hiddenSurface === true,
+}));
 
 import { SullaFilesIpcProvider, type SullaFilesIpcProviderDependencies } from './SullaFilesIpcProvider';
 
@@ -219,7 +224,8 @@ describe('SullaFilesIpcProvider', () => {
     const { deps, fileProvider, desktop, registerUseCaseSuggestions } = harness();
     new SullaFilesIpcProvider(deps).register();
     expect(fileProvider.start).toHaveBeenCalledTimes(1);
-    expect(registerUseCaseSuggestions).toHaveBeenCalledWith({ id: 'watcher' });
+    expect(registerUseCaseSuggestions).toHaveBeenCalledTimes(1);
+    expect(registerUseCaseSuggestions.mock.calls[0][0]).toEqual({ id: 'watcher' });
     expect(fileProvider.stop).not.toHaveBeenCalled();
     desktop.onceWillQuit.mock.calls[0][0]();
     expect(fileProvider.stop).toHaveBeenCalledTimes(1);
@@ -250,5 +256,75 @@ describe('SullaFilesIpcProvider', () => {
     const provider = new SullaFilesIpcProvider(deps);
     provider.register();
     expect(() => provider.register()).toThrow(/second handler/);
+  });
+
+  describe('hidden Files surface senders', () => {
+    const surfaceSender = () => { const mainFrame = { url: 'app://./agent.html' }; return { hiddenSurface: true, mainFrame }; };
+    const humanSender = () => { const mainFrame = { url: 'app://./agent.html' }; return { hiddenSurface: false, mainFrame }; };
+
+    // Story: S1 the hidden surface cannot open native pickers, share, upload or trash through Files IPC
+    // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): native save/open dialogs via Files IPC
+    // Catches: a surface renderer invoking files-ui:pick-reference / sulla-files:upload and popping a native dialog over the human's window
+    it('refuses every non-allowlisted channel before its handler runs', async() => {
+      // risk: irreversible side effects + permissions
+      const { deps, ipc, desktop } = harness();
+      new SullaFilesIpcProvider(deps).register();
+      const sender = surfaceSender();
+      for (const channel of ['files-ui:pick-reference', 'sulla-files:upload', 'sulla-files:share-file', 'sulla-files:trash', 'files-ui:capture-screenshot']) {
+        await expect(async() => ipc.handlers.get(channel)!({ sender, senderFrame: sender.mainFrame }, {})).rejects.toThrow(/not available on the hidden Files surface/);
+      }
+      expect(desktop.showOpenDialog).not.toHaveBeenCalled();
+      expect(desktop.showSaveDialog).not.toHaveBeenCalled();
+    });
+
+    // Story: S1/S2 the real editor still works inside the surface
+    // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2)
+    // Catches: the guard refusing the data channels the document editor needs to load
+    it('lets the surface main frame use an allowlisted data channel', async() => {
+      const { deps, ipc } = harness();
+      new SullaFilesIpcProvider(deps).register();
+      const sender = surfaceSender();
+      expect(await ipc.handlers.get('files-ui:native-runtime')!({ sender, senderFrame: sender.mainFrame })).toEqual({ ready: true });
+    });
+
+    // Story: S1 an iframe inside the surface gets no Files IPC at all
+    // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): surface subframe IPC
+    // Catches: embedded/preview content in a subframe reaching even allowlisted channels, including live collaboration on raw ipcMain
+    it('refuses allowlisted channels, proxied and live, from a surface subframe', async() => {
+      // risk: permissions (untrusted embedded content)
+      const { deps, ipc, rawIpc } = harness();
+      new SullaFilesIpcProvider(deps).register();
+      const sender = surfaceSender();
+      const subframe = { url: 'sulla-files-preview://tok/index.html' };
+      await expect(async() => ipc.handlers.get('files-ui:native-runtime')!({ sender, senderFrame: subframe })).rejects.toThrow(/hidden Files surface/);
+      await expect(async() => rawIpc.handlers.get('sulla-files:live-join')!({ sender, senderFrame: subframe }, {})).rejects.toThrow(/hidden Files surface/);
+    });
+
+    // Story: S1 nothing changes for the human's own windows
+    // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2)
+    // Catches: the surface guard blocking a channel for the human (e.g. capture or pick-reference stops working)
+    it('passes human senders through to the handler on any channel', async() => {
+      const { deps, ipc } = harness();
+      new SullaFilesIpcProvider(deps).register();
+      const sender = humanSender();
+      expect(await ipc.handlers.get('files-ui:native-runtime')!({ sender, senderFrame: { url: 'app://./sub.html' } })).toEqual({ ready: true });
+    });
+
+    // Story: S1 use-case suggestion channels are guarded too
+    // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2)
+    // Catches: suggestion channels registered on raw ipcMain, bypassing the surface guard
+    it('hands use-case suggestions the guarded registrar, not the raw one', async() => {
+      const { deps, ipc, registerUseCaseSuggestions } = harness();
+      new SullaFilesIpcProvider(deps).register();
+      const registrar = registerUseCaseSuggestions.mock.calls[0][1];
+      expect(registrar).not.toBe(ipc);
+      const listener = vi.fn(() => 'ok');
+      registrar.handle('use-cases:suggest-test', listener);
+      const sender = surfaceSender();
+      await expect(async() => ipc.handlers.get('use-cases:suggest-test')!({ sender, senderFrame: sender.mainFrame })).rejects.toThrow(/hidden Files surface/);
+      expect(listener).not.toHaveBeenCalled();
+      const human = humanSender();
+      expect(ipc.handlers.get('use-cases:suggest-test')!({ sender: human, senderFrame: human.mainFrame })).toBe('ok');
+    });
   });
 });

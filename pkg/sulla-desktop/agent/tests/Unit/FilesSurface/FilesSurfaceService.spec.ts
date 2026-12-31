@@ -28,6 +28,9 @@ class FakeSession {
   checkHandler?: (requester: unknown, permission: string) => boolean;
   setPermissionRequestHandler = vi.fn((handler: FakeSession['requestHandler']) => { this.requestHandler = handler; });
   setPermissionCheckHandler = vi.fn((handler: FakeSession['checkHandler']) => { this.checkHandler = handler; });
+  readonly sessionListeners = new Map<string, Array<(...args: any[]) => void>>();
+  on = vi.fn((event: string, listener: (...args: any[]) => void) => { this.sessionListeners.set(event, [...(this.sessionListeners.get(event) ?? []), listener]); return this; });
+  emit(event: string, ...args: any[]) { for (const listener of this.sessionListeners.get(event) ?? []) listener(...args); }
   /** What a permission request resolves to; Electron grants every request when no handler is installed. */
   request(requester: unknown, permission: string): boolean {
     if (!this.requestHandler) return true;
@@ -52,6 +55,7 @@ class FakeContents {
     detach: vi.fn(() => { this.attached = false; }),
     sendCommand: vi.fn(async() => ({})),
     on: vi.fn(),
+    removeListener: vi.fn(),
   };
   isDestroyed() { return this.destroyed; }
   isCrashed() { return false; }
@@ -91,6 +95,7 @@ class FakeTabManager {
     return contents as any;
   });
   setAgentFilesSurfaceBounds = vi.fn();
+  startAgentFilesSurface = vi.fn();
   documentFileForAgentFilesSurface = vi.fn(() => null);
   destroy = vi.fn((_owner: unknown, tabId: string) => { this.destroyed.push(tabId); });
   activate = vi.fn();
@@ -380,5 +385,48 @@ describe('files_surface permissions', () => {
 
     expect(defaultSession.request(humanTab, 'media')).toBe(before.media);
     expect(defaultSession.check(humanTab, 'media')).toBe(before.check);
+  });
+});
+
+describe('files_surface downloads', () => {
+  beforeEach(() => { defaultSession.sessionListeners.clear(); });
+
+  function download(filename = 'report.xlsx') {
+    return { event: { preventDefault: vi.fn() }, item: { cancel: vi.fn(), getFilename: () => filename } };
+  }
+
+  // Story: S1 the hidden surface can never save a file to the human's disk or open a native Save panel
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): will-download leak
+  // Catches: a page-triggered download in the hidden surface writing to ~/Downloads or popping a native Save dialog
+  it('cancels a download started by the surface renderer and records it as a refused dialog', async() => {
+    // risk: irreversible side effect (file written outside Sulla Files)
+    const { service, tabs } = build();
+    const { surface_id: id } = await service.open('job-a#0', TARGET);
+    const surface = tabs.contents.get(id)!;
+    const scripts = vi.spyOn(surface, 'executeJavaScript');
+    const { event, item } = download();
+
+    defaultSession.emit('will-download', event, item, surface);
+
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(item.cancel).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(scripts.mock.calls.some(([script]) => String(script).includes('"type":"download"') && String(script).includes('report.xlsx'))).toBe(true));
+  });
+
+  // Story: S1 opening a hidden surface must not change anything for the human's own tabs
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): will-download leak
+  // Catches: the surface guard on the shared default session cancelling the human's own downloads
+  it('leaves downloads from every other renderer untouched', async() => {
+    // risk: data loss (human download silently cancelled)
+    const { service } = build();
+    await service.open('job-a#0', TARGET);
+    const humanTab = new FakeContents();
+    const { event, item } = download();
+
+    defaultSession.emit('will-download', event, item, humanTab);
+    defaultSession.emit('will-download', event, item, undefined);
+
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(item.cancel).not.toHaveBeenCalled();
   });
 });
