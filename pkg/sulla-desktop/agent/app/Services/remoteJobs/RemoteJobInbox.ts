@@ -14,13 +14,13 @@ export class RemoteJobInbox {
 
   constructor(
     private readonly repository: Pick<RemoteJobInboxRepository, 'insert'> = new RemoteJobInboxRepository(),
-    private readonly link: MacLink = MacLinkRegistry.instance(),
+    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance(),
     private readonly now: () => number = Date.now,
   ) {}
 
   start(processor: RemoteJobInboxProcessor): void {
     if (this.unsubscribe) return;
-    this.unsubscribe = this.link.handle('jobs', async(envelope: LinkEnvelope) => {
+    this.unsubscribe = this.link().handle('jobs', async(envelope: LinkEnvelope) => {
       await this.repository.insert({
         envelopeId: envelope.id,
         peerDeviceId: envelope.from,
@@ -37,5 +37,9 @@ export class RemoteJobInbox {
   stop(): void {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
+  }
+
+  private link(): MacLink {
+    return typeof this.linkSource === 'function' ? this.linkSource() : this.linkSource;
   }
 }

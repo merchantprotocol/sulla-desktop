@@ -1,0 +1,59 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import type { MacLink, MacLinkEvent } from '../../../../main/macLink/MacLinkContract';
+import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import type { AgentJobRemoteLinkRepository, RemoteJobLinkState } from './AgentJobRemoteLinkRepository';
+import type { RemoteJobStopHandler } from './RemoteJobStopHandler';
+
+/** Mirrors authenticated link liveness into job links and stops remote-owned work on revocation. */
+export class RemoteJobPeerLifecycleObserver {
+  private unsubscribe?: () => void;
+
+  constructor(
+    private readonly links: Pick<AgentJobRemoteLinkRepository, 'setLinkState'>,
+    private readonly stops: Pick<RemoteJobStopHandler, 'peerRevoked'>,
+    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance(),
+  ) {}
+
+  start(): void {
+    if (this.unsubscribe) return;
+    const link = this.link();
+    this.unsubscribe = link.on(event => {
+      void this.handle(event).catch(error => console.warn('[RemoteJobPeerLifecycleObserver] peer event handling failed:', error));
+    });
+    for (const peer of link.peers()) {
+      void this.links.setLinkState(peer.deviceId, this.state(peer.route)).catch(error => {
+        console.warn(`[RemoteJobPeerLifecycleObserver] could not refresh route for ${ peer.deviceId }:`, error);
+      });
+    }
+  }
+
+  stop(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+  }
+
+  private async handle(event: MacLinkEvent): Promise<void> {
+    if (event.type === 'peer-added' || event.type === 'peer-updated') {
+      await this.links.setLinkState(event.peer.deviceId, this.state(event.peer.route));
+      return;
+    }
+    if (event.type === 'route-changed') {
+      await this.links.setLinkState(event.deviceId, this.state(event.to));
+      return;
+    }
+    if (event.type !== 'peer-revoked') return;
+    try { await this.links.setLinkState(event.deviceId, 'down'); }
+    finally { await this.stops.peerRevoked(event.deviceId); }
+  }
+
+  private state(route: string): RemoteJobLinkState {
+    return route === 'direct' || route === 'cloud' ? route : 'down';
+  }
+
+  private link(): MacLink {
+    return typeof this.linkSource === 'function' ? this.linkSource() : this.linkSource;
+  }
+}
