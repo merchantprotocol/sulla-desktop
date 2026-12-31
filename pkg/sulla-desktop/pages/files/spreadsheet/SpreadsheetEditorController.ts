@@ -514,7 +514,7 @@ export class SpreadsheetEditorController {
         notice:'',
       });
       if (!this.refreshGrid(activeSheetId)) throw new Error(this.stateValue.error || 'The refreshed workbook could not be displayed.');
-      this.grid?.restoreViewport(previousViewport, activeSheetId);
+      this.currentGrid()?.restoreViewport(previousViewport, activeSheetId);
       return true;
     }
     catch (error) {
@@ -535,7 +535,7 @@ export class SpreadsheetEditorController {
         }
         const previousActive = this.usableSheetId(previousActiveSheetId, previousActiveIndex);
         this.publish({ fileName:previousFileName, sheets:previousDocument.sheets, charts:this.chartViews(), activeSheetId:previousActive });
-        if (this.refreshGrid(previousActive)) this.grid?.restoreViewport(previousViewport, previousActive);
+        if (this.refreshGrid(previousActive)) this.currentGrid()?.restoreViewport(previousViewport, previousActive);
       }
       this.publish({ loading:false, error:this.errorMessage(error) });
       return false;
@@ -543,6 +543,11 @@ export class SpreadsheetEditorController {
     finally {
       this.reloadInProgress = false;
     }
+  }
+
+  /** Reads the grid through a call so TypeScript does not keep the `undefined` narrowing from before refreshGrid() re-created it. */
+  private currentGrid():ReturnType<SpreadsheetUniverSessionFactory['create']> | undefined {
+    return this.grid;
   }
 
   private hasUnsavedLocalEdits():boolean {
