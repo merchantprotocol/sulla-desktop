@@ -14,6 +14,7 @@ import { LinkWireFrameValidator } from './LinkWireFrameValidator';
 import { TailnetSocketAgent } from './TailnetSocketAgent';
 import { MAC_LINK_SOCKET_PATH, type LinkRoute, type LinkRouteFrameEvent, type LinkRouteStateEvent, type LinkUpgradeEndpoint, type LinkWireFrame } from './LinkRoute';
 import type { TailnetProviderRegistry, TailnetRouteProvider } from './TailnetAgentRegistry';
+import type { PeerAddressProvider } from '../pairing/LanBonjourPeerProvider';
 
 const CONNECT_TIMEOUT_MS = 5_000;
 const INITIAL_RETRY_MS = 2_000;
@@ -52,6 +53,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
   private readonly states = new Set<(event: LinkRouteStateEvent) => void>();
   private readonly unsubscribeReconnect?: () => void;
   private readonly unsubscribeTailnet?: () => void;
+  private readonly unsubscribeLanDiscovery?: () => void;
 
   constructor(
     private readonly directory: PeerDirectory,
@@ -61,9 +63,11 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     private readonly clock: LinkClock = new SystemLinkClock(),
     reconnectSignals?: LinkReconnectSignals,
     private readonly tailnetProviders?: TailnetProviderRegistry,
+    private readonly peerAddresses?: PeerAddressProvider,
   ) {
     this.unsubscribeReconnect = reconnectSignals?.onReconnect(() => this.reconnectNow());
     this.unsubscribeTailnet = tailnetProviders?.onChange?.(() => this.reconnectNow());
+    this.unsubscribeLanDiscovery = peerAddresses?.onChange(() => this.reconnectNow());
   }
 
   async open(peer: PairedPeerRecord): Promise<void> {
@@ -173,6 +177,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
   shutdown(): void {
     this.unsubscribeReconnect?.();
     this.unsubscribeTailnet?.();
+    this.unsubscribeLanDiscovery?.();
     for (const peerId of [...this.desiredPeers.keys()]) this.close(peerId);
     this.frames.clear();
     this.states.clear();
@@ -313,6 +318,24 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     const addressed = peer as PeerWithAddresses;
     const values = Array.isArray(addressed.addresses) ? addressed.addresses : [];
     const results: DirectEndpoint[] = [];
+    const seen = new Set<string>();
+    // Bonjour candidates are current LAN addresses and deliberately precede
+    // any stored direct address, including tailnet endpoints.
+    for (const candidate of this.peerAddresses?.addressesFor(peer) ?? []) {
+      if (!Number.isInteger(candidate.port) || candidate.port < 1 || candidate.port > 65_535) continue;
+      const host = candidate.host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      if (!host) continue;
+      const sourceHost = host.includes(':') ? `[${host}]` : host;
+      const key = `${host}:${candidate.port}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push({
+        url: `ws://${sourceHost}:${candidate.port}${MAC_LINK_SOCKET_PATH}`,
+        tailnet: false,
+        host,
+        port: candidate.port,
+      });
+    }
     for (const candidate of values) {
       try {
         const trimmed = candidate.trim();
@@ -326,6 +349,9 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
         const tailnet = this.isTailnetHost(host);
         if ((peer.pairingRoute === 'tailnet' && !tailnet) || (peer.pairingRoute === 'lan' && tailnet)) continue;
         if (host.endsWith('.ts.net')) continue;
+        const key = `${host}:${port}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
         parsed.protocol = 'ws:';
         parsed.port = String(port);
         parsed.pathname = MAC_LINK_SOCKET_PATH;

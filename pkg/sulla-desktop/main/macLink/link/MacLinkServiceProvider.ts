@@ -11,6 +11,9 @@ import { desktopDeviceIdentity } from '../../cloud/device/DesktopDeviceIdentity'
 import { MacLinkRegistry } from '../MacLinkRegistry';
 import type { PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
 import { MacLinkServices } from '../pairing/MacLinkServices';
+import type { LanBonjourAdvertiser } from '../pairing/LanBonjourAdvertiser';
+import type { PeerAddressProvider } from '../pairing/LanBonjourPeerProvider';
+import type { MacPairingService } from '../pairing/MacPairingService';
 import { DirectLinkRoute, type LinkReconnectSignals } from './DirectLinkRoute';
 import { CloudRelayLinkRouteAdapter } from './CloudRelayLinkRouteAdapter';
 import { LinkJournal } from './LinkJournal';
@@ -32,6 +35,10 @@ export interface MacLinkServiceDependencies {
   endpointHost?: MacLinkEndpointHost;
   /** Resolved once for each direct dial so built-in/system Tailscale mode switches are observed. */
   tailnetProviders?: TailnetProviderRegistry;
+  /** LAN-only mDNS addresses are candidates; the direct route still authenticates the pinned key. */
+  peerAddresses?: PeerAddressProvider;
+  lanBonjourAdvertiser?: LanBonjourAdvertiser;
+  pairingLifecycle?: Pick<MacPairingService, 'setLinkRunning'>;
   /** Other transports; the landed S5 Cloud route is wired by this provider. */
   additionalRoutes?: readonly LinkRoute[];
   reconnectSignals?: LinkReconnectSignals;
@@ -131,12 +138,18 @@ export class MacLinkServiceProvider {
       userDataPath: app.getPath('userData'),
       tailnetProviders: services.tailnetProviderRegistry,
       endpointHost: services.macLinkEndpointHost,
+      peerAddresses: services.lanBonjourPeerProvider,
+      lanBonjourAdvertiser: services.lanBonjourAdvertiser,
+      pairingLifecycle: services.pairing,
     });
     return this.startConfigured();
   }
 
   async stop(): Promise<void> {
     if (this.starting) await this.starting.catch(() => undefined);
+    this.dependencies?.pairingLifecycle?.setLinkRunning(false);
+    this.dependencies?.peerAddresses?.setReconnectSignals(undefined);
+    this.dependencies?.lanBonjourAdvertiser?.setReconnectSignals(undefined);
     const link = this.link;
     this.link = undefined;
     this.statsIpc?.unregister();
@@ -168,6 +181,7 @@ export class MacLinkServiceProvider {
       clock,
       reconnectSignals,
       dependencies.tailnetProviders,
+      dependencies.peerAddresses,
     );
     const cloud = new CloudRelayLinkRouteAdapter(
       dependencies.peerDirectory,
@@ -192,6 +206,9 @@ export class MacLinkServiceProvider {
     this.unmountLinkEndpoint = dependencies.endpointHost?.mount(MAC_LINK_SOCKET_PATH, direct);
     this.statsIpc = new MacLinkStatsIpcController(dependencies.ipcMain ?? ipcMain, link);
     this.statsIpc.register();
+    dependencies.peerAddresses?.setReconnectSignals(reconnectSignals);
+    dependencies.lanBonjourAdvertiser?.setReconnectSignals(reconnectSignals);
+    dependencies.pairingLifecycle?.setLinkRunning(true);
     return link;
   }
 }

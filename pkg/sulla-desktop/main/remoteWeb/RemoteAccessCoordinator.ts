@@ -150,10 +150,10 @@ export class RemoteAccessCoordinator {
   /**
    * Starts the restricted LAN pairing/link listener without rebinding or enabling the PWA/Remote Access server.
    */
-  async ensureMacLinkListener(includeTailnetInterfaces = true): Promise<number> {
+  async ensureMacLinkListener(includeTailnetInterfaces = true, includeLanInterfaces = true): Promise<number> {
     await this.auth.initialize();
     const cfg = this.auth.getConfig();
-    const localPort = await this.server.startMacPairingListener(cfg.localPort, includeTailnetInterfaces);
+    const localPort = await this.server.startMacPairingListener(cfg.localPort, includeTailnetInterfaces, includeLanInterfaces);
     this.emitStatus(this.buildStatusSnapshot());
     return localPort;
   }

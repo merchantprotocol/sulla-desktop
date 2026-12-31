@@ -69,6 +69,7 @@ export class RemoteAccessServer {
   private macPairingBoundHosts: string[] = [];
   private macPairingPort: number | null = null;
   private macPairingIncludesTailnetInterfaces: boolean | null = null;
+  private macPairingIncludesLanInterfaces: boolean | null = null;
   private readonly routes: RemoteAccessRoutes;
   /** Upgrade handler installed only on macPairingServers, never the PWA server. */
   private macPairingLinkUpgradeHandler: RemoteAccessMacLinkUpgradeHandler | null = null;
@@ -106,10 +107,12 @@ export class RemoteAccessServer {
     return this.listeningPort;
   }
 
-  async startMacPairingListener(port: number, includeTailnetInterfaces = true): Promise<number> {
-    if (this.macPairingServer && this.macPairingPort !== null && this.macPairingIncludesTailnetInterfaces === includeTailnetInterfaces) return this.macPairingPort;
+  async startMacPairingListener(port: number, includeTailnetInterfaces = true, includeLanInterfaces = true): Promise<number> {
+    if (this.macPairingServer && this.macPairingPort !== null &&
+        this.macPairingIncludesTailnetInterfaces === includeTailnetInterfaces &&
+        this.macPairingIncludesLanInterfaces === includeLanInterfaces) return this.macPairingPort;
     if (this.macPairingServer) await this.stopMacPairingListener();
-    const lanHosts = this.selectLanHosts(includeTailnetInterfaces);
+    const lanHosts = this.selectLanHosts(includeTailnetInterfaces, includeLanInterfaces);
     const app = express();
     app.disable('x-powered-by');
     app.use((req: Request, res: Response, next: NextFunction) => {
@@ -169,6 +172,7 @@ export class RemoteAccessServer {
     this.macPairingBoundHosts = boundHosts;
     this.macPairingPort = typeof address === 'object' && address ? address.port : port;
     this.macPairingIncludesTailnetInterfaces = includeTailnetInterfaces;
+    this.macPairingIncludesLanInterfaces = includeLanInterfaces;
     return this.macPairingPort;
   }
 
@@ -185,6 +189,7 @@ export class RemoteAccessServer {
     this.macPairingPort = null;
     this.macPairingBoundHosts = [];
     this.macPairingIncludesTailnetInterfaces = null;
+    this.macPairingIncludesLanInterfaces = null;
     if (!servers.length) return;
     await Promise.all(servers.map(server => new Promise<void>(resolve => {
       server.close(() => resolve());
@@ -401,7 +406,7 @@ export class RemoteAccessServer {
     });
   }
 
-  private selectLanHosts(includeTailnetInterfaces = true): string[] {
+  private selectLanHosts(includeTailnetInterfaces = true, includeLanInterfaces = true): string[] {
     const addresses = new Set<string>();
     for (const values of Object.values(os.networkInterfaces())) {
       for (const value of values ?? []) {
@@ -417,7 +422,7 @@ export class RemoteAccessServer {
           || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)
           || (octets[0] === 192 && octets[1] === 168));
         const tailscaleAddress = includeTailnetInterfaces && octets.length === 4 && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
-        if (privateAddress || tailscaleAddress) addresses.add(value.address);
+        if ((includeLanInterfaces && privateAddress) || tailscaleAddress) addresses.add(value.address);
       }
     }
     return [...addresses].sort((left, right) => {

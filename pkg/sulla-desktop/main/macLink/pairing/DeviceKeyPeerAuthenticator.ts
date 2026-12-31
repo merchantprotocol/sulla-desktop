@@ -272,9 +272,9 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
       return context.tailnetIdentity !== 'confirmed' || !peer.tailnetLogin || !context.tailnetLogin ||
         this.sameLogin(peer.tailnetLogin, context.tailnetLogin);
     }
-    return context.transport === 'lan' && peer.pairingRoute === 'lan' && peer.tailnetLogin === null &&
-      context.tailnetLogin === null && !this.isLoopbackAddress(context.sourceAddress) &&
-      !this.isTailscaleIp(context.sourceAddress);
+    // A discovered LAN address is only a route hint. Any already-pinned peer
+    // may use it, but the device-key transcript, epoch and source checks remain mandatory.
+    return context.transport === 'lan' && context.tailnetLogin === null && this.isPrivateLanAddress(context.sourceAddress);
   }
 
   private verifySignature(publicKey: string, parts: ReadonlyArray<string | number>, signature: string): boolean {
@@ -305,5 +305,13 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     const octets = normalized.split('.').map(Number);
     return octets.length === 4 && octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255)
       && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+  }
+
+  private isPrivateLanAddress(address: string): boolean {
+    const normalized = address.trim().toLowerCase().replace(/^::ffff:/, '');
+    const octets = normalized.split('.').map(Number);
+    if (octets.length !== 4 || !octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255)) return false;
+    return octets[0] === 10 || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+      (octets[0] === 192 && octets[1] === 168);
   }
 }
