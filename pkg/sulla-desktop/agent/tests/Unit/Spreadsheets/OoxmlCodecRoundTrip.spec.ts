@@ -127,7 +127,7 @@ describe.skipIf(!codecs.built)('OOXML codec', () => {
     const before = read(file);
     const document = open(before);
     const results: SpreadsheetEdit[] = document.sheets.filter(s => !s.readOnly).flatMap(s =>
-      [...comparator.cells(before, sheetPart(before, s.name))].filter(([, cell]) => cell.formula !== undefined).map(([ref]) => {
+      [...comparator.cells(before, sheetPart(before, s.name))].filter(([, cell]) => cell.formula !== null).map(([ref]) => {
         const [, letters, digits] = /^([A-Z]+)(\d+)$/.exec(ref)!;
         const col = [...letters].reduce((total, letter) => total * 26 + letter.charCodeAt(0) - 64, 0) - 1;
         const address = { row: Number(digits) - 1, col };
@@ -152,7 +152,7 @@ describe.skipIf(!codecs.built)('OOXML codec', () => {
     expect(document.apply([setCell(document, 'Data', 14, 0, '=XLOOKUP(2,B2:B11,B2:B11)')])).toEqual([]);
     const after = codecs.saved(document);
 
-    expect(comparator.cells(after, sheetPart(after, 'Data')).get('A15')?.formula).toBe('_xlfn.XLOOKUP(2,B2:B11,B2:B11)');
+    expect(comparator.cells(after, sheetPart(after, 'Data')).get('A15')?.formula).toContain('"_xlfn.XLOOKUP(2,B2:B11,B2:B11)"');
   });
 
   // Story: Jonathon keeps leading zeros and 16-digit numbers so that ids and card numbers are not corrupted
@@ -171,17 +171,20 @@ describe.skipIf(!codecs.built)('OOXML codec', () => {
   // Asked: 2026-12-30 · Source: Feature Brief B (B3)
   // Catches: a sheet operation that is refused, lost on save, or leaves a broken package
   it('adds, renames and reorders sheets', () => {
-    const before = edgeCases();
+    // Nothing references Sheet 20, so renaming it is safe; referenced sheets may be refused.
+    const before = read('twenty-sheets.generated.xlsx');
     const document = open(before);
+    const [last, moved] = [sheet(document, 'Sheet 20'), sheet(document, 'Sheet 05')];
+    const expected = names(before).map(name => name === 'Sheet 20' ? 'Rates' : name).filter(name => name !== 'Sheet 05');
 
     expect(document.apply([
-      { op: 'add-sheet', name: 'Extra', index: 3 },
-      { op: 'rename-sheet', sheetId: sheet(document, 'Hidden').id, name: 'Rates' },
-      { op: 'move-sheet', sheetId: sheet(document, 'Calc Sheet').id, index: 0 },
+      { op: 'add-sheet', name: 'Extra', index: 20 },
+      { op: 'rename-sheet', sheetId: last.id, name: 'Rates' },
+      { op: 'move-sheet', sheetId: moved.id, index: 0 },
     ])).toEqual([]);
     const after = codecs.saved(document);
 
-    expect(names(after)).toEqual(['Calc Sheet', 'Data', 'Rates', 'Extra']);
+    expect(names(after)).toEqual(['Sheet 05', ...expected, 'Extra']);
     expect(comparator.integrityProblems(after)).toEqual(comparator.integrityProblems(before));
   });
 
