@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { EditorState } from 'prosemirror-state';
 import type { Node as ProseMirrorNode } from 'prosemirror-model';
+import type { EditorState } from 'prosemirror-state';
 
 import type { MarkdownSourceEntry, MarkdownSourceMap } from './MarkdownSourceMap';
 import type { MarkdownSourceRange } from './MarkdownSchema';
@@ -133,7 +133,7 @@ export class MarkdownSourceSplicer {
     if (!current.length) return this.deleteTopLevelBlocks(sourceMap, blocks, first, last);
 
     const serialized = current.map(({ node, pos }) => ({
-      text: this.serializeBlock(sourceMap, state, node, pos, mapPosition, unmapPosition, allDirtyRanges),
+      text: this.serializeBlock(sourceMap, state, node, pos, mapPosition, unmapPosition, allDirtyRanges, undefined, this.eolAt(sourceMap.source, first.sourceRange.from, sourceMap.eol)),
       entry: touched.find(entry => this.nodeHasSourceRange(node, entry.sourceRange)),
     }));
     let text = '';
@@ -178,7 +178,7 @@ export class MarkdownSourceSplicer {
     const next = blocks.find(entry => entry.pmFrom >= dirtyRange.from);
     const anchor = next?.sourceRange.from ?? previous?.sourceRange.to ?? 0;
     const eol = this.eolAt(sourceMap.source, anchor, sourceMap.eol);
-    const rendered = inserted.map(({ node, pos }) => this.serializeBlock(sourceMap, state, node, pos, (position) => position, unmapPosition, dirtyRanges)).join(eol);
+    const rendered = inserted.map(({ node, pos }) => this.serializeBlock(sourceMap, state, node, pos, (position) => position, unmapPosition, dirtyRanges, undefined, eol)).join(eol);
     const text = next ? `${ rendered }${ eol }` : previous ? `${ eol }${ rendered }` : rendered;
     return { from: anchor, to: anchor, text, pmFrom: currentFrom, pmTo: currentTo, structural: true };
   }
@@ -205,6 +205,7 @@ export class MarkdownSourceSplicer {
     unmapPosition: (position: number, association: number) => number,
     dirtyRanges: DirtyRange[],
     leadingPrefix?: string,
+    eolOverride?: string,
   ): string {
     const range = node.attrs.sourceRange as MarkdownSourceRange | null | undefined;
     const original = range ? this.findBlockEntry(sourceMap, range) : undefined;
@@ -213,7 +214,7 @@ export class MarkdownSourceSplicer {
       return leadingPrefix ? this.prefixLines(raw, leadingPrefix, this.eolAt(sourceMap.source, range.from, sourceMap.eol)) : raw;
     }
 
-    const eol = this.eolAt(sourceMap.source, range?.from ?? 0, sourceMap.eol);
+    const eol = eolOverride ?? this.eolAt(sourceMap.source, range?.from ?? 0, sourceMap.eol);
     const prefix = leadingPrefix ?? (range ? sourceMap.linePrefix(range.from) : '');
     const contentFrom = pos + 1;
     const contentTo = pos + node.nodeSize - 1;
@@ -230,12 +231,12 @@ export class MarkdownSourceSplicer {
         return `${ prefix }${ marker } ${ value }`;
       }
       case 'blockquote':
-        return this.serializeBlockquote(sourceMap, state, node, pos, mapPosition, unmapPosition, dirtyRanges, prefix);
+        return this.serializeBlockquote(sourceMap, state, node, pos, mapPosition, unmapPosition, dirtyRanges, prefix, eol);
       case 'bulletList':
       case 'orderedList':
-        return this.serializeList(sourceMap, state, node, pos, mapPosition, unmapPosition, dirtyRanges, prefix);
+        return this.serializeList(sourceMap, state, node, pos, mapPosition, unmapPosition, dirtyRanges, prefix, eol);
       case 'table':
-        return this.serializeTable(sourceMap, state, node, pos, mapPosition, unmapPosition, dirtyRanges);
+        return this.serializeTable(sourceMap, state, node, pos, mapPosition, unmapPosition, dirtyRanges, eol);
       case 'codeBlock': {
         const value = node.textContent;
         if (node.attrs.fenced) {
@@ -267,19 +268,31 @@ export class MarkdownSourceSplicer {
     unmapPosition: (position: number, association: number) => number,
     dirtyRanges: DirtyRange[],
     outerPrefix: string,
+    eol: string,
   ): string {
     const marker = String(node.attrs.marker ?? '>');
-    const eol = this.eolAt(sourceMap.source, (node.attrs.sourceRange as MarkdownSourceRange | null)?.from ?? 0, sourceMap.eol);
-    const childLines: string[] = [];
+    const childLines: Array<{ text: string; range?: MarkdownSourceRange; prefix: string }> = [];
     let childPos = pos + 1;
     node.forEach(child => {
       const range = child.attrs.sourceRange as MarkdownSourceRange | null | undefined;
-      const childPrefix = `${ outerPrefix }${ marker } `;
-      const childText = this.serializeBlock(sourceMap, state, child, childPos, mapPosition, unmapPosition, dirtyRanges, childPrefix);
-      childLines.push(childText);
+      const childPrefix = range ? sourceMap.linePrefix(range.from) || `${ outerPrefix }${ marker } ` : `${ outerPrefix }${ marker } `;
+      const childText = this.serializeBlock(sourceMap, state, child, childPos, mapPosition, unmapPosition, dirtyRanges, childPrefix, eol);
+      childLines.push({ text: childText, range: range ?? undefined, prefix: childPrefix });
       childPos += child.nodeSize;
     });
-    return childLines.join(eol);
+    let output = '';
+    for (const [index, child] of childLines.entries()) {
+      if (index > 0) {
+        const previous = childLines[index - 1];
+        let gap = previous.range && child.range && previous.range.to <= child.range.from
+          ? sourceMap.source.slice(previous.range.to, child.range.from)
+          : eol;
+        if (child.prefix && gap.endsWith(child.prefix)) gap = gap.slice(0, -child.prefix.length);
+        output += gap || eol;
+      }
+      output += child.text;
+    }
+    return output;
   }
 
   private serializeList(
@@ -291,8 +304,8 @@ export class MarkdownSourceSplicer {
     unmapPosition: (position: number, association: number) => number,
     dirtyRanges: DirtyRange[],
     prefix: string,
+    eol: string,
   ): string {
-    const eol = this.eolAt(sourceMap.source, (list.attrs.sourceRange as MarkdownSourceRange | null)?.from ?? 0, sourceMap.eol);
     const looseSeparator = list.attrs.tight === false ? `${ eol }${ eol }` : eol;
     const items: Array<{ text: string; entry?: MarkdownSourceEntry }> = [];
     let itemPos = pos + 1;
@@ -305,12 +318,27 @@ export class MarkdownSourceSplicer {
       if (range && entry && !this.isDirty(entry.pmFrom, entry.pmTo, dirtyRanges)) {
         items.push({ text: sourceMap.source.slice(range.from, range.to), entry });
       } else {
-        items.push({ text: this.serializeListItem(sourceMap, state, item, itemPos, marker, prefix, mapPosition, unmapPosition, dirtyRanges), entry });
+        items.push({ text: this.serializeListItem(sourceMap, state, item, itemPos, marker, prefix, mapPosition, unmapPosition, dirtyRanges, eol), entry });
       }
       itemPos += item.nodeSize;
     });
 
-    return items.map(item => this.prefixLines(item.text, prefix, eol)).join(looseSeparator);
+    let output = '';
+    for (const [index, item] of items.entries()) {
+      if (index > 0) {
+        const previous = items[index - 1];
+        if (previous.entry && item.entry && this.areAdjacentListItems(sourceMap, previous.entry, item.entry)) {
+          let gap = sourceMap.source.slice(previous.entry.sourceRange.to, item.entry.sourceRange.from);
+          if (prefix && gap.endsWith(prefix)) gap = gap.slice(0, -prefix.length);
+          output += gap || looseSeparator;
+        } else {
+          output += this.eolAt(sourceMap.source, item.entry?.sourceRange.from ?? (list.attrs.sourceRange as MarkdownSourceRange | null)?.to ?? 0, eol);
+          if (list.attrs.tight === false) output += eol;
+        }
+      }
+      output += this.prefixLines(item.text, prefix, eol);
+    }
+    return output;
   }
 
   private serializeListItem(
@@ -323,18 +351,18 @@ export class MarkdownSourceSplicer {
     mapPosition: (position: number, association: number) => number,
     unmapPosition: (position: number, association: number) => number,
     dirtyRanges: DirtyRange[],
+    eolOverride: string,
   ): string {
-    const itemRange = item.attrs.sourceRange as MarkdownSourceRange | null | undefined;
-    const eol = this.eolAt(sourceMap.source, itemRange?.from ?? 0, sourceMap.eol);
+    const eol = eolOverride;
     const checkbox = typeof item.attrs.checked === 'boolean' ? `[${ item.attrs.checked ? 'x' : ' ' }] ` : '';
     const continuation = `${ prefix }${ ' '.repeat(marker.length + checkbox.length + 1) }`;
     const blocks: string[] = [];
     let blockPos = pos + 1;
     item.forEach((block, index) => {
       if (index === 0 && block.type.name === 'paragraph') {
-          blocks.push(`${ marker } ${ checkbox }${ this.serializeInlineRange(sourceMap, state, blockPos + 1, blockPos + block.nodeSize - 1, (block.attrs.sourceRange as MarkdownSourceRange | null)?.from ?? 0, (block.attrs.sourceRange as MarkdownSourceRange | null)?.to ?? sourceMap.source.length, unmapPosition, continuation, false, Boolean(block.attrs.sourceRange)) }`);
+        blocks.push(`${ marker } ${ checkbox }${ this.serializeInlineRange(sourceMap, state, blockPos + 1, blockPos + block.nodeSize - 1, (block.attrs.sourceRange as MarkdownSourceRange | null)?.from ?? 0, (block.attrs.sourceRange as MarkdownSourceRange | null)?.to ?? sourceMap.source.length, unmapPosition, continuation, false, Boolean(block.attrs.sourceRange)) }`);
       } else {
-        blocks.push(this.serializeBlock(sourceMap, state, block, blockPos, mapPosition, unmapPosition, dirtyRanges, continuation));
+        blocks.push(this.serializeBlock(sourceMap, state, block, blockPos, mapPosition, unmapPosition, dirtyRanges, continuation, eol));
       }
       blockPos += block.nodeSize;
     });
@@ -349,13 +377,11 @@ export class MarkdownSourceSplicer {
     mapPosition: (position: number, association: number) => number,
     unmapPosition: (position: number, association: number) => number,
     dirtyRanges: DirtyRange[],
+    eolOverride?: string,
   ): string {
     const tableRange = table.attrs.sourceRange as MarkdownSourceRange | null | undefined;
-    const raw = tableRange ? sourceMap.source.slice(tableRange.from, tableRange.to) : '';
-    const eol = this.eolAt(sourceMap.source, tableRange?.from ?? 0, sourceMap.eol);
+    const eol = eolOverride ?? this.eolAt(sourceMap.source, tableRange?.from ?? 0, sourceMap.eol);
     const prefix = tableRange ? sourceMap.linePrefix(tableRange.from) : '';
-    const lines = raw.split(/\r\n|\r|\n/);
-    const delimiter = this.prefixLines(lines.length > 1 ? lines[1] : this.defaultTableDelimiter(table.firstChild?.childCount ?? 1, table.attrs.align as Array<string | null> | undefined), prefix, eol);
     const rowEntries = tableRange ? sourceMap.entriesOfType('tableRow') : [];
     const rows: Array<{ text: string; entry?: MarkdownSourceEntry }> = [];
     let rowPos = pos + 1;
@@ -369,8 +395,33 @@ export class MarkdownSourceSplicer {
       rowPos += row.nodeSize;
     });
     if (!rows.length) return '';
-    const rowText = rows.map(item => item.text);
-    return [rowText[0], delimiter, ...rowText.slice(1)].join(eol);
+    const originalHeader = rowEntries.find(entry => entry.metadata?.row === 0);
+    const firstBody = rowEntries.find(entry => entry.metadata?.row === 1);
+    const delimiterGap = originalHeader
+      ? sourceMap.source.slice(originalHeader.sourceRange.to, firstBody?.sourceRange.from ?? tableRange?.to ?? originalHeader.sourceRange.to)
+      : '';
+    const delimiterParts = this.tableDelimiterParts(delimiterGap, eol);
+    const delimiter = this.prefixLines(
+      delimiterParts.delimiter || this.defaultTableDelimiter(table.firstChild?.childCount ?? 1, table.attrs.align as Array<string | null> | undefined),
+      prefix,
+      eol,
+    );
+    const bodyRows = rows.slice(1);
+    let output = `${ rows[0].text }${ delimiterParts.before }${ delimiter }`;
+    if (bodyRows.length) {
+      output += `${ delimiterParts.after || eol }${ bodyRows[0].text }`;
+      for (let index = 1; index < bodyRows.length; index += 1) {
+        const previous = bodyRows[index - 1];
+        const current = bodyRows[index];
+        const adjacent = previous.entry && current.entry
+          && Number(previous.entry.metadata?.row) + 1 === Number(current.entry.metadata?.row);
+        const separator = adjacent
+          ? sourceMap.source.slice(previous.entry!.sourceRange.to, current.entry!.sourceRange.from)
+          : this.eolAt(sourceMap.source, current.entry?.sourceRange.from ?? tableRange?.from ?? 0, eol);
+        output += `${ separator || eol }${ current.text }`;
+      }
+    }
+    return output;
   }
 
   private serializeTableRow(
@@ -429,6 +480,19 @@ export class MarkdownSourceSplicer {
       return alignment === 'left' ? ':---' : alignment === 'right' ? '---:' : alignment === 'center' ? ':---:' : '---';
     });
     return `| ${ cells.join(' | ') } |`;
+  }
+
+  private tableDelimiterParts(gap: string, fallback: string): { before: string; delimiter: string; after: string } {
+    const firstEnding = /\r\n|\r|\n/.exec(gap);
+    if (!firstEnding || firstEnding.index === undefined) return { before: fallback, delimiter: gap, after: fallback };
+    const rest = gap.slice(firstEnding.index + firstEnding[0].length);
+    const secondEnding = /\r\n|\r|\n/.exec(rest);
+    if (!secondEnding || secondEnding.index === undefined) return { before: firstEnding[0], delimiter: rest, after: '' };
+    return {
+      before: firstEnding[0],
+      delimiter: rest.slice(0, secondEnding.index),
+      after: secondEnding[0],
+    };
   }
 
   private serializeInlineRange(
@@ -596,14 +660,33 @@ export class MarkdownSourceSplicer {
     });
   }
 
+  private areAdjacentListItems(sourceMap: MarkdownSourceMap, previous: MarkdownSourceEntry, current: MarkdownSourceEntry): boolean {
+    return !sourceMap.entriesOfType('listItem').some(entry => entry !== previous && entry !== current
+      && entry.sourceRange.from >= previous.sourceRange.to
+      && entry.sourceRange.to <= current.sourceRange.from);
+  }
+
   private prefixLines(value: string, prefix: string, eol = '\n'): string {
     if (!prefix) return value;
-    return value.split(/\r\n|\r|\n/).map(line => line.startsWith(prefix) ? line : `${ prefix }${ line }`).join(eol);
+    let output = '';
+    let cursor = 0;
+    while (cursor < value.length) {
+      let end = cursor;
+      while (end < value.length && value[end] !== '\r' && value[end] !== '\n') end += 1;
+      const line = value.slice(cursor, end);
+      output += line.startsWith(prefix) ? line : `${ prefix }${ line }`;
+      if (end >= value.length) break;
+      const ending = value.startsWith('\r\n', end) ? '\r\n' : value[end] || eol;
+      output += ending;
+      cursor = end + ending.length;
+    }
+    return output;
   }
 
   private lineStart(source: string, offset: number): number {
-    const lf = source.lastIndexOf('\n', Math.max(0, offset - 1));
-    const cr = source.lastIndexOf('\r', Math.max(0, offset - 1));
+    if (offset <= 0) return 0;
+    const lf = source.lastIndexOf('\n', offset - 1);
+    const cr = source.lastIndexOf('\r', offset - 1);
     return Math.max(lf, cr) + 1;
   }
 
