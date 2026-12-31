@@ -91,15 +91,18 @@ export class RemoteJobInboxProcessor {
         try {
           if (!handler) throw new Error(`No remote-job handler registered for ${ row.type }.`);
           let record = row;
-          if (row.type === 'job.result' && RemoteJobProtocol.validate(row.type, row.body) && 'part' in row.body && row.body.part) {
-            const partial = row.body as RemoteJobResultBody;
-            if (!row.peerEpoch || !row.peerKeyFingerprint || row.peerPairedAt === null) throw new Error('Chunked result has no authenticated pairing binding.');
-            const parts = await this.inbox.findResultParts(row.peerDeviceId, row.peerEpoch, row.peerKeyFingerprint, row.peerPairedAt, partial.remoteJobId, partial.taskIndex, partial.resultHash);
-            relatedIds = parts.map(part => part.envelopeId);
-            if (parts.length !== partial.part.count) throw new Error(`Incomplete remote-job result payload for ${ partial.remoteJobId }#${ partial.taskIndex }.`);
-            const body = this.codec.reassemble(parts.map(part => part.body as RemoteJobResultBody));
-            if (!body) throw new Error(`Incomplete remote-job result payload for ${ partial.remoteJobId }#${ partial.taskIndex }.`);
-            record = { ...row, body };
+          if (row.type === 'job.result') {
+            const partial = RemoteJobProtocol.parse('job.result', row.body);
+            const part = partial?.part;
+            if (partial && part) {
+              if (!row.peerEpoch || !row.peerKeyFingerprint || row.peerPairedAt === null) throw new Error('Chunked result has no authenticated pairing binding.');
+              const parts = await this.inbox.findResultParts(row.peerDeviceId, row.peerEpoch, row.peerKeyFingerprint, row.peerPairedAt, partial.remoteJobId, partial.taskIndex, partial.resultHash);
+              relatedIds = parts.map(part => part.envelopeId);
+              if (parts.length !== part.count) throw new Error(`Incomplete remote-job result payload for ${ partial.remoteJobId }#${ partial.taskIndex }.`);
+              const body = this.codec.reassemble(parts.map(part => part.body as RemoteJobResultBody));
+              if (!body) throw new Error(`Incomplete remote-job result payload for ${ partial.remoteJobId }#${ partial.taskIndex }.`);
+              record = { ...row, body };
+            }
           }
           if (row.type === 'job.spawn') {
             this.launchingPeers.add(row.peerDeviceId);

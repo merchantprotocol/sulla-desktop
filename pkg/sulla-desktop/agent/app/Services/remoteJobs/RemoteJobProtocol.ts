@@ -25,6 +25,19 @@ export interface RemoteJobSyncBody { v: 1; requestId: string; remoteJobId: strin
 export type RemoteJobBody = RemoteJobSpawnBody | RemoteJobAcceptedBody | RemoteJobRejectedBody | RemoteJobStateBody
   | RemoteJobCheckinBody | RemoteJobMessageBody | RemoteJobStopBody | RemoteJobStoppedBody | RemoteJobResultBody | RemoteJobSyncBody;
 
+export interface RemoteJobBodyByType {
+  'job.spawn': RemoteJobSpawnBody;
+  'job.accepted': RemoteJobAcceptedBody;
+  'job.rejected': RemoteJobRejectedBody;
+  'job.state': RemoteJobStateBody;
+  'job.checkin': RemoteJobCheckinBody;
+  'job.message': RemoteJobMessageBody;
+  'job.stop': RemoteJobStopBody;
+  'job.stopped': RemoteJobStoppedBody;
+  'job.result': RemoteJobResultBody;
+  'job.sync': RemoteJobSyncBody;
+}
+
 /** Versioned, closed-set validator for the jobs-channel wire protocol. */
 export class RemoteJobProtocol {
   static readonly VERSION = 1 as const;
@@ -34,6 +47,8 @@ export class RemoteJobProtocol {
     'job.stop', 'job.stopped', 'job.result', 'job.sync',
   ];
 
+  static parse<T extends RemoteJobMessageType>(type: T, value: unknown): RemoteJobBodyByType[T] | undefined;
+  static parse(type: string, value: unknown): RemoteJobBody | undefined;
   static parse(type: string, value: unknown): RemoteJobBody | undefined {
     if (!RemoteJobProtocol.isRecord(value) || value.v !== RemoteJobProtocol.VERSION) return undefined;
     const body = value;
