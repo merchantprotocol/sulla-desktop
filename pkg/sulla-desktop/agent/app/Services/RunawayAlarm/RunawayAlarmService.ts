@@ -84,14 +84,17 @@ export class RunawayAlarmService {
       }
     }
     // Finish incidents whose stop or card did not complete (crash, no chat yet), even if the alarm was just switched off.
+    // Exempt writer rows drain here too: applyStop never stops them and records them as acted.
     for (const incident of await this.incidents.pendingActions()) {
-      if (this.detector.isExempt(incident)) continue;
       if (await this.applyStop(incident) === 'stopped') result.stopped++;
     }
     const since = new Date(this.now().getTime() - RunawayAlarmService.CARD_RETRY_WINDOW_MS);
     for (const incident of await this.incidents.undeliveredCards(RunawayAlarmService.CARD_MAX_ATTEMPTS, since)) {
-      // Incidents stored for memory writers before the exemption never become a card.
-      if (this.detector.isExempt(incident)) continue;
+      // Incidents stored for memory writers before the exemption never become a card; retire them so they leave the queue.
+      if (this.detector.isExempt(incident)) {
+        await this.incidents.markCardDelivered(incident.id, null);
+        continue;
+      }
       if (await this.deliverCard(incident)) result.cardsDelivered++;
     }
     return result;
