@@ -130,6 +130,7 @@ describe('Mac-to-Mac direct route', () => {
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC12
   // Catches: the accepting Mac trusting a tagged node, a stranger or a revoked Mac
   it.each([
+    ['a tailnet address that types the owner login into the header itself', { from: '100.64.0.66' }, false],
     ['a tagged node with no login header', { login: '' }, false],
     ['another Tailscale login', { login: 'stranger@example.com' }, false],
     ['a revoked Mac', {}, true],

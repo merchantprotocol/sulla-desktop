@@ -31,6 +31,8 @@ class Mac {
   readonly wire: Array<{ endpoint: string; body: any }> = [];
   intercept?: (endpoint: string, body: any) => Promise<{ status: number; body: unknown }>;
   private state: any = null;
+  /** Whether this Mac's dedicated link listener is up. */
+  listening = false;
 
   constructor(readonly deviceId: string) {
     const keys = crypto.generateKeyPairSync('ed25519');
@@ -45,7 +47,11 @@ class Mac {
       { discover: async() => ({ tailscale: 'ok', selfLogin: OWNER, selfDnsName: `${ deviceId }.tail1.ts.net`, selfAddresses: [], macs: [] }) } as any,
       { status: async() => ({ state: 'ok', selfLogin: OWNER, selfDnsName: `${ deviceId }.tail1.ts.net`, selfAddresses: [] }), peers: async() => [], agentFor: () => undefined } as any,
       { request: (endpoint: string, _method: string, body: any) => this.send(endpoint, body) } as any,
-      { ensureMacLinkListener: async() => 6125, cancelPairing: async() => undefined, stopMacLinkListener: async() => undefined } as any,
+      {
+        ensureMacLinkListener: async() => { this.listening = true; return 6125 },
+        stopMacLinkListener:   async() => { this.listening = false },
+        cancelPairing:         async() => undefined,
+      } as any,
       this.auth, { deviceId: async() => deviceId }, () => deviceId, 'darwin',
     );
   }
@@ -112,6 +118,20 @@ describe('Mac-to-Mac pairing', () => {
 
     expect(mac.openDirectory().list().map(peer => peer.deviceId)).toEqual(['imac']);
     expect(imac.openDirectory().list().map(peer => peer.deviceId)).toEqual(['mac']);
+  });
+
+  // Story 4: Two Macs paired over Tailscale can still reach each other directly after pairing and after a restart
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC4
+  // Catches: the link listener being shut down because no paired Mac uses the LAN, leaving only Cloud
+  it('keeps the link listener up for a Mac paired over Tailscale', async() => {
+    const { code } = await imac.service.startCode();
+    await mac.service.join(IMAC, code);
+    await imac.service.stopPairingListenerIfInactive();
+    expect(imac.listening).toBe(true);
+
+    imac.listening = false;
+    await imac.service.initialize();
+    expect(imac.listening).toBe(true);
   });
 
   // Story 1: The pairing code is never sent over the network
