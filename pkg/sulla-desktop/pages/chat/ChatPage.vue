@@ -168,6 +168,7 @@ import type { SubAgentConversationTarget } from './components/subagent/subAgentC
 
 import { restoreChatFromHistory } from './services/historyRestore';
 import { HostedTabRenameBridge } from './services/HostedTabRenameBridge';
+import { RemoteChatDisplayState, RemoteChatDisplayStateKey } from './services/RemoteChatDisplayState';
 import { CHAT_PANE_LOCAL_ARTIFACTS_KEY, ChatPaneLocalArtifactBridge } from './services/pane/ChatPaneLocalArtifactBridge';
 import { createInlineBrowserSessionStore, INLINE_BROWSER_SESSION_STORE_KEY } from './services/browser/InlineBrowserSessionStore';
 import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from './services/browser/ChatActionToastController';
@@ -506,6 +507,7 @@ provide(ThreadRegistryKey, registry);
 provide(ModelSelectorKey,  modelSelector);
 const traceDisclosure = new TraceDisclosureController();
 provide('chat:trace-disclosure', traceDisclosure);
+provide(RemoteChatDisplayStateKey, new RemoteChatDisplayState());
 // Composer's voice reads this: only the tab on screen speaks.
 provide('chat:is-active', toRef(props, 'isActive'));
 

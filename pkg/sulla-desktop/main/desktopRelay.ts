@@ -35,6 +35,8 @@
 
 import { DesktopRelayClient } from '@pkg/main/cloud/relay/DesktopRelayClient';
 import { DesktopRelayServiceProvider } from '@pkg/main/cloud/relay/DesktopRelayServiceProvider';
+import type { PeerDirectory } from '@pkg/main/macLink/PeerDirectory';
+import { MacLinkServices } from '@pkg/main/macLink/pairing/MacLinkServices';
 
 // The implementation lives in main/cloud/relay/: DesktopRelayTransport (socket,
 // backoff, heartbeat, suspend/resume, durable queue), DesktopRelayConversationOutbox
@@ -49,11 +51,42 @@ export { DesktopRelayClient, DesktopRelayServiceProvider };
 // Main-process service-provider binding. Relay state belongs to the client instance, never a module-level object graph.
 export const desktopRelayProvider = new DesktopRelayServiceProvider(new DesktopRelayClient());
 
+/**
+ * Fail-closed view of S1's durable directory. Resolves the installed
+ * MacLinkServices on every lookup, so startup order doesn't matter: before
+ * pairing installs its services every peer reads as unknown (refused).
+ * A static import keeps this bundler-resolved; a runtime module.require of a
+ * built path never resolves in the webpack main bundle.
+ */
+class InstalledPeerDirectoryView implements Pick<PeerDirectory, 'get'> {
+  get(deviceId: Parameters<PeerDirectory['get']>[0]): ReturnType<PeerDirectory['get']> {
+    return MacLinkServices.current()?.directory.get(deviceId);
+  }
+}
+
+/** Binds the paired-peer directory view into the relay client once per client. */
+class DesktopRelayPeerDirectoryBinder {
+  private readonly bound = new WeakSet<DesktopRelayClient>();
+
+  constructor(private readonly view: Pick<PeerDirectory, 'get'>) {}
+
+  bind(client: DesktopRelayClient): void {
+    if (this.bound.has(client)) return;
+    client.setPairedPeerDirectory(this.view);
+    this.bound.add(client);
+  }
+}
+
+const peerDirectoryBinder = new DesktopRelayPeerDirectoryBinder(new InstalledPeerDirectoryView());
+
 /** Compatibility exports retained for current main-process callers. */
 export function getDesktopRelayClient(): DesktopRelayClient {
-  return desktopRelayProvider.getClient();
+  const client = desktopRelayProvider.getClient();
+  peerDirectoryBinder.bind(client);
+  return client;
 }
 
 export function initDesktopRelayEvents(): void {
+  getDesktopRelayClient();
   desktopRelayProvider.registerEvents();
 }

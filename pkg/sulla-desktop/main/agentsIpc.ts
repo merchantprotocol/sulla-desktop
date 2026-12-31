@@ -61,6 +61,11 @@ import {
 import type { AgentDefinitionPatch } from '@pkg/agent/database/models/AgentDefinitionModel';
 
 MacLinkPort.register(() => MacLinkRegistry.instance());
+// When Epic A installs the real link after startup, rebind remote-job receivers
+// right away so an idle executor Mac accepts launches without a local trigger.
+MacLinkRegistry.onInstall(() => {
+  void agentJobProvider.startRemoteJobs().catch(error => console.warn('[agentsIpc] Remote-job rebind after Mac Link install failed:', error instanceof Error ? error.message : 'unknown error'));
+});
 
 // ── Response shape ───────────────────────────────────────────────────────────
 

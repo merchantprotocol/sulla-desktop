@@ -36,6 +36,7 @@ import { TailscaleServeService } from './TailscaleServeService';
  */
 export class RemoteAccessServiceProvider {
   private instance: {
+    auth:        RemoteAccessAuth;
     coordinator: RemoteAccessCoordinator;
     tabs:        RemoteTabRegistry;
     server:      RemoteAccessServer;
@@ -43,6 +44,11 @@ export class RemoteAccessServiceProvider {
 
   getCoordinator(): RemoteAccessCoordinator {
     return this.ensure().coordinator;
+  }
+
+  /** Shared auth state for sibling main-process features that must mint or inspect pairing codes. */
+  getAuth(): RemoteAccessAuth {
+    return this.ensure().auth;
   }
 
   getTabRegistry(): RemoteTabRegistry {
@@ -93,7 +99,7 @@ export class RemoteAccessServiceProvider {
       }).catch(() => undefined);
     }
 
-    this.instance = { coordinator, tabs, server };
+    this.instance = { auth, coordinator, tabs, server };
     return this.instance;
   }
 
