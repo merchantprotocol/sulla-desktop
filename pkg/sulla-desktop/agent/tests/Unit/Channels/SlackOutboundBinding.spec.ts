@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 const { integrationService, getAccounts } = vi.hoisted(() => {
   const getAccounts = vi.fn();
-  return { integrationService: { getAccounts, onCredentialChange: () => () => undefined }, getAccounts };
+  return { integrationService: { getAccounts, onCredentialChange: () => () => undefined, onVaultViewChange: () => () => undefined, getActiveVaultViews: () => [], getIntegrationAccountRevision: async() => undefined }, getAccounts };
 });
 
 vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => integrationService }));

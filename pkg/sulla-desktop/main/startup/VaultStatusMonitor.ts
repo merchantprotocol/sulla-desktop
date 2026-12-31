@@ -74,6 +74,8 @@ export class VaultStatusMonitor<S extends VaultStatusLike = VaultStatusLike> {
     if (!this.deps.hasActiveVaultView()) {
       if (this.poll) clearInterval(this.poll);
       this.poll = undefined;
+      // No owner is left in any window, so any view that closed without its own hide is gone too.
+      this.deps.onViewLost?.();
     }
   }
 
