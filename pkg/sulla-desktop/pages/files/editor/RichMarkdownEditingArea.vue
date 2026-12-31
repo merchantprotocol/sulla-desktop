@@ -21,7 +21,7 @@
     <div class="rich-agent-banner-slot"><slot name="agent-edit-banner" /></div>
     <div ref="canvas" class="rich-editor-canvas">
       <div ref="pmHost" v-show="!sourceMode" class="rich-prose-host" aria-label="Markdown document" @contextmenu.prevent="openContextMenu" />
-      <TextEditingArea v-if="sourceMode" ref="sourceEditor" :key="sourceGeneration" :model-value="sourceValue" :read-only="readOnly" :live="activeBinding" />
+      <TextEditingArea v-if="sourceMode" ref="sourceEditor" :key="sourceGeneration" :model-value="sourceValue" :read-only="readOnly" :live="activeBinding" markdown-source />
       <RichBlockInsertHandle v-if="!readOnly && !sourceMode" :top="uiState.blockTop" @insert="openBlockMenuAtHandle" />
       <RichBlockMenu v-if="!sourceMode" :open="blockMenuOpen" :style="{left:`${blockMenuPoint.left}px`,top:`${blockMenuPoint.top}px`}" @insert="insertMenuItem" @close="blockMenuOpen=false" />
       <RichSelectionToolbar
