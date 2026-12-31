@@ -517,7 +517,7 @@ export class OoxmlWorksheetPart {
       if (token.kind === 'end' && token.localName === 'sheetData') this.sheetDataCloseStart = token.start;
       if (token.kind === 'start' && token.localName === 'row') {
         const explicitIndex = token.attributes.r;
-        const index = explicitIndex === undefined
+        const index: number = explicitIndex === undefined
           ? (previousRowIndex === null ? Number.NaN : previousRowIndex + 1)
           : Number(explicitIndex);
 
@@ -546,7 +546,7 @@ export class OoxmlWorksheetPart {
       }
       if (token.kind === 'start' && token.localName === 'c' && !currentCell) {
         const explicitRef = token.attributes.r;
-        const address = explicitRef === undefined
+        const address: CellAddress | null = explicitRef === undefined
           ? currentRow ? { row: currentRow.index - 1, col: nextCellColumn } : null
           : this.address(explicitRef);
 
