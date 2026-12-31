@@ -83,8 +83,8 @@ export class SullaFilesIpcOperationHandlers {
       this.previewFolderCache?.invalidateAll();
       return result;
     });
-    ipc.handle('sulla-files:restore-version', async(_event, input:{ fileId:string; versionId:string; expectedVersionId:string }) => {
-      const result = await json(`/v1/files/${ encodeURIComponent(input.fileId) }/restore`, { method: 'POST', body: JSON.stringify({ versionId: input.versionId, expectedVersionId: input.expectedVersionId }) });
+    ipc.handle('sulla-files:restore-version', async(_event, input:{ fileId:string; versionId:string; expectedVersionId?:string }) => {
+      const result = await json(`/v1/files/${ encodeURIComponent(input.fileId) }/restore`, { method: 'POST', body: JSON.stringify({ versionId: input.versionId, ...(input.expectedVersionId?{expectedVersionId:input.expectedVersionId}:{}) }) });
       this.previewFolderCache?.invalidateAll();
       return result;
     });
