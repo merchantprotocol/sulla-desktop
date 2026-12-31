@@ -296,8 +296,9 @@ export class SheetDbPageBridgeService {
     if (!table) return null;
     const visible = (resolved.grant.filters ?? []).every(filter => {
       const column = table.columns.find(candidate => candidate.id === filter.columnId);
-      const value = row.values[filter.columnId];
-      return Boolean(column && value && this.valueCodec.matches(column, value, filter.op, filter.value));
+      // Missing cells read as empty, matching listRows so "is empty" grants see the same rows.
+      const value = row.values[filter.columnId] ?? { type:'empty' as const };
+      return Boolean(column && this.valueCodec.matches(column, value, filter.op, filter.value));
     });
     if (!visible) return null;
     const projected:SheetDbRow = {
