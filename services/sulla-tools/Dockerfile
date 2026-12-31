@@ -41,6 +41,9 @@ COPY services/sulla-tools/src/trainingLogsSettingsSource.container.ts ./pkg/sull
 COPY pkg/sulla-desktop/backend/GuestServiceSecretInstallState.ts ./pkg/sulla-desktop/backend/GuestServiceSecretInstallState.ts
 COPY pkg/sulla-desktop/backend/Repositories/GuestSettingsSecretRepository.ts ./pkg/sulla-desktop/backend/Repositories/GuestSettingsSecretRepository.ts
 COPY pkg/sulla-desktop/backend/sullaRuntime/DataDiskHealthService.ts ./pkg/sulla-desktop/backend/sullaRuntime/DataDiskHealthService.ts
+# Remote jobs (agent/app/Services/remoteJobs) import the Mac link reply-channel names and contract types.
+COPY pkg/sulla-desktop/main/macLink/MacLinkChannelNames.ts ./pkg/sulla-desktop/main/macLink/MacLinkChannelNames.ts
+COPY pkg/sulla-desktop/main/macLink/MacLinkContract.ts ./pkg/sulla-desktop/main/macLink/MacLinkContract.ts
 COPY tsconfig.json ./tsconfig.json
 # Private checkouts can have owner-only permissions. Keep the copied files
 # root-owned while giving the runtime user read and directory traversal access.
