@@ -19,13 +19,23 @@ export class MacLinkChatEgressGuard {
       this.streamBuffers.set(streamId, buffer);
     }
     buffer.snapshot = snapshot;
-    let cutoff = Math.max(0, snapshot.length - 256);
-    const lastWhitespace = Math.max(snapshot.lastIndexOf(' ', cutoff), snapshot.lastIndexOf('\n', cutoff), snapshot.lastIndexOf('\t', cutoff));
-    if (lastWhitespace >= Math.max(0, cutoff - 256)) cutoff = lastWhitespace + 1;
+    // Keep the entire trailing non-whitespace run. Credential-like values can
+    // be arbitrarily longer than a fixed holdback, so only a delimiter proves
+    // the current token is complete enough to sanitize and release.
+    const cutoff = this.safeStreamCutoff(snapshot);
     const safeSnapshot = this.sanitizeText(snapshot.slice(0, cutoff));
     if (safeSnapshot === buffer.safeSnapshot) return undefined;
     buffer.safeSnapshot = safeSnapshot;
     return safeSnapshot;
+  }
+
+  private safeStreamCutoff(snapshot: string): number {
+    const lastBoundary = Math.max(snapshot.lastIndexOf(' '), snapshot.lastIndexOf('\n'), snapshot.lastIndexOf('\r'), snapshot.lastIndexOf('\t'));
+    let cutoff = lastBoundary + 1;
+    const lastBegin = snapshot.lastIndexOf('-----BEGIN');
+    const lastEnd = snapshot.lastIndexOf('-----END');
+    if (lastBegin > lastEnd) cutoff = Math.min(cutoff, lastBegin);
+    return Math.max(0, cutoff);
   }
 
   /** Flush the held tail before a terminal frame and clear per-run content from memory. */
@@ -41,10 +51,11 @@ export class MacLinkChatEgressGuard {
 
   sanitizeText(value: string): string {
     return value
-      .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi, '[redacted private key]')
+      .replace(/-----BEGIN ([A-Z ]*PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/gi, '[redacted private key]')
       .replace(/(\bauthorization["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic|Token|Digest)\s+)?[^"'\s,;}\]]+/gi, '$1[redacted]')
       .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
       .replace(/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g, '[redacted token]')
+      .replace(/\beyJ[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*){0,2}(?=$|[\s,;}\]])/g, '[redacted token]')
       .replace(/\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[abprse]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{8,})/g, '[redacted credential]')
       .replace(/(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|password|passwd|pwd|secret|credential|cookie)["']?\s*[:=]\s*["']?)[^"'\s,;}\]]+/gi, '$1[redacted]')
       .replace(/((?:^|\n)(?:export\s+)?[A-Z_][A-Z0-9_]*=)[^\r\n]+(?=\r?\n(?:export\s+)?[A-Z_][A-Z0-9_]*=|$)/gm, '$1[redacted environment value]');

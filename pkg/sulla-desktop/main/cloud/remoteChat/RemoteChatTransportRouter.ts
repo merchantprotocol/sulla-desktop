@@ -25,6 +25,8 @@ export class RemoteChatTransportRouter {
   private relay?: DesktopRelayClient;
   private macViewer?: MacLinkChatViewer;
   private host?: MacLinkChatHost;
+  private guard?: MacLinkChatEgressGuard;
+  private redactor?: MacLinkChatHistoryRedactor;
   private lastCloudScope?: Scope;
 
   constructor(private readonly cloud: RemoteChatViewer, private readonly emit: (frame: Frame) => void,
@@ -34,22 +36,36 @@ export class RemoteChatTransportRouter {
     const link = this.dependencies.resolveLink();
     const relay = this.dependencies.resolveRelay();
     if (this.link !== link || this.relay !== relay || !this.macViewer) {
-      this.host?.dispose();
+      this.stopMacLinkHost();
       this.macViewer?.dispose();
       const metrics = new MacLinkChatMetrics(() => Date.now(), line => Logging.background.debug(line));
       const guard = new MacLinkChatEgressGuard();
       const redactor = new MacLinkChatHistoryRedactor(guard);
+      this.guard = guard;
+      this.redactor = redactor;
       this.macViewer = new MacLinkChatViewer(link, this.emit, guard, metrics,
         line => Logging.background.debug(line), peerId => relay.pairedPeerAuthorized(peerId));
       this.macViewer.start();
-      this.host = new MacLinkChatHost(link, relay,
-        new MacLinkChatHistoryRepository(undefined, guard, redactor), this.macViewer, guard, redactor,
-        line => Logging.background.debug(line));
-      this.host.start();
       this.link = link;
       this.relay = relay;
     }
     return { link, relay, viewer: this.macViewer };
+  }
+
+  /** Called by the startup lifecycle after MacLinkRegistry has installed the real link. */
+  startMacLinkHost(): void {
+    const { link, relay, viewer } = this.ensureMacLink();
+    if (this.host) return;
+    if (!this.guard || !this.redactor) return;
+    this.host = new MacLinkChatHost(link, relay,
+      new MacLinkChatHistoryRepository(undefined, this.guard, this.redactor), viewer, this.guard, this.redactor,
+      line => Logging.background.debug(line));
+    this.host.start();
+  }
+
+  stopMacLinkHost(): void {
+    this.host?.dispose();
+    this.host = undefined;
   }
 
   async connect(): Promise<Scope | null> {

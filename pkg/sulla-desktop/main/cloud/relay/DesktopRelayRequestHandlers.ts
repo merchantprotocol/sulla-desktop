@@ -29,7 +29,6 @@ export class DesktopRelayRequestHandlers {
   private readonly claims = new Map<string, Promise<void>>();
   private readonly pairedRoutes = new Map<string, string>();
   private readonly pairedDispatchDrains = new Set<string>();
-  private peerDirectory?: Pick<PeerDirectory, 'get'>;
 
   private validId(value: unknown): value is string {
     return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(value);
@@ -44,7 +43,7 @@ export class DesktopRelayRequestHandlers {
     private readonly channel: () => DesktopRelayAgentChannel,
     private readonly chat: DesktopRelayChatPorts,
     private readonly log: DesktopRelayLog,
-    peerDirectory?: Pick<PeerDirectory, 'get'>,
+    private peerDirectory?: Pick<PeerDirectory, 'get'>,
     private readonly pairedDispatches?: MacLinkChatDispatchRepository,
   ) {}
 
