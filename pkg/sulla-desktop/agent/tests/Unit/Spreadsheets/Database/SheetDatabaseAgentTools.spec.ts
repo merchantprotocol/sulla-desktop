@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { AGENT, BrightlineJobsWorkbook } from '../../../Support/Spreadsheets/Database/BrightlineJobsWorkbook';
 import { SheetDatabaseLocator } from '../../../Support/Spreadsheets/Database/SheetDatabaseLocator';
@@ -10,6 +10,7 @@ import { filesToolManifests } from '../../../../tools/files/manifests';
 import { SpreadsheetA1RangeParser } from '../../../../tools/files/spreadsheet/SpreadsheetA1RangeParser';
 import { SpreadsheetAgentService } from '../../../../tools/files/spreadsheet/SpreadsheetAgentService';
 import { SheetDatabaseOpenerRegistry } from '../../../../tools/files/spreadsheet/database/SheetDatabaseOpenerRegistry';
+import { toolDecisionPort, type ToolDecisionPort } from '../../../../tools/toolDecisionPort';
 
 import { SHEET_DB_ROW_ID_HEADER, SHEET_DB_SCHEMA_SHEET } from '../../../../../shared/spreadsheet/database/SheetDatabaseContracts';
 
@@ -41,6 +42,21 @@ async function worker(manifest: ToolManifest, server: VersionedFilesServer, wire
 }
 const outcome = async(call: Promise<any>) => call.then(result => result, (error: Error) => ({ success: false, error: error.message }));
 
+// Unit runtimes get the refuse-everything approval port; Desktop main registers the real one. These specs
+// exercise the tools themselves, so they run with a port that gates nothing (as SessionAnalystExplicitOnly does).
+let previousDecisionPort: ToolDecisionPort;
+
+beforeEach(() => {
+  previousDecisionPort = toolDecisionPort.resolve();
+  toolDecisionPort.register({
+    requiresApproval: async() => false,
+    request:          async() => {
+      throw new Error('Unexpected approval request in unit test');
+    },
+  });
+});
+afterEach(() => toolDecisionPort.register(previousDecisionPort));
+
 describe.skipIf(!core.built || !hasDatabaseService)('Sheet database agent tools save through versioned Files (C12, C4)', () => {
   let server: VersionedFilesServer;
   let fixture: BrightlineJobsWorkbook;
@@ -68,7 +84,9 @@ describe.skipIf(!core.built || !hasDatabaseService)('Sheet database agent tools 
     expect(result).toMatchObject({ status: 'saved', base_version_id: v1, version_id: server.current(FILE).id });
     expect(server.uploads).toHaveLength(1);
     expect(server.uploads[0].path).toContain(`baseVersionId=${ v1 }`);
-    expect(result.activity).toEqual([expect.objectContaining({ actor: AGENT, action: 'update', before: 'Scheduled', after: 'Done', versionId: result.version_id })]);
+    // Readable before/after text is guarded once, by the C6 feed spec in SheetDatabaseChanges.spec.ts.
+    expect(result.activity).toEqual([expect.objectContaining({ actor: AGENT, action: 'update', versionId: result.version_id })]);
+    expect(result.activity[0].after).toContain('Done');
     const saved = BrightlineJobsWorkbook.open(core, server.current(FILE).bytes);
 
     expect(saved.value('Jobs', job, 'Status')).toMatchObject({ type: 'status', label: 'Done' });

@@ -76,6 +76,34 @@ export class BrightlineJobsWorkbook {
     return new BrightlineJobsWorkbook(locator, opened.document, locator.open(opened.document), Buffer.from(bytes));
   }
 
+  /**
+   * A large Jobs sheet imported the way a business brings one in: plain cells first (as from Excel), then
+   * made a typed table with Status and a USD Price. Row r (1-based) has Status STATUS_OPTIONS[r % 3] and Price r.
+   * Built this way because one huge add-row batch through the core is far slower than an import.
+   */
+  static imported(locator: SheetDatabaseLocator, rows: number): BrightlineJobsWorkbook {
+    const plain = BrightlineJobsWorkbook.open(locator, BrightlineJobsWorkbook.plainBytes(['Status', 'Price']));
+    const jobs = plain.sheetId('Jobs');
+    const edits: SpreadsheetEdit[] = [];
+
+    for (let row = 1; row <= rows; row++) {
+      edits.push(
+        { op: 'set-cell', sheetId: jobs, address: { row, col: 0 }, input: `Job ${ row }` },
+        { op: 'set-cell', sheetId: jobs, address: { row, col: 1 }, input: STATUS_OPTIONS[row % 3].label },
+        { op: 'set-cell', sheetId: jobs, address: { row, col: 2 }, input: String(row) },
+      );
+    }
+    const imported = plain.editOutsideSulla(edits);
+
+    imported.applyOk([{ op: 'make-table', sheetId: jobs }]);
+    imported.applyOk([
+      { op: 'update-column', sheetId: jobs, columnId: imported.columnId('Jobs', 'Status'), patch: { type: 'status', options: { statusOptions: STATUS_OPTIONS } } },
+      { op: 'update-column', sheetId: jobs, columnId: imported.columnId('Jobs', 'Price'), patch: { type: 'currency', options: { currency: 'USD' } } },
+    ]);
+
+    return imported.reopen();
+  }
+
   /** The fully typed workbook, saved and reopened so it starts from real file bytes. */
   static typed(locator: SheetDatabaseLocator): BrightlineJobsWorkbook {
     const workbook = BrightlineJobsWorkbook.open(locator, BrightlineJobsWorkbook.plainBytes());

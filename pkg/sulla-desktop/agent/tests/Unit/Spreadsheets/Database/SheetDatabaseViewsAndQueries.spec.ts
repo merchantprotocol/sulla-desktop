@@ -6,7 +6,6 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { AGENT, BrightlineJobsWorkbook } from '../../../Support/Spreadsheets/Database/BrightlineJobsWorkbook';
 import { SheetDatabaseLocator } from '../../../Support/Spreadsheets/Database/SheetDatabaseLocator';
 
-import type { SpreadsheetEdit } from '../../../../../shared/spreadsheet/SpreadsheetContracts';
 import type { SheetDbView } from '../../../../../shared/spreadsheet/database/SheetDatabaseContracts';
 
 // @ts-ignore -- import.meta.glob is provided by Vitest
@@ -131,26 +130,7 @@ describe.skipIf(!core.built)('Sheet database at 10,000 rows (break-it)', () => {
 
   beforeAll(() => {
     // An imported 10,000-row sheet: plain cells first (as from Excel), then made a typed table.
-    const plain = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Status', 'Price']));
-    const jobs = plain.sheetId('Jobs');
-    const statuses = ['Scheduled', 'In progress', 'Done'];
-    const edits: SpreadsheetEdit[] = [];
-
-    for (let row = 1; row <= ROWS; row++) {
-      edits.push(
-        { op: 'set-cell', sheetId: jobs, address: { row, col: 0 }, input: `Job ${ row }` },
-        { op: 'set-cell', sheetId: jobs, address: { row, col: 1 }, input: statuses[row % 3] },
-        { op: 'set-cell', sheetId: jobs, address: { row, col: 2 }, input: String(row) },
-      );
-    }
-    const imported = plain.editOutsideSulla(edits);
-
-    imported.applyOk([{ op: 'make-table', sheetId: jobs }]);
-    imported.applyOk([
-      { op: 'update-column', sheetId: jobs, columnId: imported.columnId('Jobs', 'Status'), patch: { type: 'status', options: { statusOptions: statuses.map(label => ({ id: label, label, color: '#888888' })) } } },
-      { op: 'update-column', sheetId: jobs, columnId: imported.columnId('Jobs', 'Price'), patch: { type: 'currency', options: { currency: 'USD' } } },
-    ]);
-    workbook = imported.reopen();
+    workbook = BrightlineJobsWorkbook.imported(core, ROWS);
   }, 60_000);
 
   // Catches: an O(n^2) filter that freezes the board on a real business's sheet

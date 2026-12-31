@@ -121,18 +121,14 @@ describe.skipIf(!core.built || !views.built)('Board and saved views on the real 
 
   // Break-it: a 10,000-row Board loads its lanes in under 500 ms (the provider reads the whole filtered list)
   it('loads Board lanes for 10,000 rows in under 500 ms', () => {
-    const big = BrightlineJobsWorkbook.typed(core);
-
-    big.applyOk(Array.from({ length: 10_000 }, (_, index) => ({
-      op: 'add-row', sheetId: big.sheetId('Jobs'),
-      values: big.values('Jobs', { Job: `Job ${ index }`, Status: STATUS_OPTIONS[index % 3].id }),
-    }) as SheetDbOperation));
+    // Rows 1..10,000 cycle Status by r % 3: 3,333 Scheduled, 3,334 In progress, Done filtered out.
+    const big = BrightlineJobsWorkbook.imported(core, 10_000);
     const view: SheetDbView = { id: 'b', name: 'Board', kind: 'board', sheetId: big.sheetId('Jobs'), filters: [{ columnId: big.columnId('Jobs', 'Status'), op: 'is-not', value: 'Done' }] };
     const started = performance.now();
     const snapshot = views.boardRows().load(big.db, big.sheetId('Jobs'), view);
     const elapsed = performance.now() - started;
 
-    expect(snapshot.lanes.map(lane => lane.rows.length)).toEqual([3334, 3333, 0]);
+    expect(snapshot.lanes.map(lane => lane.rows.length)).toEqual([3333, 3334, 0]);
     expect(elapsed).toBeLessThan(500);
-  });
+  }, 60_000);
 });

@@ -156,6 +156,14 @@ describe.skipIf(!core.built)('Sheet database row ids survive editing outside Sul
     expect(workbook.rows('Jobs').map(row => row.rowId)).toEqual(jobs);
     expect(workbook.value('Jobs', jobs[0], 'Job')).toEqual({ type: 'text', text: 'Water heater swap' });
     expect(workbook.value('Jobs', jobs[0], 'Customer')).toMatchObject({ type: 'link', rowIds: [acme] });
+  });
+
+  // Catches: typed data columns read by position, so a column inserted in Excel shifts every value one cell over
+  // risk: data accuracy
+  it('reads each typed column by its header after columns are inserted in Excel', () => {
+    const { workbook: start, jobs } = filled();
+    const workbook = start.editOutsideSulla([{ op: 'insert-cols', sheetId: start.sheetId('Jobs'), index: 1, count: 2 }]);
+
     expect(workbook.value('Jobs', jobs[2], 'Status')).toMatchObject({ type: 'status', label: 'Scheduled' });
   });
 });
