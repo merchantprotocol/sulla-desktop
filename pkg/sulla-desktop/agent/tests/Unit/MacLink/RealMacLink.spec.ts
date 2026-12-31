@@ -35,6 +35,8 @@ class Pair {
     const journal = new LinkJournal(this.journalPath(side));
     await journal.initialize();
     const end = side === 'mac' ? 0 : 1;
+    this.direct[1 - end].incarnation = journal.incarnationId;
+    this.cloud[1 - end].incarnation = journal.incarnationId;
     const link = new RealMacLink(this.directories[side], fakeAuthenticator, () => side, journal, this.clock, [this.direct[end], this.cloud[end]]);
     this[side] = link;
     if (side === 'mac') link.on(event => this.events.push(event));
@@ -150,7 +152,7 @@ describe('Mac-to-Mac real link', () => {
   // Story 3: A message in flight when Tailscale dies is resent over the Cloud route that is already open
   // Asked: 2026-12-30 · Source: Feature Brief (no loss across failover)
   // Catches: the message waiting forever because no new connect event reflushes it
-  it.skip('PENDING story 3, #4856 (reflush on route change): resends an in-flight message when the route drops', async() => {
+  it('resends an in-flight message when the route drops', async() => {
     MemoryRoute.up(...pair.cloud);
     MemoryRoute.up(...pair.direct);
     await settle();
@@ -164,7 +166,7 @@ describe('Mac-to-Mac real link', () => {
   // Story 3: A message lost on a route that still looks connected is retransmitted
   // Asked: 2026-12-30 · Source: Feature Brief (retransmit timer)
   // Catches: one dropped frame blocking the channel until the next reconnect
-  it.skip('PENDING story 3, #4856 (retransmit timer): retransmits a silently lost message', async() => {
+  it('retransmits a silently lost message', async() => {
     MemoryRoute.up(...pair.direct);
     let dropped = false;
     pair.direct[0].lose = frame => {
@@ -197,11 +199,12 @@ describe('Mac-to-Mac real link', () => {
     await expect(pair.send('now', { requireOnline: true })).rejects.toMatchObject({ code: 'offline' });
     await pair.send('late', { ttlMs: 1_000 });
     await pair.clock.advance(3_000);
-    expect(pair.events).toContainEqual(expect.objectContaining({ type: 'expired', id: 'late' }));
     MemoryRoute.up(...pair.direct);
     await pair.send('after');
     await until(() => pair.got.includes('after'));
     await settle();
+    // The sender is told once the other Mac is back that the command expired.
+    expect(pair.events).toContainEqual(expect.objectContaining({ type: 'expired', id: 'late' }));
 
     expect(pair.got).toEqual(['after']);
   });
@@ -209,8 +212,9 @@ describe('Mac-to-Mac real link', () => {
   // Story 3: A command the iMac never stored still expires after one failed attempt
   // Asked: 2026-12-30 · Source: Feature Brief (TTL/requireOnline expire after an attempt)
   // Catches: a Stop or chat command running minutes later because it was tried once
-  it.skip('PENDING story 3, #4856 (TTL after attempt): expires a command whose only attempt was lost', async() => {
+  it('expires a command whose only attempt was lost', async() => {
     MemoryRoute.up(...pair.direct);
+    await settle();
     pair.direct[0].lose = frame => frame.kind === 'env';
     await pair.send('stale', { ttlMs: 1_000, requireOnline: true });
     await settle();
@@ -228,7 +232,7 @@ describe('Mac-to-Mac real link', () => {
   // Story 3: If the iMac loses its journal (reinstall, wiped data) new messages still arrive
   // Asked: 2026-12-30 · Source: Feature Brief (wiped journal detected via incarnation id)
   // Catches: the receiver waiting forever for sequence numbers it will never see
-  it.skip('PENDING story 3, #4856 (incarnation id): keeps delivering after the receiver journal is wiped', async() => {
+  it('keeps delivering after the receiver journal is wiped', async() => {
     MemoryRoute.up(...pair.direct);
     await pair.send('a');
     await until(() => pair.got.length === 1);
@@ -265,7 +269,7 @@ describe('Mac-to-Mac real link', () => {
   // Story 2: A revocation recorded on disk is honoured on the very next frame
   // Asked: 2026-12-30 · Source: Feature Brief (per-frame revokedAt check)
   // Catches: frames from a revoked Mac being handled until a change event arrives
-  it.skip('PENDING story 2, #4856 (per-frame revokedAt): drops a frame from a tombstoned peer before any change event', async() => {
+  it('drops a frame from a tombstoned peer before any change event', async() => {
     MemoryRoute.up(...pair.direct);
     await settle();
     pair.directories.imac.revokeSilently('mac');

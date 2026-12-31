@@ -52,7 +52,7 @@ export class ManualClock implements LinkClock {
 export function peerRecord(deviceId: string, patch: Partial<PairedPeerRecord> = {}): PairedPeerRecord {
   return {
     deviceId, name: deviceId, platform: 'darwin', publicKey: Buffer.alloc(32, 1).toString('base64'),
-    keyFingerprint: `fp-${ deviceId }`, tailnetLogin: 'owner@example.com', dnsName: `${ deviceId }.tail1.ts.net`,
+    keyFingerprint: `fp-${ deviceId }`, tailnetLogin: 'owner@example.com', pairingRoute: 'tailnet', addresses: [], dnsName: `${ deviceId }.tail1.ts.net`,
     httpsPort: 8443, pairedAt: 1, epoch: 'epoch-1', ...patch,
   } as PairedPeerRecord;
 }
@@ -90,6 +90,8 @@ export const fakeAuthenticator: PeerAuthenticator = {
 export class MemoryRoute implements LinkRoute {
   other!: MemoryRoute;
   connected = false;
+  /** Journal incarnation of the peer, as the link handshake would report it. */
+  incarnation?: string;
   /** Return true to lose a frame in flight while the route still reports connected. */
   lose: (frame: LinkWireFrame) => boolean = () => false;
   onSend: (frame: LinkWireFrame) => void = () => undefined;
@@ -112,7 +114,7 @@ export class MemoryRoute implements LinkRoute {
 
   setConnected(connected: boolean): void {
     this.connected = connected;
-    for (const listener of this.states) listener({ peerId: this.peerId, connected });
+    for (const listener of this.states) listener({ peerId: this.peerId, connected, ...(connected && this.incarnation ? { incarnation: this.incarnation } : {}) });
   }
 
   async open(): Promise<void> {}

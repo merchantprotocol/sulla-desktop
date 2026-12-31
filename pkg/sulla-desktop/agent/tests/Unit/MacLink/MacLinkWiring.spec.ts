@@ -35,6 +35,7 @@ vi.mock('electron', () => {
     app:           { getPath: () => app.userData, on: () => undefined, getVersion: () => '0.0.0' },
     BrowserWindow: { fromWebContents: () => ({}), getAllWindows: () => [] },
     powerMonitor:  { on: () => undefined, removeListener: () => undefined, off: () => undefined },
+    net:           { isOnline: () => true },
   };
 });
 vi.mock('@pkg/main/desktopRelay', () => ({ getDesktopRelayClient: () => app.relay }));
@@ -55,7 +56,10 @@ vi.mock('@pkg/main/cloud/deviceKey', () => ({
   signDeviceMessageExact: async() => Buffer.alloc(64, 3).toString('base64'),
 }));
 vi.mock('@pkg/main/remoteWeb/RemoteAccessServiceProvider', () => ({
-  remoteAccessProvider: { getCoordinator: () => ({ shutdown: async() => undefined }), getAuth: () => ({}) },
+  remoteAccessProvider: {
+    getCoordinator: () => ({ shutdown: async() => undefined, setMacLinkUpgradeHandler: () => undefined, stopMacLinkListener: async() => undefined }),
+    getAuth:        () => ({ initialize: async() => undefined, hasActiveMacPairing: () => false, getConfig: () => ({ httpsPort: 8443 }) }),
+  },
 }));
 vi.mock('@pkg/agent/services/LauncherCapabilityLiveSet', () => ({ launcherCapabilityLiveSet: {} }));
 vi.mock('@pkg/agent/services/SchedulerService', () => ({ getSchedulerService: () => ({}) }));
@@ -87,7 +91,7 @@ describe('Mac-to-Mac startup wiring', () => {
   // Story 5: Existing Cloud remote chat keeps working after Mac to Mac is added, even before any link exists
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief (build on the existing remote chat)
   // Catches: the transport router being built without what it needs, so every remote chat call throws
-  it.skip('PENDING story 5, #4851 (router dependencies): Cloud remote chat connects and sends through the real IPC', async() => {
+  it('Cloud remote chat connects and sends through the real IPC', async() => {
     const { initRemoteChatViewerIpc } = await import('@pkg/main/cloud/remoteChat/ipc');
     initRemoteChatViewerIpc();
 
@@ -99,7 +103,7 @@ describe('Mac-to-Mac startup wiring', () => {
   // Story 5: Once the app has started, the paired iMac can chat with this Mac without anyone opening the composer
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC1 and AC11
   // Catches: startup leaving the stub link in place, the relay not trusting paired Macs, or no chat host until a window asks
-  it.skip('PENDING story 5, #4856 + #4851 (startup wiring): installs the real link, authorizes paired Macs and starts the chat host', async() => {
+  it('installs the real link, authorizes paired Macs and starts the chat host', async() => {
     const { macPairingProvider } = await import('@pkg/main/macLink/pairing/MacPairingServiceProvider');
     const { initRemoteChatViewerIpc } = await import('@pkg/main/cloud/remoteChat/ipc');
     const { ApplicationServiceRegistrations } = await import('@pkg/main/startup/ApplicationServiceRegistrations');
@@ -107,7 +111,7 @@ describe('Mac-to-Mac startup wiring', () => {
     macPairingProvider.register();
     initRemoteChatViewerIpc();
     new ApplicationServiceRegistrations().register({ registerOnce: (name: string, _needs: string[], start: any) => startups.set(name, start) } as any);
-    await startups.get('mac-link')!();
+    await startups.get('mac-link-chat-host')!();
     await settle(100);
 
     const link = MacLinkRegistry.instance();

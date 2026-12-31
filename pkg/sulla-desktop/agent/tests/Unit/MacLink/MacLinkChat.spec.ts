@@ -15,6 +15,11 @@ import { MacLinkChatMetrics } from '@pkg/main/macLink/chat/MacLinkChatMetrics';
 
 import { MemoryPeerDirectory, peerRecord, settle, until } from './MacLinkTestKit';
 
+vi.mock('@pkg/utils/logging', () => {
+  const log = { log: () => undefined, debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
+  return { default: new Proxy({}, { get: () => log }) };
+});
+
 const THREAD = 'remote_thread_000000000001';
 
 /** One Mac: real handlers, host and viewer around a fake agent run. */
@@ -170,7 +175,7 @@ describe('Mac-to-Mac chat', () => {
   // Story 5: A long login token being streamed is not shown piece by piece before it is complete
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC13
   // Catches: the held-back tail being shorter than the token, so its first parts are sent unredacted
-  it.skip('PENDING story 5, #4851 (BUG: long tokens leak mid-stream): holds back a partial token longer than the tail', async() => {
+  it('holds back a partial token longer than the tail', async() => {
     await startRun('m1');
     const header = `eyJ${ 'hbGciOi'.repeat(4) }`;
     const partial = `${ header }.eyJ${ 'c3ViIjoi'.repeat(100) }`;

@@ -3,8 +3,9 @@ import crypto from 'node:crypto';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { DirectTailscaleRoute } from '@pkg/main/macLink/link/DirectTailscaleRoute';
-import { DeviceKeyPeerAuthenticator } from '@pkg/main/macLink/pairing/DeviceKeyPeerAuthenticator';
+import { DirectLinkRoute } from '@pkg/main/macLink/link/DirectLinkRoute';
+import { LinkTranscriptProofService } from '@pkg/main/macLink/link/LinkTranscriptProofService';
+import { RemoteAccessServer } from '@pkg/main/remoteWeb/RemoteAccessServer';
 
 import { ManualClock, MemoryPeerDirectory, peerRecord, settle } from './MacLinkTestKit';
 
@@ -54,6 +55,13 @@ function identity() {
   };
 }
 
+const tailnetAgent = { marker: 'tailnet-agent' };
+/** Sulla's built-in Tailscale, up. */
+const builtInTailscale = {
+  status:   async() => ({ mode: 'built-in', state: 'ok' }),
+  agentFor: () => tailnetAgent,
+};
+
 class Ends {
   readonly clock = new ManualClock();
   readonly keys = { imac: identity(), mac: identity() };
@@ -68,17 +76,17 @@ class Ends {
   readonly dialer = this.route('imac');
   readonly acceptor = this.route('mac');
 
-  route(side: 'imac' | 'mac', ...extra: any[]): DirectTailscaleRoute {
+  route(side: 'imac' | 'mac', tailnet: any = builtInTailscale): DirectLinkRoute {
     const directory = this.directories[side];
-    const signer = { publicKey: async() => this.keys[side].publicKey, sign: this.keys[side].sign };
-    const Route = DirectTailscaleRoute as any;
-    const route: DirectTailscaleRoute = new Route(directory, new DeviceKeyPeerAuthenticator(directory, signer), () => side, this.clock, undefined, ...extra);
+    const route = new DirectLinkRoute(directory, () => side, () => `journal-${ side }`,
+      new LinkTranscriptProofService(directory, { sign: this.keys[side].sign }), this.clock, undefined, { current: () => tailnet });
     route.onState(event => { this.connected[side] = event.connected });
     route.onFrame(event => this.frames.push(event));
     return route;
   }
 
-  async connect(options: { login?: string; from?: string; fromDialer?: (text: string) => string } = {}): Promise<void> {
+  /** The dialer's socket arrives at the real Mac listener's upgrade path, then at the accepting route. */
+  async connect(options: { login?: string; from?: string; relay?: (text: string) => string; backRelay?: (text: string) => string } = {}): Promise<void> {
     await this.dialer.open(this.directories.imac.get('mac')!);
     await this.clock.advance(10);
     const client = net.dialled.at(-1);
@@ -86,9 +94,13 @@ class Ends {
     client.other = server;
     server.other = client;
     server.readyState = 1;
-    client.tamper = options.fromDialer ?? client.tamper;
-    const headers = options.login === '' ? {} : { 'tailscale-user-login': options.login ?? OWNER };
-    this.acceptor.handleConnection({ headers, socket: { remoteAddress: options.from ?? '127.0.0.1' } } as any, server);
+    client.tamper = options.relay ?? client.tamper;
+    server.tamper = options.backRelay ?? server.tamper;
+    const headers: Record<string, string> = options.login === '' ? {} : { 'tailscale-user-login': options.login ?? OWNER };
+    const listener = Object.create(RemoteAccessServer.prototype);
+    listener.setMacLinkUpgradeHandler((request: any) => this.acceptor.handleConnection(request, server));
+    const raw = { write: () => true, destroy: () => undefined };
+    listener.handleUpgrade({ url: '/api/remote/v1/link', headers, socket: { remoteAddress: options.from ?? '127.0.0.1' } }, raw, Buffer.alloc(0));
     client.readyState = 1;
     client.emit('open');
     await settle(80);
@@ -111,7 +123,7 @@ describe('Mac-to-Mac direct route', () => {
 
     ends.dialer.send('mac', { kind: 'ping', id: 'p1', sentAt: 1 });
     await settle();
-    expect(ends.frames).toContainEqual({ peerId: 'imac', frame: { kind: 'ping', id: 'p1', sentAt: 1 } });
+    expect(ends.frames).toContainEqual(expect.objectContaining({ peerId: 'imac', frame: { kind: 'ping', id: 'p1', sentAt: 1 } }));
   });
 
   // Story 2: A device without the owner's Tailscale login, or a revoked Mac, never gets a link session
@@ -132,37 +144,41 @@ describe('Mac-to-Mac direct route', () => {
   // Story 2: The login header is believed only when Tailscale Serve (loopback) added it
   // Asked: 2026-12-30 · Source: Feature Brief trust requirement, AC12
   // Catches: a LAN device spoofing the owner's login header
-  it.skip('PENDING story 2, #4856 (header trust): refuses a login header arriving from a LAN address', async() => {
+  it('refuses a login header arriving from a LAN address', async() => {
     await ends.connect({ from: '192.168.1.66' });
 
     expect(ends.connected.mac).toBeUndefined();
   });
 
-  // Story 3: A relay that alters any part of the handshake gets no session
+  // Story 3: A relay that alters the handshake gets no session
   // Asked: 2026-12-30 · Source: Feature Brief (signed full transcript, relay attack refused)
   // Catches: signatures that cover only a nonce, so the other handshake fields can be rewritten
-  it.skip('PENDING story 3, #4856 (full transcript): refuses a handshake rewritten in transit', async() => {
-    await ends.connect({ fromDialer: text => text.replace(OWNER, 'relay@example.com') });
+  it('refuses a handshake rewritten in transit', async() => {
+    // The relay swaps the dialer's journal incarnation and hides the swap from the dialer,
+    // so only the signature over the whole transcript can notice.
+    await ends.connect({
+      relay:     text => text.replaceAll('journal-imac', 'journal-evil'),
+      backRelay: text => text.replaceAll('journal-evil', 'journal-imac'),
+    });
 
-    expect(ends.connected.mac).toBeUndefined();
+    expect(ends.connected.mac).toBeFalsy();
+    expect(ends.connected.imac).toBeFalsy();
   });
 
   // Story 4: The direct route goes over Sulla's built-in Tailscale, and never over the plain network when it is off
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief change (Tailscale inside Sulla), SULLA-TAILSCALE-CONTRACT agentFor
   // Catches: dialling the peer without the Tailscale agent
-  // Note: assumes the tailnet provider is the 6th constructor argument; adjust to the fix's signature when it lands.
-  it.skip('PENDING story 4, #4856 (SullaTailscale dial): dials through agentFor and does not dial when not_enabled', async() => {
-    const agent = { marker: 'tailnet-agent' };
-    const through = ends.route('imac', { agentFor: () => agent });
-    await through.open(ends.directories.imac.get('mac')!);
+  it('dials through the built-in Tailscale agent and does not dial when it is not enabled', async() => {
+    await ends.dialer.open(ends.directories.imac.get('mac')!);
     await ends.clock.advance(10);
-    expect(net.dialled.at(-1)?.options.agent).toBe(agent);
-    through.shutdown();
+    expect(net.dialled.at(-1)?.options.agent).toBe(tailnetAgent);
+    ends.dialer.shutdown();
 
     net.dialled.length = 0;
-    const off = ends.route('imac', { agentFor: () => { throw Object.assign(new Error('off'), { code: 'not_enabled' }) } });
+    const off = ends.route('imac', { ...builtInTailscale, agentFor: () => { throw Object.assign(new Error('off'), { code: 'not_enabled' }) } });
     await off.open(ends.directories.imac.get('mac')!);
     await ends.clock.advance(10_000);
     expect(net.dialled).toEqual([]);
+    off.shutdown();
   });
 });
