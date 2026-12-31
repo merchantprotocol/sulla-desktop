@@ -9,18 +9,22 @@ import { type Compartment, EditorState, type Extension } from '@codemirror/state
 import { drawSelection, EditorView, highlightActiveLine, keymap } from '@codemirror/view';
 import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next';
 import type * as Y from 'yjs';
+import { DocumentLineEndings } from './DocumentLineEndings';
 
 /** Live editing binds CodeMirror to the Automerge-backed Y.Text; undo then covers only this user's edits. */
 export interface EditorCollaboration { ytext:Y.Text; undoManager:Y.UndoManager }
 
 export function createEditor(parent:HTMLElement, content:string, readOnly:boolean, markdownMode:boolean, onChange:(content:string) => void, extra:Extension[] = [], collab?:EditorCollaboration|null, readOnlyCompartment?:Compartment):EditorView {
-  const readOnlyConfig:Extension = [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
+  const lineEnding = new DocumentLineEndings().inspect(content);
+  const effectiveReadOnly = readOnly || lineEnding.mixed;
+  const readOnlyConfig:Extension = [EditorState.readOnly.of(effectiveReadOnly), EditorView.editable.of(!effectiveReadOnly)];
   return new EditorView({
     parent,
     state: EditorState.create({
       doc: collab ? collab.ytext.toString() : content,
       extensions: [
         collab ? yCollab(collab.ytext, null, { undoManager: collab.undoManager }) : history(), drawSelection(), highlightActiveLine(),
+        lineEnding.hasLineBreak && !lineEnding.mixed ? EditorState.lineSeparator.of(lineEnding.separator) : [],
         keymap.of([...(collab ? yUndoManagerKeymap : []), ...defaultKeymap, ...(collab ? [] : historyKeymap), indentWithTab]),
         readOnlyCompartment ? readOnlyCompartment.of(readOnlyConfig) : readOnlyConfig,
         markdownMode ? [markdown({ base: markdownLanguage }), EditorView.lineWrapping] : [], ...extra,

@@ -53,7 +53,17 @@
             <span v-if="readOnly" class="property readonly">Read only</span>
           </div>
         </template>
-        <component :is="editorType.component" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :asset-base-url="editorType.id==='html'?effectiveHtmlAssetBaseUrl:undefined" :reload-key="editorType.id==='html'?htmlReloadSeq:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :on-request-edit="editorType.id==='html'?requestHtmlSource:undefined" :on-request-source="editorType.id==='html'?requestHtmlSource:undefined" :source-loaded="editorType.id==='html'?htmlSourceLoaded:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
+        <p v-if="encodingReadOnly" class="source-warning" role="status">This file isn’t valid UTF-8. It’s open read-only so the original bytes stay unchanged.</p>
+        <p v-else-if="mixedLineEndings" class="source-warning" role="status">This file mixes line endings. It’s open read-only so the original text stays unchanged.</p>
+        <p v-else-if="overLiveLimit" class="source-warning" role="status">This file is over the 8 MiB live-editing limit. It’s open as read-only source to keep it responsive.</p>
+        <section v-if="remoteEdit" class="remote-edit-banner" role="status">
+          <div class="remote-edit-copy"><b>{{ remoteEdit.writer.kind==='agent'?'Sulla updated this file':`${remoteEdit.writer.name} updated this file` }}</b><span> while you had it open. Your unsaved edits stay in the document.</span></div>
+          <div class="remote-edit-actions"><button type="button" @click="remoteEditShown=!remoteEditShown">{{ remoteEditShown?'Hide changes':'Show changes' }}</button><button type="button" class="primary" @click="keepMine">Keep mine</button><button type="button" @click="useRemoteVersion">Use Sulla’s version</button></div>
+          <pre v-if="remoteEditShown&&remoteDiff" class="remote-edit-diff"><del v-if="remoteDiff.removed">− {{ remoteDiff.removed }}</del><ins v-if="remoteDiff.inserted">+ {{ remoteDiff.inserted }}</ins></pre>
+        </section>
+        <p v-if="remoteEditDraft!==null" class="source-warning" role="status">Your edits were preserved separately because they overlap the remote change. <button type="button" @click="restoreRemoteDraft">Restore my edits</button></p>
+        <p v-if="restoreNotice" class="restore-notice" role="status">{{ restoreNotice }}</p>
+        <component :is="renderedEditorComponent" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :asset-base-url="editorType.id==='html'?effectiveHtmlAssetBaseUrl:undefined" :reload-key="editorType.id==='html'?htmlReloadSeq:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :on-request-edit="editorType.id==='html'?requestHtmlSource:undefined" :on-request-source="editorType.id==='html'?requestHtmlSource:undefined" :source-loaded="editorType.id==='html'?htmlSourceLoaded:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
           <template
             #download
           >
@@ -86,7 +96,7 @@
       <div v-if="bookmarkNotice" class="bookmark-notice" role="status"><span>{{ bookmarkNotice }}</span><button type="button" @click="openBookmarksForMove">Move</button></div>
       <aside v-if="drawer" class="drawer">
         <div class="drawer-heading"><h2>{{ drawer==='history'?'History':'Links' }}</h2><button type="button" aria-label="Close drawer" @click="drawer=null">×</button></div>
-        <template v-if="drawer==='history'"><p v-if="drawerLoading">Loading versions…</p><article v-for="version in versions" :key="version.id"><b>{{ version.versionNumber ? `v${version.versionNumber}` : shortVersion(version.id) }}</b><span>· {{ versionAuthor(version) }}</span><small>{{ formatDate(version.created_at) }}<template v-if="version.message"> · {{ version.message }}</template></small></article><p v-if="!drawerLoading&&!versions.length">No earlier versions.</p></template>
+        <template v-if="drawer==='history'"><p v-if="drawerLoading">Loading versions…</p><article v-for="version in versions" :key="version.id"><b>{{ version.versionNumber ? `v${version.versionNumber}` : shortVersion(version.id) }}</b><span>· {{ versionAuthor(version) }}</span><small>{{ formatDate(version.created_at) }}<template v-if="version.message"> · {{ version.message }}</template></small><button v-if="!version.current&&!version.deleted" type="button" :disabled="restoring||readOnly||saveState==='saving'" @click="restoreVersion(version)">{{ restoring?'Restoring…':'Restore' }}</button></article><p v-if="!drawerLoading&&!versions.length">No earlier versions.</p></template>
         <template v-else><p v-if="drawerLoading">Loading links…</p><article v-for="link in links" :key="link.id"><b>{{ link.path.split('/').at(-1) }}</b><span>{{ link.kind.replace('_',' ') }}</span><small>{{ link.direction }}</small></article><p v-if="!drawerLoading&&!links.length">No links yet.</p></template>
       </aside>
       <ShareSheet v-if="shareTarget" :data-source="dataSource" :target="shareTarget" @close="shareTarget=null" />
@@ -108,8 +118,11 @@ import type { EditorCollaboration } from './codeMirror';
 import { DocumentErrorFormatter } from './DocumentErrorFormatter';
 import DocumentLoadingState from './DocumentLoadingState.vue';
 import { HtmlAssetBaseUrlResolver } from './HtmlAssetBaseUrlResolver';
-import { LiveDocumentSessionController } from './LiveDocumentSessionController';
+import { LiveDocumentSessionController, type LiveRemoteEdit } from './LiveDocumentSessionController';
 import { FileDownloadAction } from '../FileDownloadAction';
+import TextEditingArea from './TextEditingArea.vue';
+import { DocumentLineEndings } from './DocumentLineEndings';
+import { DocumentTextDecoder } from './DocumentTextDecoder';
 import ShareSheet from '../ShareSheet.vue';
 import { editorTypeForPath } from './registry';
 import type { FilesDataSource, FilesDetail, FilesItem, FilesSnapshot, FilesVersion } from '../types';
@@ -167,6 +180,8 @@ const titleInput=ref<HTMLInputElement>(),editingTitle=ref(false),titleDraft=ref(
 const insertMenu=ref<HTMLElement>(),moreMenu=ref<HTMLElement>(),moreOpen=ref(false),menuPoint=ref({x:0,y:0}),collection=ref<FilesSnapshot['collection']>();
 const shareTarget=ref<InstanceType<typeof ShareSheet>['$props']['target']|null>(null),shareError=ref('');
 const loading=ref(true), loadError=ref(''), content=ref(''), savedContent=ref(''), previewUrl=ref(''), htmlReloadSeq=ref(0);let previewToken=''; const baseVersionId=ref(''), saveState=ref<'saved'|'saving'|'merged'|'conflict'|'error'>('saved'), saveError=ref(''), conflict=ref<{currentVersionId:string}|null>(null), slashOpen=ref(false), drawer=ref<'history'|'links'|null>(null), drawerLoading=ref(false), versions=ref<FilesVersion[]>([]), detail=ref<FilesDetail|null>(null); let timer:ReturnType<typeof setTimeout>|undefined;
+const encodingReadOnly=ref(false);
+const remoteEdit=shallowRef<LiveRemoteEdit|null>(null),remoteEditShown=ref(false),remoteEditDraft=ref<string|null>(null),restoreNotice=ref(''),restoring=ref(false);let restoreNoticeTimer:ReturnType<typeof setTimeout>|undefined;
 let saving=false,pendingSave=false,unmounted=false;
 const liveController=new LiveDocumentSessionController({
   getGeneration:()=>loadGeneration,
@@ -182,6 +197,7 @@ const liveController=new LiveDocumentSessionController({
   setLiveBinding:binding=>{liveBinding.value=binding?markRaw(binding):null;},
   setLiveState:state=>{liveState.value=state;},
   setPeers:value=>{peers.value=value;},
+  setRemoteEdit:value=>{remoteEdit.value=value;remoteEditShown.value=false;},
   setRecoveryDrafts:drafts=>{recoveryDrafts.value=drafts;},
   setEditingBlocked:blocked=>{liveEditingBlocked.value=blocked;},
 });
@@ -201,8 +217,10 @@ const effectiveHtmlPreviewUrl=computed(()=>filesAppSession.value?filesAppSession
 const effectiveHtmlAssetBaseUrl=computed(()=>htmlAssetBaseUrlResolver.resolve(effectiveHtmlPreviewUrl.value));
 const htmlSandboxFlags=computed(()=>filesAppSession.value?'allow-scripts allow-forms allow-modals':undefined);
 const extension=computed(()=>/\.sulla\.md$|\.(?:sulla|md|txt|html|htm)$/i.exec(fileName.value)?.[0]??'');
-const editorType=computed(()=>editorTypeForPath(props.item.path)!); const fileName=computed(()=>props.item.path.split('/').at(-1)??props.item.path); const title=computed(()=>fileName.value.slice(0,fileName.value.length-extension.value.length)); const properties=computed(()=>editorType.value.parse(content.value).properties); const readOnly=computed(()=>liveEditingBlocked.value||(detail.value?.capabilities??props.item.capabilities)?.canEdit===false); const ownerInitial=computed(()=>(props.item.ownerDisplayName||'J').trim()[0]?.toUpperCase()||'J'); const links=computed(()=>detail.value?.links??[]);
+const documentLineEndings=new DocumentLineEndings();
+const editorType=computed(()=>editorTypeForPath(props.item.path)!); const fileName=computed(()=>props.item.path.split('/').at(-1)??props.item.path); const title=computed(()=>fileName.value.slice(0,fileName.value.length-extension.value.length)); const properties=computed(()=>editorType.value.parse(content.value).properties); const mixedLineEndings=computed(()=>editorType.value.id!=='html'&&documentLineEndings.inspect(content.value).mixed); const overLiveLimit=computed(()=>new TextEncoder().encode(content.value).byteLength>8*1024*1024); const readOnly=computed(()=>encodingReadOnly.value||overLiveLimit.value||mixedLineEndings.value||liveEditingBlocked.value||(detail.value?.capabilities??props.item.capabilities)?.canEdit===false); const renderedEditorComponent=computed(()=>encodingReadOnly.value||overLiveLimit.value||mixedLineEndings.value?TextEditingArea:editorType.value.component); const ownerInitial=computed(()=>(props.item.ownerDisplayName||'J').trim()[0]?.toUpperCase()||'J'); const links=computed(()=>detail.value?.links??[]);
 const htmlPeers=computed(()=>peers.value.map(peer=>({id:peer.id,name:peer.name,kind:peer.kind==='user'?'user' as const:'agent' as const})));
+const remoteDiff=computed(()=>{const update=remoteEdit.value;if(!update)return null;const change=rangeDiff(update.before,update.after);return{removed:update.before.slice(change.from,change.to),inserted:change.insert}});
 const saveLabel=computed(()=>liveState.value?(liveState.value==='live'?'Live':liveState.value==='syncing'?'Syncing…':'Offline'):saveState.value==='saving'?'Saving…':saveState.value==='merged'?`Merged · ${shortVersion(baseVersionId.value)}`:saveState.value==='conflict'?'Conflict':saveState.value==='error'?'Not saved':`Saved · ${shortVersion(baseVersionId.value)}`);
 // The history drawer lists versions but never switches to one. Live sessions follow
 // the service head; ordinary editors have an exact last-loaded/saved version.
@@ -225,6 +243,7 @@ function formatDate(value:string){const date=new Date(value);if(!Number.isFinite
 function versionAuthor(version:FilesVersion){if(version.created_by_type==='agent')return peers.value.find(peer=>peer.id===version.created_by_id)?.name||'Sulla';if(version.created_by_type==='user'){if(version.created_by_id===collection.value?.ownerUserId||(props.item.createdByType==='user'&&version.created_by_id===props.item.createdById))return props.item.ownerDisplayName||'Owner';return peers.value.find(peer=>peer.id===version.created_by_id)?.name||'User'}return 'Sulla'}
 async function loadCollection(){const snapshot=await props.dataSource.load();if(props.collectionId&&snapshot.collection.id!==props.collectionId)throw new Error('The document collection is not selected. Reopen this document from Files.');collection.value=snapshot.collection;return snapshot.collection}
 function htmlBack(){emit('back')}
+function decodeDocument(bytes:Uint8Array):string{const decoded=new DocumentTextDecoder().decode(bytes);encodingReadOnly.value=!decoded.validUtf8;return decoded.text}
 function requestFileNavigation(href:string){
   if(filesAppSession.value){
     void navigateFilesAppPage(href).catch(()=>undefined);
@@ -398,7 +417,7 @@ async function handleFilesAppRevoked(event:FilesAppSessionRevokedEvent):Promise<
   await fallbackToRegularHtmlPreview(fileId,generation);
 }
 function startLiveForCurrentDoc(fileId:string,generation:number):void{
-  if(activeVersionId||!props.dataSource.openLive)return;
+  if(activeVersionId||encodingReadOnly.value||overLiveLimit.value||mixedLineEndings.value||!props.dataSource.openLive)return;
   void liveController.connect(props.dataSource,fileId,generation);
 }
 function requestHtmlSource():Promise<{source:string;savedSource:string}|null>|{source:string;savedSource:string}|null{
@@ -422,7 +441,7 @@ function ensureHtmlSourceLoaded():Promise<{source:string;savedSource:string}|nul
     if(generation!==loadGeneration||sourceGen!==htmlSourceGeneration||props.item.id!==fileId){
       return null;
     }
-    const decoded=new TextDecoder().decode(preview.data);
+    const decoded=decodeDocument(preview.data);
     content.value=decoded;
     savedContent.value=decoded;
     htmlSourceLoaded.value=true;
@@ -443,6 +462,8 @@ async function load(versionId?:string){
   activeVersionId=versionId;
   loading.value=true;
   loadError.value='';
+  encodingReadOnly.value=false;
+  remoteEdit.value=null;remoteEditShown.value=false;remoteEditDraft.value=null;restoreNotice.value='';clearTimeout(restoreNoticeTimer);
   clearTimeout(timer);
   pendingSave=false;
   const fileId=props.item.id;
@@ -510,7 +531,7 @@ async function load(versionId?:string){
       if(!previewSettled.value.openedFilesApp&&!props.dataSource.openHtmlPreview){
         const preview=await props.dataSource.preview(fileId,loadedVersion);
         if(generation!==loadGeneration)return;
-        const decoded=new TextDecoder().decode(preview.data);
+        const decoded=decodeDocument(preview.data);
         content.value=decoded;
         savedContent.value=decoded;
         htmlSourceLoaded.value=true;
@@ -525,7 +546,7 @@ async function load(versionId?:string){
       const loadedVersion=versionId||metadata.version?.id||props.item.currentVersionId;
       const preview=await props.dataSource.preview(fileId,loadedVersion);
       if(generation!==loadGeneration)return;
-      const decoded=new TextDecoder().decode(preview.data);
+      const decoded=decodeDocument(preview.data);
       content.value=decoded;
       savedContent.value=decoded;
       htmlSourceLoaded.value=true;
@@ -610,7 +631,7 @@ async function refreshInPlace(){
     detail.value=metadata;
     baseVersionId.value=latestVersion;
     if(preview){
-      const nextContent=new TextDecoder().decode(preview.data);
+      const nextContent=decodeDocument(preview.data);
       if(!liveController.isActive){
         content.value=nextContent;
         savedContent.value=nextContent;
@@ -652,15 +673,93 @@ function queueSave(){if(readOnly.value)return;if(editorType.value.id==='html'&&!
 function rangeDiff(from:string,to:string){let start=0;while(start<from.length&&start<to.length&&from[start]===to[start])start++;let end=0;while(end<from.length-start&&end<to.length-start&&from[from.length-1-end]===to[to.length-1-end])end++;return{from:start,to:from.length-end,insert:to.slice(start,to.length-end)}}
 // Applies the server's merged changes on top of text typed while the save was in flight; null when both touched the same span.
 function rebase(sent:string,merged:string,local:string):string|null{if(local===sent)return merged;const theirs=rangeDiff(sent,merged),mine=rangeDiff(sent,local);if(theirs.to<=mine.from)return local.slice(0,theirs.from)+theirs.insert+local.slice(theirs.to);if(theirs.from>=mine.to){const shift=mine.insert.length-(mine.to-mine.from);return local.slice(0,theirs.from+shift)+theirs.insert+local.slice(theirs.to+shift)}return null}
-async function saveNow(){if(editorType.value.id==='html'&&!htmlSourceLoaded.value)return;if(liveController.edit(content.value))return;clearTimeout(timer);if(readOnly.value||loading.value)return;localEditedBeforeLive=true;if(saving){pendingSave=true;return}saving=true;pendingSave=false;saveState.value='saving';saveError.value='';const generation=loadGeneration;const fileId=props.item.id;const sent=content.value;try{const result=await props.dataSource.saveContent({fileId,baseVersionId:baseVersionId.value,content:editorType.value.serialize({content:sent,properties:editorType.value.parse(sent).properties})});if(unmounted||generation!==loadGeneration||props.item.id!==fileId)return;if(liveController.isActive){baseVersionId.value=result.versionId;emit('saved',{...props.item,currentVersionId:result.versionId,updatedAt:new Date().toISOString()});return}if(result.status==='merged'){const next=rebase(sent,result.content,content.value);if(next===null){conflict.value={currentVersionId:result.versionId};saveState.value='conflict';return}baseVersionId.value=result.versionId;savedContent.value=result.content;if(next!==content.value)content.value=next;if(next!==result.content)pendingSave=true}else{baseVersionId.value=result.versionId;savedContent.value=sent;if(content.value!==sent)pendingSave=true}saveState.value=pendingSave?'saving':result.status;conflict.value=null;emit('saved',{...props.item,currentVersionId:result.versionId,updatedAt:new Date().toISOString()})}catch(cause){if(unmounted||generation!==loadGeneration||props.item.id!==fileId||liveController.isActive)return;const error=cause as Error&{code?:string;currentVersionId?:string;status?:number};if(error.code==='VERSION_CONFLICT'||error.status===409){conflict.value={currentVersionId:error.currentVersionId||''};saveState.value='conflict'}else{saveError.value=errorFormatter.format(cause);saveState.value='error'}}finally{saving=false;if(!unmounted&&pendingSave&&!conflict.value&&!liveController.isActive&&generation===loadGeneration)void saveNow()}}
+function applyEditorText(value:string){if(liveController.edit(value))return;content.value=value;queueSave()}
+function showRestoreNotice(value:string){restoreNotice.value=value;clearTimeout(restoreNoticeTimer);restoreNoticeTimer=setTimeout(()=>restoreNotice.value='',4_000)}
+function keepMine(){
+  const update=remoteEdit.value;
+  if(update){
+    const next=rebase(update.after,update.before,content.value);
+    if(next===null){remoteEditDraft.value=content.value;return}
+    applyEditorText(next);remoteEdit.value=null;remoteEditShown.value=false;showRestoreNotice('Kept your edits and reverted Sulla’s change.');return;
+  }
+  if(conflict.value?.currentVersionId)baseVersionId.value=conflict.value.currentVersionId;
+  conflict.value=null;void saveNow();
+}
+function useRemoteVersion(){
+  const update=remoteEdit.value;if(!update)return;
+  const next=rebase(update.before,update.after,content.value);
+  if(next===null){remoteEditDraft.value=content.value;applyEditorText(update.after)}else applyEditorText(next);
+  remoteEdit.value=null;remoteEditShown.value=false;
+  showRestoreNotice(remoteEditDraft.value===null?'Applied Sulla’s version and kept your other edits.':'Applied Sulla’s version; your overlapping edits are saved separately.');
+}
+function restoreRemoteDraft(){const draft=remoteEditDraft.value;if(draft===null)return;applyEditorText(draft);remoteEditDraft.value=null;showRestoreNotice('Restored your preserved edits.');}
+async function restoreVersion(version:FilesVersion){
+  if(restoring.value||readOnly.value||saving)return;
+  const fileId=props.item.id;const generation=loadGeneration;const baseline=savedContent.value;restoring.value=true;clearTimeout(timer);
+  try{
+    await props.dataSource.restoreVersion(fileId,version.id,baseVersionId.value);
+    if(generation!==loadGeneration||props.item.id!==fileId)return;
+    const metadata=await props.dataSource.detail(fileId);if(generation!==loadGeneration||props.item.id!==fileId)return;
+    const restoredVersion=metadata.version?.id;if(!restoredVersion)return;
+    detail.value=metadata;baseVersionId.value=restoredVersion;
+    if(liveController.isActive){showRestoreNotice(`Restored ${shortVersion(version.id)}. Your live edits are being kept.`);versions.value=await props.dataSource.history(fileId,restoredVersion);return;}
+    const preview=await props.dataSource.preview(fileId,restoredVersion);if(generation!==loadGeneration||props.item.id!==fileId)return;
+    const restored=decodeDocument(preview.data);const merged=rebase(baseline,restored,content.value);
+    if(encodingReadOnly.value){showRestoreNotice('The restored file isn’t valid UTF-8 and remains read-only.');return;}
+    if(merged===null){conflict.value={currentVersionId:restoredVersion};saveState.value='conflict';showRestoreNotice('Your in-flight edits were kept; resolve the overlapping restore change below.');return;}
+    savedContent.value=restored;content.value=merged;saveState.value=merged===restored?'saved':'saving';
+    if(merged!==restored){pendingSave=true;void saveNow();}
+    showRestoreNotice(`Restored ${shortVersion(version.id)}. Your in-flight edits were kept.`);
+    versions.value=await props.dataSource.history(fileId,restoredVersion);
+  }catch(cause){saveError.value=errorFormatter.format(cause);saveState.value='error'}finally{restoring.value=false;}
+}
+async function saveNow(){
+  if(editorType.value.id==='html'&&!htmlSourceLoaded.value)return;
+  if(liveController.edit(content.value))return;
+  clearTimeout(timer);
+  if(readOnly.value||loading.value)return;
+  if(content.value===savedContent.value){pendingSave=false;saveState.value='saved';saveError.value='';return}
+  localEditedBeforeLive=true;
+  if(saving){pendingSave=true;return}
+  saving=true;pendingSave=false;saveState.value='saving';saveError.value='';
+  const generation=loadGeneration;const fileId=props.item.id;const sent=content.value;
+  try{
+    const result=await props.dataSource.saveContent({fileId,baseVersionId:baseVersionId.value,content:editorType.value.serialize({content:sent,properties:editorType.value.parse(sent).properties})});
+    if(unmounted||generation!==loadGeneration||props.item.id!==fileId)return;
+    if(liveController.isActive){baseVersionId.value=result.versionId;emit('saved',{...props.item,currentVersionId:result.versionId,updatedAt:new Date().toISOString()});return}
+    if(result.status==='merged'){
+      const next=rebase(sent,result.content,content.value);
+      if(next===null){conflict.value={currentVersionId:result.versionId};saveState.value='conflict';return}
+      baseVersionId.value=result.versionId;savedContent.value=result.content;
+      if(next!==content.value)content.value=next;
+      if(next!==result.content)pendingSave=true;
+    }else{
+      baseVersionId.value=result.versionId;savedContent.value=result.content;
+      if(content.value!==sent)pendingSave=true;
+    }
+    saveState.value=pendingSave?'saving':result.status==='unchanged'?'saved':result.status;
+    conflict.value=null;
+    emit('saved',{...props.item,currentVersionId:result.versionId,updatedAt:new Date().toISOString()});
+  }catch(cause){
+    if(unmounted||generation!==loadGeneration||props.item.id!==fileId||liveController.isActive)return;
+    const error=cause as Error&{code?:string;currentVersionId?:string;status?:number};
+    if(error.code==='VERSION_CONFLICT'||error.status===409){conflict.value={currentVersionId:error.currentVersionId||''};saveState.value='conflict'}
+    else{saveError.value=errorFormatter.format(cause);saveState.value='error'}
+  }finally{
+    saving=false;
+    if(!unmounted&&pendingSave&&!conflict.value&&!liveController.isActive&&generation===loadGeneration)void saveNow();
+  }
+}
 async function reloadLatest(){const versionId=conflict.value?.currentVersionId||props.item.currentVersionId;await load(versionId)}
 async function keepMine(){if(conflict.value?.currentVersionId)baseVersionId.value=conflict.value.currentVersionId;conflict.value=null;await saveNow()}
 function insertMarkdown(value:string){area.value?.insertBlock?.(value);slashOpen.value=false}
 async function toggleDrawer(value:'history'|'links'){drawer.value=drawer.value===value?null:value;if(!drawer.value)return;drawerLoading.value=true;try{if(value==='history')versions.value=await props.dataSource.history(props.item.id,baseVersionId.value);else detail.value=await props.dataSource.detail(props.item.id)}finally{drawerLoading.value=false}}
-watch(()=>props.item.id,()=>{cancelTitle();closeMenus();renameError.value='';shareError.value='';shareTarget.value=null;drawer.value=null;void load()});watch(()=>props.reloadKey,(next,prev)=>{if(next===undefined||next===prev)return;void refreshInPlace()});onMounted(()=>{void load();document.addEventListener('pointerdown',outsideClick)});onBeforeUnmount(()=>{unmounted=true;document.removeEventListener('pointerdown',outsideClick);++loadGeneration;++refreshGeneration;++htmlSourceGeneration;const wasLiveActive=liveController.isActive;void liveController.closeAll();void teardownFilesApp(true);revokeRegularHtmlPreview();clearTimeout(bookmarkNoticeTimer);clearTimeout(timer);if(!wasLiveActive&&saveState.value==='saving'&&!readOnly.value&&(editorType.value.id!=='html'||htmlSourceLoaded.value))void saveNow()});
+watch(()=>props.item.id,()=>{cancelTitle();closeMenus();renameError.value='';shareError.value='';shareTarget.value=null;drawer.value=null;void load()});watch(()=>props.reloadKey,(next,prev)=>{if(next===undefined||next===prev)return;void refreshInPlace()});onMounted(()=>{void load();document.addEventListener('pointerdown',outsideClick)});onBeforeUnmount(()=>{unmounted=true;document.removeEventListener('pointerdown',outsideClick);++loadGeneration;++refreshGeneration;++htmlSourceGeneration;const wasLiveActive=liveController.isActive;void liveController.closeAll();void teardownFilesApp(true);revokeRegularHtmlPreview();clearTimeout(bookmarkNoticeTimer);clearTimeout(restoreNoticeTimer);clearTimeout(timer);if(!wasLiveActive&&saveState.value==='saving'&&!readOnly.value&&(editorType.value.id!=='html'||htmlSourceLoaded.value))void saveNow()});
 </script>
 <style scoped>
 .download-error{color:var(--editor-text);font-size:12px;max-width:24em;overflow-wrap:anywhere}
+.source-warning{margin:10px auto 0;padding:8px 12px;max-width:820px;border-radius:8px;background:var(--bg-info);color:var(--text-secondary);font-size:12px;line-height:1.45}
+.remote-edit-banner{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:10px auto 0;padding:10px 12px;max-width:820px;border:1px solid var(--editor-line);border-radius:9px;background:var(--editor-card);font-size:12px}.remote-edit-copy{flex:1 1 260px}.remote-edit-copy span{color:var(--editor-muted)}.remote-edit-actions{display:flex;flex-wrap:wrap;gap:6px}.remote-edit-actions button{padding:5px 9px;border:1px solid var(--editor-line);border-radius:7px;background:var(--editor-card);color:var(--editor-text);cursor:pointer}.remote-edit-actions button.primary{border-color:var(--editor-accent);background:var(--editor-accent);color:white}.remote-edit-diff{flex:1 0 100%;max-height:240px;overflow:auto;margin:0;padding:8px;border-radius:6px;background:var(--editor-paper);font:12px/1.5 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere}.remote-edit-diff del,.remote-edit-diff ins{display:block;text-decoration:none}.remote-edit-diff del{color:var(--status-error)}.remote-edit-diff ins{color:var(--status-success)}.restore-notice{margin:8px auto 0;max-width:820px;color:var(--editor-muted);font-size:12px}
 .document-editor-shell{--editor-paper:var(--bg-page);--editor-card:var(--bg-surface);--editor-text:var(--text-primary);--editor-muted:var(--text-secondary);--editor-dim:var(--text-muted);--editor-line:var(--border-default);--editor-line2:var(--border-subtle);--editor-accent:var(--accent-primary);--editor-accent-soft:var(--bg-info);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;position:relative;height:100%;overflow:auto;background:var(--editor-paper);color:var(--editor-text)}
 .editor-bar{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:12px;padding:12px 22px;background:color-mix(in srgb,var(--editor-paper) 85%,transparent);backdrop-filter:blur(10px)}button{font:inherit}.back{display:flex;align-items:center;gap:4px;border:0;background:transparent;color:var(--editor-muted);font-size:13px;cursor:pointer}.back span{width:16px}.back :deep(svg),.icon-button :deep(svg),.slash-menu :deep(svg){fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;width:16px;height:16px}.file-switcher{display:flex;gap:2px;padding:3px;border:1px solid var(--editor-line);border-radius:10px;background:var(--editor-card);max-width:min(42vw,520px);overflow:auto}.file-switcher button{display:flex;gap:6px;align-items:center;padding:5px 12px;border:0;border-radius:7px;background:transparent;color:var(--editor-muted);white-space:nowrap;font-size:12px;cursor:pointer}.file-switcher button.active{background:var(--editor-text);color:var(--editor-card)}.type-mark{font-size:10px;font-weight:700}.bar-spacer{flex:1}.save-chip{display:flex;align-items:center;gap:6px;color:var(--editor-muted);font-size:12px;white-space:nowrap}.save-chip i{width:7px;height:7px;border-radius:50%;background:var(--status-success)}.save-chip.saving i{background:var(--status-warning)}.save-chip.conflict i,.save-chip.error i{background:var(--status-error)}.presence{display:flex}.presence span{display:grid;place-items:center;width:26px;height:26px;border:2px solid var(--editor-paper);border-radius:50%;background:var(--editor-accent);color:white;font-size:11px;font-weight:700}.presence span+span{margin-left:-8px;background:var(--editor-muted)}.icon-button{display:grid;place-items:center;width:32px;height:32px;padding:0;border:1px solid var(--editor-line);border-radius:9px;background:var(--editor-card);color:var(--editor-muted);cursor:pointer}.icon-button[aria-pressed=true]{color:var(--editor-accent);background:var(--editor-accent-soft)}.paper-sheet{position:relative;box-sizing:border-box;max-width:820px;width:100%;min-height:80vh;margin:18px auto 120px;padding:64px 96px 96px;border-radius:16px;background:var(--editor-card);box-shadow:0 1px 2px color-mix(in srgb,var(--editor-text) 4%,transparent),0 12px 40px color-mix(in srgb,var(--editor-text) 8%,transparent)}.cover{width:64px;height:6px;margin-bottom:28px;border-radius:3px;background:linear-gradient(90deg,var(--editor-accent),var(--accent-primary-hover))}.paper-sheet>h1{margin:0 0 6px;font-family:var(--font-display);font-size:40px;font-weight:700;line-height:1.2;letter-spacing:-.01em}.properties{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 30px}.property{padding:3px 10px;border:1px solid var(--editor-line);border-radius:999px;color:var(--editor-muted);font-size:12px;background:transparent}button.property{cursor:pointer}button.property:disabled{cursor:default}.property b{color:var(--editor-text);font-weight:600}.property.readonly{color:var(--status-warning)}.slash-menu{position:fixed;z-index:30;width:320px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:auto;padding:6px;border:1px solid var(--editor-line);border-radius:12px;background:var(--editor-card);box-shadow:0 16px 40px color-mix(in srgb,var(--editor-text) 14%,transparent)}.slash-menu h2{margin:8px 10px 4px;color:var(--editor-dim);font-family:inherit;font-weight:600;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase}.slash-menu button{display:flex;align-items:center;gap:12px;width:100%;padding:7px 10px;border:0;border-radius:8px;background:transparent;color:var(--editor-text);text-align:left;cursor:pointer}.slash-menu button:hover:not(:disabled){background:var(--editor-accent-soft)}.slash-menu button:disabled{opacity:.48;cursor:default}.slash-menu button span{flex:none;background:var(--editor-card);display:grid;place-items:center;width:30px;height:30px;border:1px solid var(--editor-line);border-radius:7px;color:var(--editor-accent)}.slash-menu b{display:block;font-size:13.5px;font-weight:600}.slash-menu small{font-size:11.5px;color:var(--editor-dim)}.slash-menu button:focus-visible{outline:none;background:var(--editor-accent-soft)}.drawer{position:fixed;z-index:12;top:70px;right:22px;width:260px;box-sizing:border-box;font-size:12.5px;max-width:calc(100vw - 32px);max-height:calc(100vh - 90px);overflow:auto;padding:14px 16px;border:1px solid var(--editor-line);border-radius:14px;background:var(--editor-card);box-shadow:0 12px 40px color-mix(in srgb,var(--editor-text) 10%,transparent)}.drawer-heading{display:flex;align-items:center;justify-content:space-between}.drawer h2{margin:0 0 10px;color:var(--editor-dim);font-family:inherit;font-weight:600;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase}.drawer-heading button{border:0;background:transparent;color:var(--editor-muted);font-size:16px;cursor:pointer;align-self:flex-start;opacity:.7}.drawer article{display:grid;grid-template-columns:auto 1fr;gap:3px 8px;padding:7px 0;border-bottom:1px solid var(--editor-line2);font-size:12.5px}.drawer article:last-child{border-bottom:0}.drawer article span{color:var(--editor-text)}.drawer article small{grid-column:1/-1;color:var(--editor-dim)}.conflict-banner{position:fixed;z-index:20;right:24px;bottom:24px;display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--status-warning) 40%,var(--editor-line));border-radius:10px;background:var(--editor-card);box-shadow:0 10px 30px color-mix(in srgb,var(--editor-text) 14%,transparent);font-size:12px}.conflict-banner span{color:var(--editor-muted)}.conflict-banner button{padding:5px 9px;border:1px solid var(--editor-line);border-radius:7px;background:var(--editor-card);cursor:pointer}.conflict-banner button.primary{border-color:var(--editor-accent);background:var(--editor-accent);color:white}.conflict-banner.error{border-color:color-mix(in srgb,var(--status-error) 40%,var(--editor-line))}
 .editor-error-state{height:calc(100% - 57px);min-height:240px}
