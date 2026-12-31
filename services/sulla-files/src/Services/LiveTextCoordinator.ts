@@ -6,7 +6,7 @@
 import * as Automerge from '@automerge/automerge';
 import type pg from 'pg';
 
-import { newTextDocument, saveTextDocument, textDocumentHeads, utf8Text, type TextDocument } from '../automergeText.js';
+import { editTextDocument, newTextDocument, saveTextDocument, textDocumentHeads, utf8Text, type TextDocument } from '../automergeText.js';
 import type { Config } from '../config.js';
 import type { TransactionRunner } from '../FilesTransaction.js';
 import type { FilesAccessGate, RequestWithIdentity, Right } from '../Http/FilesAccessGate.js';
@@ -48,11 +48,51 @@ export class LiveTextCoordinator {
   /** The writer whose rights a later flush re-checks. */
   authorize(fileId:string, request:RequestWithIdentity):void { this.writers.set(fileId, request) }
 
-  /** Hands a saved document to an active live session, attributing it to this writer. */
-  readonly adopt = (request:RequestWithIdentity, fileId:string, document:Automerge.Doc<TextDocument>):void => {
-    if(!this.sessions.has(fileId))return;this.writers.set(fileId,request);const actor=this.access.identity(request);
-    this.sessions.adopt(fileId,document,{name:actor.agentId??actor.jobId??actor.userId,kind:actor.agentId||actor.jobId?'agent':'user'});
+  /** Hands a saved document to an active live session, attributing remote writers for the banner. */
+  readonly adopt = (request:RequestWithIdentity, fileId:string, document:Automerge.Doc<TextDocument>, writerKind?:'agent'|'filesystem'|'restore'|'device'):void => {
+    if(!this.sessions.has(fileId))return;
+    const actor=this.access.identity(request);
+    const name=actor.agentId??actor.jobId??actor.userId;
+    const kind=writerKind??(actor.agentId||actor.jobId?'agent':'user');
+    const sameOwner=this.sessions.hasOwner(fileId,this.owner(request));
+    // A remote writer must not take custody of future live-editor flushes: keep the
+    // authorized request for the peer that owns the open session.
+    if(sameOwner)this.writers.set(fileId,request);
+    const remote=kind==='agent'||kind==='filesystem'||kind==='device'||!sameOwner;
+    this.sessions.adopt(fileId,document,{name,kind,remote});
   };
+
+  /** Joins an external version to the live Automerge lineage after FUSE, agent, or restore writes. */
+  async adoptVersion(request:RequestWithIdentity,fileId:string,baseVersionId:string,versionId:string,writerKind:'agent'|'filesystem'|'restore'|'device'):Promise<void>{
+    if(!this.sessions.has(fileId)||baseVersionId===versionId)return;
+    try{
+      const [base,next]=await Promise.all([
+        loadFileContent(this.db,this.config,this.store,fileId,baseVersionId),
+        loadFileContent(this.db,this.config,this.store,fileId,versionId),
+      ]);
+      const baseText=base&&utf8Text(base.buffer),nextText=next&&utf8Text(next.buffer);
+      if(typeof baseText!=='string'||typeof nextText!=='string'||base!.buffer.length>8*1024*1024||next!.buffer.length>8*1024*1024){
+        this.sessions.invalidate(fileId,'Files content changed outside the live editor. Local edits were preserved as a recovery draft.');return;
+      }
+      const backing=await this.texts.current(this.db,fileId,baseVersionId,baseText)??newTextDocument(baseText);
+      if(!this.sessions.compatible(fileId,backing)){
+        this.sessions.invalidate(fileId,'Files content changed outside the live editor. Local edits were preserved as a recovery draft.');return;
+      }
+      const document=editTextDocument(backing,nextText);
+      const file=await this.access.requireFile(request,fileId,'view');
+      const persisted=await this.transactions.run('live-adopt-version',async client=>{
+        await lockStoredNamespace(client,file.collection_id,file.path);
+        await this.documents.lockFile(client,fileId);
+        const current=await this.access.requireFile(request,fileId,'view',client);
+        if(current.current_version_id!==versionId||current.path!==file.path||current.collection_id!==file.collection_id)return false;
+        await this.texts.save(client,fileId,versionId,document);return true;
+      });
+      if(!persisted){this.sessions.invalidate(fileId,'Files changed again while syncing the live editor. Local edits were preserved as a recovery draft.');return;}
+      this.adopt(request,fileId,document,writerKind);
+    }catch{
+      this.sessions.invalidate(fileId,'Files content changed outside the live editor. Local edits were preserved as a recovery draft.');
+    }
+  }
 
   owner(request:RequestWithIdentity):string { const a=this.access.identity(request);return JSON.stringify([a.userId,a.deviceId,a.agentId,a.jobId]) }
 

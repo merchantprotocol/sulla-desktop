@@ -9,6 +9,7 @@ import { type Compartment, EditorState, type Extension } from '@codemirror/state
 import { drawSelection, EditorView, highlightActiveLine, keymap } from '@codemirror/view';
 import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next';
 import type * as Y from 'yjs';
+import { DocumentLineEndings } from './DocumentLineEndings';
 
 /** Live editing binds CodeMirror to the Automerge-backed Y.Text; undo then covers only this user's edits. */
 export interface EditorCollaboration { ytext:Y.Text; undoManager:Y.UndoManager }
@@ -19,8 +20,14 @@ export interface EditorSnapshotDebounce {
   registerFlush(flush:(() => string | undefined) | undefined):void;
 }
 
-export function createEditor(parent:HTMLElement, content:string, readOnly:boolean, markdownMode:boolean, onChange:(content:string) => void, extra:Extension[] = [], collab?:EditorCollaboration|null, readOnlyCompartment?:Compartment, snapshotDebounce?:EditorSnapshotDebounce):EditorView {
-  const readOnlyConfig:Extension = [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
+export function createEditor(parent:HTMLElement, content:string, readOnly:boolean, markdownMode:boolean, onChange:(content:string) => void, extra:Extension[] = [], collab?:EditorCollaboration|null, readOnlyCompartment?:Compartment, lineSeparatorCompartment?:Compartment, snapshotDebounce?:EditorSnapshotDebounce):EditorView {
+  const lineEnding = new DocumentLineEndings().inspect(content);
+  const effectiveReadOnly = readOnly || lineEnding.mixed;
+  const readOnlyConfig:Extension = [EditorState.readOnly.of(effectiveReadOnly), EditorView.editable.of(!effectiveReadOnly)];
+  // Live Y.Text is LF-normalized. Non-live source uses its disk separator; mixed
+  // source is read-only and bypasses the editor in TextEditingArea.
+  const separator = collab ? '\n' : lineEnding.separator;
+  const lineSeparator:Extension = lineEnding.hasLineBreak && !lineEnding.mixed ? EditorState.lineSeparator.of(separator) : [];
   let editorView:EditorView | undefined;
   let snapshotTimer:ReturnType<typeof setTimeout> | undefined;
   let snapshotPending = false;
@@ -49,6 +56,7 @@ export function createEditor(parent:HTMLElement, content:string, readOnly:boolea
       doc: collab ? collab.ytext.toString() : content,
       extensions: [
         collab ? yCollab(collab.ytext, null, { undoManager: collab.undoManager }) : history(), drawSelection(), highlightActiveLine(),
+        lineSeparatorCompartment ? lineSeparatorCompartment.of(lineSeparator) : lineSeparator,
         keymap.of([...(collab ? yUndoManagerKeymap : []), ...defaultKeymap, ...(collab ? [] : historyKeymap), indentWithTab]),
         readOnlyCompartment ? readOnlyCompartment.of(readOnlyConfig) : readOnlyConfig,
         markdownMode ? [markdown({ base: markdownLanguage }), EditorView.lineWrapping] : [], ...extra,
