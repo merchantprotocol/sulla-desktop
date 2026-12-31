@@ -9,6 +9,9 @@ import { OoxmlSpreadsheetCodec } from '../../../../../shared/spreadsheet/ooxml/O
 import { filesToolManifests } from '../../../../tools/files/manifests';
 import { SpreadsheetA1RangeParser } from '../../../../tools/files/spreadsheet/SpreadsheetA1RangeParser';
 import { SpreadsheetAgentService } from '../../../../tools/files/spreadsheet/SpreadsheetAgentService';
+import { SheetDatabaseOpenerRegistry } from '../../../../tools/files/spreadsheet/database/SheetDatabaseOpenerRegistry';
+
+import { SHEET_DB_ROW_ID_HEADER, SHEET_DB_SCHEMA_SHEET } from '../../../../../shared/spreadsheet/database/SheetDatabaseContracts';
 
 import type { ToolManifest } from '../../../../tools/registry';
 
@@ -18,12 +21,12 @@ const FILE = 'file-jobs';
 const PATH = 'Brightline/Jobs.xlsx';
 const sheetDbTools = filesToolManifests.filter(manifest => manifest.name.startsWith('files_sheetdb_'));
 const service = (server: VersionedFilesServer) => new (SpreadsheetAgentService as any)(
-  server, new SpreadsheetCodecRegistry([new OoxmlSpreadsheetCodec()]), new SpreadsheetA1RangeParser(), { open: (document: any) => core.open(document) },
+  server, new SpreadsheetCodecRegistry([new OoxmlSpreadsheetCodec()]), new SpreadsheetA1RangeParser(), new SheetDatabaseOpenerRegistry(core.opener()),
 );
 const hasDatabaseService = typeof (SpreadsheetAgentService.prototype as any).applyDatabaseOperations === 'function';
 
 /** Builds a tool worker the way ToolRegistry does, with only the Files network edge replaced. */
-async function worker(manifest: ToolManifest, server: VersionedFilesServer): Promise<{ call(input: unknown): Promise<any> }> {
+async function worker(manifest: ToolManifest, server: VersionedFilesServer, wireCore = true): Promise<{ call(input: unknown): Promise<any> }> {
   const module = await manifest.loader();
   const type = Object.values(module as object).find((value: any) => typeof value === 'function' && typeof value.prototype?._validatedCall === 'function') as any;
   const instance = new type();
@@ -32,7 +35,7 @@ async function worker(manifest: ToolManifest, server: VersionedFilesServer): Pro
   instance.metadata.category = manifest.category;
   instance.metadata.operationTypes = [...(manifest.operationTypes ?? [])];
   instance.containerRequest = (requestPath: string, _input: unknown, init?: RequestInit) => server.request(requestPath, init);
-  instance.sheetDatabaseOpenerRegistry = () => ({ open: (document: any) => core.open(document) });
+  if (wireCore) instance.sheetDatabaseOpenerRegistry = () => new SheetDatabaseOpenerRegistry(core.opener());
 
   return instance;
 }
@@ -115,6 +118,20 @@ describe.skipIf(!core.built || !hasDatabaseService)('Sheet database agent tools 
     expect(Object.keys(listed.rows[0].values)).toEqual([jobColumn]);
     expect(listed.base_version_id).toBe(v1);
   });
+
+  // risk: data accuracy -- plain range writes must not corrupt the database internals
+  it.each([
+    ['the hidden row id column', 'id'],
+    ['the very-hidden schema sheet', 'schema'],
+  ])('blocks files_sheet_write_range into %s', async(_label, target) => {
+    const sheet = target === 'schema' ? SHEET_DB_SCHEMA_SHEET : 'Jobs';
+    const col = target === 'schema' ? 0 : fixture.headerCol('Jobs', SHEET_DB_ROW_ID_HEADER);
+    const cell = `${ String.fromCharCode(65 + col) }2`;
+    const write = service(server).writeRange(FILE, {}, v1, sheet, cell, [['hijack']]);
+
+    await expect(write).rejects.toThrow(/files_sheetdb_/);
+    expect(server.uploads).toHaveLength(0);
+  });
 });
 
 describe.skipIf(!core.built || sheetDbTools.length === 0)('files_sheetdb_* tools validate input (C12)', () => {
@@ -166,6 +183,19 @@ describe.skipIf(!core.built || sheetDbTools.length === 0)('files_sheetdb_* tools
     expect(saved.db.countRows(saved.sheetId('Jobs'))).toBe(1);
     expect(stale.success).toBe(false);
     expect(JSON.stringify(stale)).toContain('VERSION_CONFLICT');
+  });
+
+  // Catches: tools that pass every spec with an injected core but say "not wired" in the real app
+  it('ships files_sheetdb_describe wired to the database core', async() => {
+    const manifest = sheetDbTools.find(candidate => candidate.name === 'files_sheetdb_describe');
+    const server = new VersionedFilesServer();
+    const workbook = BrightlineJobsWorkbook.typed(core);
+
+    server.seed(FILE, PATH, workbook.bytes);
+    const result = await outcome((await worker(manifest!, server, false)).call({ file_id: FILE }));
+
+    expect(result.success, result.error).toBe(true);
+    expect(JSON.stringify(result.result)).toContain(workbook.sheetId('Jobs'));
   });
 
   // Story (C12): every agent change can be undone with Files restore
