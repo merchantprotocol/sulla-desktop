@@ -65,7 +65,7 @@ export class SpreadsheetUniverSession {
     this.univerAPI = created.univerAPI;
     this.commandService = this.univer.__getInjector().get(ICommandService);
     this.workbook = this.univerAPI.createWorkbook(this.adapter.workbookData(fileName));
-    const firstVisible = document.sheets.find(sheet => !sheet.hidden) ?? document.sheets[0];
+    const firstVisible = document.sheets.find(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_')) ?? document.sheets.find(sheet => !sheet.hidden) ?? document.sheets[0];
 
     if (firstVisible) this.workbook.setActiveSheet(firstVisible.id);
     this.changeSubscription = this.univerAPI.addEvent(this.univerAPI.Event.SheetValueChanged, (event:ISheetValueChangedEventParams) => this.onSheetValueChanged(event));
@@ -74,8 +74,9 @@ export class SpreadsheetUniverSession {
   activateSheet(sheetId:string):boolean {
     if (this.disposed) return false;
     const sheet = this.workbook.getSheetBySheetId(sheetId);
+    const summary = this.document.sheets.find(candidate => candidate.id === sheetId);
 
-    if (!sheet) return false;
+    if (!sheet || !summary || summary.hidden || summary.name.startsWith('_sulla_')) return false;
     this.workbook.setActiveSheet(sheet);
     return true;
   }
