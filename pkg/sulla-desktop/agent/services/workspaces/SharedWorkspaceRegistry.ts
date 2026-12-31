@@ -209,8 +209,8 @@ export class SharedWorkspaceRegistry {
    * parents must exist before `docker create`/`start` binds them (a missing
    * bind source fails the start, and /dev/shm is empty after a VM restart),
    * and `.sulla/agents` holds the session homes. The secret parent is
-   * root-owned 0711: the workspace user can reach its own session dir (0700,
-   * owned by the user) by name but cannot list the other sessions' dirs.
+   * root-owned 0711: a session can reach its own 0700, session-uid-owned dir
+   * by name but cannot list or traverse the other sessions' dirs.
    * Every write under it runs as root (sudo) in the guest.
    */
   private async prepareDirectories(layout: SharedWorkspaceLayout, uid: number, gid: number): Promise<void> {

@@ -77,6 +77,7 @@ export class SharedPackageStore {
   private readonly diskPaths: (workspace: SharedWorkspace) => string[];
   private readonly gate?: WorkspaceResetGate;
   private readonly gitLockWaitSeconds: number;
+  private readonly sessionAccessPrepared = new Set<number>();
 
   constructor(
     private readonly guest: WorkspaceGuestCommands,
@@ -128,6 +129,21 @@ export class SharedPackageStore {
       'mkdir -p "$1/yarn" "$1/npm" "$1/pnpm" "$1/corepack"',
       '[ "$(stat -c %u:%g "$1")" = "$2:$3" ] || chown "$2:$3" "$1" "$1/yarn" "$1/npm" "$1/pnpm" "$1/corepack"',
     ].join('\n'), [SHARED_PACKAGE_STORE_MOUNT, String(uid), String(gid)], { asRoot: true });
+  }
+
+  /** One-time group access for isolated shared-workspace session uids. */
+  async prepareSharedSessionAccess(workspace: SharedWorkspace, gid: number): Promise<void> {
+    if (!Number.isSafeInteger(gid) || gid < 0) throw new Error('Invalid shared package-store group');
+    if (this.sessionAccessPrepared.has(gid)) return;
+    await this.shell.script(workspace.containerName, 'sulla-ws-store-session-access', [
+      'set -eu',
+      'store="$1"; gid="$2"',
+      '[ -d "$store" ] && [ ! -L "$store" ]',
+      'find "$store" -exec chgrp -h "$gid" {} +',
+      'find "$store" -type d -exec chmod 2770 {} +',
+      'find "$store" -type f -exec chmod g+rw {} +',
+    ].join('\n'), [SHARED_PACKAGE_STORE_MOUNT, String(gid)], { asRoot: true });
+    this.sessionAccessPrepared.add(gid);
   }
 
   /** Throws WorkspaceInstallPausedError when the guest disk is below the install floor. */

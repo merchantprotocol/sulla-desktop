@@ -25,7 +25,9 @@ export class AgentContainerClaudeCliShim {
     await this.guestCommand([
       'sh', '-c', [
         'set -eu',
-        'test -d "$1"',
+        // Shared lease dirs are owner-only for the session uid, not the
+        // Desktop guest uid that installs this launcher.
+        'sudo test -d "$1"',
         'target="$1/claude"',
         'umask 077',
         'base64 -d | sudo tee "$target" >/dev/null',

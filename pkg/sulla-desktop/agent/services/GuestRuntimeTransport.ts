@@ -97,9 +97,11 @@ async function existingGuestPath(target: string, roots = GUEST_PATH_ROOTS): Prom
   return assertGuestPath(resolved, roots);
 }
 
-export async function createGuestRuntimeDirectory(parent: string, prefix: string): Promise<string> {
+export async function createGuestRuntimeDirectory(parent: string, prefix: string, options: { parentMode?: number } = {}): Promise<string> {
   const boundedParent = assertGuestPath(parent, [GUEST_RUNTIME_ROOT]);
   const safePrefix = prefix.replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 80) || 'runtime-';
+  const parentMode = options.parentMode ?? 0o700;
+  if (parentMode !== 0o700 && parentMode !== 0o711) throw new Error('Invalid guest runtime parent mode');
   const { uid, gid } = await getGuestRuntimeIdentity();
   const created = await runGuest([
     'sh', '-c',
@@ -111,14 +113,14 @@ export async function createGuestRuntimeDirectory(parent: string, prefix: string
       '[ "$(realpath "$5")" = "$5" ]',
       '[ "$(stat -c %u:%g "$5")" = "$3:$4" ]',
       '[ ! -L "$1" ]',
-      'sudo install -d -m 0700 -o "$3" -g "$4" "$1"',
+      'sudo install -d -m "$6" -o "$3" -g "$4" "$1"',
       'parent=$(realpath "$1")',
       'case "$parent" in "$5"|"$5"/*) ;; *) exit 73;; esac',
       '[ "$(stat -c %u:%g "$parent")" = "$3:$4" ]',
       '[ -w "$parent" ] && [ -x "$parent" ]',
       'mktemp -d "$parent/$2XXXXXXXX"',
     ].join('; '),
-    'sulla-guest-mkdir', boundedParent, safePrefix, String(uid), String(gid), GUEST_RUNTIME_ROOT,
+    'sulla-guest-mkdir', boundedParent, safePrefix, String(uid), String(gid), GUEST_RUNTIME_ROOT, parentMode.toString(8),
   ]);
   return await existingGuestPath(created, [boundedParent]);
 }

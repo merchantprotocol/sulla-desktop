@@ -70,7 +70,11 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
     storageParent = GUEST_PROVIDER_FILES_ROOT,
     options: { containerParent?: string; prefix?: string } = {},
   ): Promise<ContainerProviderFileTransport> {
-    const storageRoot = await createGuestRuntimeDirectory(storageParent, options.prefix ?? 'container-');
+    const storageRoot = await createGuestRuntimeDirectory(storageParent, options.prefix ?? 'container-', {
+      // Shared workspace containers run provider processes as per-session uids;
+      // preserve a traversable parent while the trusted guest uid creates files.
+      ...(options.containerParent ? { parentMode: 0o711 } : {}),
+    });
     // The provider runs as a different UID. Allow traversal without directory
     // listing; the Docker bind remains read-only.
     await chmodGuestPath(storageRoot, 0o711);

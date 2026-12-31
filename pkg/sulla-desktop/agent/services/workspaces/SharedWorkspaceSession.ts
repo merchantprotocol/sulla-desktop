@@ -207,30 +207,106 @@ export class SharedWorkspaceSessionEnvironment {
 }
 
 /**
- * Creates and removes one session's home and tmp dirs in the guest, owned by
- * the workspace user. Paths are re-derived from the session, never taken
- * from input, and every removal is confined to `<state>/agents/sulla-wss-*`.
+ * Creates and removes one session's home and tmp dirs in the guest. Each
+ * session gets a stable uid; only its own home and lease dirs are owner-only.
+ * Paths are re-derived from the session, never taken from input, and every
+ * removal is confined to `<state>/agents/sulla-wss-*`.
  */
 export class SharedWorkspaceSessionDirectories {
+  private static readonly SESSION_UID_MIN = 10_000;
+  private static readonly SESSION_UID_MAX = 59_999;
+
   constructor(
     private readonly guest: WorkspaceGuestCommands,
     private readonly identity: GuestIdentityProvider,
   ) {}
 
-  /** Idempotent. `homeIsNew` tells the launcher whether provider homes must be reset (S2 plan §1, seam 1775). */
-  async prepare(session: SharedWorkspaceSession): Promise<{ homeIsNew: boolean }> {
-    const { uid, gid } = await this.identity.identity();
-    const out = await this.guest.run(['sh', '-c', [
+  /** Idempotent: each session gets a stable, distinct kernel uid across wakes. */
+  async prepare(session: SharedWorkspaceSession, worktreePath: string): Promise<{ homeIsNew: boolean; identity: { uid: number; gid: number } }> {
+    const base = await this.identity.identity();
+    const worktree = path.posix.resolve(worktreePath);
+    if (path.posix.dirname(worktree) !== session.layout.worktreesDir || !/^[A-Za-z0-9_.-]+$/.test(path.posix.basename(worktree))) {
+      throw new Error('Invalid shared-workspace session worktree');
+    }
+
+    const script = [
       'set -eu', 'umask 077',
-      'uid="$1"; gid="$2"; home="$5"',
+      'base_uid="$1"; gid="$2"; session_id="$3"; sessions="$4"; secrets="$5"; provider_files="$6"',
+      'workspace_root="$7"; state="$8"; worktrees="$9"; worktree="${10}"; container="${11}"',
+      'case "$session_id" in sulla-wss-[A-Za-z0-9_-]*) ;; *) exit 73 ;; esac',
+      '[ ! -L "$workspace_root" ] && [ ! -L "$state" ] && [ ! -L "$worktree" ] && [ ! -L "$sessions" ] && [ ! -L "$secrets" ] && [ ! -L "$provider_files" ] && [ -d "$worktree" ]',
+      'session_dir="$sessions/$session_id"; home="$session_dir/home"',
+      '[ ! -L "$session_dir" ] && [ ! -L "$home" ] && [ ! -L "$home/.claude" ] && [ ! -L "$home/.codex" ] && [ ! -L "$home/.gemini" ] && [ ! -L "$session_dir/tmp" ]',
       'new=no; [ -d "$home" ] || new=yes',
-      'shift 2',
-      'for d in "$@"; do [ ! -L "$d" ]; sudo install -d -m 0700 -o "$uid" -g "$gid" "$d"; done',
-      'echo "$new"',
-    ].join('\n'), 'sulla-wss-dirs', String(uid), String(gid),
-    // The parent first: a missing one would otherwise be created root-owned by `install -d`.
-    session.roots.sessionsDir, session.sessionDir, session.homeDir, `${ session.homeDir }/.claude`, `${ session.homeDir }/.codex`, session.tmpDir]);
-    return { homeIsNew: out.trim().split('\n').pop() === 'yes' };
+      // The parent is deliberately not listable or writable by a session. It can traverse only to its own 0700 child.
+      'install -d -m 0711 -o 0 -g 0 "$secrets" "$sessions"',
+      'chown 0:0 "$secrets" "$sessions"; chmod 0711 "$secrets" "$sessions"',
+      // The trusted guest publisher creates provider files as the base uid;
+      // keep that parent writable by it but traversable by session uids.
+      'install -d -m 0711 -o "$base_uid" -g "$gid" "$provider_files"',
+      'chown "$base_uid:$gid" "$provider_files"; chmod 0711 "$provider_files"',
+      'install -d -m 0710 -o "$base_uid" -g "$gid" "$workspace_root" "$state"',
+      'chown "$base_uid:$gid" "$workspace_root" "$state"',
+      'chmod 0710 "$workspace_root" "$state"',
+      'chmod 0710 "$worktrees"',
+      'container_passwd=$(docker exec "$container" cat /etc/passwd)',
+      'active_uids=$(docker exec "$container" sh -c '\''for status in /proc/[0-9]*/status; do [ -r "$status" ] || continue; sed -n "s/^Uid:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p" "$status"; done'\'')',
+      'exec 9>>"$secrets/.session-uid-lock"; chmod 0600 "$secrets/.session-uid-lock"; flock -x 9',
+      'uid_taken() {',
+      '  candidate="$1"; allow_current="${2:-no}"',
+      '  [ "$candidate" != "$base_uid" ] || return 0',
+      '  if printf "%s\\n" "$container_passwd" | awk -F: -v uid="$candidate" '\''$3 == uid { found=1 } END { exit !found }'\''; then return 0; fi',
+      '  if awk -F: -v uid="$candidate" '\''$3 == uid { found=1 } END { exit !found }'\'' /etc/passwd; then return 0; fi',
+      '  if [ "$allow_current" != yes ] && printf "%s\\n" "$active_uids" | grep -qx "$candidate"; then return 0; fi',
+      '  for entry in "$sessions"/sulla-wss-* "$secrets"/*; do',
+      '    [ -e "$entry" ] || continue',
+      '    [ "$entry" = "$session_dir" ] && continue',
+      '    case "$entry" in "$secrets/$session_id".*) continue ;; esac',
+      '    [ "$(stat -c %u "$entry")" = "$candidate" ] && return 0',
+      '  done',
+      '  return 1',
+      '}',
+      'session_uid=""',
+      'if [ -d "$session_dir" ]; then',
+      '  existing_uid=$(stat -c %u "$session_dir")',
+      `  if [ "$existing_uid" -ge "${ SharedWorkspaceSessionDirectories.SESSION_UID_MIN }" ] && [ "$existing_uid" -le "${ SharedWorkspaceSessionDirectories.SESSION_UID_MAX }" ] && ! uid_taken "$existing_uid" yes; then session_uid="$existing_uid"; fi`,
+      'fi',
+      'candidate=' + SharedWorkspaceSessionDirectories.SESSION_UID_MIN,
+      `while [ -z "$session_uid" ] && [ "$candidate" -le "${ SharedWorkspaceSessionDirectories.SESSION_UID_MAX }" ]; do`,
+      '  if ! uid_taken "$candidate"; then session_uid="$candidate"; fi',
+      '  candidate=$((candidate + 1))',
+      'done',
+      '[ -n "$session_uid" ] || { echo "No shared-workspace session uid is available" >&2; exit 73; }',
+      // Probe the exact Docker exec identity before assigning any lease to it; unsupported user namespaces fail closed.
+      'docker exec --user "$session_uid:$gid" "$container" /bin/true',
+      'install -d -m 0700 -o "$session_uid" -g "$gid" "$session_dir" "$home" "$home/.claude" "$home/.codex" "$home/.gemini" "$session_dir/tmp"',
+      'find "$session_dir" -exec chown -h "$session_uid:$gid" {} +',
+      'find "$session_dir" -type d -exec chmod 0700 {} +',
+      // The worktree uid is session-specific; the shared workspace group preserves existing git-manager access.
+      'find "$worktree" -exec chown -h "$session_uid:$gid" {} +',
+      'find "$worktree" -type d -exec chmod 2770 {} +',
+      'find "$worktree" -type f -exec chmod g+rw {} +',
+      // Git metadata is shared by worktrees. Enable group writes once, then Git keeps future metadata group-writable.
+      'permissions_marker="$state/.session-uid-git-permissions-v1"',
+      'if [ ! -e "$permissions_marker" ]; then',
+      '  docker exec --user 0:0 "$container" sh -c '\''set -eu; main="$1"; gid="$2"; base_uid="$3"; lock="$4"; exec 9>"$lock"; flock -x 9; git_dir=$(git -C "$main" rev-parse --git-common-dir); case "$git_dir" in /*) ;; *) git_dir="$main/$git_dir" ;; esac; case "$git_dir" in "$main/.git") ;; *) exit 73 ;; esac; [ -d "$git_dir" ] && [ ! -L "$git_dir" ]; find "$git_dir" -exec chgrp -h "$gid" {} +; find "$git_dir" -type d -exec chmod 2770 {} +; find "$git_dir" -type f -exec chmod g+rw {} +; git config --file "$git_dir/config" core.sharedRepository group; chown "$base_uid:$gid" "$git_dir/config"; chmod 0660 "$git_dir/config"'\'' sulla-wss-git-permissions "$workspace_root/main" "$gid" "$base_uid" "$state/git.lock"',
+      '  install -m 0600 -o 0 -g 0 /dev/null "$permissions_marker"',
+      'fi',
+      // Previously created lease dirs for this holder are upgraded too; unrelated holders remain inaccessible.
+      'for old_secret in "$secrets/$session_id".*; do [ -d "$old_secret" ] || continue; [ ! -L "$old_secret" ]; find "$old_secret" -exec chown -h "$session_uid:$gid" {} +; chmod 0700 "$old_secret"; done',
+      'printf "%s %s\\n" "$new" "$session_uid"',
+    ].join('\n');
+    const out = await this.guest.run([
+      'sudo', 'sh', '-c', script, 'sulla-wss-dirs', String(base.uid), String(base.gid), session.sessionId,
+      session.roots.sessionsDir, session.roots.secretsParent, session.roots.providerFilesParent,
+      session.layout.root, session.layout.stateDir, session.layout.worktreesDir, worktree, session.containerName,
+    ], undefined, 5 * 60_000);
+    const result = /^(yes|no) ([0-9]+)$/.exec(out.trim().split('\n').pop() ?? '');
+    const uid = Number(result?.[2]);
+    if (!result || !Number.isSafeInteger(uid) || uid < SharedWorkspaceSessionDirectories.SESSION_UID_MIN || uid > SharedWorkspaceSessionDirectories.SESSION_UID_MAX) {
+      throw new Error('Shared-workspace session uid allocation returned an invalid result');
+    }
+    return { homeIsNew: result[1] === 'yes', identity: { uid, gid: base.gid } };
   }
 
   async remove(session: SharedWorkspaceSession): Promise<void> {

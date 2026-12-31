@@ -1176,7 +1176,7 @@ async function provisionContainerSecrets(
     [
       'set -eu', 'umask 077',
       'sudo install -d -m 0700 -o "$2" -g "$3" "$1"',
-      '[ "$(stat -c %u:%g "$1")" = "$2:$3" ]',
+      '[ "$(sudo stat -c %u:%g "$1")" = "$2:$3" ]',
       [
         'while IFS="$(printf "\t")" read -r key value; do',
         '[ -n "$key" ] || continue',
@@ -1270,7 +1270,10 @@ class GuestSessionLeaseFiles implements SessionLeaseFiles {
     const target = this.target(name);
     // Stage outside the container mount, on the same tmpfs. Publish with a
     // rename; never open a worker-provided link or recreate a retired mount.
-    await guestExec(['python3', '-c', [
+    // The lease directory is owned by this shared session's uid (not the
+    // Desktop guest uid). Publish and revoke as root so a sibling session can
+    // neither create nor remove entries in another session's 0700 directory.
+    await guestExec(['sudo', 'python3', '-c', [
       'import os, sys, tempfile',
       'target, uid, gid, stage = sys.argv[1:]',
       'fd, tmp = tempfile.mkstemp(dir=stage)',
@@ -1284,7 +1287,7 @@ class GuestSessionLeaseFiles implements SessionLeaseFiles {
   }
 
   async remove(name: string): Promise<void> {
-    await guestExec(['rm', '-f', '--', this.target(name)]);
+    await guestExec(['sudo', 'rm', '-f', '--', this.target(name)]);
   }
 
   /**
@@ -1317,6 +1320,8 @@ interface ContainerProviderTransportOptions {
   secretMountPath?: string;
   /** Shared-workspace session env (HOME, provider homes, tmp, session dir); passed as `docker exec --env` before the command's own env. */
   sessionEnv?:   Readonly<Record<string, string>>;
+  /** Per-session UID for shared workspaces; absent for unchanged single-agent containers. */
+  sessionUser?:  string;
   /** Runs in front of the provider command inside the container (AgentSessionDirectory.DROP_ENV). */
   commandPrefix?: readonly string[];
   files:         ContainerProviderFileTransport;
@@ -1419,7 +1424,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
     if (!/^[a-zA-Z0-9._/-]+$/.test(command.executable)) throw new Error('Container provider executable is invalid');
     const cwd = assertWorkspacePath(this.options.workspacePath, command.cwd ?? this.options.workspacePath);
     const pidFile = `/tmp/sulla-provider-${ crypto.randomUUID() }.pid`;
-    const args = ['exec', '--', 'docker', 'exec', '--interactive', '--workdir', cwd, ...this.sessionEnvFlags()];
+    const args = ['exec', '--', 'docker', 'exec', '--interactive', ...this.sessionUserFlags(), '--workdir', cwd, ...this.sessionEnvFlags()];
     const environment: Record<string, string> = {};
     for (const [key, value] of Object.entries(command.env ?? {})) {
       if (!/^[A-Z][A-Z0-9_]*$/.test(key) || typeof value !== 'string' || /[\0\r\n]/.test(value)) {
@@ -1448,6 +1453,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
         'umask 077',
         'printf "%s %s\\n" "$$" "$(cut -d " " -f 22 /proc/$$/stat)" > "$1"',
         'shift',
+        ...(this.options.sessionUser ? ['umask 0002'] : []),
         'exec "$@"',
       ].join('; '),
       'sulla-provider', pidFile, command.executable, ...command.args,
@@ -1528,6 +1534,13 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
       });
   }
 
+  private sessionUserFlags(): string[] {
+    const user = this.options.sessionUser;
+    if (!user) return [];
+    if (!/^[1-9][0-9]{0,9}:[0-9]{1,10}$/.test(user)) throw new Error('Container session user is invalid');
+    return ['--user', user];
+  }
+
   private assertLive(): void {
     if (this.options.lifecycle.aborted) {
       throw new ContainerLifecycleLostError(new Error(`Agent container ${ this.options.containerName } lifecycle already ended`));
@@ -1535,12 +1548,17 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
   }
 
   private async configureAntigravityHome(): Promise<void> {
-    await new AntigravityDirectAuthService().syncContainerHome(this.options.containerName);
+    const homeDirectory = this.options.sessionEnv?.HOME;
+    if (this.options.sessionUser && !homeDirectory) throw new Error('Shared Antigravity session home is unavailable');
+    await new AntigravityDirectAuthService().syncContainerHome(
+      this.options.containerName,
+      this.options.sessionUser && homeDirectory ? { homeDirectory, user: this.options.sessionUser } : undefined,
+    );
   }
 
   private async configureCodexHome(): Promise<void> {
     await guestExec([
-      'docker', 'exec', ...this.sessionEnvFlags(['HOME', 'CODEX_HOME']), this.options.containerName, '/bin/sh', '-c',
+      'docker', 'exec', ...this.sessionUserFlags(), ...this.sessionEnvFlags(['HOME', 'CODEX_HOME']), this.options.containerName, '/bin/sh', '-c',
       'codex features disable plugins >/dev/null; codex features disable remote_plugin >/dev/null',
     ]).catch(error => {
       // The container ended under us; the provider spawn reports that loss itself.
@@ -1551,7 +1569,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
 
   private cleanupCodexPluginTemp(): void {
     guestExec([
-      'docker', 'exec', ...this.sessionEnvFlags(['HOME', 'CODEX_HOME']), this.options.containerName, '/bin/sh', '-c', [
+      'docker', 'exec', ...this.sessionUserFlags(), ...this.sessionEnvFlags(['HOME', 'CODEX_HOME']), this.options.containerName, '/bin/sh', '-c', [
         'if pgrep -x codex >/dev/null 2>&1; then exit 0; fi',
         'd="$CODEX_HOME/.tmp"',
         '[ ! -d "$d" ] || find "$d" -mindepth 1 -maxdepth 1 \\( -name "plugins-clone-*" -o -name plugins -o -name "git-*" \\) -exec rm -rf -- {} +',
@@ -1565,7 +1583,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
     if (!pidFile) return;
     const signal = request.signal === 'INT' ? 'TERM' : request.signal;
     const script = buildContainerProviderKillScript();
-    const run = guestExec(['docker', 'exec', this.options.containerName, '/bin/sh', '-c', script, 'sulla-kill', pidFile, signal]);
+    const run = guestExec(['docker', 'exec', ...this.sessionUserFlags(), this.options.containerName, '/bin/sh', '-c', script, 'sulla-kill', pidFile, signal]);
     if (!request.confirm) {
       await run.catch(() => {});
       return;
@@ -1995,6 +2013,8 @@ export async function createAgentContainerLifecycle(
     const [{ identity, deviceId }, subject, toolsReady] = await Promise.all([
       identityTask, subjectTask, toolsServiceTask,
     ]);
+    // Shared sessions receive a distinct kernel uid; single-agent containers keep their original identity.
+    const sessionIdentity = sharedJoin?.identity ?? identity;
     if (!subject) throw new Error('Agent capability requires an authenticated user identity');
     if (!toolsReady) {
       throw new AgentLaunchError('Sulla is still starting its tools', true,
@@ -2094,7 +2114,7 @@ export async function createAgentContainerLifecycle(
 
     const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
       scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LAUNCHER_CAPABILITY_LIFETIME_MS,
-      new GuestSessionLeaseFiles(sharedJoin ? sharedJoin.session.secretGuestDir(capabilityJti) : `/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version,
+      new GuestSessionLeaseFiles(sharedJoin ? sharedJoin.session.secretGuestDir(capabilityJti) : `/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, sessionIdentity), version,
       Infinity, capabilityRun,
       () => containerStarted ? verifyReusable() : Promise.resolve({ reusable: true }),
       reason => closeForLostLiveness(reason, 'ContainerSessionLeases.prepare'),
@@ -2168,7 +2188,7 @@ export async function createAgentContainerLifecycle(
       .then(files => { providerFiles = files; return files });
     const secretsTask = phase('secrets', () => hold.published.then(() => provisionContainerSecrets(`${ containerName }-${ capabilityJti }`, {
       SULLA_API_TOKEN: issuer.issue(toolSession!.id), SULLA_TOOL_SESSION: toolSession!.id,
-    }, identity, sharedJoin?.session.secretGuestDir(capabilityJti)))).then(directory => { secretDir = directory; return directory });
+    }, sessionIdentity, sharedJoin?.session.secretGuestDir(capabilityJti)))).then(directory => { secretDir = directory; return directory });
     // Shared: like a retained container, the session inherits the workspace container's create-time trust env
     // (checked against the egress state at join), so no binds or env of its own.
     const egressTask = phase('egress', () => sharedJoin
@@ -2209,7 +2229,7 @@ export async function createAgentContainerLifecycle(
     providerFiles = providerFilesResult.value;
     secretDir = secretsResult.value;
     // Nested `claude` runs are optional: a failed launcher install must not block the agent itself.
-    await claudeCliShim.install(secretDir, identity).catch(() => {
+    await claudeCliShim.install(secretDir, sessionIdentity).catch(() => {
       log.warn('[AgentContainer] Claude CLI launcher install failed; nested claude runs will use the plain CLI');
     });
     workspacePath = dirs.workspace;
@@ -2254,7 +2274,12 @@ export async function createAgentContainerLifecycle(
       })
       : undefined;
     const sharedExec: AgentContainerExecTarget | undefined = sharedJoin && sharedSessionEnv
-      ? { container: sharedJoin.session.containerName, workdir: sharedJoin.worktree.path, env: sharedSessionEnv }
+      ? {
+        container: sharedJoin.session.containerName,
+        workdir:   sharedJoin.worktree.path,
+        user:      `${ sessionIdentity.uid }:${ sessionIdentity.gid }`,
+        env:       sharedSessionEnv,
+      }
       : undefined;
     const dropSessionDirEnv = AgentSessionDirectory.namesDefault(retainedContainer?.details?.Config?.Env);
     const binding: AgentContainerRuntimeBinding = { ...toolBinding, workspacePath, ...(sharedExec ? { exec: sharedExec } : {}), ...(dropSessionDirEnv ? { dropSessionDirEnv } : {}) };
@@ -2420,7 +2445,7 @@ export async function createAgentContainerLifecycle(
       containerName,
       sharedJoin?.session.homeDir ?? '/home/sulla',
       containerSecretMountPath,
-      identity,
+      sessionIdentity,
     ).catch(() => {
       log.warn('[AgentContainer] Claude login profile install failed; login shells may not find the nested Claude launcher');
     });
@@ -2434,7 +2459,7 @@ export async function createAgentContainerLifecycle(
       : `[AgentContainer] ${ containerName } started on network ${ AGENT_NETWORK }`);
     // Shared: the probe is the session's first exec in its worktree (W2's "first docker exec --workdir").
     const probeMcp = () => preparation.guestExec([
-      'docker', 'exec', ...(sharedJoin ? ['--workdir', sharedJoin.worktree.path] : []), containerName, 'curl', '--fail', '--silent', '--show-error', '--max-time', '2',
+      'docker', 'exec', ...(sharedJoin ? ['--user', `${ sessionIdentity.uid }:${ sessionIdentity.gid }`, '--workdir', sharedJoin.worktree.path] : []), containerName, 'curl', '--fail', '--silent', '--show-error', '--max-time', '2',
       `${ mcpUrl.origin }${ mcpUrl.pathname.replace(/\/mcp$/, '/healthz') }`,
     ]).then(() => undefined);
     await phase('mcpProbe', () => probeAgentMcpHost(
@@ -2623,9 +2648,10 @@ export async function createAgentContainerLifecycle(
       bridgeEndpoint: claudeBridgeUrl,
       secretMountPath: containerSecretMountPath,
       ...(sharedJoin && sharedSessionEnv ? { sessionEnv: sharedSessionEnv } : {}),
+      ...(sharedJoin ? { sessionUser: `${ sessionIdentity.uid }:${ sessionIdentity.gid }` } : {}),
       ...(dropSessionDirEnv ? { commandPrefix: AgentSessionDirectory.DROP_ENV } : {}),
       files:          providerFiles,
-      identity,
+      identity:       sessionIdentity,
       bridgeFor,
       lifecycle:      lifecycleAbort.signal,
       ownsBridge:     ref => providerBridgeRefs.has(ref),
