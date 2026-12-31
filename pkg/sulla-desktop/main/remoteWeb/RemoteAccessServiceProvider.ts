@@ -9,6 +9,7 @@ import path from 'node:path';
 import { app } from 'electron';
 
 import { hostPort } from '@pkg/utils/instance';
+import type { TailnetStatus } from '@pkg/shared/tailscale';
 
 import { DEFAULT_REMOTE_LOCAL_PORT, RemoteAccessAuth } from './RemoteAccessAuth';
 import { RemoteAccessCoordinator } from './RemoteAccessCoordinator';
@@ -31,7 +32,7 @@ import { TailscaleServeService, type TailscaleCliProvider, type TailscaleCliProv
 
 interface SullaTailscaleApiContract {
   cli(): { binary: string; baseArgs: string[] } | null;
-  status(): Promise<TailscaleCliProviderStatus>;
+  status(): Promise<TailnetStatus>;
   agentFor(url: string): Promise<import('http').Agent>;
 }
 
@@ -44,8 +45,7 @@ class BuiltInTailscaleCliProvider implements TailscaleCliProvider {
   private instancePromise: Promise<SullaTailscaleApiContract | null> | null = null;
 
   constructor(private readonly loadModule: () => Promise<unknown> = async() => {
-    const modulePath = '../tailscale/SullaTailscale';
-    return import(modulePath);
+    return import('@pkg/main/tailscale/SullaTailscale');
   }) {}
 
   async cli(): Promise<{ binary: string; baseArgs: string[] } | null> {
@@ -68,7 +68,12 @@ class BuiltInTailscaleCliProvider implements TailscaleCliProvider {
       this.instancePromise = this.loadModule().then((loaded) => {
         const runtime = loaded as SullaTailscaleModuleContract;
         return runtime.SullaTailscale?.instance() ?? null;
-      }).catch(() => null);
+      }).catch((error: unknown) => {
+        // Reset so the next call retries instead of caching the failure forever.
+        this.instancePromise = null;
+        console.warn('[RemoteAccess] Built-in Tailscale runtime failed to load:', error instanceof Error ? error.message : String(error));
+        return null;
+      });
     }
     return this.instancePromise;
   }

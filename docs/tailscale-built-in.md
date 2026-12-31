@@ -6,6 +6,7 @@ Epic C ships Tailscale inside Sulla Desktop and gives everything else one main-p
 - Sulla bundles the open-source `tailscaled` + `tailscale` CLI (BSD-3, pinned version, darwin arm64 + x64, signed and notarized with the app, notices in the app's licenses).
 - Sulla runs its own `tailscaled` as a normal user process in **userspace-networking** mode (`--tun=userspace-networking`), with its own state dir (`<userData>/tailscale/`), its own socket and a random UDP port. No system extension, no admin prompt, no kernel or route changes, no VPN icon.
 - Because userspace mode doesn't change the Mac's routing table, **outbound** traffic to tailnet peers goes through a loopback SOCKS5/HTTP proxy that Sulla's tailscaled opens. Callers never build that themselves: use `dial`/`agentFor` below.
+- The SOCKS5 and HTTP proxy ports have no authentication: any local process can use them. Remote Access and Epic A must check pairing on every request and must never trust tailnet origin alone.
 - **Coexistence (C3):** if the Tailscale app is already running and signed in on this Mac, Sulla uses it (`mode: 'system'`) and does not start its own daemon. Otherwise Sulla uses the built-in one (`mode: 'built-in'`). The user can force built-in in Settings. Both can run at once without breaking each other.
 
 ## Where to get it
@@ -27,7 +28,8 @@ Main process only: `SullaTailscale.instance()`. Renderer code uses IPC (`tailsca
   `TailnetPeer { nodeId, hostName, dnsName, ips: string[], os, online, lastSeen: string|null, userLogin, isSulla?: boolean }`
   Epic A filters this down to *paired* Macs; this API does not know about pairing.
 - `dial(host: string, port: number, { timeoutMs? }): Promise<net.Socket>`: TCP to a tailnet host (100.x IP or MagicDNS name) over whichever mode is active.
-- `agentFor(url: string): http.Agent | https.Agent | undefined`: agent to pass to Node `http(s).request` / undici so a request to `https://<peer>.<tailnet>.ts.net:<port>` reaches the peer's Remote Access (Tailscale Serve) endpoint. `undefined` = use the normal network (system mode).
+- `agentFor(url: string): Promise<http.Agent | https.Agent>`: agent to pass to Node `http(s).request` so a request to `https://<peer>.<tailnet>.ts.net:<port>` reaches the peer's Remote Access (Tailscale Serve) endpoint. Throws `TailscaleError('not_enabled')` when no live Tailscale route exists; it never signals callers to fall back to the normal network.
+- `dispatcherFor(url: string): Promise<undici.Dispatcher>`: an Undici dispatcher for a tailnet peer, with TCP connections routed through `dial()` and HTTPS SNI set to the peer's MagicDNS name.
 - `cli(): { binary: string, baseArgs: string[] } | null`: how to call the matching `tailscale` CLI (built-in adds `--socket=...`). Used by `TailscaleServeService`; system CLI stays the fallback.
 - `on(listener)`: events `status-changed`, `peers-changed`.
 - Errors: `TailscaleError.code` = `not_enabled | needs_login | daemon_failed | peer_unreachable | timeout`.

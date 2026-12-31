@@ -54,12 +54,13 @@ export class TailscaleCliResolver {
   async resolve(): Promise<TailscaleCliResolution> {
     const { provider } = this.deps;
     let providerStatus: TailscaleCliProviderStatus | null = null;
-    let allowLegacyFallback = !provider;
+    const allowLegacyFallback = !provider;
 
     if (provider?.status) {
       try {
+        // A configured provider that reports no status means the built-in
+        // runtime is unavailable; never fall back to the system node here.
         providerStatus = await provider.status();
-        allowLegacyFallback = providerStatus === null;
       } catch {
         return { cli: null, providerStatus: null };
       }
