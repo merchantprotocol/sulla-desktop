@@ -21,9 +21,9 @@ export interface HeartbeatAgentResolution {
   agentConfig: LoadedAgentConfig;
   /** Set on thread metadata only when the selected agent has no model of its own. */
   metadataModelChoice?: AgentModelChoice;
-  /** The selected agent choice or Heartbeat default, for provenance and model preflight. */
+  /** The human Heartbeat pin, selected agent choice, or Heartbeat default, for provenance and preflight. */
   modelChoice?: AgentModelChoice;
-  modelChoiceSource: 'agent' | 'heartbeat_default';
+  modelChoiceSource: 'agent' | 'heartbeat_default' | 'settings';
   heartbeatDefaultModelChoice?: AgentModelChoice;
   workerModelRoute?: WorkerModelRoute;
   heartbeatRun: HeartbeatRunProvenance;
@@ -41,6 +41,8 @@ export interface HeartbeatAgentResolverDependencies {
   resolveAgent: (agentId: string) => Promise<RoutableAgent | null>;
   findAgent: (agentId: string) => Promise<{ enabled: boolean; status: string } | null>;
   loadAgentConfig: (agentId: string) => Promise<LoadedAgentConfig>;
+  /** The legacy Heartbeat provider/model pin, used only when Defaults has no exact pin. */
+  legacyHeartbeatPin?: () => Promise<AgentModelChoice | undefined>;
   resolveWorkerRoute?: (agentId: string) => Promise<WorkerModelRoute | undefined>;
   providerConnectionState?: (providerId: string) => Promise<HeartbeatProviderConnectionState>;
   isCoreAgent: (agentId: string) => boolean;
@@ -63,11 +65,14 @@ export class HeartbeatAgentResolver {
   async resolve(heartbeatAgentId: string, choice: ModelDefaultChoice): Promise<HeartbeatAgentResolution> {
     const startedAt = new Date().toISOString();
     const assignedAgentId = choice.kind === 'agent' ? choice.agentId : heartbeatAgentId;
-    const defaultModelChoice = choice.kind === 'model'
+    let humanPinnedModelChoice = this.humanPinnedModelChoice(choice);
+    if (!humanPinnedModelChoice) humanPinnedModelChoice = await this.dependencies.legacyHeartbeatPin?.();
+    const defaultModelChoice = humanPinnedModelChoice ?? (choice.kind === 'model'
       ? choice.choice
-      : choice.modelChoice ?? { mode: 'list' as const };
-    // A model default is the explicit pick, so the running agent's own model mapping is never read.
-    const usesOwnModel = choice.kind === 'agent';
+      : choice.modelChoice ?? { mode: 'list' as const });
+    const defaultModelChoiceSource = humanPinnedModelChoice ? 'settings' : 'heartbeat_default';
+    // A model default or human pin is explicit, so the running agent's own model mapping is never read.
+    const usesOwnModel = choice.kind === 'agent' && !humanPinnedModelChoice;
     let assigned: { route?: LoadedRoute; reason?: string };
     try {
       assigned = await this.loadRoutableAgent(assignedAgentId, 'assigned_agent', usesOwnModel);
@@ -81,14 +86,23 @@ export class HeartbeatAgentResolver {
         heartbeatAgentId,
         startedAt,
         defaultModelChoice,
-        choice.kind === 'agent' ? 'agent' : 'heartbeat_default',
+        humanPinnedModelChoice ? 'settings' : choice.kind === 'agent' ? 'agent' : 'heartbeat_default',
         assigned.reason,
       );
     }
     if (assigned.route) {
-      // A model-mode default is the explicit pick for this row, so it wins over
-      // any model that the shipped Heartbeat agent might own itself.
-      return this.result(assignedAgentId, assigned.route, startedAt, false, undefined, defaultModelChoice, choice.kind === 'model');
+      // A model-mode default or human pin is the explicit pick for this run, so it
+      // wins over any model that the selected agent might own itself.
+      return this.result(
+        assignedAgentId,
+        assigned.route,
+        startedAt,
+        false,
+        undefined,
+        defaultModelChoice,
+        choice.kind === 'model' || Boolean(humanPinnedModelChoice),
+        defaultModelChoiceSource,
+      );
     }
 
     if (choice.kind === 'agent' && assigned.reason?.startsWith('assigned_agent_model_unavailable:')) {
@@ -99,7 +113,7 @@ export class HeartbeatAgentResolver {
     // unloadable: the shipped Heartbeat agent runs the wake and the audit records why.
     const pickedReason = this.pickedAgentReason(assignedAgentId, assigned.reason);
     if (assignedAgentId === heartbeatAgentId) {
-      return this.failedResolution(assignedAgentId, heartbeatAgentId, startedAt, defaultModelChoice, pickedReason);
+      return this.failedResolution(assignedAgentId, heartbeatAgentId, startedAt, defaultModelChoice, pickedReason, defaultModelChoiceSource);
     }
     let heartbeat: { route?: LoadedRoute; reason?: string };
     try {
@@ -110,10 +124,19 @@ export class HeartbeatAgentResolver {
     }
     if (!heartbeat.route) {
       const reason = this.appendReason(pickedReason, this.pickedAgentReason(heartbeatAgentId, heartbeat.reason));
-      return this.failedResolution(assignedAgentId, heartbeatAgentId, startedAt, defaultModelChoice, reason!);
+      return this.failedResolution(assignedAgentId, heartbeatAgentId, startedAt, defaultModelChoice, reason!, defaultModelChoiceSource);
     }
-    // A model default stays the explicit model pick; an agent default lets Heartbeat use its own model.
-    return this.result(assignedAgentId, heartbeat.route, startedAt, true, pickedReason, defaultModelChoice, choice.kind === 'model');
+    // A model default or settings pin stays the explicit model pick; an agent default lets Heartbeat use its own model.
+    return this.result(
+      assignedAgentId,
+      heartbeat.route,
+      startedAt,
+      true,
+      pickedReason,
+      defaultModelChoice,
+      choice.kind === 'model' || Boolean(humanPinnedModelChoice),
+      defaultModelChoiceSource,
+    );
   }
 
   skipForUnavailableSettings(heartbeatAgentId: string, reason = 'heartbeat_default_unavailable'): HeartbeatAgentResolution {
@@ -161,7 +184,9 @@ export class HeartbeatAgentResolver {
   fallbackReasonFor(resolution: HeartbeatAgentResolution, error: unknown): string {
     const prefix = resolution.modelChoiceSource === 'agent'
       ? 'assigned_agent_model_unavailable'
-      : 'heartbeat_default_model_unavailable';
+      : resolution.modelChoiceSource === 'settings'
+        ? 'heartbeat_settings_model_unavailable'
+        : 'heartbeat_default_model_unavailable';
     return resolution.modelChoice
       ? this.modelUnavailableReason(prefix, resolution.modelChoice, error)
       : `${ prefix }: ${ error instanceof Error ? error.message : String(error) }`;
@@ -209,7 +234,9 @@ export class HeartbeatAgentResolver {
     const isAssignedRoute = current.agentId === current.heartbeatRun.assignedAgentId;
     const prefix = current.modelChoiceSource === 'agent'
       ? isAssignedRoute ? 'assigned_agent_model_temporarily_unavailable' : 'heartbeat_agent_model_temporarily_unavailable'
-      : 'heartbeat_default_model_temporarily_unavailable';
+      : current.modelChoiceSource === 'settings'
+        ? 'heartbeat_settings_model_temporarily_unavailable'
+        : 'heartbeat_default_model_temporarily_unavailable';
     const detail = redactLLMFailureMessage(error);
     const fallbackReason = this.appendReason(current.heartbeatRun.fallbackReason, `${ prefix }: ${ detail }`);
     return {
@@ -270,6 +297,7 @@ export class HeartbeatAgentResolver {
     fallbackReason: string | undefined,
     heartbeatDefaultModelChoice: AgentModelChoice,
     forceHeartbeatDefault = false,
+    forcedModelChoiceSource: 'heartbeat_default' | 'settings' = 'heartbeat_default',
   ): HeartbeatAgentResolution {
     const workerModelRoute = forceHeartbeatDefault ? undefined : route.workerModelRoute;
     const ownership = this.modelOwnership.resolve({
@@ -277,9 +305,11 @@ export class HeartbeatAgentResolver {
       modelChoiceExplicit: route.agentConfig?.modelChoiceExplicit === true,
       workerModelRoute,
     });
-    const modelChoiceSource = forceHeartbeatDefault || !ownership.hasOwnModel ? 'heartbeat_default' : 'agent';
+    const modelChoiceSource = forceHeartbeatDefault
+      ? forcedModelChoiceSource
+      : ownership.hasOwnModel ? 'agent' : 'heartbeat_default';
     const modelChoice = modelChoiceSource === 'agent' ? ownership.modelChoice! : heartbeatDefaultModelChoice;
-    const metadataModelChoice = modelChoiceSource === 'heartbeat_default' ? heartbeatDefaultModelChoice : undefined;
+    const metadataModelChoice = modelChoiceSource !== 'agent' ? heartbeatDefaultModelChoice : undefined;
     const heartbeatRun: HeartbeatRunProvenance = {
       assignedAgentId,
       ranAsAgentId: route.agentId,
@@ -339,7 +369,7 @@ export class HeartbeatAgentResolver {
     heartbeatAgentId: string,
     startedAt: string,
     modelChoice: AgentModelChoice,
-    modelChoiceSource: 'agent' | 'heartbeat_default',
+    modelChoiceSource: 'agent' | 'heartbeat_default' | 'settings',
     fallbackReason: string,
   ): HeartbeatAgentResolution {
     const heartbeatRun: HeartbeatRunProvenance = {
@@ -415,6 +445,7 @@ export class HeartbeatAgentResolver {
     startedAt: string,
     heartbeatDefaultModelChoice: AgentModelChoice,
     failureReason: string,
+    modelChoiceSource: 'heartbeat_default' | 'settings',
   ): HeartbeatAgentResolution {
     const heartbeatRun: HeartbeatRunProvenance = {
       assignedAgentId,
@@ -422,7 +453,7 @@ export class HeartbeatAgentResolver {
       fellBack: assignedAgentId !== heartbeatAgentId,
       fallbackReason: failureReason,
       modelChoice: heartbeatDefaultModelChoice,
-      modelChoiceSource: 'heartbeat_default',
+      modelChoiceSource,
       startedAt,
       resolvedProvider: null,
       resolvedModel: null,
@@ -432,7 +463,7 @@ export class HeartbeatAgentResolver {
       agentId: heartbeatAgentId,
       agentConfig: undefined,
       modelChoice: heartbeatDefaultModelChoice,
-      modelChoiceSource: 'heartbeat_default',
+      modelChoiceSource,
       heartbeatDefaultModelChoice,
       heartbeatRun,
       failed: true,
@@ -458,5 +489,10 @@ export class HeartbeatAgentResolver {
   private appendReason(current: string | undefined, reason: string | undefined): string | undefined {
     if (!reason) return current;
     return current ? `${ current }; ${ reason }` : reason;
+  }
+
+  private humanPinnedModelChoice(choice: ModelDefaultChoice): AgentModelChoice | undefined {
+    const modelChoice = choice.kind === 'model' ? choice.choice : choice.modelChoice;
+    return modelChoice?.mode === 'pin' ? modelChoice : undefined;
   }
 }
