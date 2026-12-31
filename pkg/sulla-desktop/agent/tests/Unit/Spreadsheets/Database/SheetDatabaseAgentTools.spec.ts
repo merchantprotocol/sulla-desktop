@@ -93,16 +93,25 @@ describe.skipIf(!core.built || !hasDatabaseService)('Sheet database agent tools 
     expect(server.history(FILE)).toHaveLength(2);
   });
 
-  // risk: data accuracy -- a stale agent must not overwrite a person's newer save
-  it('refuses a stale base version with VERSION_CONFLICT and uploads nothing', async() => {
-    const newer = server.writeBehindTheAgentsBack(FILE, fixture.bytes);
-    const result = await service(server).applyDatabaseOperations(FILE, {}, v1, statusTo('Done'), AGENT);
+  // Story: a person renames the job while an agent, still on the old version, marks it Done; both edits survive
+  // Catches: a stale agent write that overwrites the person's newer version, or that uploads against the old base
+  // risk: data accuracy -- stale bases conflict, reopen the newest version and replay (Opus plan review rule)
+  it('replays a stale-base edit onto the newer version and keeps the person\'s newer edit', async() => {
+    const person = fixture.reopen();
 
-    expect(result).toMatchObject({ status: 'conflict', code: 'VERSION_CONFLICT', current_version_id: newer });
-    expect(server.uploads).toHaveLength(0);
+    person.applyOk([{ op: 'update-row', sheetId: person.sheetId('Jobs'), rowId: job, values: person.values('Jobs', { Job: 'Water heater swap (renamed)' }) }]);
+    const newer = server.writeBehindTheAgentsBack(FILE, person.save());
+    const result = await service(server).applyDatabaseOperations(FILE, {}, v1, statusTo('Done'), AGENT);
+    const saved = BrightlineJobsWorkbook.open(core, server.current(FILE).bytes);
+
+    expect(result).toMatchObject({ status: 'saved', base_version_id: v1, replayed_from_version_id: newer, version_id: server.current(FILE).id });
+    expect(server.uploads).toHaveLength(1);
+    expect(server.uploads[0].path).toContain(`baseVersionId=${ newer }`);
+    expect(saved.value('Jobs', job, 'Status')).toMatchObject({ type: 'status', label: 'Done' });
+    expect(BrightlineJobsWorkbook.text(saved.cell('Jobs', job, 'Job'))).toBe('Water heater swap (renamed)');
   });
 
-  it('turns a conflict at upload time into VERSION_CONFLICT', async() => {
+  it('returns VERSION_CONFLICT and keeps the person\'s version when every replay loses the upload race', async() => {
     const files = service(server);
     const original = server.request.bind(server);
 
@@ -179,8 +188,9 @@ describe.skipIf(!core.built || sheetDbTools.length === 0)('files_sheetdb_* tools
     expect(server.textFiles.size).toBe(0);
   });
 
-  // risk: data accuracy
-  it('adds a row end to end through files_sheetdb_add_row and is idempotent on request_id', async() => {
+  // Catches: a request_id replayed from a stale base (an agent retry) adding a duplicate row
+  // risk: data accuracy -- the same requestId across saves or after a replay yields exactly one row (C7)
+  it('adds a row end to end through files_sheetdb_add_row and is idempotent on request_id, even replayed from a stale base', async() => {
     const manifest = sheetDbTools.find(candidate => candidate.name === 'files_sheetdb_add_row');
 
     expect(manifest).toBeDefined();
@@ -198,9 +208,8 @@ describe.skipIf(!core.built || sheetDbTools.length === 0)('files_sheetdb_* tools
     const saved = BrightlineJobsWorkbook.open(core, server.current(FILE).bytes);
 
     expect(second.success).toBe(true);
+    expect(stale.success, stale.error).toBe(true);
     expect(saved.db.countRows(saved.sheetId('Jobs'))).toBe(1);
-    expect(stale.success).toBe(false);
-    expect(JSON.stringify(stale)).toContain('VERSION_CONFLICT');
   });
 
   // Catches: tools that pass every spec with an injected core but say "not wired" in the real app

@@ -401,12 +401,19 @@ describe.skipIf(!core.built || !s5Built)('Calendar, Timeline and Form on the rea
   let gutter: string;
   const versions: Buffer[] = [];
 
-  /** The editor's apply-then-save: refuse any failed result, save one version only when the workbook changed. */
+  /**
+   * Mirrors SpreadsheetEditorController's apply-then-save: refuse any failed result; schedule a version when this
+   * action edited the workbook and save() is not unchanged. (save() compares with the opened bytes, so the edit
+   * count keeps one action from being counted again as a later action's version.)
+   */
   const run: Runner = operations => {
     const before = workbook.document.editCount;
 
     if (workbook.db.apply(operations, PERSON).some(result => !result.ok)) return false;
-    if (workbook.document.editCount !== before) versions.push(workbook.save());
+    const saved = workbook.document.save();
+
+    if (!saved.ok) return false;
+    if (workbook.document.editCount !== before && !saved.unchanged) versions.push(Buffer.from(saved.bytes));
 
     return true;
   };
@@ -471,6 +478,7 @@ describe.skipIf(!core.built || !s5Built)('Calendar, Timeline and Form on the rea
     expect(reopened.rows('Jobs').some(row => BrightlineJobsWorkbook.text(reopened.cell('Jobs', row.rowId, 'Job')) === 'Walk-in')).toBe(true);
   });
 
+  // Catches: the core accepting an unchanged date, reporting no activity, but still rewriting the cell (a version with no change)
   // risk: irreversible side effects -- a same-day drop must not create a version on the real file either
   it('saves no version when a calendar item is dropped back on its own day', () => {
     views.make<DateController>('SheetDateViewController', workbook.db, jobs, run).moveDate(gutter, workbook.column('Jobs', 'Start'), '2027-01-05');
