@@ -371,10 +371,13 @@ export class FilesOpenWorker extends FilesTool {
     });
   }
 
-  /** Same caller id desktop_tabs uses (jobId, else thread), so the opener can close the tab it created. */
+  /** Per-task custody id, matching jobId#taskIndex used for agent contracts. */
   private openerId():string {
     const caller = TabCaller.fromToolState(this.state as any);
-    return caller.jobId || caller.executionThreadId || caller.threadId;
+    if (caller.jobId && Number.isSafeInteger(caller.taskIndex) && caller.taskIndex! >= 0) return `${ caller.jobId }#${ caller.taskIndex }`;
+    const thread = caller.executionThreadId || caller.threadId;
+    if (!thread || thread === 'default') throw new Error('files/open requires a caller with a job task or thread identity; refusing the shared default identity');
+    return thread;
   }
 
   private isNotFound(error:unknown):boolean {

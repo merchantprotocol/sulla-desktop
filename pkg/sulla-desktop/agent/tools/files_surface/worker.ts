@@ -25,13 +25,13 @@ export class FilesSurfaceWorker extends FilesTool {
     const surfaceId = typeof input.surface_id === 'string' ? input.surface_id.trim() : '';
     switch (this.operation()) {
     case 'open':
-      return this.respond(await service.open(callerId, await this.resolveTarget(input), input.viewport));
+      return this.respond(await service.open(callerId, await this.resolveTarget(input), input.viewport, input.confirm_default ?? false));
     case 'list':
       return this.respond(service.list(callerId));
     case 'read':
       return this.respond(await service.read(callerId, surfaceId));
     case 'click':
-      return this.respond(await service.click(callerId, surfaceId, input.selector, input.x, input.y));
+      return this.respond(await service.click(callerId, surfaceId, input.selector, input.x, input.y, input.click_count ?? 1));
     case 'hover':
       return this.respond(await service.hover(callerId, surfaceId, input.selector, input.x, input.y));
     case 'type':
@@ -50,8 +50,14 @@ export class FilesSurfaceWorker extends FilesTool {
       return this.respond(await service.clipboardSet(callerId, surfaceId, input.data));
     case 'clipboard_get':
       return this.respond(await service.clipboardGet(callerId, surfaceId));
+    case 'set_value':
+      return this.respond(await service.setValue(callerId, surfaceId, input.selector, input.value));
+    case 'dialogs':
+      return this.respond(await service.dialogs(callerId, surfaceId));
+    case 'set_confirm_default':
+      return this.respond(await service.setConfirmDefault(callerId, surfaceId, input.confirm_default));
     case 'screenshot':
-      return this.respond(await service.screenshot(callerId, surfaceId, input.path, input.viewport));
+      return this.respond(await service.screenshot(callerId, surfaceId, input.viewport));
     case 'set_viewport':
       return this.respond(await service.setViewport(callerId, surfaceId, { width: input.width, height: input.height }));
     case 'close':
@@ -63,7 +69,10 @@ export class FilesSurfaceWorker extends FilesTool {
 
   private callerId(): string {
     const caller = TabCaller.fromToolState(this.state);
-    return caller.jobId || caller.executionThreadId || caller.threadId;
+    if (caller.jobId && Number.isSafeInteger(caller.taskIndex) && caller.taskIndex! >= 0) return `${ caller.jobId }#${ caller.taskIndex }`;
+    const thread = caller.executionThreadId || caller.threadId;
+    if (!thread || thread === 'default') throw new Error('Files surfaces require a caller with a job task or thread identity; refusing the shared default identity');
+    return thread;
   }
 
   private operation(): string {
