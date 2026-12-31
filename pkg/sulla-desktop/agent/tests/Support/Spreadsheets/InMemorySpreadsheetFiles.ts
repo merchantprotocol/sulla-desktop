@@ -19,8 +19,8 @@ export class InMemorySpreadsheetFiles {
   private readonly files = new Map<string, StoredFile>();
   private sequence = 0;
 
-  add(path: string, bytes: Uint8Array, options: { collectionId?: string; mime?: string } = {}): StoredFile {
-    const id = `file-${ ++this.sequence }-${ path.split('/').at(-1) }`;
+  add(path: string, bytes: Uint8Array, options: { collectionId?: string; mime?: string; id?: string } = {}): StoredFile {
+    const id = options.id ?? `file-${ ++this.sequence }-${ path.split('/').at(-1) }`;
     const file: StoredFile = {
       id,
       collectionId: options.collectionId ?? 'collection-1',
