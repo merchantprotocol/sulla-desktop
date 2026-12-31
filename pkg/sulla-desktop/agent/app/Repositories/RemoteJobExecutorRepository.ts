@@ -2,8 +2,8 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { PostgresClient } from '../database/PostgresClient';
-import { postgresClient } from '../database/PostgresClient';
+import type { PostgresClient } from '../../database/PostgresClient';
+import { postgresClient } from '../../database/PostgresClient';
 
 /** Executor-specific idempotency queries over the durable job and inbound-envelope stores. */
 export class RemoteJobExecutorRepository {

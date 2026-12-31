@@ -33,8 +33,8 @@ export class RemoteDeviceDirectory {
     const self = this.list()[0];
     if (normalized === self.deviceId.toLocaleLowerCase() || normalized === self.name.toLocaleLowerCase()) return { ok: true, device: self };
     const matches = this.link().peers().filter(peer => peer.deviceId.toLocaleLowerCase() === normalized || peer.name.trim().toLocaleLowerCase() === normalized);
-    if (!matches.length) return { ok: false, error: `Unknown or revoked device "${ target }". Use agents/list_devices to see paired Macs.` };
-    if (matches.length > 1) return { ok: false, error: `Device name "${ target }" is ambiguous. Use its exact deviceId from agents/list_devices.` };
+    if (!matches.length) return { ok: false, error: `Unknown or revoked device "${ target }". Use agents/list_paired_macs to see paired Macs.` };
+    if (matches.length > 1) return { ok: false, error: `Device name "${ target }" is ambiguous. Use its exact deviceId from agents/list_paired_macs.` };
     return { ok: true, device: this.toSummary(matches[0]) };
   }
 
