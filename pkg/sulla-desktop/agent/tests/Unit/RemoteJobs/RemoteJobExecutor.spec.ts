@@ -66,6 +66,9 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
   const save = (job: any) => database.query(
     'UPDATE agent_jobs SET tasks = $2::jsonb WHERE job_id = $1', [job.jobId, JSON.stringify(job.tasks)]);
 
+  /** The executor provider's job-change listener, as AgentStateService would call it. */
+  let jobChanged: ((previous: any, next: any) => void) | undefined;
+
   const jobs = {
     async createJob(tasks: any[], parentChannel: string, parentThreadId: string) {
       const job = { jobId: `exec-${ stored.size + 1 }`, status: 'running', tasks, taskCount: tasks.length, results: [], parentChannel, parentThreadId, createdAt: Date.now(), finishedAt: null };
@@ -76,13 +79,23 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
       return job;
     },
     async getJob(jobId: string) { return stored.get(jobId) },
-    async stopJobTask(jobId: string, taskIndex: number) {
+    async stopJobTask(jobId: string, taskIndex: number, principal?: { component?: string }, reason?: string) {
       const job = stored.get(jobId);
+      const previous = structuredClone(job);
       job.tasks[taskIndex].status = 'stopped';
       stopped.push(`${ jobId }#${ taskIndex }`);
       await save(job);
+      // Only the grant path needs the state forwarder to hear about the stop.
+      if (principal?.component !== 'peer-grant-revoked' || previous.tasks[taskIndex].status === 'stopped') return;
+      const attribution = { stoppedBy: { system: principal.component }, stopReason: reason };
+      Object.assign(job.tasks[taskIndex], attribution);
+      Object.assign(job, attribution, { status: 'stopped' });
+      jobChanged?.(previous, job);
     },
-    async stopJobCascade(jobId: string) { cascaded.push(jobId); for (let i = 0; i < stored.get(jobId).tasks.length; i++) await jobs.stopJobTask(jobId, i) },
+    async stopJobCascade(jobId: string, principal?: { component?: string }, reason?: string) {
+      cascaded.push(jobId);
+      for (let i = 0; i < stored.get(jobId).tasks.length; i++) await jobs.stopJobTask(jobId, i, principal, reason);
+    },
     async markTaskCompletionDelivered() {},
     // Same contract as AgentJobService: only a queued task can be claimed for launch.
     async claimQueuedRemoteTaskLaunch(jobId: string, taskIndex: number) {
@@ -108,7 +121,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
       links,
       executorRepository,
       processor,
-      states: { onJobChange: () => () => {} },
+      states: { onJobChange: (listener: typeof jobChanged) => { jobChanged = listener; return () => {} } },
       wrapUp: { request: async() => [] },
       delivery: { registerRemoteParentRouter: () => {} },
       recovery: { registerPendingCompletionSink: () => {} },
@@ -319,7 +332,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     useThisMac.set('P', false);
 
     await message(parent, 'm-1', 'req-1');
-    await stop(parent, 'stop-1', { remoteJobId: 'exec-1' });
+    await stop(parent, 'stop-1', { remoteJobId: 'exec-1', requestId: 'req-1' } as any);
     await deliver(parent, 'job.sync', {
       v: 1, requestId: 'req-1', remoteJobId: 'exec-1', parentDeviceId: 'P', parentJobId: 'parent-job', parentTaskIndex: 0,
     }, { id: 'sync-1' });
@@ -329,6 +342,8 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     expect(stopped).toEqual([]);
     expect(replies('job.result')).toEqual([]);
     expect(replies('job.sync')).toEqual([]);
+    expect(replies('job.rejected').length).toBeGreaterThan(0);
+    expect(replies('job.rejected').every(m => m.body.requestId === 'req-1' && m.body.code === 'not_granted')).toBe(true);
   });
 
   // Story: Switching a Mac's permission off stops what it is running here
@@ -343,15 +358,19 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     changeGrant('P', false);
     await vi.waitFor(() => expect(stopped).toEqual(['exec-1#0']));
 
-    const terminal = () => received.filter(m => m.type === 'job.stopped' || m.type === 'job.result');
-    await vi.waitFor(() => expect(terminal()).toHaveLength(1));
+    const lost = () => replies('job.state').filter(m => m.body.status === 'lost');
+    await vi.waitFor(() => expect(lost()).toHaveLength(1));
+    expect(lost()[0].body).toMatchObject({ remoteJobId: 'exec-1', stateReason: expect.stringContaining('withdrew its grant') });
 
     await message(parent, 'm-after', 'req-1');
     await spawn('req-2');
     await drained();
     expect(routed).toEqual([]);
     expect(launched).toEqual(['exec-1']);
-    expect(terminal()).toHaveLength(1);
+    expect(replies('job.rejected').map(m => m.body.code)).toContain('not_granted');
+    expect(lost()).toHaveLength(1);
+    expect(replies('job.stopped')).toEqual([]);
+    expect(replies('job.result')).toEqual([]);
   });
 
   // Story: Letting the iMac use this Mac doesn't let this Mac use the iMac
