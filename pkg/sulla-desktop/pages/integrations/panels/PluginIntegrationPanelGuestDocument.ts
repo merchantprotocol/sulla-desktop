@@ -18,6 +18,17 @@ export interface PluginIntegrationPanelWebview extends HTMLElement {
  */
 export class PluginIntegrationPanelGuestDocument {
   static readonly BRIDGE_GLOBAL = '__sullaIntegrationPanelGuestBridge';
+  static readonly MAX_MESSAGE_JSON_LENGTH = 70_000;
+  static readonly MAX_MESSAGES_PER_DRAIN = 10;
+
+  static isWithinMessageSizeLimit(message: unknown): boolean {
+    try {
+      const serialized = JSON.stringify(message);
+      return typeof serialized === 'string' && serialized.length <= PluginIntegrationPanelGuestDocument.MAX_MESSAGE_JSON_LENGTH;
+    } catch {
+      return false;
+    }
+  }
 
   toDataUrl(panelHtml: string): string {
     const panelHtmlLiteral = JSON.stringify(panelHtml).replace(/<\//gi, '<\\/');
@@ -27,18 +38,39 @@ export class PluginIntegrationPanelGuestDocument {
         const pending = [];
         const messages = [];
         let panelReady = false;
-        const allowedTypes = new Set([
-          'sulla-integration-panel:resize',
-          'sulla-integration-panel:get-settings',
-          'sulla-integration-panel:set-settings',
-        ]);
+        class PluginIntegrationPanelGuestMessagePolicy {
+          static rebuild(data) {
+            if (!data || typeof data.type !== 'string') return null;
+            switch (data.type) {
+              case 'sulla-integration-panel:resize':
+                return typeof data.height === 'number' && Number.isFinite(data.height)
+                  ? { type: data.type, height: data.height }
+                  : null;
+              case 'sulla-integration-panel:get-settings':
+                return { type: data.type };
+              case 'sulla-integration-panel:set-settings':
+                return { type: data.type, values: data.values };
+              default:
+                return null;
+            }
+          }
+
+          static isWithinSizeLimit(message) {
+            try {
+              const serialized = JSON.stringify(message);
+              return typeof serialized === 'string' && serialized.length <= ${ JSON.stringify(PluginIntegrationPanelGuestDocument.MAX_MESSAGE_JSON_LENGTH) };
+            } catch {
+              return false;
+            }
+          }
+        }
         const bridge = {
           receive(message) {
             if (!panelReady || !panel.contentWindow) { pending.push(message); return; }
             panel.contentWindow.postMessage(message, '*');
           },
           drain() {
-            return messages.splice(0, 100);
+            return messages.splice(0, ${ JSON.stringify(PluginIntegrationPanelGuestDocument.MAX_MESSAGES_PER_DRAIN) });
           },
         };
         Object.defineProperty(window, ${JSON.stringify(PluginIntegrationPanelGuestDocument.BRIDGE_GLOBAL)}, {
@@ -53,9 +85,10 @@ export class PluginIntegrationPanelGuestDocument {
         });
         window.addEventListener('message', event => {
           if (event.source !== panel.contentWindow) return;
-          const data = event.data;
-          if (!data || typeof data.type !== 'string' || !allowedTypes.has(data.type) || messages.length >= 100) return;
-          messages.push(data);
+          if (messages.length >= 100) return;
+          const message = PluginIntegrationPanelGuestMessagePolicy.rebuild(event.data);
+          if (!message || !PluginIntegrationPanelGuestMessagePolicy.isWithinSizeLimit(message)) return;
+          messages.push(message);
         });
         panel.srcdoc = ${ panelHtmlLiteral };
       })();
@@ -76,7 +109,10 @@ export class PluginIntegrationPanelGuestTransport implements PanelBridgeTarget {
 
   async drain(): Promise<unknown[]> {
     const messages = await this.execute(`window[${ JSON.stringify(PluginIntegrationPanelGuestDocument.BRIDGE_GLOBAL) }]?.drain() ?? []`);
-    return Array.isArray(messages) ? messages : [];
+    return Array.isArray(messages)
+      ? messages.slice(0, PluginIntegrationPanelGuestDocument.MAX_MESSAGES_PER_DRAIN)
+        .filter(message => PluginIntegrationPanelGuestDocument.isWithinMessageSizeLimit(message))
+      : [];
   }
 
   private async execute(source: string): Promise<unknown> {
