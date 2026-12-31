@@ -509,6 +509,13 @@ export class OoxmlStylesPart {
 
     if (section) {
       const openTag = this.setAttribute(section.openTag, 'count', String(entries.length));
+
+      if (/\/\s*>$/.test(section.openTag)) {
+        const expandedOpenTag = openTag.replace(/\/\s*>$/, '>');
+        const containerName = this.elementName(name);
+
+        return `${ xml.slice(0, section.start) }${ expandedOpenTag }${ added.join('') }</${ containerName }>${ xml.slice(section.end) }`;
+      }
       const patches = [
         { start: section.start, end: section.openEnd, replacement: openTag },
         { start: section.closeStart, end: section.closeStart, replacement: added.join('') },
