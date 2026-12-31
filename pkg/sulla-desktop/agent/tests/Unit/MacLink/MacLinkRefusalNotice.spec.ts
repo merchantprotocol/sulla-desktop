@@ -80,4 +80,17 @@ describe('a Mac refusing a remote job it has not allowed', () => {
     await settle();
     expect(got).toEqual([]);
   });
+
+  // Story 9: Marking something as a terminal notice does not get chat or other job data past a withdrawn grant
+  // Asked: 2026-12-30 · Source: Coding Manager brief on #4971 (only job.rejected / job.stopped on jobs.reply skip the grant)
+  // Catches: the notice flag being honoured on any channel or type, leaking replies from a Mac with access off
+  it('refuses a chat reply or a job result even when marked as a terminal notice', async() => {
+    requester.handle('chat.reply', (envelope: LinkEnvelope) => { got.push(envelope.type) });
+    await expect(host.send('mac', 'chat.reply', 'job.rejected', { v: 1 }, { id: 'chat-1', notice: 'terminal' }))
+      .rejects.toThrow('Terminal notices are restricted');
+    await expect(host.send('mac', 'jobs.reply', 'job.result', { v: 1 }, { id: 'result-1', notice: 'terminal' }))
+      .rejects.toThrow('Terminal notices are restricted');
+    await settle();
+    expect(got).toEqual([]);
+  });
 });
