@@ -13,6 +13,9 @@ The system consists of two core components:
 
 1. `HeartbeatService` initializes on startup and aligns its scheduler to the next full minute.
 2. Every 60 seconds, the scheduler checks whether `heartbeatEnabled` is true and whether enough time has elapsed since the last trigger (controlled by `heartbeatDelayMinutes`).
+   - A wake (channel message, completion inbox, workflow recovery, `forceCheck`) runs right away instead of waiting for the interval; the run lease still keeps runs from overlapping.
+   - There is no quota pacing. Provider usage never holds, pauses, slows or resizes a run: providers enforce their own limits, and a refused or rate-limited run is recorded in `heartbeat_run_audit` and the next interval runs normally. (The pacer from migration 0210 was removed; its `heartbeatPaceState`/`heartbeatPaceDecision` settings are deleted on boot, and the audit's pace/quota columns are left nullable and no longer written.)
+   - `heartbeatEnabled=false` and `heartbeatWindow` are the only gates.
 3. When a heartbeat is due, the service builds a prompt (injecting current time and timezone), then dispatches execution through the `GraphRegistry` to get or create an Overlord graph keyed to `'heartbeat'`.
 4. The Overlord graph routes into `HeartbeatNode`, which:
    - Loads active projects from the ProjectRegistry (once per heartbeat run).

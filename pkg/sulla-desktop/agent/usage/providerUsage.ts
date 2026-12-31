@@ -58,9 +58,6 @@ export function recordCliLimitSnapshot(providerId: string, snapshot: UsageLimitS
 export function refreshProviderLimits(providerId: string): Promise<void> {
   return providerUsageProvider.usage.refreshLimits(providerId);
 }
-export function getHeartbeatPaceDecision(): Promise<Record<string, unknown> | null> {
-  return providerUsageProvider.usage.heartbeatPaceDecision();
-}
 export function normalizeClaudeLimitSnapshot(event: unknown): UsageLimitSnapshot | null {
   return providerUsageProvider.limits.normalize('claude-code', event);
 }
