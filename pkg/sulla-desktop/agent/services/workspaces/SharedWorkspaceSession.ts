@@ -63,7 +63,7 @@ export const WORKTREE_GIT_SECURITY = [
   '}',
   'git_worktree() {',
   '  [ "${owner_uid:-0}" -gt 0 ] || { echo "Refusing to run git_worktree as uid 0" >&2; return 1; }',
-  '  setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- env -i HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin GIT_COMMON_DIR="$main/.git" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_OPTIONAL_LOCKS="${git_optional_locks:-0}" GIT_TERMINAL_PROMPT=0 git -c safe.directory="$main" -c safe.directory="$main/.git" -c safe.directory="$wt" -c safe.directory="$gd" -c core.excludesFile=/dev/null -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= -c core.attributesFile=/dev/null --git-dir="$gd" --work-tree="$wt" "$@"',
+  '  setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- env -i HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin GIT_COMMON_DIR="$main/.git" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_OPTIONAL_LOCKS="${git_optional_locks:-0}" GIT_TERMINAL_PROMPT=0 git -c safe.directory="$main" -c safe.directory="$main/.git" -c safe.directory="$wt" -c safe.directory="$gd" -c core.excludesFile=/dev/null -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null --git-dir="$gd" --work-tree="$wt" "$@"',
   '}',
 ].join('\n');
 
