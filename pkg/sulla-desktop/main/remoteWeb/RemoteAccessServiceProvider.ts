@@ -9,6 +9,7 @@ import path from 'node:path';
 import { app } from 'electron';
 
 import { hostPort } from '@pkg/utils/instance';
+import type { TailnetStatus } from '@pkg/shared/tailscale';
 
 import { DEFAULT_REMOTE_LOCAL_PORT, RemoteAccessAuth } from './RemoteAccessAuth';
 import { RemoteAccessCoordinator } from './RemoteAccessCoordinator';
@@ -27,7 +28,56 @@ import { RemoteAccessServer } from './RemoteAccessServer';
 import { RemoteChatBridge } from './RemoteChatBridge';
 import { DesktopRemoteHeartbeatController } from './RemoteHeartbeatAdapter';
 import { RemoteTabRegistry } from './RemoteTabRegistry';
-import { TailscaleServeService } from './TailscaleServeService';
+import { TailscaleServeService, type TailscaleCliProvider, type TailscaleCliProviderStatus } from './TailscaleServeService';
+
+interface SullaTailscaleApiContract {
+  cli(): { binary: string; baseArgs: string[] } | null;
+  status(): Promise<TailnetStatus>;
+  agentFor(url: string): Promise<import('http').Agent>;
+}
+
+interface SullaTailscaleModuleContract {
+  SullaTailscale?: { instance(): SullaTailscaleApiContract };
+}
+
+/** Lazily adapts the built-in runtime without a static dependency on its Epic C module. */
+class BuiltInTailscaleCliProvider implements TailscaleCliProvider {
+  private instancePromise: Promise<SullaTailscaleApiContract | null> | null = null;
+
+  constructor(private readonly loadModule: () => Promise<unknown> = async() => {
+    return import('@pkg/main/tailscale/SullaTailscale');
+  }) {}
+
+  async cli(): Promise<{ binary: string; baseArgs: string[] } | null> {
+    return (await this.getInstance())?.cli() ?? null;
+  }
+
+  async status(): Promise<TailscaleCliProviderStatus | null> {
+    const instance = await this.getInstance();
+    return instance ? instance.status() : null;
+  }
+
+  async agentFor(url: string): Promise<import('http').Agent> {
+    const instance = await this.getInstance();
+    if (!instance) throw new Error('Built-in Tailscale runtime is unavailable');
+    return instance.agentFor(url);
+  }
+
+  private getInstance(): Promise<SullaTailscaleApiContract | null> {
+    if (!this.instancePromise) {
+      this.instancePromise = this.loadModule().then((loaded) => {
+        const runtime = loaded as SullaTailscaleModuleContract;
+        return runtime.SullaTailscale?.instance() ?? null;
+      }).catch((error: unknown) => {
+        // Reset so the next call retries instead of caching the failure forever.
+        this.instancePromise = null;
+        console.warn('[RemoteAccess] Built-in Tailscale runtime failed to load:', error instanceof Error ? error.message : String(error));
+        return null;
+      });
+    }
+    return this.instancePromise;
+  }
+}
 
 /**
  * Composition root for Tailscale Remote Access & Mobile PWA.
@@ -53,7 +103,7 @@ export class RemoteAccessServiceProvider {
     if (this.instance) return this.instance;
 
     const auth = new RemoteAccessAuth(new SettingsRemoteAuthStorage());
-    const tailscale = new TailscaleServeService();
+    const tailscale = new TailscaleServeService({ cliProvider: new BuiltInTailscaleCliProvider() });
     const tabs = new RemoteTabRegistry(new ElectronRemoteTabWindowDispatcher());
     const chat = new RemoteChatBridge(
       () => new DesktopRemoteAgentChannelAdapter(),

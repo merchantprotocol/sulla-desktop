@@ -5,6 +5,7 @@
 
 export type TailscaleIssueCode =
   | 'not_installed'
+  | 'not_enabled'
   | 'daemon_stopped'
   | 'needs_login'
   | 'missing_dns_name'
@@ -26,6 +27,8 @@ export interface TailscalePreflightIssue {
 export interface TailscaleStatusSnapshot {
   installed:          boolean;
   binaryPath:         string | null;
+  /** Which local Tailscale CLI supplied this snapshot, when one is available. */
+  source?:            'built-in' | 'system' | null;
   backendState:       string;
   connected:          boolean;
   dnsName:            string | null;
@@ -41,6 +44,8 @@ export interface TailscaleStatusSnapshot {
   serveUrl:           string | null;
   reachabilityOk:     boolean;
   reachabilityError:  string | null;
+  /** Unknown means no probe result was available, such as when the built-in proxy agent is unavailable. */
+  reachabilityStatus?: 'unknown' | 'ok' | 'failed';
   checkedAt:          string;
   issues:             TailscalePreflightIssue[];
 }
@@ -128,6 +133,31 @@ export interface RemoteChatMessage {
   agentReporting?:   'brief' | 'standard';
   replyDisposition?: 'interim' | 'final';
   card?:             Record<string, unknown>;
+}
+
+export interface RemoteChatDoneEvent {
+  type:           'chat.done';
+  runId?:         string;
+  messageId?:     string;
+  conversationId: string;
+  threadId:       string;
+  content:        string;
+}
+
+export interface RemoteChatErrorEvent {
+  type:           'chat.error';
+  runId?:         string;
+  messageId?:     string;
+  conversationId: string;
+  threadId:       string;
+  code:           string;
+  message:        string;
+}
+
+export interface RemoteCloudDeviceInfo {
+  deviceId:   string | null;
+  deviceName: string;
+  reason:     'not_signed_in' | 'cloud_status_unavailable' | null;
 }
 
 export interface RemotePendingDecision {
