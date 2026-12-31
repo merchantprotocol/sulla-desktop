@@ -60,7 +60,7 @@ export class RichListKeyboardBehavior {
     const insertPosition=blockPosition+lastBlock.nodeSize-1;
     const transaction=state.tr.delete(currentPosition,currentPosition+currentBlock.nodeSize);
     if(currentBlock.content.size)transaction.insert(insertPosition,currentBlock.content);
-    transaction.setSelection(TextSelection.create(transaction.doc,insertPosition+currentBlock.content.size));
+    transaction.setSelection(TextSelection.create(transaction.doc,insertPosition));
     dispatch?.(transaction.scrollIntoView());
     return true;
   }
