@@ -44,6 +44,10 @@ COPY pkg/sulla-desktop/backend/sullaRuntime/DataDiskHealthService.ts ./pkg/sulla
 # Remote jobs (agent/app/Services/remoteJobs) import the Mac link reply-channel names and contract types.
 COPY pkg/sulla-desktop/main/macLink/MacLinkChannelNames.ts ./pkg/sulla-desktop/main/macLink/MacLinkChannelNames.ts
 COPY pkg/sulla-desktop/main/macLink/MacLinkContract.ts ./pkg/sulla-desktop/main/macLink/MacLinkContract.ts
+# Spreadsheet agent tools reuse the Files page's dependency-free codec registry and file-type map;
+# copy only those two modules, not the Vue page graph.
+COPY pkg/sulla-desktop/pages/files/spreadsheet/SpreadsheetCodecRegistry.ts ./pkg/sulla-desktop/pages/files/spreadsheet/SpreadsheetCodecRegistry.ts
+COPY pkg/sulla-desktop/pages/files/SpreadsheetFileType.ts ./pkg/sulla-desktop/pages/files/SpreadsheetFileType.ts
 COPY tsconfig.json ./tsconfig.json
 # Private checkouts can have owner-only permissions. Keep the copied files
 # root-owned while giving the runtime user read and directory traversal access.
@@ -67,6 +71,9 @@ RUN ./node_modules/.bin/tsx -e "import('./services/sulla-tools/src/catalog.ts').
 # the registry loader runs, so the catalog import above cannot catch a missing
 # source file. Construct each through its real loader; nothing executes.
 RUN ./node_modules/.bin/tsx -e "import('./services/sulla-tools/src/catalog.ts').then(async({initializeCatalog,listTools})=>{await initializeCatalog();const{toolRegistry}=await import('./pkg/sulla-desktop/agent/tools/registry.ts');for(const name of ['files_history','files_versions','files_collections','files_search','files_list']){if(listTools('files').find(tool=>tool.name===name)?.executionTarget!=='catalog')throw new Error(name+' is not a catalog tool');await toolRegistry.createTool(name)}}).catch(error=>{console.error(error);process.exit(1)})"
+# Spreadsheet tools load the CSV/OOXML codecs (fflate) lazily, so the catalog import above cannot
+# catch a missing file or package. Import the worker's real graph here.
+RUN ./node_modules/.bin/tsx -e "import('./pkg/sulla-desktop/agent/tools/files/spreadsheet/SpreadsheetFilesWorker.ts').then(m=>{if(Object.keys(m).length===0)throw new Error('spreadsheet worker exported nothing')}).catch(error=>{console.error(error);process.exit(1)})"
 ENV NODE_ENV=production
 WORKDIR /app/services/sulla-tools
 EXPOSE 3000

@@ -13,6 +13,7 @@
     "best-effort-json-parser": "1.2.1",
     "dirty-json": "0.9.2",
     "express": "5.2.1",
+    "fflate": "0.8.4",
     "ioredis": "5.9.3",
     "json-repair-js": "1.0.0",
     "json5": "2.2.3",

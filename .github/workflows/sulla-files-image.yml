@@ -41,3 +41,13 @@ jobs:
           name: sulla-files-base-image-${{ github.sha }}
           path: sulla-files-base-image.json
           if-no-files-found: error
+  # Build (no push) on PRs that touch the image inputs, so a broken Files image is caught before main.
+  pr-build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with: { context: ., file: services/sulla-files/Dockerfile, platforms: 'linux/amd64', push: false }

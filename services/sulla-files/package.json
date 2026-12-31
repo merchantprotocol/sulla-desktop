@@ -13,6 +13,7 @@
   "dependencies": {
     "@sulla/vault-crypto": "file:../../packages/vault-crypto",
     "express": "5.2.1",
+    "fflate": "0.8.4",
     "jsonwebtoken": "9.0.3",
     "libsodium-wrappers-sumo": "0.8.4",
     "pg": "8.18.0",
