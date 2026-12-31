@@ -21,7 +21,7 @@ const link = (extra: Record<string, unknown> = {}) => ({
 
 /** Same contract as PostgresClient.query: resolves to the rows array. */
 function project(rows: unknown[], peers?: AgentRemotePeerReader, query?: () => Promise<any[]>) {
-  const states = { jobsForProjection: async() => [job('mirror'), job('local')], version: 1 } as unknown as AgentStateService;
+  const states = { jobsForProjection: async() => [job('mirror'), job('local')], version: 1, isLive: () => true } as unknown as AgentStateService;
   const reader = new AgentJobRemoteLinkReader({ query: query ?? (async() => rows as any[]) } as any, peers);
   return new AgentStateProjector(
     states, { latest: async() => null }, Date.now, {}, undefined, undefined, 0, undefined, undefined, reader,

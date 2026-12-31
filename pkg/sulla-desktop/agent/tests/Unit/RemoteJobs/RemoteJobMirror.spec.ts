@@ -49,7 +49,8 @@ class MemoryInbox {
   async markProcessed(id: string) { await this.markProcessedMany([id]) }
   async markProcessedMany(ids: readonly string[]) { for (const row of this.rows) if (ids.includes(row.envelopeId)) row.done = true }
   async markFailed() {}
-  async markFailedMany() {}
+  async markFailedMany() { return [] }
+  async markDeadLetterProcessed(ids: readonly string[]) { await this.markProcessedMany(ids) }
 }
 
 /** One parked parent on Mac P with one mirrored child running on Mac E. */
@@ -67,6 +68,8 @@ function world(accepted = true) {
     requestId: 'req-1', parentThreadId: 'thread-p', linkState: 'direct', lastCheckinAt: null,
     remoteJobId: accepted ? 'job-e' : null, remoteTaskIndex: accepted ? 0 : null,
     stopId: null, stopSentAt: null, stopReceipt: null,
+    // The pairing the job was launched under; reports from any other pairing are ignored.
+    peerKeyFingerprint: parent.peer('E')!.keyFingerprint, peerPairedAt: parent.peer('E')!.pairedAt, peerEpoch: null,
   };
   const find = (match: boolean) => (match ? { ...link } : undefined);
   const links = {
@@ -82,6 +85,7 @@ function world(accepted = true) {
     },
     listForPeer: async(peer: string) => peer === link.peerDeviceId ? [{ ...link }] : [],
     listMirrors: async() => [{ ...link }],
+    bindPeerEpoch:   async(_j: string, _i: number, epoch: string) => { link.peerEpoch ??= epoch; return link.peerEpoch === epoch },
   };
 
   let job: any = {

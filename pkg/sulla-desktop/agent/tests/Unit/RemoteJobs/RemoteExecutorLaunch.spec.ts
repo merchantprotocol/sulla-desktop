@@ -61,7 +61,8 @@ dbDescribe('launching a job saved for another Mac\'s parent', () => {
     });
     const { SpawnAgentRemoteLaunchDelegate } = await import('../../../app/Services/remoteJobs/SpawnAgentRemoteLaunchDelegate');
     const { HiddenTaskRemoteLaunchAdapter } = await import('../../../app/Services/remoteJobs/HiddenTaskRemoteLaunchAdapter');
-    const adapter = new HiddenTaskRemoteLaunchAdapter(new SpawnAgentRemoteLaunchDelegate());
+    const { SpawnAgentWorker } = await import('../../../tools/agents/spawn_agent');
+    const adapter = new HiddenTaskRemoteLaunchAdapter(new SpawnAgentRemoteLaunchDelegate({ create: () => new SpawnAgentWorker() }));
     launch = async(jobId, thread) => {
       const job = (await registry.getJob(jobId))!;
       const task = job.tasks[0];

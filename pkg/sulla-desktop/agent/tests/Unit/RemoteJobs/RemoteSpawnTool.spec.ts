@@ -135,12 +135,16 @@ describe('spawn_agent on a paired Mac', () => {
     expect(new Set(spawns.map(e => e.body.requestId)).size).toBe(10);
     expect(new Set(w.jobs.map(job => job.jobId)).size).toBe(10);
 
+    // Count at the sender: the stand-in link can strand envelopes that are sent at the same moment.
+    const sends = vi.spyOn(w.local, 'send');
+    const stops = () => sends.mock.calls.filter(call => call[2] === 'job.stop');
+
     // What the parent's stop cascade calls on each child job.
     for (const job of w.jobs) abortScopes.get(job.jobId).abortJob();
 
-    await vi.waitFor(() => expect(w.sent('job.stop')).toHaveLength(10));
-    expect(w.sent('job.stop').every(e => e.urgent)).toBe(true);
-    expect(w.sent('job.stop').map(e => e.body.requestId).sort()).toEqual(spawns.map(e => e.body.requestId).sort());
+    await vi.waitFor(() => expect(stops()).toHaveLength(10));
+    expect(stops().every(call => call[0] === 'mac-imac' && call[4]?.urgent)).toBe(true);
+    expect(stops().map(call => (call[3] as any).requestId).sort()).toEqual(spawns.map(e => e.body.requestId).sort());
   });
 });
 
