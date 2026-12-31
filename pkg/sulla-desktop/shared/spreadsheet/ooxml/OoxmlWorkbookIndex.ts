@@ -81,14 +81,25 @@ export class OoxmlWorkbookIndex {
     const container = this.container(this.parts.workbookXml, 'sheets');
 
     if (!container) throw new Error('Workbook is missing its sheets element');
+    const oldToNewIndex = this.sheetIndexMapping(sheets);
     const tags = sheets.map(sheet => {
       if (sheet.isNew) return `<sheet name="${ StreamingXmlTokenizer.escapeAttribute(sheet.name) }" sheetId="${ StreamingXmlTokenizer.escapeAttribute(sheet.sheetId) }" r:id="${ StreamingXmlTokenizer.escapeAttribute(sheet.relationshipId) }"/>`;
 
       return this.setAttribute(sheet.originalTag, 'name', sheet.name);
     });
-    const xml = `${ this.parts.workbookXml.slice(0, container.openEnd) }${ tags.join('') }${ this.parts.workbookXml.slice(container.closeStart) }`;
+    const patches = [
+      { start: container.openEnd, end: container.closeStart, replacement: tags.join('') },
+      ...this.sheetPositionPatches(oldToNewIndex, sheets.length),
+    ];
+    const xml = this.applyPatches(this.parts.workbookXml, patches);
 
     return this.encodeXml(xml, this.parts.workbookBytes);
+  }
+
+  validateSheetPositions(sheets: readonly OoxmlSheetInfo[]): void {
+    const oldToNewIndex = this.sheetIndexMapping(sheets);
+
+    this.sheetPositionPatches(oldToNewIndex, sheets.length);
   }
 
   writeRelationships(sheets: readonly OoxmlSheetInfo[]): Uint8Array {
@@ -308,6 +319,74 @@ export class OoxmlWorkbookIndex {
     const close = /\s*\/?>$/.exec(tag)?.[0] ?? '>';
 
     return `${ tag.slice(0, -close.length) } ${ name }="${ escaped }"${ close }`;
+  }
+
+  private sheetIndexMapping(sheets: readonly OoxmlSheetInfo[]): Map<number, number> {
+    if (!sheets.length) throw new Error('A workbook must keep at least one sheet');
+    const originalIds = new Set(this.initialSheets.map(sheet => sheet.relationshipId));
+    const currentIndexes = new Map<string, number>();
+
+    for (const [index, sheet] of sheets.entries()) {
+      if (currentIndexes.has(sheet.relationshipId)) throw new Error('Workbook sheets contain a duplicate relationship id');
+      if (sheet.isNew === originalIds.has(sheet.relationshipId)) throw new Error('Workbook sheet identity does not match its original or newly added state');
+      currentIndexes.set(sheet.relationshipId, index);
+    }
+
+    const oldToNewIndex = new Map<number, number>();
+
+    for (const [oldIndex, sheet] of this.initialSheets.entries()) {
+      const newIndex = currentIndexes.get(sheet.relationshipId);
+
+      if (newIndex !== undefined) oldToNewIndex.set(oldIndex, newIndex);
+    }
+
+    return oldToNewIndex;
+  }
+
+  private sheetPositionPatches(oldToNewIndex: ReadonlyMap<number, number>, sheetCount: number): Array<{ start: number; end: number; replacement: string }> {
+    if (sheetCount < 1) throw new Error('A workbook must keep at least one sheet');
+    const patches: Array<{ start: number; end: number; replacement: string }> = [];
+    const tokenizer = new StreamingXmlTokenizer(this.parts.workbookXml);
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind !== 'start') continue;
+      let replacement = token.raw;
+
+      if (token.localName === 'definedName' && token.attributes.localSheetId !== undefined) {
+        const oldIndex = this.parseSheetIndex(token.attributes.localSheetId, 'definedName localSheetId');
+        const newIndex = oldToNewIndex.get(oldIndex);
+
+        if (newIndex === undefined) throw new Error(`Cannot delete sheet ${ this.initialSheets[oldIndex]?.name ?? oldIndex } because a defined name is scoped to it`);
+        replacement = this.setAttribute(replacement, 'localSheetId', String(newIndex));
+      }
+      if (token.localName === 'workbookView') {
+        for (const attribute of ['activeTab', 'firstSheet']) {
+          const value = token.attributes[attribute];
+
+          // OOXML defaults both view positions to sheet zero; materialize only if it shifts.
+          const oldIndex = this.parseSheetIndex(value ?? '0', `workbookView ${ attribute }`);
+          const mappedIndex = oldToNewIndex.get(oldIndex);
+          const newIndex = mappedIndex ?? Math.min(oldIndex, sheetCount - 1);
+
+          if (value === undefined && newIndex === 0) continue;
+          replacement = this.setAttribute(replacement, attribute, String(newIndex));
+        }
+      }
+
+      if (replacement !== token.raw) patches.push({ start: token.start, end: token.end, replacement });
+    }
+
+    return patches;
+  }
+
+  private parseSheetIndex(value: string, attribute: string): number {
+    if (!/^\d+$/.test(value)) throw new Error(`Workbook contains an invalid ${ attribute }`);
+    const index = Number(value);
+
+    if (!Number.isSafeInteger(index) || index >= this.initialSheets.length) throw new Error(`Workbook ${ attribute } is outside the original sheet count`);
+
+    return index;
   }
 
   private applyPatches(xml: string, patches: Array<{ start: number; end: number; replacement: string }>): string {
