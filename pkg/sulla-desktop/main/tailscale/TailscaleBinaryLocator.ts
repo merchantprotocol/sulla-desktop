@@ -7,6 +7,8 @@ import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 
+import paths from '@pkg/utils/paths';
+
 /** Packaging owns this single resource directory constant. */
 export const TAILSCALE_RESOURCE_DIRECTORY = 'tailscale';
 
@@ -17,6 +19,7 @@ export interface TailscaleBinaries {
 
 export interface TailscaleBinaryLocatorDeps {
   platform?: NodeJS.Platform;
+  /** Retained as an injectable compatibility field; packaged resources are not arch-scoped. */
   arch?: string;
   resourcesPath?: string;
   appPath?: string;
@@ -26,15 +29,13 @@ export interface TailscaleBinaryLocatorDeps {
 /** Resolves the bundled runtime first and the OS Tailscale CLI separately. */
 export class TailscaleBinaryLocator {
   private readonly platform: NodeJS.Platform;
-  private readonly arch: string;
   private readonly resourcesPath: string;
   private readonly appPath: string;
   private readonly pathExists: (candidate: string) => Promise<boolean>;
 
   constructor(deps: TailscaleBinaryLocatorDeps = {}) {
     this.platform = deps.platform ?? process.platform;
-    this.arch = deps.arch ?? process.arch;
-    this.resourcesPath = deps.resourcesPath ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ?? '';
+    this.resourcesPath = deps.resourcesPath ?? paths.resources;
     this.appPath = deps.appPath ?? process.cwd();
     this.pathExists = deps.pathExists ?? (async(candidate) => {
       try {
@@ -46,9 +47,9 @@ export class TailscaleBinaryLocator {
     });
   }
 
-  /** Resource path expected by Epic C packaging: resources/<platform>-<arch>/tailscale/. */
+  /** Resolve the platform's extraResources layout, shared by packaged and development resources. */
   private bundleDirectory(root: string): string {
-    return path.join(root, `${ this.platform }-${ this.arch }`, TAILSCALE_RESOURCE_DIRECTORY);
+    return path.join(root, this.platform, TAILSCALE_RESOURCE_DIRECTORY);
   }
 
   /** Resolves both bundled executables, including the source-tree development fallback. */

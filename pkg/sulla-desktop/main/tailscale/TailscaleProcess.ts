@@ -90,6 +90,8 @@ export class BuiltInTailscaled {
   private readonly delay: (milliseconds: number) => Promise<void>;
   private readonly processCommand: (pid: number) => Promise<string | null>;
   private readonly signalProcess: (pid: number, signal: NodeJS.Signals) => void;
+  private lifecyclePromise: Promise<void> = Promise.resolve();
+  private startPromise: Promise<void> | null = null;
   private child: ChildProcess | null = null;
   private restartTimer: NodeJS.Timeout | null = null;
   private desiredRunning = false;
@@ -140,7 +142,18 @@ export class BuiltInTailscaled {
   }
 
   /** Starts the daemon and waits a bounded interval for its private socket. */
-  async start(resetRestartBudget = false): Promise<void> {
+  start(resetRestartBudget = false): Promise<void> {
+    if (this.startPromise) return this.startPromise;
+    const startPromise = this.enqueueLifecycle(() => this.startProcess(resetRestartBudget));
+    this.startPromise = startPromise;
+    void startPromise.then(
+      () => { if (this.startPromise === startPromise) this.startPromise = null },
+      () => { if (this.startPromise === startPromise) this.startPromise = null },
+    );
+    return startPromise;
+  }
+
+  private async startProcess(resetRestartBudget: boolean): Promise<void> {
     if (resetRestartBudget) this.restartCount = 0;
     if (this.isRunning) return;
     else if (this.restartCount >= 3 && !this.desiredRunning) throw new Error('tailscaled exceeded its bounded restart budget');
@@ -179,7 +192,7 @@ export class BuiltInTailscaled {
       await this.files.writeProcessRecord(child.pid);
       await this.waitForSocket(child, () => spawnError);
     } catch (error) {
-      await this.stop().catch(() => undefined);
+      await this.stopProcess().catch(() => undefined);
       throw error;
     }
   }
@@ -187,8 +200,13 @@ export class BuiltInTailscaled {
   /** Stops supervision and the child process; no daemon, socket, or proxy remains. */
   async stop(): Promise<void> {
     this.desiredRunning = false;
-    if (this.restartTimer) clearTimeout(this.restartTimer);
-    this.restartTimer = null;
+    this.cancelRestartTimer();
+    await this.enqueueLifecycle(() => this.stopProcess());
+  }
+
+  private async stopProcess(): Promise<void> {
+    this.desiredRunning = false;
+    this.cancelRestartTimer();
     const child = this.child;
     if (child && child.exitCode === null && child.signalCode === null) {
       child.kill('SIGTERM');
@@ -210,8 +228,12 @@ export class BuiltInTailscaled {
 
   /** Permanently removes only Sulla's private built-in Tailscale state directory. */
   async clearState(): Promise<void> {
-    await this.stop();
-    await this.files.clearState();
+    this.desiredRunning = false;
+    this.cancelRestartTimer();
+    await this.enqueueLifecycle(async() => {
+      await this.stopProcess();
+      await this.files.clearState();
+    });
   }
 
   /** Removes Tailscale support logs without clearing the user's signed-in node state. */
@@ -221,10 +243,25 @@ export class BuiltInTailscaled {
 
   /** Reaps a bundled daemon left behind by a crash, force-quit, or update handoff. */
   async reapOrphan(): Promise<void> {
+    await this.enqueueLifecycle(() => this.reapOrphanProcess());
+  }
+
+  private async reapOrphanProcess(): Promise<void> {
     const record = await this.files.readProcessRecord();
     await this.reapProcess(record);
     await this.files.clearProcessRecord(record?.pid);
     if (record && !this.files.ownsSocketPath(record.socketPath)) await this.files.removeRecordedSocket(record.socketPath);
+  }
+
+  private enqueueLifecycle(operation: () => Promise<void>): Promise<void> {
+    const next = this.lifecyclePromise.catch(() => undefined).then(operation);
+    this.lifecyclePromise = next.catch(() => undefined);
+    return next;
+  }
+
+  private cancelRestartTimer(): void {
+    if (this.restartTimer) clearTimeout(this.restartTimer);
+    this.restartTimer = null;
   }
 
   /** Allows an explicit user re-enable or backend change to start a fresh supervision window. */
