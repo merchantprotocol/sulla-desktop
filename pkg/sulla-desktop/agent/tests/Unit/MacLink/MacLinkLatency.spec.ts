@@ -1,3 +1,8 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
 /** Records the link's own overhead over an in-memory pair. Live Tailscale numbers are measured separately. */
 import fs from 'node:fs';
 import os from 'node:os';

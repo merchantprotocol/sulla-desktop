@@ -1,3 +1,8 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
 /**
  * Which listener serves the Mac-to-Mac link. The app's own Remote Access server on a loopback port with faked
  * chat and tabs; a socket is needed because the claim is about what that listener does with an upgrade.

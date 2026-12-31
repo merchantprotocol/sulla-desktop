@@ -1,3 +1,8 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
 /**
  * Mac-to-Mac pairing and trust (Epic A). Two real pairing services with real codes, device keys and on-disk
  * peer directories; only the network and Tailscale are fakes. Synthetic data only.

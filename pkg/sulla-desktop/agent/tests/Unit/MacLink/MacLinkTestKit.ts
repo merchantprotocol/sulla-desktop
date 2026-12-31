@@ -1,3 +1,8 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
 /** Synthetic fakes for the Mac-to-Mac specs: a manual clock, an in-memory peer directory and an in-memory route pair. */
 import type { PeerDeviceId } from '@pkg/main/macLink/MacLinkContract';
 import type { LinkClock } from '@pkg/main/macLink/link/LinkClock';

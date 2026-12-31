@@ -1,3 +1,8 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
 /**
  * App-startup wiring for Mac to Mac (Epic A): the real startup entry points with Electron, the relay client,
  * the device key and unrelated services faked. Synthetic data only.

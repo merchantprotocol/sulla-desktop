@@ -1,3 +1,8 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
 /**
  * The real Mac-to-Mac link (Epic A): two RealMacLinks with real on-disk journals, joined by in-memory
  * direct and Cloud routes, on a manual clock. Synthetic data only.
