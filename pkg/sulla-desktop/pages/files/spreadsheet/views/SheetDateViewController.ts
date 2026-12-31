@@ -26,6 +26,7 @@ export class SheetDateViewController {
     const row = this.database.getRow(this.sheetId, rowId);
     const current = row?.values[column.id];
     if (!row || current?.type !== 'date' || column.type !== 'date') return false;
+    if (this.dates.dayKey(current.iso, column.options.withTime) === targetDay) return false;
     const next = this.dates.isoOnDay(targetDay, current.iso, column.options.withTime);
     return next ? this.update(rowId, { [column.id]:next }) : false;
   }
@@ -37,6 +38,7 @@ export class SheetDateViewController {
     if (!row || start.type !== 'date' || end.type !== 'date' || startValue?.type !== 'date' || endValue?.type !== 'date') return false;
     const currentStartDay = this.dates.dayKey(startValue.iso, start.options.withTime);
     if (!currentStartDay) return false;
+    if (currentStartDay === targetDay) return false;
     const delta = this.dates.daysBetween(currentStartDay, targetDay);
     return this.shiftInterval(rowId, start, end, startValue.iso, endValue.iso, delta);
   }

@@ -195,13 +195,17 @@ export class WorkbookSheetDatabase implements SheetDatabase {
         }
         results.push({ ...run.result, activity: this.transactionActivity.slice(eventStart) });
       }
-      this.activityValue = [...this.activityValue, ...this.transactionActivity].slice(-SheetDbActivityStore.limit);
-      // Link ids are authoritative in same-row companion cells; schema.links is only a read cache.
-      const schemaEdits = this.schemaStore.planWrite({ ...this.schemaValue, links: [] });
-      const activityEdits = this.activityStore.planWrite(this.activityValue, activityBefore, schemaEdits);
-      const persistenceError = this.applyEdits([...schemaEdits, ...activityEdits]);
+      const schemaChanged = JSON.stringify(this.schemaValue) !== JSON.stringify(schemaBefore);
 
-      if (persistenceError) return this.rollback(savepoint, schemaBefore, activityBefore, operations, persistenceError);
+      if (this.transactionEdits.length || this.transactionActivity.length || schemaChanged) {
+        this.activityValue = [...this.activityValue, ...this.transactionActivity].slice(-SheetDbActivityStore.limit);
+        // Link ids are authoritative in same-row companion cells; schema.links is only a read cache.
+        const schemaEdits = this.schemaStore.planWrite({ ...this.schemaValue, links: [] });
+        const activityEdits = this.activityStore.planWrite(this.activityValue, activityBefore, schemaEdits);
+        const persistenceError = this.applyEdits([...schemaEdits, ...activityEdits]);
+
+        if (persistenceError) return this.rollback(savepoint, schemaBefore, activityBefore, operations, persistenceError);
+      }
       for (const table of this.schemaValue.tables) this.provisionalRows.delete(table.sheetId);
     }
     catch (error) {
@@ -222,10 +226,11 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
   private applyEdits(edits: readonly SpreadsheetEdit[]): string | null {
     if (!edits.length) return null;
+    const editCount = this.document.editCount;
     const blocked = this.document.apply(edits);
 
     if (blocked.length) return blocked[0]?.reason ?? 'The spreadsheet refused the requested edit';
-    this.transactionEdits.push(...edits);
+    if (this.document.editCount > editCount) this.transactionEdits.push(...edits);
 
     return null;
   }
