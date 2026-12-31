@@ -52,8 +52,8 @@ export class LiveTextCoordinator {
   readonly adopt = (request:RequestWithIdentity, fileId:string, document:Automerge.Doc<TextDocument>, writerKind?:'agent'|'filesystem'|'restore'|'device'):void => {
     if(!this.sessions.has(fileId))return;
     const actor=this.access.identity(request);
-    const name=actor.agentId??actor.jobId??actor.userId;
     const kind=writerKind??(actor.agentId||actor.jobId?'agent':'user');
+    const name=kind==='agent'||kind==='filesystem'||kind==='restore'?'Sulla':kind==='device'?'Another device':'Another person';
     const sameOwner=this.sessions.hasOwner(fileId,this.owner(request));
     // A remote writer must not take custody of future live-editor flushes: keep the
     // authorized request for the peer that owns the open session.

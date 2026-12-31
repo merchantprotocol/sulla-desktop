@@ -28,6 +28,7 @@ export class LiveDocument {
   private ready?:()=>void;
   private readyDeadline?:ReturnType<typeof setTimeout>;
   private readonly pendingRemoteEdits:Extract<FilesLiveEvent,{type:'remote-edit'}>[]=[];
+  private static readonly maxPendingRemoteEdits=64;
   constructor(private source:FilesDataSource,private fileId:string,private text:(value:string)=>void,private status:(value:'live'|'syncing'|'offline')=>void,private presence:(peers:{id:string;name:string;kind:string}[])=>void,private recovery:LiveDocumentRecoveryStore=LiveDocumentRecoveryStore.shared,private recovered:(drafts:readonly string[])=>void=()=>{},
     private editingBlocked:(blocked:boolean)=>void=()=>{},private remoteEdit:(change:{writer:{name:string;kind:string};before:string;after:string})=>void=()=>{}){
     // Preserve disconnected edits when switching editor tabs; reconnect uses the same CRDT history.
@@ -95,6 +96,7 @@ export class LiveDocument {
       this.recovery.quarantine(this.fileId,this.bridge.text);
       this.recovered(this.recovery.drafts(this.fileId));
       this.initialized=false;
+      this.pendingRemoteEdits.length=0;
       this.bridge.reset(A.init<TextDoc>());
     }else if(this.initialized){
       this.text(this.bridge.text);
@@ -109,7 +111,7 @@ export class LiveDocument {
   private event(event:FilesLiveEvent){
     if(this.closed)return;
     if(event.type==='presence'){this.presence(event.peers);return;}
-    if(event.type==='remote-edit'){this.pendingRemoteEdits.push(event);this.deliverRemoteEdits();return;}
+    if(event.type==='remote-edit'){this.queueRemoteEdit(event);this.deliverRemoteEdits();return;}
     if(event.type==='error'){this.offline();return;}
     try{
       this.bridge.receive(doc=>{
@@ -146,6 +148,16 @@ export class LiveDocument {
       }catch{/* A stale head pair cannot describe this local lineage. */}
       this.pendingRemoteEdits.splice(index,1);
     }
+  }
+
+  private queueRemoteEdit(event:Extract<FilesLiveEvent,{type:'remote-edit'}>):void{
+    const previous=this.pendingRemoteEdits.at(-1);
+    if(previous&&previous.headsAfter.length===event.headsBefore.length&&previous.headsAfter.every(head=>event.headsBefore.includes(head))){
+      this.pendingRemoteEdits[this.pendingRemoteEdits.length-1]={...event,headsBefore:previous.headsBefore};
+      return;
+    }
+    if(this.pendingRemoteEdits.length>=LiveDocument.maxPendingRemoteEdits)this.pendingRemoteEdits.shift();
+    this.pendingRemoteEdits.push(event);
   }
 
   /** Programmatic edits (slash menu, typing outside the bound editor) go through Yjs so they stay undoable. */
@@ -188,6 +200,7 @@ export class LiveDocument {
 
   private async performClose():Promise<void>{
     this.closing=true;
+    this.pendingRemoteEdits.length=0;
     clearTimeout(this.retry);
     this.retry=undefined;
     // Cancel pending ready deadline immediately before any async work.

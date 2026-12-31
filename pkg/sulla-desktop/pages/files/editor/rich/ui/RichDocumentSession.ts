@@ -17,6 +17,7 @@ import { RichTableNodeView } from './RichTableNodeView';
 import { RichTaskItemNodeView } from './RichTaskItemNodeView';
 import { RichMarkdownNodeView, type RichSourceRange } from './RichMarkdownNodeView';
 import { RichPastePolicy } from './RichPastePolicy';
+import { LinkTargetPolicy } from './LinkTargetPolicy';
 
 export interface RichEditorUiState {
   active:Partial<Record<'bold'|'italic'|'strike'|'code'|'link'|'bulletList'|'orderedList'|'checklist'|'quote'|'codeBlock',boolean>>;
@@ -69,6 +70,7 @@ export class RichDocumentSession {
     private readOnly:boolean,
     private readonly callbacks:RichDocumentSessionCallbacks,
     private readonly pastePolicy=new RichPastePolicy(),
+    private readonly linkTargets=new LinkTargetPolicy(),
   ){
     this.source=collaboration.ytext.toString()||source;
     collaboration.ytext.observe(this.onYTextChanged);
@@ -213,7 +215,7 @@ export class RichDocumentSession {
     const mark=this.markType('link');
     if(!mark)return;
     const state=this.view.state,selection=state.selection;
-    const target=href.trim();
+    const target=this.linkTargets.normalize(href);
     if(!target)return;
     let transaction=state.tr;
     if(selection.empty){
@@ -290,7 +292,9 @@ export class RichDocumentSession {
     if(this.readOnly||!this.view)return;
     const image=this.nodeType('image');
     if(!image)return;
-    const node=image.createAndFill({src:href,alt});
+    const src=this.linkTargets.normalize(href);
+    if(!src)return;
+    const node=image.createAndFill({src,alt});
     if(node)this.insertNodeValue(node);
   }
 
@@ -391,12 +395,12 @@ export class RichDocumentSession {
   }
 
   private handleClick(view:EditorView,event:MouseEvent):boolean{
-    if(event.metaKey||event.ctrlKey||event.button!==0)return false;
     const target=event.target;
-    if(!(target instanceof HTMLElement))return false;
+    if(!(target instanceof Element))return false;
     const anchor=target.closest('a');
     if(!anchor||!view.dom.contains(anchor))return false;
     event.preventDefault();
+    if(event.metaKey||event.ctrlKey||event.button!==0)return true;
     const position=view.posAtCoords({left:event.clientX,top:event.clientY})?.pos;
     if(position!==undefined)this.selectLinkAt(position);
     const host=view.dom.getBoundingClientRect(),rect=anchor.getBoundingClientRect();

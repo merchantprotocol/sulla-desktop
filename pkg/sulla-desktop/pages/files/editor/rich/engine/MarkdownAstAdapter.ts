@@ -41,7 +41,9 @@ export class MarkdownAstAdapter {
 
   parse(source: string, kind: MarkdownSourceKind = 'markdown'): ParsedMarkdownDocument {
     const sourceMap = new MarkdownSourceMap(source, kind);
-    const root = kind === 'text' ? null : this.parseAst(source);
+    const bomLength = source.charCodeAt(0) === 0xFEFF ? 1 : 0;
+    const root = kind === 'text' ? null : this.parseAst(source.slice(bomLength));
+    if (root && bomLength) this.shiftOffsets(root, bomLength);
     const blocks = kind === 'text'
       ? this.parsePlainText(source, sourceMap)
       : this.mapBlocks(root?.children ?? [], 0, source, sourceMap);
@@ -53,6 +55,12 @@ export class MarkdownAstAdapter {
       extensions: [gfm(), frontmatter(['yaml', 'toml']), math()],
       mdastExtensions: [gfmFromMarkdown(), frontmatterFromMarkdown(['yaml', 'toml']), mathFromMarkdown()],
     }) as unknown as AstNode;
+  }
+
+  private shiftOffsets(node: AstNode, amount: number): void {
+    if (node.position?.start.offset !== undefined) node.position.start.offset += amount;
+    if (node.position?.end.offset !== undefined) node.position.end.offset += amount;
+    node.children?.forEach(child => this.shiftOffsets(child, amount));
   }
 
   private parsePlainText(source: string, sourceMap: MarkdownSourceMap): ProseMirrorNode[] {

@@ -425,5 +425,5 @@ export class DesktopFilesDataSource extends DesktopFilesIpcCommands implements F
   }
 
   openFolder():Promise<void> { return this.ipc.invoke('files-ui:open-folder') }
-  async restoreVersion(fileId:string, versionId:string, expectedVersionId:string):Promise<void> { await this.ipc.invoke('sulla-files:restore-version', { fileId, versionId, expectedVersionId }) }
+  async restoreVersion(fileId:string, versionId:string, expectedVersionId?:string):Promise<void> { await this.ipc.invoke('sulla-files:restore-version', { fileId, versionId, ...(expectedVersionId?{expectedVersionId}:{}) }) }
 }

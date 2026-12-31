@@ -57,8 +57,8 @@
         <p v-else-if="mixedLineEndings" class="source-warning" role="status">This file mixes line endings. It’s open read-only so the original text stays unchanged.</p>
         <p v-else-if="overLiveLimit" class="source-warning" role="status">This file is over the 8 MiB live-editing limit. It’s open as read-only source to keep it responsive.</p>
         <section v-if="remoteEdit" class="remote-edit-banner" role="status">
-          <div class="remote-edit-copy"><b>{{ remoteEdit.writer.kind==='agent'?'Sulla updated this file':`${remoteEdit.writer.name} updated this file` }}</b><span> while you had it open. Your unsaved edits stay in the document.</span></div>
-          <div class="remote-edit-actions"><button type="button" @click="remoteEditShown=!remoteEditShown">{{ remoteEditShown?'Hide changes':'Show changes' }}</button><button type="button" class="primary" @click="keepMine">Keep mine</button><button type="button" @click="useRemoteVersion">Use Sulla's version</button></div>
+          <div class="remote-edit-copy"><b>{{ remoteEditWriterLabel }}</b><span> while you had it open. Your unsaved edits stay in the document.</span></div>
+          <div class="remote-edit-actions"><button type="button" @click="remoteEditShown=!remoteEditShown">{{ remoteEditShown?'Hide changes':'Show changes' }}</button><button type="button" class="primary" @click="keepMine">Keep mine</button><button type="button" @click="useRemoteVersion">{{ remoteEditIsSulla?"Use Sulla's version":'Use their version' }}</button></div>
           <pre v-if="remoteEditShown&&remoteDiff" class="remote-edit-diff"><del v-if="remoteDiff.removed">− {{ remoteDiff.removed }}</del><ins v-if="remoteDiff.inserted">+ {{ remoteDiff.inserted }}</ins></pre>
         </section>
         <p v-if="remoteEditDraft!==null" class="source-warning" role="status">Your edits were preserved separately because they overlap the remote change. <button type="button" @click="restoreRemoteDraft">Restore my edits</button></p>
@@ -199,7 +199,7 @@ const liveController=new LiveDocumentSessionController({
   setLiveBinding:binding=>{liveBinding.value=binding?markRaw(binding):null;},
   setLiveState:state=>{liveState.value=state;},
   setPeers:value=>{peers.value=value;},
-  setRemoteEdit:value=>{remoteEdit.value=value;remoteEditShown.value=false;},
+  setRemoteEdit:value=>{const previous=remoteEdit.value;remoteEdit.value=value&&previous?{writer:value.writer,before:previous.before,after:value.after}:value;remoteEditShown.value=false;},
   setRecoveryDrafts:drafts=>{recoveryDrafts.value=drafts;},
   setEditingBlocked:blocked=>{liveEditingBlocked.value=blocked;},
 });
@@ -223,6 +223,8 @@ const documentLineEndings=new DocumentLineEndings();
 const editorType=computed(()=>editorTypeForPath(props.item.path)!); const fileName=computed(()=>props.item.path.split('/').at(-1)??props.item.path); const title=computed(()=>fileName.value.slice(0,fileName.value.length-extension.value.length)); const properties=computed(()=>editorType.value.parse(content.value).properties); const mixedLineEndings=computed(()=>editorType.value.id!=='html'&&documentLineEndings.inspect(content.value).mixed); const overLiveLimit=computed(()=>new TextEncoder().encode(content.value).byteLength>8*1024*1024); const readOnly=computed(()=>encodingReadOnly.value||overLiveLimit.value||mixedLineEndings.value||liveEditingBlocked.value||(detail.value?.capabilities??props.item.capabilities)?.canEdit===false); const renderedEditorComponent=computed(()=>encodingReadOnly.value||overLiveLimit.value||mixedLineEndings.value?TextEditingArea:editorType.value.component); const ownerInitial=computed(()=>(props.item.ownerDisplayName||'J').trim()[0]?.toUpperCase()||'J'); const links=computed(()=>detail.value?.links??[]);
 const htmlPeers=computed(()=>peers.value.map(peer=>({id:peer.id,name:peer.name,kind:peer.kind==='user'?'user' as const:'agent' as const})));
 const remoteDiff=computed(()=>{const update=remoteEdit.value;if(!update)return null;const change=rangeDiff(update.before,update.after);return{removed:update.before.slice(change.from,change.to),inserted:change.insert}});
+const remoteEditIsSulla=computed(()=>['agent','filesystem','restore'].includes(remoteEdit.value?.writer.kind??''));
+const remoteEditWriterLabel=computed(()=>remoteEditIsSulla.value?'Sulla updated this file':remoteEdit.value?.writer.kind==='user'||remoteEdit.value?.writer.kind==='device'?'Another person updated this file':'A collaborator updated this file');
 const saveLabel=computed(()=>liveState.value?(liveState.value==='live'?'Live':liveState.value==='syncing'?'Syncing…':'Offline'):saveState.value==='saving'?'Saving…':saveState.value==='merged'?`Merged · ${shortVersion(baseVersionId.value)}`:saveState.value==='conflict'?'Conflict':saveState.value==='error'?'Not saved':`Saved · ${shortVersion(baseVersionId.value)}`);
 // The history drawer lists versions but never switches to one. Live sessions follow
 // the service head; ordinary editors have an exact last-loaded/saved version.
@@ -730,6 +732,7 @@ function keepMine(){
 }
 function useRemoteVersion(){
   const update=remoteEdit.value;if(!update)return;
+  if(liveController.isActive){const writer=remoteEditIsSulla.value?'Sulla’s changes are already in the live document.':'Their changes are already in the live document.';remoteEdit.value=null;remoteEditShown.value=false;showRestoreNotice(writer);return;}
   const next=rebase(update.before,update.after,content.value);
   if(next===null){remoteEditDraft.value=content.value;applyEditorText(update.after)}else applyEditorText(next);
   remoteEdit.value=null;remoteEditShown.value=false;
@@ -740,7 +743,7 @@ async function restoreVersion(version:FilesVersion){
   if(restoring.value||readOnly.value||saving)return;
   const fileId=props.item.id;const generation=loadGeneration;const baseline=savedContent.value;restoring.value=true;clearTimeout(timer);
   try{
-    await props.dataSource.restoreVersion(fileId,version.id,baseVersionId.value);
+    await props.dataSource.restoreVersion(fileId,version.id,liveController.isActive?undefined:baseVersionId.value);
     if(generation!==loadGeneration||props.item.id!==fileId)return;
     const metadata=await props.dataSource.detail(fileId);if(generation!==loadGeneration||props.item.id!==fileId)return;
     const restoredVersion=metadata.version?.id;if(!restoredVersion)return;
