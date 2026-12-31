@@ -5,8 +5,9 @@
 
 import { createApp, type App } from 'vue';
 import { Fragment, type Node as ProseMirrorNode, type NodeType } from 'prosemirror-model';
-import { TextSelection } from 'prosemirror-state';
+import { TextSelection, type EditorState } from 'prosemirror-state';
 import type { EditorView, NodeView, ViewMutationRecord } from 'prosemirror-view';
+import { ActiveTableTracker } from './ActiveTableTracker';
 import RichTableControls from './RichTableControls.vue';
 
 type TablePosition=()=>number|undefined;
@@ -18,6 +19,7 @@ export class RichTableNodeView implements NodeView {
   readonly dom:HTMLElement;
   readonly contentDOM:HTMLTableElement;
   private readonly controlsHost:HTMLElement;
+  private readonly activeTableTracker=new ActiveTableTracker();
   private controlsApp?:App;
   private currentNode:ProseMirrorNode;
   private focusedRow=0;
@@ -46,6 +48,8 @@ export class RichTableNodeView implements NodeView {
     this.recordShape(node);
     if(!readOnly)this.mountControls();
     this.dom.addEventListener('focusin',this.handleFocusIn);
+    this.dom.ownerDocument.addEventListener('selectionchange',this.handleDocumentSelectionChange);
+    this.updateSelectionActive();
   }
 
   update(node:ProseMirrorNode):boolean{
@@ -55,6 +59,7 @@ export class RichTableNodeView implements NodeView {
     this.currentNode=node;
     this.recordShape(node);
     if(shapeChanged&&!this.readOnly)this.mountControls();
+    this.updateSelectionActive();
     return true;
   }
 
@@ -63,6 +68,11 @@ export class RichTableNodeView implements NodeView {
     this.readOnly=readOnly;
     if(readOnly){this.controlsApp?.unmount();this.controlsApp=undefined}
     else this.mountControls();
+    this.updateSelectionActive();
+  }
+
+  isSelectionInside(state:EditorState):boolean{
+    return this.activeTableTracker.isSelectionInside(state,this.tablePosition(),this.currentNode.nodeSize);
   }
 
   stopEvent(event:Event):boolean{return this.controlsHost.contains(event.target as Node)}
@@ -70,9 +80,16 @@ export class RichTableNodeView implements NodeView {
 
   destroy():void{
     this.dom.removeEventListener('focusin',this.handleFocusIn);
+    this.dom.ownerDocument.removeEventListener('selectionchange',this.handleDocumentSelectionChange);
     this.controlsApp?.unmount();
     this.controlsApp=undefined;
     this.onDestroy();
+  }
+
+  private readonly handleDocumentSelectionChange=():void=>this.updateSelectionActive();
+
+  private updateSelectionActive():void{
+    this.dom.classList.toggle('is-active',!this.readOnly&&this.isSelectionInside(this.view.state));
   }
 
   private readonly handleFocusIn=(event:FocusEvent):void=>{
