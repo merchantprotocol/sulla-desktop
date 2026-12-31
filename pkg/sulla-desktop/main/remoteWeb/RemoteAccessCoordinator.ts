@@ -166,6 +166,17 @@ export class RemoteAccessCoordinator {
     await this.server.stopMacPairingListener();
   }
 
+  /** Trusted-network gate surface: toggle only LAN interface sockets. */
+  async startMacPairingLanInterfaces(): Promise<void> {
+    await this.auth.initialize();
+    const status = await this.tailscale.status();
+    await this.server.startMacPairingLanInterfaces(this.auth.getConfig().localPort, status.mode === 'system');
+  }
+
+  async stopMacPairingLanInterfaces(): Promise<void> {
+    await this.server.stopMacPairingLanInterfaces();
+  }
+
   setMacLinkUpgradeHandler(handler: RemoteAccessMacLinkUpgradeHandler | null): void {
     this.server.setMacLinkUpgradeHandler(handler);
   }

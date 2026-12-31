@@ -34,7 +34,9 @@ export interface LinkPeer {
   /** Trust provenance recorded by this Mac. */
   readonly trustSource: 'lan-accepted' | 'sulla-account' | 'code';
   /** Permissions from this Mac's point of view; copied read-only to callers. */
-  readonly grants: Readonly<{ inbound: boolean; outbound: boolean }>;
+  readonly grants: Readonly<{ useThisMac: boolean; thisMacCanUse: boolean }>;
+  /** True until this peer is confirmed to belong to this Sulla account. */
+  readonly isOtherAccount: boolean;
   /** Tailscale login that owned the peer at pairing; a different login is refused. */
   tailnetLogin: string;
   pairedAt: number;

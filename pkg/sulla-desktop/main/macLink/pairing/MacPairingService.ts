@@ -29,6 +29,7 @@ export interface PeerView {
   pairedAt: number;
   trustSource: PairedPeerRecord['trustSource'];
   grants: PairedPeerRecord['grants'];
+  isOtherAccount: boolean;
   online: boolean;
   route: LinkRoute;
   lastSeenAt: number;
@@ -98,6 +99,7 @@ export class MacPairingService {
     private readonly platform: NodeJS.Platform = process.platform,
     tailnetForward?: MacLinkTailnetForward,
     private readonly fingerprints: PeerKeyFingerprint = new PeerKeyFingerprint(),
+    private hasPendingAccessRequests: () => boolean = () => false,
   ) {
     this.tailnetForward = tailnetForward ?? new MacLinkTailnetForward(tailnet);
   }
@@ -106,6 +108,8 @@ export class MacPairingService {
     await this.auth.initialize();
     await this.reconcileMacLinkListener();
   }
+
+  setPendingAccessRequestsProvider(provider: () => boolean): void { this.hasPendingAccessRequests = provider }
 
   discover(): Promise<TailnetMacDiscoveryResult> { return this.discovery.discover() }
 
@@ -151,7 +155,7 @@ export class MacPairingService {
 
   private async reconcileMacLinkListener(): Promise<void> {
     const hasActivePairing = this.auth.hasActiveMacPairing();
-    const hasPairedPeer = this.directory.list().some(peer => peer.revokedAt === undefined);
+    const hasPairedPeer = this.directory.list().some(peer => peer.revokedAt === undefined) || this.hasPendingAccessRequests();
     if (!hasActivePairing && this.pairingListenerExpiry) {
       clearTimeout(this.pairingListenerExpiry);
       this.pairingListenerExpiry = null;
@@ -498,6 +502,7 @@ export class MacPairingService {
       pairedAt: record.pairedAt,
       trustSource: record.trustSource,
       grants: { ...record.grants },
+      isOtherAccount: record.isOtherAccount,
       online: live?.online ?? false,
       route: live?.route ?? 'offline',
       lastSeenAt: live?.lastSeenAt ?? 0,
@@ -516,11 +521,14 @@ export class MacPairingService {
       pairingRoute,
       dnsName: peer.dnsName.trim().toLowerCase().replace(/\.$/, ''),
       trustSource: 'code',
-      grants: { inbound: true, outbound: true },
+      grants: { useThisMac: true, thisMacCanUse: true },
+      grantSources: { useThisMac: ['code'], thisMacCanUse: ['code'] },
+      isOtherAccount: false,
       httpsPort: peer.httpsPort,
       addresses: this.normalizeAddresses(addresses ?? peer.addresses),
       pairedAt: Date.now(),
       epoch: 'epoch' in peer ? peer.epoch : (epoch ?? crypto.randomUUID()),
+      trustSources: ['code'],
     };
   }
 

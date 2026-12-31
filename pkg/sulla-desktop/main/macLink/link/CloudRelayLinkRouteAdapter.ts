@@ -245,6 +245,7 @@ export class CloudRelayLinkRouteAdapter implements LinkRoute {
       keyFingerprint: peer.keyFingerprint,
       trustSource: peer.trustSource,
       grants: { ...peer.grants },
+      isOtherAccount: peer.isOtherAccount,
       tailnetLogin: peer.tailnetLogin ?? '',
       pairedAt: peer.pairedAt,
       online: false,

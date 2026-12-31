@@ -12,6 +12,11 @@ import { MAC_LINK_SIGNATURE_PURPOSE } from '../MacLinkContract';
 import { remoteAccessProvider } from '../../remoteWeb/RemoteAccessServiceProvider';
 import { SullaTailscale } from '../../tailscale/SullaTailscale';
 import { FilePeerDirectory } from './FilePeerDirectory';
+import { PendingPeerRequests } from './PendingPeerRequests';
+import { MacAccessProtocol } from './MacAccessProtocol';
+import { MacAccessService } from './MacAccessService';
+import { NullAccountDeviceApprovals } from './AccountDeviceApprovals';
+import { MacPairingLanLinkSurface, type ILanLinkSurface } from './LanLinkSurface';
 import { DeviceKeyPeerAuthenticator } from './DeviceKeyPeerAuthenticator';
 import { MacLinkServices } from './MacLinkServices';
 import { MacPairingIpcController } from './MacPairingIpcController';
@@ -24,6 +29,7 @@ import { RemoteAccessMacLinkEndpointHost } from '../link/RemoteAccessMacLinkEndp
 /** Composition root for durable peer trust, pairing routes and renderer IPC. */
 export class MacPairingServiceProvider {
   private initialized = false;
+  readonly lanLinkSurfaces: ILanLinkSurface[] = [];
 
   register(): void {
     if (this.initialized) return;
@@ -41,6 +47,18 @@ export class MacPairingServiceProvider {
     const http = new MacPairingHttpClient();
     const discovery = new TailnetMacDiscovery(tailnetProvider, directory, http);
     const identity = { deviceId: async() => (await desktopDeviceIdentity().deviceId()).value };
+    const access = new MacAccessService(
+      directory,
+      new PendingPeerRequests(new PrivateFile(() => app.getPath('userData'), 'mac-link-pending.json')),
+      new MacAccessProtocol({
+        publicKey: () => getDevicePublicKey(),
+        signBytes: message => desktopDeviceIdentity().signBytes(message),
+      }),
+      identity,
+      http,
+      remoteAccessProvider.getAuth(),
+      new NullAccountDeviceApprovals(),
+    );
     const pairing = new MacPairingService(
       directory,
       authenticator,
@@ -51,9 +69,11 @@ export class MacPairingServiceProvider {
       remoteAccessProvider.getAuth(),
       identity,
     );
+    pairing.setPendingAccessRequestsProvider(() => access.hasPendingStatusRequests());
 
     const endpointHost = new RemoteAccessMacLinkEndpointHost(remoteAccessProvider.getCoordinator());
-    MacLinkServices.install(new MacLinkServices(directory, authenticator, pairing, tailnetProvider, tailnetRegistry, endpointHost));
+    this.lanLinkSurfaces.push(new MacPairingLanLinkSurface(remoteAccessProvider.getCoordinator()));
+    MacLinkServices.install(new MacLinkServices(directory, authenticator, pairing, tailnetProvider, tailnetRegistry, endpointHost, access, this.lanLinkSurfaces));
     SullaTailscale.instance().on((event) => {
       tailnetRegistry.notifyChanged();
       if (event.type === 'status-changed') {
@@ -62,7 +82,8 @@ export class MacPairingServiceProvider {
     });
     SullaTailscale.instance().onBeforeDaemonStop(() => pairing.stopTailnetForwarding());
     void pairing.initialize().catch(error => console.error('[MacPairingService] Could not restore the restricted LAN listener.', error));
-    new MacPairingIpcController(directory, pairing).register();
+    void access.initialize().catch(error => console.error('[MacAccessService] Could not initialize access state.', error));
+    new MacPairingIpcController(directory, pairing, access).register();
   }
 }
 
