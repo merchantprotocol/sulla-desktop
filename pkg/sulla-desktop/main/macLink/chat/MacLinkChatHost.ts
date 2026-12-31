@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { LinkEnvelope, LinkEphemeralFrame, MacLink, PeerDeviceId } from '../MacLinkContract';
+import { MAC_LINK_CHAT_REPLY_CHANNEL } from '../MacLinkChannelNames';
 import type { DesktopRelayClient } from '@pkg/main/cloud/relay/DesktopRelayClient';
 import type { RelayIncomingFrame } from '@pkg/main/cloud/relay/DesktopRelayPorts';
 
@@ -27,6 +28,7 @@ export class MacLinkChatHost {
   private readonly inFlightEnvelopes = new Map<string, Promise<void>>();
   private readonly consumedEnvelopes = new Map<string, true>();
   private stopHandler?: () => void;
+  private stopReplyHandler?: () => void;
   private stopEphemeral?: () => void;
   private stopEvents?: () => void;
 
@@ -43,7 +45,8 @@ export class MacLinkChatHost {
   start(): void {
     if (this.stopHandler) return;
     this.stopHandler = this.link.handle<Body>('chat', envelope => this.receive(envelope));
-    this.stopEphemeral = this.link.onEphemeral<Body>('chat', frame => this.receiveEphemeral(frame));
+    this.stopReplyHandler = this.link.handle<Body>(MAC_LINK_CHAT_REPLY_CHANNEL, envelope => this.receiveReply(envelope));
+    this.stopEphemeral = this.link.onEphemeral<Body>(MAC_LINK_CHAT_REPLY_CHANNEL, frame => this.receiveEphemeral(frame));
     this.stopEvents = this.link.on(event => {
       if (event.type === 'peer-revoked') this.clearPeer(event.deviceId);
     });
@@ -51,14 +54,15 @@ export class MacLinkChatHost {
 
   dispose(): void {
     this.stopHandler?.();
+    this.stopReplyHandler?.();
     this.stopEphemeral?.();
     this.stopEvents?.();
-    this.stopHandler = this.stopEphemeral = this.stopEvents = undefined;
+    this.stopHandler = this.stopReplyHandler = this.stopEphemeral = this.stopEvents = undefined;
   }
 
   private async receive(envelope: LinkEnvelope<Body>): Promise<void> {
     const peerId = envelope.from;
-    if (!this.link.peer(peerId) || !this.relay.pairedPeerAuthorized(peerId) || envelope.to !== this.link.localDeviceId()) return;
+    if (!this.link.peer(peerId) || !this.relay.pairedPeerCanUseThisMac(peerId) || envelope.to !== this.link.localDeviceId()) return;
     if (envelope.type === 'chat.command') {
       const conversationId = typeof envelope.body.conversationId === 'string' ? envelope.body.conversationId : '';
       if (!conversationId) return;
@@ -66,6 +70,14 @@ export class MacLinkChatHost {
       return;
     }
     await this.processEnvelope(envelope);
+  }
+
+  private receiveReply(envelope: LinkEnvelope<Body>): void {
+    const peerId = envelope.from;
+    const peer = this.link.peer(peerId);
+    if (!peer || !peer.grants.thisMacCanUse || !this.relay.pairedPeerAuthorized(peerId)
+        || envelope.to !== this.link.localDeviceId()) return;
+    this.viewer.receive(peerId, envelope.type, envelope.body);
   }
 
   /** Serializes short command acceptance per thread and suppresses replay by durable envelope id. */
@@ -91,12 +103,7 @@ export class MacLinkChatHost {
 
   private async processEnvelope(envelope: LinkEnvelope<Body>): Promise<void> {
     const peerId = envelope.from;
-    if (!this.link.peer(peerId) || !this.relay.pairedPeerAuthorized(peerId) || envelope.to !== this.link.localDeviceId()) return;
-    if (envelope.type === 'chat.frame' || envelope.type === 'chat.history.page' || envelope.type === 'chat.history.error') {
-      this.viewer.receive(peerId, envelope.type, envelope.body);
-      return;
-    }
-    if (envelope.type === 'chat.history.part') { this.viewer.receive(peerId, envelope.type, envelope.body); return; }
+    if (!this.link.peer(peerId) || !this.relay.pairedPeerCanUseThisMac(peerId) || envelope.to !== this.link.localDeviceId()) return;
     if (envelope.type === 'chat.inventory') { await this.inventory(peerId, envelope.body); return }
     if (envelope.type === 'chat.history.part.request') { await this.historyPartRequest(peerId, envelope.body); return }
     if (envelope.type === 'chat.history.request') { await this.historyRequest(peerId, envelope.body); return }
@@ -123,7 +130,8 @@ export class MacLinkChatHost {
   }
 
   private receiveEphemeral(frame: LinkEphemeralFrame<Body>): void {
-    if (!this.link.peer(frame.from) || !this.relay.pairedPeerAuthorized(frame.from)) return;
+    const peer = this.link.peer(frame.from);
+    if (!peer || !peer.grants.thisMacCanUse || !this.relay.pairedPeerAuthorized(frame.from)) return;
     const body = frame.body;
     const streamId = typeof body.streamId === 'string' ? body.streamId : '';
     const offset = Number(body.offset);
@@ -265,22 +273,22 @@ export class MacLinkChatHost {
   }
 
   private sendEphemeral(peerId: PeerDeviceId, type: string, streamId: string, delta: string): void {
-    if (!this.link.peer(peerId) || !this.relay.pairedPeerAuthorized(peerId)) return;
+    if (!this.link.peer(peerId) || !this.relay.pairedPeerCanUseThisMac(peerId)) return;
     const redactedDelta = this.redactor.text(delta);
     if (redactedDelta === undefined) return;
     const safeDelta = this.guard.sanitizeText(redactedDelta);
     const key = `${ peerId }:${ streamId }`;
     const offset = (this.outboundStreamOffsets.get(key) ?? 0) + 1;
     this.outboundStreamOffsets.set(key, offset);
-    const sent = this.link.sendEphemeral(peerId, 'chat', type, {
+    const sent = this.link.sendEphemeral(peerId, MAC_LINK_CHAT_REPLY_CHANNEL, type, {
       streamId, offset, delta: safeDelta.slice(0, MAX_EPHEMERAL_SNAPSHOT_CHARS),
     });
     if (!sent) this.debug('MacLink chat ephemeral frame was not delivered');
   }
 
   private async sendDurable(peerId: PeerDeviceId, type: string, body: unknown): Promise<boolean> {
-    if (!this.link.peer(peerId) || !this.relay.pairedPeerAuthorized(peerId)) return false;
-    try { await this.link.send(peerId, 'chat', type, body); return true }
+    if (!this.link.peer(peerId) || !this.relay.pairedPeerCanUseThisMac(peerId)) return false;
+    try { await this.link.send(peerId, MAC_LINK_CHAT_REPLY_CHANNEL, type, body); return true }
     catch { this.debug(`MacLink chat ${ type } frame could not be queued`); return false }
   }
 

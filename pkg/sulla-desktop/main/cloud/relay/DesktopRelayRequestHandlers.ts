@@ -181,6 +181,7 @@ export class DesktopRelayRequestHandlers {
 
   /** Authenticated MacLink entry point; paired identity comes from the link envelope, never caller-supplied Cloud claims. */
   async handlePairedPeerCommand(peerDeviceId: string, msg: RelayIncomingFrame, reply: RelayFrameSink): Promise<void> {
+    if (!this.pairedPeerCanUseThisMac(peerDeviceId)) return;
     const localDeviceId = await this.resolveDeviceId();
     const conversationId = typeof msg.conversationId === 'string' ? msg.conversationId : '';
     const context = await this.pairedPeerChatContext(peerDeviceId);
@@ -235,6 +236,11 @@ export class DesktopRelayRequestHandlers {
   pairedPeerAuthorized(peerDeviceId: string): boolean {
     const peer = this.peerDirectory?.get(peerDeviceId);
     return !!peer && !peer.revokedAt;
+  }
+
+  pairedPeerCanUseThisMac(peerDeviceId: string): boolean {
+    const peer = this.peerDirectory?.get(peerDeviceId);
+    return !!peer && !peer.revokedAt && peer.grants.useThisMac;
   }
 
   pairedPeerKnown(peerDeviceId: string): boolean {
@@ -301,7 +307,7 @@ export class DesktopRelayRequestHandlers {
       if (this.outbox.activeRun(conversationId)) await this.outbox.waitForIdle(conversationId);
       const item = (await this.pairedDispatches.pending(hostDeviceId, conversationId))
         .find(candidate => candidate.peerDeviceId === peerDeviceId);
-      if (!item || !this.pairedPeerAuthorized(peerDeviceId)) return;
+      if (!item || !this.pairedPeerCanUseThisMac(peerDeviceId)) return;
       if (this.outbox.activeRun(conversationId)) continue;
       this.bridge.ensureBridged();
       this.outbox.registerRun(conversationId, item.sendId);

@@ -138,6 +138,8 @@ export class DesktopRelayClient {
 
   pairedPeerAuthorized(peerDeviceId: string): boolean { return this.handlers.pairedPeerAuthorized(peerDeviceId) }
 
+  pairedPeerCanUseThisMac(peerDeviceId: string): boolean { return this.handlers.pairedPeerCanUseThisMac(peerDeviceId) }
+
   pairedPeerKnown(peerDeviceId: string): boolean { return this.handlers.pairedPeerKnown(peerDeviceId) }
 
   pairedPeerRevokedOrUnconfigured(peerDeviceId: string): boolean { return this.handlers.pairedPeerRevokedOrUnconfigured(peerDeviceId) }
