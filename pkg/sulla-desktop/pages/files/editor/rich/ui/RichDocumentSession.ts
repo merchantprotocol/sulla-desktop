@@ -9,6 +9,7 @@ import { keymap } from 'prosemirror-keymap';
 import { EditorState, Selection, TextSelection, type Command, type Transaction } from 'prosemirror-state';
 import { findWrapping, liftTarget } from 'prosemirror-transform';
 import { EditorView, type NodeViewConstructor } from 'prosemirror-view';
+import { liftListItem } from 'prosemirror-schema-list';
 import type { EditorCollaboration } from '../../codeMirror';
 import { LOCAL_ORIGIN } from '../../automergeYjsBridge';
 import type { RichDocumentEngine } from '../engine/RichDocumentEngine';
@@ -19,6 +20,9 @@ import { RichTaskItemNodeView } from './RichTaskItemNodeView';
 import { RichMarkdownNodeView, type RichSourceRange } from './RichMarkdownNodeView';
 import { RichPastePolicy } from './RichPastePolicy';
 import { LinkTargetPolicy } from './LinkTargetPolicy';
+import { RichListKeyboardBehavior } from './RichListKeyboardBehavior';
+import { RichBlockExitBehavior } from './RichBlockExitBehavior';
+import { RichMarkdownInputRules } from './RichMarkdownInputRules';
 
 export interface RichEditorUiState {
   active:Partial<Record<'bold'|'italic'|'strike'|'code'|'link'|'bulletList'|'orderedList'|'checklist'|'quote'|'codeBlock',boolean>>;
@@ -59,6 +63,8 @@ export class RichDocumentSession {
   private expectedViewSource?:string;
   private pendingSource?:PendingSourceChange;
   private pendingCompositionEdit=false;
+  private forcePlainPaste=false;
+  private markdownInputRules?:RichMarkdownInputRules;
   private applyingRemote=false;
   private destroyed=false;
   private readonly remoteOrigin=Symbol('rich-source-change');
@@ -135,6 +141,7 @@ export class RichDocumentSession {
   mount(host:HTMLElement):void{
     const loaded=this.engine.load(this.source);
     this.schema=loaded.doc.type.schema;
+    this.markdownInputRules=new RichMarkdownInputRules(this.schema);
     const state=this.engine.ensureTrailingEditableLines(EditorState.create({
       doc:loaded.doc,
       selection:Selection.findFrom(loaded.doc.resolve(0),1,true)??undefined,
@@ -142,6 +149,9 @@ export class RichDocumentSession {
         this.engine.dirtyTrackingPlugin(),
         new ActiveTableTracker(()=>!this.readOnly).plugin(),
         this.engine.trailingEditableLinePlugin(),
+        this.markdownInputRules.plugin(),
+        keymap(new RichBlockExitBehavior(()=>!this.readOnly).keymap()),
+        keymap(new RichListKeyboardBehavior(()=>!this.readOnly).keymap()),
         keymap(this.createKeymap()),
         keymap(baseKeymap),
       ],
@@ -210,7 +220,7 @@ export class RichDocumentSession {
     if(command.startsWith('heading-')){this.setHeading(Number(command.slice('heading-'.length)));return}
     if(command==='bullet-list'){this.toggleList('bulletList','bullet_list');return}
     if(command==='ordered-list'){this.toggleList('orderedList','ordered_list');return}
-    if(command==='checklist'){this.toggleList('taskList','task_list','taskItem','task_item');return}
+    if(command==='checklist'){this.toggleChecklist();return}
     if(command==='quote'){this.toggleBlock('blockquote','blockQuote');return}
     if(command==='code-block'){this.setTextBlock('codeBlock','code_block');return}
     if(command==='table'){this.insertTable();return}
@@ -308,7 +318,9 @@ export class RichDocumentSession {
   private dispatch(transaction:Transaction):void{
     const view=this.view;
     if(!view||this.destroyed)return;
-    const nextState=view.state.applyTransaction(transaction).state;
+    if(transaction.docChanged)this.markdownInputRules?.discardRedo();
+    const applied=view.state.applyTransaction(transaction);
+    const nextState=this.markdownInputRules?.preserveUndoableRule(transaction,applied.transactions,applied.state)??applied.state;
     view.updateState(nextState);
     if(transaction.docChanged&&!this.applyingRemote){
       if(view.composing){this.pendingCompositionEdit=true;this.emitUiState();return}
@@ -374,9 +386,27 @@ export class RichDocumentSession {
       'Mod-k':()=>{this.openLinkEditor();return true},
       'Shift-Mod-7':()=>this.runCommand('ordered-list'),
       'Shift-Mod-8':()=>this.runCommand('bullet-list'),
-      'Mod-z':()=>{this.collaboration.undoManager.undo();return true},
-      'Shift-Mod-z':()=>{this.collaboration.undoManager.redo();return true},
-      'Mod-y':()=>{this.collaboration.undoManager.redo();return true},
+      'Shift-Mod-v':()=>{
+        this.forcePlainPaste=true;
+        window.setTimeout(()=>{this.forcePlainPaste=false},0);
+        return false;
+      },
+      'Mod-z':(state,dispatch)=>{
+        if(this.markdownInputRules?.undo(state,dispatch))return true;
+        this.markdownInputRules?.discardRedo();
+        this.collaboration.undoManager.undo();
+        return true;
+      },
+      'Shift-Mod-z':(state,dispatch)=>{
+        if(this.markdownInputRules?.redo(state,dispatch))return true;
+        this.collaboration.undoManager.redo();
+        return true;
+      },
+      'Mod-y':(state,dispatch)=>{
+        if(this.markdownInputRules?.redo(state,dispatch))return true;
+        this.collaboration.undoManager.redo();
+        return true;
+      },
       Enter:()=>this.moveOutOfTrailingTable(),
       ArrowDown:()=>this.moveOutOfTrailingTable(),
       Tab:()=>this.moveTableCell(1),
@@ -395,10 +425,34 @@ export class RichDocumentSession {
     return true;
   }
 
-  private handlePaste(_view:EditorView,event:ClipboardEvent):boolean{
+  private handlePaste(view:EditorView,event:ClipboardEvent):boolean{
     if(this.readOnly)return true;
     const plainText=this.pastePolicy.textFrom(event.clipboardData);
     event.preventDefault();
+    if(this.forcePlainPaste){
+      this.forcePlainPaste=false;
+      if(plainText)this.pasteText(plainText);
+      return true;
+    }
+    this.forcePlainPaste=false;
+    if(!view.state.selection.empty&&this.pastePolicy.isUrl(plainText)){
+      this.applyLink(plainText,'');
+      return true;
+    }
+    const richSlice=this.pastePolicy.sliceFromHtml(this.pastePolicy.htmlFrom(event.clipboardData),view.state.schema);
+    if(richSlice){
+      this.engine.markDirty(view.state.selection.from,view.state.selection.to);
+      view.dispatch(view.state.tr.replaceSelection(richSlice).scrollIntoView());
+      view.focus();
+      return true;
+    }
+    const markdownSlice=this.pastePolicy.sliceFromMarkdown(plainText,view.state.schema);
+    if(markdownSlice){
+      this.engine.markDirty(view.state.selection.from,view.state.selection.to);
+      view.dispatch(view.state.tr.replaceSelection(markdownSlice).scrollIntoView());
+      view.focus();
+      return true;
+    }
     if(plainText)this.pasteText(plainText);
     return true;
   }
@@ -511,6 +565,50 @@ export class RichDocumentSession {
     view.focus();
   }
 
+  private toggleChecklist():void{
+    const view=this.view,itemType=this.nodeType('listItem','list_item'),listType=this.nodeType('bulletList','bullet_list');
+    if(!view||!itemType||!listType)return;
+    const state=view.state,selection=state.selection,range=selection.$from.blockRange(selection.$to);
+    if(!range)return;
+    const items:Array<{position:number;node:ProseMirrorNode}>=[];
+    state.doc.nodesBetween(range.start,range.end,(node,position)=>{
+      if(node.type===itemType)items.push({position,node});
+    });
+    if(items.some(item=>typeof item.node.attrs.checked==='boolean')){
+      liftListItem(itemType)(state,view.dispatch,view);
+      view.focus();
+      return;
+    }
+    if(items.length){
+      const transaction=state.tr;
+      for(const item of items)transaction.setNodeMarkup(item.position,itemType,{...item.node.attrs,checked:false,checkboxRange:null});
+      view.dispatch(transaction);
+      view.focus();
+      return;
+    }
+    const listItems:ProseMirrorNode[]=[];
+    for(let index=range.startIndex;index<range.endIndex;index++){
+      const block=range.parent.child(index),attrs={...block.attrs};
+      if('sourceRange'in attrs)attrs.sourceRange=null;
+      if('prefix'in attrs)attrs.prefix='';
+      if('trailing'in attrs)attrs.trailing='';
+      if('trailingPlaceholder'in attrs)attrs.trailingPlaceholder=false;
+      const cleanBlock=block.type.create(attrs,block.content,block.marks);
+      listItems.push(itemType.create({marker:'-',sourceRange:null,checked:false,checkboxRange:null},cleanBlock));
+    }
+    if(!listItems.length)return;
+    const list=listType.create({marker:'-',tight:true,sourceRange:null},Fragment.fromArray(listItems));
+    const transaction=state.tr.replaceWith(range.start,range.end,list);
+    const listPosition=transaction.mapping.map(range.start,-1);
+    const selectedIndex=Math.max(0,Math.min(listItems.length-1,selection.$from.index(range.depth)-range.startIndex));
+    const precedingSize=listItems.slice(0,selectedIndex).reduce((size,item)=>size+item.nodeSize,0);
+    const target=listPosition+3+precedingSize+Math.min(selection.$from.parentOffset,listItems[selectedIndex]?.firstChild?.content.size??0);
+    try{transaction.setSelection(TextSelection.near(transaction.doc.resolve(Math.min(target,transaction.doc.content.size)),1))}
+    catch{/* The block is an atom and the inserted task remains selected. */}
+    view.dispatch(transaction);
+    view.focus();
+  }
+
   private insertTable():void{
     const tableType=this.nodeType('table'),rowType=this.nodeType('tableRow','table_row'),cellType=this.nodeType('tableCell','table_cell'),headerType=this.nodeType('tableHeader','table_header');
     if(!tableType||!rowType||!cellType)return;
@@ -540,9 +638,40 @@ export class RichDocumentSession {
   private insertNodeValue(node:ProseMirrorNode):void{
     const view=this.view;
     if(!view)return;
-    this.engine.markDirty(view.state.selection.from,view.state.selection.to);
-    view.dispatch(view.state.tr.replaceSelectionWith(node).scrollIntoView());
+    const selectionFrom=view.state.selection.from;
+    this.engine.markDirty(selectionFrom,view.state.selection.to);
+    const transaction=view.state.tr.replaceSelectionWith(node).scrollIntoView();
+    const insertionPosition=this.insertedNodePosition(node,transaction,selectionFrom);
+    view.dispatch(transaction);
+    const target=this.insertionSelectionPosition(node,insertionPosition,view.state.doc);
+    if(target!==undefined){
+      try{view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(Math.min(target,view.state.doc.content.size)),1)).scrollIntoView())}
+      catch{/* Atomic blocks still leave the browser's selection at the insertion boundary. */}
+    }
     view.focus();
+  }
+
+  private insertionSelectionPosition(inserted:ProseMirrorNode,position:number,document:ProseMirrorNode):number|undefined{
+    if(inserted.isTextblock)return position+1;
+    let firstTextblock:number|undefined;
+    inserted.descendants((child,offset)=>{
+      if(firstTextblock!==undefined)return false;
+      if(child.isTextblock){firstTextblock=position+offset+2;return false}
+      return true;
+    });
+    if(firstTextblock!==undefined)return firstTextblock;
+    return Math.min(position+inserted.nodeSize,document.content.size);
+  }
+
+  private insertedNodePosition(inserted:ProseMirrorNode,transaction:Transaction,originalPosition:number):number{
+    const mapped=transaction.mapping.map(originalPosition,-1);
+    let bestPosition=mapped,bestDistance=Number.POSITIVE_INFINITY;
+    transaction.doc.descendants((node,position)=>{
+      if(node.type!==inserted.type||!node.eq(inserted))return;
+      const distance=Math.min(Math.abs(position-mapped),Math.abs(position+node.nodeSize-mapped));
+      if(distance<bestDistance){bestDistance=distance;bestPosition=position}
+    });
+    return bestPosition;
   }
 
   private nodeType(...names:string[]):NodeType|undefined{
@@ -677,6 +806,7 @@ export class RichDocumentSession {
       if(name==='heading'){styleLabel=`Heading ${node.attrs.level||1}`;activeBlock='heading';break}
       if(name==='blockquote'||name==='blockQuote'){activeBlock='quote';break}
       if(name==='codeBlock'||name==='code_block'){activeBlock='codeBlock';break}
+      if(name==='listItem'&&typeof node.attrs.checked==='boolean'){activeBlock='checklist';break}
       if(name==='bulletList'||name==='bullet_list'){activeBlock='bulletList';break}
       if(name==='orderedList'||name==='ordered_list'){activeBlock='orderedList';break}
       if(name==='taskList'||name==='task_list'){activeBlock='checklist';break}
