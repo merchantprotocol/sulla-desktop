@@ -26,6 +26,8 @@
     </main>
     <status-bar class="status-bar" />
     <DebugErrorOverlay />
+    <MacLinkNetworkTrustPrompt />
+    <MacLinkAccessPrompt />
     <!-- The ActionMenu is used by SortableTable for per-row actions. -->
     <ActionMenu data-testid="actionmenu" />
   </div>
@@ -40,6 +42,8 @@ import ActionMenu from '@pkg/components/ActionMenu.vue';
 import NoAiConnectedBanner from '@pkg/components/NoAiConnectedBanner.vue';
 import StatusBar from '@pkg/components/StatusBar.vue';
 import SupportConnectedBanner from '@pkg/components/SupportConnectedBanner.vue';
+import MacLinkNetworkTrustPrompt from '@pkg/components/MacLinkNetworkTrustPrompt.vue';
+import MacLinkAccessPrompt from '@pkg/components/MacLinkAccessPrompt.vue';
 import TheTitle from '@pkg/components/TheTitle.vue';
 import DebugErrorOverlay from '@pkg/components/DebugErrorOverlay.vue';
 import { useTheme } from '@pkg/composables/useTheme';
@@ -53,6 +57,8 @@ export default {
     TheTitle,
     NoAiConnectedBanner,
     SupportConnectedBanner,
+    MacLinkNetworkTrustPrompt,
+    MacLinkAccessPrompt,
     DebugErrorOverlay,
   },
 

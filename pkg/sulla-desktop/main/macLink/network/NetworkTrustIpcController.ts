@@ -9,18 +9,22 @@ import {
   NetworkTrustChannels,
   type NetworkTrustAnswer,
   type NetworkTrustAnswerResult,
+  type NetworkTrustDecision,
+  type NetworkTrustNetwork,
   type NetworkTrustQuestion,
 } from '../../../shared/macLinkNetworkTrust';
 import type { NetworkTrustGate } from './NetworkTrustGate';
+import type { NetworkTrustStore } from './NetworkTrustStore';
 
 /** Secure renderer IPC for the trusted-network prompt (question push, answer invoke). */
 export class NetworkTrustIpcController {
   private registered = false;
   private unsubscribeQuestion: (() => void) | null = null;
   private readonly loadingWindows = new Map<WebContents, () => void>();
+  private readonly sentQuestionKeys = new Map<WebContents, string>();
   private readonly onBrowserWindowCreated = (_event: unknown, window: BrowserWindow): void => this.watchWindow(window);
 
-  constructor(private readonly gate: NetworkTrustGate) {}
+  constructor(private readonly gate: NetworkTrustGate, private readonly store: NetworkTrustStore) {}
 
   register(): void {
     if (this.registered) return;
@@ -32,7 +36,34 @@ export class NetworkTrustIpcController {
     ipcMain.handle(NetworkTrustChannels.answer, async(event, input: unknown): Promise<NetworkTrustAnswerResult> => {
       this.requireTrusted(event);
       const answer = this.parseAnswer(input);
-      return { ok: answer ? await this.gate.answer(answer) : false };
+      const ok = answer ? await this.gate.answer(answer) : false;
+      if (ok) this.sentQuestionKeys.clear();
+      return { ok };
+    });
+    ipcMain.removeHandler(NetworkTrustChannels.networks);
+    ipcMain.handle(NetworkTrustChannels.networks, async(event): Promise<NetworkTrustNetwork[]> => {
+      this.requireTrusted(event);
+      return (await this.store.list()).map(record => ({
+        ...record,
+        subnet: this.subnetFromKey(record.key),
+      }));
+    });
+    ipcMain.removeHandler(NetworkTrustChannels.setDecision);
+    ipcMain.handle(NetworkTrustChannels.setDecision, async(event, input: unknown): Promise<NetworkTrustAnswerResult> => {
+      this.requireTrusted(event);
+      const decision = this.parseDecision(input);
+      if (!decision) return { ok: false };
+      const record = await this.store.get(decision.key);
+      await this.gate.setDecision(decision.key, decision.decision, record?.displayName ?? null);
+      return { ok: true };
+    });
+    ipcMain.removeHandler(NetworkTrustChannels.forget);
+    ipcMain.handle(NetworkTrustChannels.forget, async(event, input: unknown): Promise<NetworkTrustAnswerResult> => {
+      this.requireTrusted(event);
+      const key = input && typeof input === 'object' ? (input as Record<string, unknown>).key : undefined;
+      if (typeof key !== 'string' || !key.trim()) return { ok: false };
+      await this.gate.forgetNetwork(key);
+      return { ok: true };
     });
   }
 
@@ -44,7 +75,11 @@ export class NetworkTrustIpcController {
     app.removeListener('browser-window-created', this.onBrowserWindowCreated);
     for (const [contents, listener] of this.loadingWindows) contents.removeListener('did-finish-load', listener);
     this.loadingWindows.clear();
+    this.sentQuestionKeys.clear();
     ipcMain.removeHandler(NetworkTrustChannels.answer);
+    ipcMain.removeHandler(NetworkTrustChannels.networks);
+    ipcMain.removeHandler(NetworkTrustChannels.setDecision);
+    ipcMain.removeHandler(NetworkTrustChannels.forget);
   }
 
   private parseAnswer(input: unknown): NetworkTrustAnswer | null {
@@ -53,6 +88,19 @@ export class NetworkTrustIpcController {
     if (typeof answer.key !== 'string' || !answer.key.trim()) return null;
     if (answer.decision !== 'trusted' && answer.decision !== 'not-now' && answer.decision !== 'public') return null;
     return { key: answer.key, decision: answer.decision };
+  }
+
+  private parseDecision(input: unknown): { key: string; decision: NetworkTrustDecision } | null {
+    if (!input || typeof input !== 'object') return null;
+    const value = input as Record<string, unknown>;
+    if (typeof value.key !== 'string' || !value.key.trim()) return null;
+    if (value.decision !== 'trusted' && value.decision !== 'public') return null;
+    return { key: value.key, decision: value.decision };
+  }
+
+  private subnetFromKey(key: string): string {
+    const separator = key.indexOf('|');
+    return separator >= 0 ? key.slice(separator + 1) : '';
   }
 
   private requireTrusted(event: IpcMainInvokeEvent): void {
@@ -91,7 +139,9 @@ export class NetworkTrustIpcController {
 
   private sendQuestion(window: BrowserWindow, question: NetworkTrustQuestion): void {
     if (window.isDestroyed() || window.webContents.isDestroyed() || !this.isApplicationUrl(window.webContents.getURL())) return;
+    if (window.webContents.isLoading() || this.sentQuestionKeys.get(window.webContents) === question.key) return;
     if (this.gate.currentQuestion()?.key !== question.key) return;
+    this.sentQuestionKeys.set(window.webContents, question.key);
     window.webContents.send(NetworkTrustChannels.question, { ...question });
   }
 
