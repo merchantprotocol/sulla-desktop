@@ -61,8 +61,12 @@ describe('a Mac refusing a remote job it has not allowed', () => {
     const sender = new RemoteJobEnvelopeSender(() => host);
     const at = new Date(1_000_000).toISOString();
 
-    await sender.sendReply('mac', 'job.rejected', { v: 1, requestId: 'req-1', code: 'not_granted', message: 'not allowed' }, { id: 'rejected-1' });
-    await sender.sendReply('mac', 'job.stopped',
+    // The ordinary reply path keeps its grant check; only the terminal notice path skips it.
+    await expect(sender.sendReply('mac', 'job.rejected', { v: 1, requestId: 'req-1', code: 'not_granted', message: 'not allowed' }, { id: 'plain-1' }))
+      .rejects.toThrow('not granted');
+
+    await sender.sendTerminalNotice('mac', 'job.rejected', { v: 1, requestId: 'req-1', code: 'not_granted', message: 'not allowed' }, { id: 'rejected-1' });
+    await sender.sendTerminalNotice('mac', 'job.stopped',
       { v: 1, stopId: 'stop-1', requestId: 'req-2', remoteJobId: 'job-2', taskIndex: 0, receivedAt: at, stoppedAt: at, partial: false },
       { id: 'stopped-1', urgent: true });
 

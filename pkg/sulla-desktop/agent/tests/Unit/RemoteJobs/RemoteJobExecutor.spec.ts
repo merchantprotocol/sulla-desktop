@@ -51,7 +51,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     const list = link.peers.bind(link);
     const decorate = (peer: any) => {
       const allowed = useThisMac.has(peer.deviceId) ? useThisMac.get(peer.deviceId) : true;
-      return allowed === undefined ? peer : { ...peer, grants: { useThisMac: allowed } };
+      return { ...peer, grants: allowed === undefined ? {} : { useThisMac: allowed } };
     };
     link.peer = id => { const peer = read(id); return peer && decorate(peer) };
     link.peers = () => list().map(decorate);
@@ -362,9 +362,10 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     changeGrant('P', false);
     await vi.waitFor(() => expect(stopped).toEqual(['exec-1#0']));
 
-    const lost = () => replies('job.state').filter(m => m.body.status === 'lost');
-    await vi.waitFor(() => expect(lost()).toHaveLength(1));
-    expect(lost()[0].body).toMatchObject({ remoteJobId: 'exec-1', stateReason: expect.stringContaining('withdrew its grant') });
+    // #4971: the withdrawal reaches the parent as a not_granted rejection (it was a 'lost' state before).
+    const told = () => replies('job.rejected').filter(m => String(m.body.message).includes('withdrew its grant'));
+    await vi.waitFor(() => expect(told()).toHaveLength(1));
+    expect(told()[0].body).toMatchObject({ requestId: 'req-1', code: 'not_granted' });
 
     await message(parent, 'm-after', 'req-1');
     await spawn('req-2');
@@ -372,7 +373,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     expect(routed).toEqual([]);
     expect(launched).toEqual(['exec-1']);
     expect(replies('job.rejected').map(m => m.body.code)).toContain('not_granted');
-    expect(lost()).toHaveLength(1);
+    expect(told()).toHaveLength(1);
     expect(replies('job.stopped')).toEqual([]);
     expect(replies('job.result')).toEqual([]);
   });
