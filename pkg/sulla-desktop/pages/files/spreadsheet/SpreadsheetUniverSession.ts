@@ -21,10 +21,9 @@ import {
   type SpreadsheetFilterValue,
   type SpreadsheetSortDirection,
   type SpreadsheetSortFilterSnapshot,
-  type SpreadsheetSortReplay,
 } from './SpreadsheetSortFilterController';
 
-import type { CellRange, SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
 
 type UniverWorkbook = ReturnType<ReturnType<typeof createUniver>['univerAPI']['createWorkbook']>;
@@ -49,7 +48,6 @@ export class SpreadsheetUniverSession {
   private readonly pendingColumnWidthChanges = new Set<number>();
   private readonly onPointerUp = ():void => { void Promise.resolve().then(() => this.persistPendingColumnWidths()); };
   private restoring = false;
-  private historyIntent:'undo' | 'redo' | undefined;
   private disposed = false;
 
   constructor(
@@ -267,8 +265,6 @@ export class SpreadsheetUniverSession {
       this.reportError('Sorting rows that intersect a merged cell is blocked. Unmerge the cells before sorting.');
       return false;
     }
-    const before = this.adapter.rangeData(edit.sheetId, edit.range);
-
     if (!this.applyEdits([edit])) return false;
     const after = this.adapter.rangeData(edit.sheetId, edit.range);
     const rowCount = edit.range.end.row - edit.range.start.row + 1;
@@ -277,7 +273,6 @@ export class SpreadsheetUniverSession {
     try {
       this.restoring = true;
       sheet.getRange(edit.range.start.row, edit.range.start.col, rowCount, columnCount).setValues(after);
-      this.sortFilter.recordSort(edit, before, after);
       if (this.sortFilter.hasActiveFilter(edit.sheetId)) this.applyFilterRows(edit.sheetId);
       return true;
     }
@@ -379,14 +374,6 @@ export class SpreadsheetUniverSession {
     }
 
     return numeric;
-  }
-
-  undo():boolean {
-    return this.runHistoryCommand('undo');
-  }
-
-  redo():boolean {
-    return this.runHistoryCommand('redo');
   }
 
   dispose():void {
@@ -499,31 +486,10 @@ export class SpreadsheetUniverSession {
     const sheetId = event.payload.params.subUnitId;
 
     if (event.payload.params.unitId !== this.workbook.getId()) return;
-    if (this.historyIntent && event.effectedRanges.length === 1) {
-      const range = event.effectedRanges[0];
-      const bounds = range?.getRange();
-
-      if (bounds) {
-        const cellRange:CellRange = {
-          start:{ row:bounds.startRow, col:bounds.startColumn },
-          end:{ row:bounds.endRow, col:bounds.endColumn },
-        };
-        const values = range.getCellDataGrid().map(row => row.map(cell => cell ?? null));
-        const replay = this.sortFilter.sortReplay(this.historyIntent, sheetId, cellRange, values);
-
-        if (this.sortFilter.hasTrackedReplayRange(this.historyIntent, sheetId, cellRange)) {
-          if (replay && this.commitSortReplay(replay, sheetId, event)) return;
-          this.reportError('The sort undo history no longer matches this grid state. Reload the spreadsheet before editing again.');
-          this.restoreValueChange(sheetId, event);
-          return;
-        }
-      }
-    }
     const sheet = this.workbook.getSheetBySheetId(sheetId);
     const edits = this.adapter.editsFrom(event, (row, col) => sheet?.getRange(row, col).getCellStyleData()?.n?.pattern);
 
     if (!edits.length) return;
-    if (!this.historyIntent) this.sortFilter.invalidateRedoHistory();
     let restore = false;
 
     try {
@@ -551,35 +517,6 @@ export class SpreadsheetUniverSession {
     }
     finally {
       this.restoring = false;
-    }
-  }
-
-  private commitSortReplay(replay:SpreadsheetSortReplay, sheetId:string, event:ISheetValueChangedEventParams):boolean {
-    if (!this.applyEdits([replay.edit])) {
-      this.restoreValueChange(sheetId, event);
-      return false;
-    }
-
-    this.sortFilter.acceptSortReplay(replay);
-    if (this.sortFilter.hasActiveFilter(sheetId)) this.applyFilterRows(sheetId);
-    return true;
-  }
-
-  private runHistoryCommand(intent:'undo' | 'redo'):boolean {
-    if (this.disposed) return false;
-    this.historyIntent = intent;
-    try {
-      if (intent === 'undo') this.workbook.undo();
-      else this.workbook.redo();
-      this.syncMergedRanges();
-      return true;
-    }
-    catch (error) {
-      this.reportError(this.errorMessage(error));
-      return false;
-    }
-    finally {
-      this.historyIntent = undefined;
     }
   }
 
@@ -615,49 +552,12 @@ export class SpreadsheetUniverSession {
     }
   }
 
-  private syncMergedRanges():void {
-    const edits:SpreadsheetEdit[] = [];
-
-    for (const summary of this.document.sheets) {
-      const sheet = this.workbook.getSheetBySheetId(summary.id);
-
-      if (!sheet) continue;
-      const sheetId = summary.id;
-      const current:readonly CellRange[] = this.document.getMergedRanges?.(sheetId) ?? [];
-      const actual:CellRange[] = (sheet.getMergedRanges() as UniverMergedRangeHandle[]).map((range:UniverMergedRangeHandle):CellRange => {
-        const bounds = range.getRange();
-
-        return {
-          start:{ row:bounds.startRow, col:bounds.startColumn },
-          end:{ row:bounds.endRow, col:bounds.endColumn },
-        };
-      });
-
-      edits.push(
-        ...current.filter((range:CellRange) => !actual.some((candidate:CellRange) => this.sameRange(range, candidate)))
-          .map((range:CellRange) => ({ op:'unmerge' as const, sheetId, range })),
-        ...actual.filter((range:CellRange) => !current.some((candidate:CellRange) => this.sameRange(range, candidate)))
-          .map((range:CellRange) => ({ op:'merge' as const, sheetId, range })),
-      );
-    }
-
-    if (edits.length) this.applyEdits(edits);
-  }
-
   private rangesIntersect(
     left:{ startRow:number; startColumn:number; endRow:number; endColumn:number },
     right:{ start:{ row:number; col:number }; end:{ row:number; col:number } },
   ):boolean {
     return left.startRow <= right.end.row && left.endRow >= right.start.row
       && left.startColumn <= right.end.col && left.endColumn >= right.start.col;
-  }
-
-  private sameRange(
-    left:{ start:{ row:number; col:number }; end:{ row:number; col:number } },
-    right:{ start:{ row:number; col:number }; end:{ row:number; col:number } },
-  ):boolean {
-    return left.start.row === right.start.row && left.start.col === right.start.col
-      && left.end.row === right.end.row && left.end.col === right.end.col;
   }
 
   private filterDisplayValues(sheetId:string):ReadonlyMap<number, readonly string[]> {

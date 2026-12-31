@@ -3,9 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { ICellData } from '@univerjs/core';
-
-import type { CellRange, CellValue, SpreadsheetDocument, SpreadsheetEdit } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { CellValue, SpreadsheetDocument, SpreadsheetEdit } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 
 export type SpreadsheetSortDirection = 'ascending' | 'descending';
 
@@ -37,25 +35,12 @@ interface SheetFilterState {
   columns:Map<number, Set<string>>;
 }
 
-interface SortHistoryEntry {
-  edit:Extract<SpreadsheetEdit, { op:'sort-rows' }>;
-  before:string;
-  after:string;
-}
-
-export interface SpreadsheetSortReplay {
-  edit:Extract<SpreadsheetEdit, { op:'sort-rows' }>;
-  cursor:number;
-}
-
-/** Keeps grid-only filter state and translates sort/undo choices into document edits. */
+/** Keeps grid-only filter state and supports sort edits and rollback. */
 export class SpreadsheetSortFilterController {
   /** CSV cells are always text; plain decimal numbers in them sort numerically. */
   private static readonly NUMERIC_TEXT = /^\s*[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?\s*$/;
 
   private readonly filters = new Map<string, SheetFilterState>();
-  private readonly sortHistory:SortHistoryEntry[] = [];
-  private historyCursor = 0;
 
   createSortEdit(
     document:SpreadsheetDocument,
@@ -169,49 +154,8 @@ export class SpreadsheetSortFilterController {
     return (this.filters.get(sheetId)?.columns.size ?? 0) > 0;
   }
 
-  recordSort(edit:Extract<SpreadsheetEdit, { op:'sort-rows' }>, before:ICellData[][], after:ICellData[][]):void {
-    this.sortHistory.splice(this.historyCursor);
-    this.sortHistory.push({ edit:this.cloneSortEdit(edit), before:this.snapshotKey(before), after:this.snapshotKey(after) });
-    this.historyCursor = this.sortHistory.length;
-  }
-
-  sortReplay(
-    intent:'undo' | 'redo',
-    sheetId:string,
-    range:CellRange,
-    values:readonly (ICellData | null)[][],
-  ):SpreadsheetSortReplay | null {
-    const key = this.snapshotKey(values);
-
-    if (intent === 'undo') {
-      const entry = this.sortHistory[this.historyCursor - 1];
-
-      if (!entry || entry.edit.sheetId !== sheetId || !this.sameRange(entry.edit.range, range) || entry.before !== key) return null;
-      return { edit:this.inverseSortEdit(entry.edit), cursor:this.historyCursor - 1 };
-    }
-
-    const entry = this.sortHistory[this.historyCursor];
-
-    if (!entry || entry.edit.sheetId !== sheetId || !this.sameRange(entry.edit.range, range) || entry.after !== key) return null;
-    return { edit:this.cloneSortEdit(entry.edit), cursor:this.historyCursor + 1 };
-  }
-
-  acceptSortReplay(replay:SpreadsheetSortReplay):void {
-    this.historyCursor = replay.cursor;
-  }
-
-  hasTrackedReplayRange(intent:'undo' | 'redo', sheetId:string, range:CellRange):boolean {
-    const entry = intent === 'undo' ? this.sortHistory[this.historyCursor - 1] : this.sortHistory[this.historyCursor];
-
-    return !!entry && entry.edit.sheetId === sheetId && this.sameRange(entry.edit.range, range);
-  }
-
   inverseEdit(edit:Extract<SpreadsheetEdit, { op:'sort-rows' }>):Extract<SpreadsheetEdit, { op:'sort-rows' }> {
     return this.inverseSortEdit(edit);
-  }
-
-  invalidateRedoHistory():void {
-    if (this.historyCursor < this.sortHistory.length) this.sortHistory.splice(this.historyCursor);
   }
 
   private stateFor(sheetId:string):SheetFilterState {
@@ -263,12 +207,6 @@ export class SpreadsheetSortFilterController {
     return '';
   }
 
-  private snapshotKey(values:readonly (ICellData | null)[][]):string {
-    return JSON.stringify(values.map(row => row.map(cell => cell ? {
-      v:cell.v, f:cell.f, t:cell.t, s:cell.s,
-    } : null)));
-  }
-
   private inverseSortEdit(edit:Extract<SpreadsheetEdit, { op:'sort-rows' }>):Extract<SpreadsheetEdit, { op:'sort-rows' }> {
     const inverse = new Array<number>(edit.order.length);
 
@@ -283,10 +221,5 @@ export class SpreadsheetSortFilterController {
 
   private cloneSortEdit(edit:Extract<SpreadsheetEdit, { op:'sort-rows' }>):Extract<SpreadsheetEdit, { op:'sort-rows' }> {
     return { ...edit, range:{ start:{ ...edit.range.start }, end:{ ...edit.range.end } }, order:[...edit.order] };
-  }
-
-  private sameRange(left:CellRange, right:CellRange):boolean {
-    return left.start.row === right.start.row && left.start.col === right.start.col
-      && left.end.row === right.end.row && left.end.col === right.end.col;
   }
 }
