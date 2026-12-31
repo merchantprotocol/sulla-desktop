@@ -14,6 +14,11 @@ export interface PendingCompletionSource {
   acceptedResult?(job: AgentJob, taskIndex: number): Promise<AgentJobResult | undefined>;
 }
 
+/** Optional durable route for completions whose parent is not a local graph. */
+export interface PendingCompletionSink {
+  deliverPending(job: AgentJob, taskIndex: number, result: AgentJobResult): Promise<boolean | undefined>;
+}
+
 export interface CompletionRecoveryTimer {
   every(callback: () => void, intervalMs: number): ReturnType<typeof setInterval>;
   clear(timer: ReturnType<typeof setInterval>): void;
@@ -36,6 +41,7 @@ export class AgentCompletionRecoveryService extends Service {
   private recoveryPromise: Promise<void> | null = null;
   private readonly inFlight = new Set<string>();
   private recoveryOwnershipGuard?: CompletionRecoveryOwnershipGuard;
+  private pendingCompletionSink?: PendingCompletionSink;
 
   constructor(
     private readonly source: PendingCompletionSource,
@@ -55,6 +61,10 @@ export class AgentCompletionRecoveryService extends Service {
    */
   registerRecoveryOwnershipGuard(guard: CompletionRecoveryOwnershipGuard): void {
     this.recoveryOwnershipGuard = guard;
+  }
+
+  registerPendingCompletionSink(sink: PendingCompletionSink): void {
+    this.pendingCompletionSink = sink;
   }
 
   start(intervalMs = 120_000, minimumAgeMs = 120_000): void {
@@ -144,6 +154,8 @@ export class AgentCompletionRecoveryService extends Service {
           ? `[re-delivery: first delivered at ${new Date(task.completionFirstDeliveredAt).toISOString()}] [job state: ${job.status}]\n\n${result.output}`
           : undefined,
       };
+      const routed = await this.pendingCompletionSink?.deliverPending(job, taskIndex, result);
+      if (routed !== undefined) continue;
       // One identity everywhere: a result already consumed, backing off, or
       // rerouted into another thread's inbox (orphaned from a failed manager)
       // is never replayed again from the durable record.

@@ -47,7 +47,7 @@ export interface SullaTailscaleApi {
   peers(): Promise<SullaTailnetPeer[]>;
   dial(host: string, port: number, options?: { timeoutMs?: number }): Promise<net.Socket>;
   agentFor(url: string): Promise<Agent>;
-  runCli(args: string[], timeoutMs?: number, expectedMode?: 'built-in' | 'system'): Promise<{ stdout: string; stderr: string }>;
+  configureTcpForward?(port: number, targetPort: number | null): Promise<void>;
 }
 
 /** Adapter for Sulla's selected built-in/system node; each operation resolves the live facade. */
@@ -102,8 +102,9 @@ export class SullaTailscaleProvider implements TailnetProvider, TailnetRouteProv
   agentFor(url: string): Promise<Agent> { return this.resolveApi().agentFor(url) }
 
   async configureTcpForward(port: number, targetPort: number | null): Promise<void> {
-    const target = targetPort === null ? 'off' : `tcp://127.0.0.1:${targetPort}`;
-    await this.resolveApi().runCli(['serve', '--bg', `--tcp=${port}`, target], 10_000, 'built-in');
+    const api = this.resolveApi();
+    if (!api.configureTcpForward) throw new TailnetUnavailableError();
+    await api.configureTcpForward(port, targetPort);
   }
 }
 

@@ -252,3 +252,19 @@ describe('R3 stranded spawned jobs', () => {
     expect(fleet.task('job-stop').status).toBe('stopped');
   });
 });
+
+// Story: A link drop does not mark the job on the other Mac lost; silence alone never sweeps a mirror
+// Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC10
+// Catches: the 2 h liveness sweep declaring a remote job dead because this Mac has no runner for it
+describe('remote mirrors and the liveness sweep', () => {
+  it('leaves a silent mirror of a remote job running', async() => {
+    const fleet = new Fleet([job('mirror', [task('remote-thread', {
+      runLocation: 'remote', remote: { deviceId: 'E', requestId: 'req-1' },
+    } as Partial<AgentJobTask>)])]);
+
+    await fleet.at(1 * MINUTE).sweep();
+    await fleet.at(30 * HOUR).sweep();
+
+    expect(fleet.task('mirror').status).toBe('running');
+  });
+});

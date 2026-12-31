@@ -16,10 +16,12 @@ class FakeRepository {
   isAncestor() { return this.ancestor }
   commitDistance() { return this.distance }
   manifestNames(commit = 'HEAD') { return new Set(commit === 'HEAD' ? this.current : this.bundled) }
+  manifestKeys() { return this.current.map(name => `agents/${ name }`) }
 }
 
 function guard(repository) {
-  return new BundledToolsParityGuard(repository, () => manifest);
+  const policy = JSON.stringify({ desktopOnly: ['agents/list_paired_macs'] });
+  return new BundledToolsParityGuard(repository, path => (path.endsWith('.json') ? policy : manifest));
 }
 
 test('accepts a recent ancestor image containing every registered tool', () => { // risk: release integrity
@@ -28,6 +30,14 @@ test('accepts a recent ancestor image containing every registered tool', () => {
 
 test('rejects a bundled catalog missing a delegated tool', () => { // risk: worker control loss
   assert.throws(() => guard(new FakeRepository({ bundled: [] })).verify(), /wait/);
+});
+
+test('ignores a current-only desktopOnly tool but still rejects an image-eligible one', () => { // risk: false release block
+  assert.doesNotThrow(() => guard(new FakeRepository({ current: ['wait', 'list_paired_macs'] })).verify());
+  assert.throws(
+    () => guard(new FakeRepository({ current: ['wait', 'list_paired_macs', 'spawn_agent'] })).verify(),
+    /missing: spawn_agent$/,
+  );
 });
 
 test('reports any ancestor distance but rejects a non-ancestor image commit', () => { // risk: release integrity

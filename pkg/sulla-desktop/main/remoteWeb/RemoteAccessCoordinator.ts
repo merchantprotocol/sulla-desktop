@@ -132,7 +132,7 @@ export class RemoteAccessCoordinator {
       if (!after.serveActive) {
         await this.server.stop();
         const errIssue = after.issues.find(i => i.severity === 'error');
-        this.lastError = errIssue?.detail ?? 'Tailscale Serve did not activate';
+        this.lastError = errIssue?.detail ?? 'Sulla network HTTPS route did not activate';
         await this.auth.updateConfig({ enabled: false });
       } else {
         await this.auth.updateConfig({ enabled: true, localPort: boundPort });

@@ -26,6 +26,7 @@
     </main>
     <status-bar class="status-bar" />
     <DebugErrorOverlay />
+    <NetworkDeviceApprovalToast />
     <div class="mac-link-global-prompts">
       <MacLinkNetworkTrustPrompt />
       <MacLinkAccessPrompt />
@@ -44,10 +45,11 @@ import ActionMenu from '@pkg/components/ActionMenu.vue';
 import NoAiConnectedBanner from '@pkg/components/NoAiConnectedBanner.vue';
 import StatusBar from '@pkg/components/StatusBar.vue';
 import SupportConnectedBanner from '@pkg/components/SupportConnectedBanner.vue';
-import MacLinkNetworkTrustPrompt from '@pkg/components/MacLinkNetworkTrustPrompt.vue';
-import MacLinkAccessPrompt from '@pkg/components/MacLinkAccessPrompt.vue';
 import TheTitle from '@pkg/components/TheTitle.vue';
 import DebugErrorOverlay from '@pkg/components/DebugErrorOverlay.vue';
+import NetworkDeviceApprovalToast from '@pkg/components/settings/sections/NetworkDeviceApprovalToast.vue';
+import MacLinkNetworkTrustPrompt from '@pkg/components/MacLinkNetworkTrustPrompt.vue';
+import MacLinkAccessPrompt from '@pkg/components/MacLinkAccessPrompt.vue';
 import { useTheme } from '@pkg/composables/useTheme';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
@@ -59,9 +61,10 @@ export default {
     TheTitle,
     NoAiConnectedBanner,
     SupportConnectedBanner,
+    DebugErrorOverlay,
+    NetworkDeviceApprovalToast,
     MacLinkNetworkTrustPrompt,
     MacLinkAccessPrompt,
-    DebugErrorOverlay,
   },
 
   setup() {
@@ -153,21 +156,6 @@ export default {
 
 <style lang="scss" src="@pkg/assets/styles/app.scss"></style>
 <style lang="scss" scoped>
-.mac-link-global-prompts {
-  position: fixed;
-  right: 20px;
-  bottom: 54px;
-  z-index: 10000;
-  display: grid;
-  gap: 12px;
-  width: min(390px, calc(100vw - 40px));
-  pointer-events: none;
-}
-
-.mac-link-global-prompts > * {
-  pointer-events: auto;
-}
-
 .wrapper {
   display: grid;
   grid-template:

@@ -17,7 +17,7 @@ images:
   - { name: sulla-accounts, source: ghcr.io/praxeic/sulla-accounts:sha-51553083cc2b89b0838182af8201a6bef6b4faa5 }
   - { name: sulla-vault, source: ghcr.io/praxeic/sulla-vault:sha-052b821a2e28eca8469900d3a759339fe482a7bb }
   - { name: sulla-relay, source: ghcr.io/praxeic/sulla-relay:sha-64fa57f37887e7f46a7d5feafa5970d078da416e }
-  - { name: sulla-files, source: ghcr.io/praxeic/sulla-files:sha-052b821a2e28eca8469900d3a759339fe482a7bb }
+  - { name: sulla-files, source: ghcr.io/praxeic/sulla-files:sha-7bcf6efa66da0fdcf5546fa23ee5d6486ff4ce09 }
   - { name: sulla-files-fuse, source: ghcr.io/praxeic/sulla-files-fuse:sha-acdd6868af0f1b3ec2cc84354c9331685959009a }
   - { name: sulla-tools, source: ghcr.io/praxeic/sulla-tools:sha-052b821a2e28eca8469900d3a759339fe482a7bb }
   - { name: sulla-workflows, source: ghcr.io/praxeic/sulla-workflows:sha-64fa57f37887e7f46a7d5feafa5970d078da416e }
@@ -25,4 +25,4 @@ images:
   - { name: sulla-python-runtime, source: ghcr.io/praxeic/sulla-python-runtime:latest }
   - { name: sulla-shell-runtime, source: ghcr.io/praxeic/sulla-shell-runtime:latest }
   - { name: sulla-node-runtime, source: ghcr.io/praxeic/sulla-node-runtime:latest }
-  - { name: sulla-agent, source: ghcr.io/praxeic/sulla-agent:sha-9445f8a170005c2bd8713aa22e2871ef4cd1db66, onDemand: true }
+  - { name: sulla-agent, source: ghcr.io/praxeic/sulla-agent:sha-08d3bcfe291a6f3af450246870c15bd9f7ef7da7, onDemand: true }

@@ -58,6 +58,8 @@ export interface AgentContainerRuntimeBinding {
    * `exec.container` at `exec.workdir` with `exec.env`.
    */
   exec?: AgentContainerExecTarget;
+  /** An older single-agent container whose saved env its own CLI refuses (AgentSessionDirectory.namesDefault). */
+  dropSessionDirEnv?: true;
 }
 export interface AgentContainerRuntimeSupervisor {
   liveBindings(): Promise<AgentContainerRuntimeBinding[]>;

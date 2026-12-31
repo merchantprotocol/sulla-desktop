@@ -6,7 +6,7 @@ export interface AgentTraceHistoryData {
   checkins: readonly AgentJobCheckin[];
   /** Messages sent to the worker while it ran (agent_job_messages), shown among its check-ins. */
   messages: readonly Pick<AgentJobMessage, 'message' | 'createdAt'>[];
-  runLocation?: 'vm' | 'container';
+  runLocation?: 'vm' | 'container' | 'remote';
 }
 
 /** Read only check-ins and messages for a task launched by the exact transcript requesting them. */

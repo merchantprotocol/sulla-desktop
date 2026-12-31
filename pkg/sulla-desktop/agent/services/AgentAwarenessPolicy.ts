@@ -25,6 +25,7 @@ export class AgentAwarenessPolicy {
     'spawn_agent',
     'agents_directory',
     'list_agents',
+    'list_paired_macs',
     'start_agent_conversation',
     'send_agent_message',
     'read_agent_conversation',

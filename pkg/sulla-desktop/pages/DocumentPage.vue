@@ -10,7 +10,7 @@
       :data-source="dataSource"
       :collection-id="activeCollectionId || documentFile.collectionId"
       :item="item"
-      :files="[item]"
+      :files="collectionFiles.length ? collectionFiles : [item]"
       :reload-key="documentFile.reloadNonce"
       :can-back="canBack"
       :can-forward="canForward"
@@ -62,6 +62,7 @@ const navigation = new HtmlNavigation();
 let committedNavSnapshot: HtmlNavigationSnapshot = navigation.snapshot();
 
 const item = ref<FilesItem | null>(null);
+const collectionFiles = ref<FilesItem[]>([]);
 const activeCollectionId = ref(props.documentFile.collectionId ?? '');
 const loadError = ref('');
 const notice = ref('');
@@ -72,6 +73,7 @@ const canForward = ref(false);
 const { updateTab } = useBrowserTabs();
 
 let requestGeneration = 0;
+let candidateGeneration = 0;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -114,6 +116,17 @@ function syncTabDocument(target: FilesItem, collectionId?: string): void {
   });
 }
 
+async function loadCollectionCandidates(collectionId:string):Promise<void>{
+  const generation=++candidateGeneration;
+  try{
+    const files=dataSource.listFolderTree?await dataSource.listFolderTree(''):(await dataSource.load()).files;
+    if(generation!==candidateGeneration||activeCollectionId.value!==collectionId)return;
+    collectionFiles.value=files.filter(file=>!file.deletedAt);
+  }catch{
+    if(generation===candidateGeneration)collectionFiles.value=item.value?[item.value]:[];
+  }
+}
+
 async function load(attempt = 0): Promise<void> {
   // A newer document switch or link navigation owns the page; older responses never paint over it.
   const generation = ++requestGeneration;
@@ -133,8 +146,10 @@ async function load(attempt = 0): Promise<void> {
 
     const collectionChanged = Boolean(activeCollectionId.value && activeCollectionId.value !== resolved.collectionId);
     dataSource.selectCollection(resolved.collectionId);
+    if(collectionChanged||!collectionFiles.value.length)collectionFiles.value=[];
     activeCollectionId.value = resolved.collectionId;
     item.value = resolved.item;
+    void loadCollectionCandidates(resolved.collectionId);
     clearNotice();
 
     if (collectionChanged || !navigation.current) {

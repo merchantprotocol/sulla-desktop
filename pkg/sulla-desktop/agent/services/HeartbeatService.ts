@@ -10,10 +10,10 @@ import { redisClient } from '../database/RedisClient';
 import { HeartbeatRunAuditModel, type HeartbeatRunProvenance } from '../database/models/HeartbeatRunAuditModel';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { ProviderQuotaWaitActive, ProviderRateLimitWaitActive } from '../languagemodels/quota/ProviderQuotaWaitActive';
+import { redactLLMFailureMessage } from '../languagemodels/providerRecovery';
 import { runCommand } from '../tools/util/CommandRunner';
-import { HeartbeatQuotaPacer, type HeartbeatQuotaPaceDecision } from './heartbeat-pacing/HeartbeatQuotaPacer';
-import { HeartbeatQuotaReader } from './heartbeat-pacing/HeartbeatQuotaReader';
-import { HeartbeatPaceStateStore } from './heartbeat-pacing/HeartbeatPaceStateStore';
+import { MeterableUsageNormalizer } from '../app/Services/ProviderUsage/UsageSourceStrategies';
+import { UsageRecordCodec } from '../app/Services/ProviderUsage/UsageRecordCodec';
 import {
   HeartbeatRunLease,
   type HeartbeatLeaseClaim,
@@ -27,6 +27,7 @@ import { HeartbeatThreadIdentity, type HeartbeatWakeRequester } from './Heartbea
 import { HeartbeatWakeCoalescer, type HeartbeatWakeBatch } from './HeartbeatWakeCoalescer';
 import { formatCompletionBatch, heartbeatCompletionInbox, type HeartbeatInboxEntry } from './AgentCompletionInbox';
 import { HeartbeatInboxPromptSection } from './HeartbeatInboxPromptSection';
+import { combineAborts } from './AbortService';
 
 import { SullaDockerEnvironment } from '@pkg/utils/SullaDockerEnvironment';
 
@@ -107,15 +108,11 @@ export function getHeartbeatService(): HeartbeatService {
 export class HeartbeatService implements HeartbeatWakeRequester {
   private readonly dockerEnv: SullaDockerEnvironment;
   private readonly wakeCoalescer = new HeartbeatWakeCoalescer();
-  private paceDecision: HeartbeatQuotaPaceDecision | null = null;
   private lastScheduledWakeAt: string | null = null;
-  private refreshPaceOnNextCheck = false;
+  private readonly providerIds = new MeterableUsageNormalizer(new UsageRecordCodec());
 
   constructor(
     dockerEnv: SullaDockerEnvironment = new SullaDockerEnvironment(),
-    private readonly quotaReader: HeartbeatQuotaReader = new HeartbeatQuotaReader(),
-    private readonly paceStateStore: HeartbeatPaceStateStore = new HeartbeatPaceStateStore(),
-    private readonly quotaPacer: HeartbeatQuotaPacer = new HeartbeatQuotaPacer(),
     private readonly runLease: HeartbeatRunLease = HeartbeatRunLease.withRedis(redisClient),
     private readonly inbox: Pick<typeof heartbeatCompletionInbox, 'peekBatch' | 'ack'> = heartbeatCompletionInbox,
     private readonly inboxPrompt: HeartbeatInboxPromptSection = new HeartbeatInboxPromptSection(formatCompletionBatch),
@@ -185,7 +182,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     this.startedAtMs = Date.now();
     const persisted = Number(await SullaSettingsModel.get('heartbeatLastTriggerMs', 0)) || 0;
     if (persisted > 0) this.lastTriggerMs = persisted;
-    this.paceDecision = await this.paceStateStore.readDecision();
+    await this.clearRetiredPaceState();
     this.recordEvent('scheduler_started', persisted
       ? `Heartbeat scheduler initialized (last run ${ new Date(persisted).toISOString() })`
       : 'Heartbeat scheduler initialized');
@@ -270,7 +267,8 @@ export class HeartbeatService implements HeartbeatWakeRequester {
   /**
    * The single run gate. Every cycle — scheduled, woken, or a coalesced
    * follow-up after a run — enters here, so heartbeatEnabled, heartbeatWindow
-   * and quota pause/hold apply uniformly. Gated wakes are moved to the durable
+   * apply uniformly. Quota never gates a run: providers enforce their own
+   * limits and a refused run is recorded and retried next interval. Gated wakes are moved to the durable
    * pending record and run on the next allowed cycle.
    */
   private async checkAndMaybeTrigger(): Promise<void> {
@@ -328,51 +326,26 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       const localBatch = this.wakeCoalescer.peek();
       const durableBatch = await this.readDurablePendingWork();
       const wakeBatch = this.mergeLeaseWork(localBatch, durableBatch);
-      const hasLocalWake = localBatch.count > 0 || localBatch.workflowRecoveries.length > 0;
       const hasWake = wakeBatch.count > 0 || wakeBatch.workflowRecoveries.length > 0;
       const wake = hasWake
         ? wakeBatch.reasons.join(', ') || (wakeBatch.workflowRecoveries.length ? 'workflow recovery queued' : 'queued wake')
         : null;
-      let decision = this.paceDecision ?? await this.paceStateStore.readDecision();
-      const savedDueAt = decision ? Date.parse(decision.nextDueAt) : Number.NaN;
-      const decisionAt = decision ? Date.parse(decision.decidedAt) : Number.NaN;
-      const isBlocked = decision?.mode === 'pause' || decision?.mode === 'hold';
-      const dueBySavedDecision = Number.isFinite(savedDueAt) && savedDueAt <= Date.now();
-      const staleDecisionAtDue = dueBySavedDecision && Number.isFinite(decisionAt) && Date.now() - decisionAt > 30 * 60_000;
-      // A fresh local wake re-reads quota; durable work already deferred by a
-      // block waits for the saved decision instead of re-reading every minute.
-      const needsDecision = hasLocalWake || (hasWake && !isBlocked) || this.refreshPaceOnNextCheck || !decision || !Number.isFinite(savedDueAt) ||
-        !Number.isFinite(decisionAt) || !this.lastTriggerMs || (!!isBlocked && dueBySavedDecision) || staleDecisionAtDue;
-      if (needsDecision) {
-        this.refreshPaceOnNextCheck = false;
-        decision = await this.refreshPaceDecision();
-      }
-      if (!decision) return;
-      this.paceDecision = decision;
-
-      const due = !!wake || !this.lastTriggerMs || Date.parse(decision.nextDueAt) <= Date.now();
-      if (decision.mode === 'pause' || decision.mode === 'hold') {
-        // A wake cannot bypass a quota hold. Keep it durable; the stored
-        // nextDueAt owns the next attempt after the block expires.
-        if (wake) {
-          await this.deferLocalWakes(`quota ${ decision.mode }: ${ decision.reason }`);
-          this.recordEvent('heartbeat_skipped', `Wake deferred by quota ${ decision.mode }: ${ decision.reason } (queued ${ wakeBatch.count }; ${ wakeBatch.reasons.join(', ') })`);
-          await this.recordSkippedWakeAudit(Date.now(), `Wake deferred by quota ${ decision.mode }: ${ decision.reason }`);
-        }
-        this.schedulePacedWake(decision);
-        return;
-      }
+      const intervalMinutes = await this.intervalMinutes();
+      const nextDueAtMs = this.lastTriggerMs + intervalMinutes * 60_000;
+      // A last-run stamp in the future (clock moved back) must not stall the operator.
+      const clockSkewed = this.lastTriggerMs > Date.now() + 60_000;
+      const due = !!wake || !this.lastTriggerMs || clockSkewed || nextDueAtMs <= Date.now();
 
       if (due) {
-        console.log(`[HeartbeatService] ⏰ Heartbeat ${ wake ? `woken (${ wake })` : `due (${ decision.intervalMinutes } min)` } — triggering`);
-        this.recordEvent('scheduler_check', wake ? `Heartbeat woken early: ${ wake } — triggering` : `Heartbeat due (${ decision.intervalMinutes }min paced interval) — triggering`);
+        console.log(`[HeartbeatService] ⏰ Heartbeat ${ wake ? `woken (${ wake })` : `due (${ intervalMinutes } min)` } — triggering`);
+        this.recordEvent('scheduler_check', wake ? `Heartbeat woken early: ${ wake } — triggering` : `Heartbeat due (${ intervalMinutes }min interval) — triggering`);
         // Durable work is drained by the cycle's BEGIN; only local wakes ride the claim.
         const batch = this.wakeCoalescer.take();
-        await this.triggerHeartbeat(wake ?? `scheduled due (${ decision.intervalMinutes } min)`, batch);
+        await this.triggerHeartbeat(wake ?? `scheduled due (${ intervalMinutes } min)`, batch);
       } else {
-        this.schedulePacedWake(decision);
-        const remainingMs = Math.max(0, Date.parse(decision.nextDueAt) - Date.now());
-        this.recordEvent('scheduler_check', `Next heartbeat in ${ Math.ceil(remainingMs / 60000) }min (${ decision.mode }: ${ decision.reason })`);
+        this.scheduleMacWake(nextDueAtMs, intervalMinutes);
+        const remainingMs = Math.max(0, nextDueAtMs - Date.now());
+        this.recordEvent('scheduler_check', `Next heartbeat in ${ Math.ceil(remainingMs / 60000) }min (${ intervalMinutes }min interval)`);
       }
     } catch (err) {
       this.totalErrors++;
@@ -572,7 +545,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         this.executionStartedMs = 0;
         this.clearActiveLease(owner);
         // Follow-ups never loop straight into another cycle: they re-enter the
-        // gate (enabled, window, quota pace) and claim a fresh lease.
+        // gate (enabled, window) and claim a fresh lease.
         if ((followUp || this.wakeCoalescer.hasPending()) && this.initialized) setImmediate(() => { void this.checkAndMaybeTrigger(); });
       }
     }
@@ -652,8 +625,6 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     void SullaSettingsModel.set('heartbeatLastTriggerMs', this.lastTriggerMs, 'number');
     const runId = `heartbeat_${ triggerStart }`;
     const startedAt = new Date(triggerStart);
-    const paceAtStart = this.paceDecision;
-    const paceAudit = this.paceAuditFields(paceAtStart);
     let runState: { metadata?: Record<string, any> } | null = null;
     let actualProviderId: string | null = null;
     let inboxEntries: HeartbeatInboxEntry[] = [];
@@ -671,7 +642,6 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         runId,
         startedAt,
         eventType: 'started',
-        ...paceAudit,
       });
 
       // Prevent Mac from sleeping while the heartbeat agent works
@@ -681,7 +651,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       // The assigned agent's own prompt (SystemPromptBuilder in HeartbeatNode)
       // drives behaviour; the first user message is only a neutral trigger.
       const instructions = String(await SullaSettingsModel.get('heartbeatMobileInstructions', '') ?? '');
-      const basePrompt = this.buildHeartbeatPrompt(reason, instructions, paceAtStart?.workSize ?? 1);
+      const basePrompt = this.buildHeartbeatPrompt(reason, instructions);
 
       console.log('[HeartbeatService] Dispatching to HeartbeatGraph via GraphRegistry');
 
@@ -732,6 +702,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       state.metadata.waitingForUser = false;
       (state.metadata as any).agent = undefined;
       (state.metadata as any).agentLoopCount = 0;
+      ((state.metadata as any).options ??= {}).abort = combineAborts(signal);
       (state.metadata as any).abortSignal = signal;
       (state.metadata as any).heartbeatWakeStartedMs = triggerStart;
       (state.metadata as any).heartbeatIdleGuardFired = false;
@@ -766,13 +737,23 @@ export class HeartbeatService implements HeartbeatWakeRequester {
           eventType: 'aborted',
           status: 'aborted',
           actualProvider: actualProviderId,
-          ...paceAudit,
-        });
+          });
         this.recordEvent('heartbeat_aborted', 'Heartbeat aborted before graph execution');
         return;
       }
 
-      await graph.execute(state, 'input_handler');
+      // Use the normal chat-owned container lifecycle for this stable heartbeat
+      // thread. It installs the provider transport and runtime scope around the
+      // graph just as it does for an ordinary chat turn.
+      const { getBackendGraphWebSocketService } = await import('./BackendGraphWebSocketService');
+      await getBackendGraphWebSocketService().executeOwnerApiGraph(
+        state,
+        HEARTBEAT_CHANNEL,
+        HeartbeatThreadIdentity.THREAD_ID,
+        () => graph.execute(state, 'input_handler'),
+        undefined,
+        signal,
+      );
       if (signal.aborted) throw new Error('Heartbeat cycle was aborted during graph execution.');
       cycle.succeeded = true;
       await this.acknowledgeHeartbeatInbox(inboxEntries);
@@ -795,7 +776,6 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         blockerReason: agentMeta.blocker_reason || null,
         cycleCount:    loopCount,
         actualProvider: actualProviderId,
-        ...paceAudit,
         heartbeatRun:  (state.metadata as any).heartbeatRun ?? null,
         ...projectsAudit,
       });
@@ -823,8 +803,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
           eventType:   'aborted',
           status:      'aborted',
           actualProvider: actualProviderId,
-          ...paceAudit,
-        });
+          });
         this.recordEvent('heartbeat_aborted', `Heartbeat aborted after ${ Math.round(durationMs / 1000) }s`, { durationMs });
         console.log('[HeartbeatService] Heartbeat execution aborted');
       } else if (quotaRefusal) {
@@ -847,7 +826,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         this.totalErrors++;
         this.consecutiveFailures++;
         const durationMs = Date.now() - triggerStart;
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = this.auditErrorMessage(err);
         actualProviderId = runState ? this.actualProviderId(runState) : actualProviderId;
         await this.recordRunAudit({
           runId,
@@ -860,8 +839,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
           status:      'failed',
           error:       msg,
           actualProvider: actualProviderId,
-          ...paceAudit,
-          heartbeatRun:   runState?.metadata?.heartbeatRun ?? null,
+            heartbeatRun:   runState?.metadata?.heartbeatRun ?? null,
         });
         this.recordEvent('heartbeat_error', `Execution failed after ${ Math.round(durationMs / 1000) }s: ${ msg }`, { durationMs, error: msg });
         console.error('[HeartbeatService] Heartbeat execution failed:', err);
@@ -880,11 +858,10 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         this.executionStartedMs = 0;
       }
       try {
-        const nextDecision = await this.refreshPaceDecision();
-        this.paceDecision = nextDecision;
-        this.schedulePacedWake(nextDecision);
+        const intervalMinutes = await this.intervalMinutes();
+        this.scheduleMacWake(triggerStart + intervalMinutes * 60_000, intervalMinutes);
       } catch (error) {
-        this.recordEvent('heartbeat_error', `Could not refresh quota pace after run: ${ error instanceof Error ? error.message : String(error) }`);
+        this.recordEvent('heartbeat_error', `Could not schedule the next Mac wake after run: ${ error instanceof Error ? error.message : String(error) }`);
       }
     }
   }
@@ -899,6 +876,28 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       current = (current as { cause?: unknown }).cause;
     }
     return null;
+  }
+
+  /** Keep provider/lifecycle cause details in audit rows without leaking tokens or unbounded errors. */
+  private auditErrorMessage(error: unknown): string {
+    const messages: string[] = [];
+    const seen = new Set<unknown>();
+    let current: unknown = error;
+    for (let depth = 0; current !== undefined && current !== null && depth < 4; depth++) {
+      if ((typeof current === 'object' || typeof current === 'function') && seen.has(current)) break;
+      if (typeof current === 'object' || typeof current === 'function') seen.add(current);
+      const rawMessage = current instanceof Error
+        ? current.message
+        : typeof current === 'string'
+          ? current
+          : current && typeof current === 'object' && typeof (current as { message?: unknown }).message === 'string'
+            ? (current as { message: string }).message
+            : String(current);
+      const safeMessage = redactLLMFailureMessage(rawMessage).replace(/\s+/g, ' ').trim();
+      if (safeMessage && safeMessage !== '[object Object]') messages.push(safeMessage.slice(0, 240));
+      current = current && typeof current === 'object' ? (current as { cause?: unknown }).cause : undefined;
+    }
+    return (messages.join(' <- ') || 'Unknown error').slice(0, 800);
   }
 
   private mergeLeaseWork(left: HeartbeatLeaseWork, right: HeartbeatLeaseWork): HeartbeatLeaseWork {
@@ -962,16 +961,6 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     error?: string | null;
     cycleCount?: number | null;
     actualProvider?: string | null;
-    quotaProvider?: string | null;
-    paceMode?: HeartbeatQuotaPaceDecision['mode'] | null;
-    paceReason?: string | null;
-    quotaUsedPercent?: number | null;
-    fairSharePercent?: number | null;
-    projectedEndPercent?: number | null;
-    nextIntervalMinutes?: number | null;
-    workSize?: number | null;
-    quotaDataState?: HeartbeatQuotaPaceDecision['dataState'] | null;
-    quotaCapturedAt?: string | Date | null;
     heartbeatRun?: HeartbeatRunProvenance | null;
   } & HeartbeatProjectsAudit): Promise<void> {
     await HeartbeatRunAuditModel.record(input);
@@ -1003,7 +992,6 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       eventType:   'skipped',
       status:      'skipped',
       statusNote:  `${ reason } (${ this.busySkipCount }x during run started ${ new Date(this.executionStartedMs).toISOString() })`,
-      ...this.paceAuditFields(this.paceDecision),
     });
   }
 
@@ -1018,94 +1006,49 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       status: 'skipped',
       statusNote: reason,
       ...(heartbeatRun ? { heartbeatRun } : {}),
-      ...this.paceAuditFields(this.paceDecision),
     });
   }
 
-  private async refreshPaceDecision(): Promise<HeartbeatQuotaPaceDecision> {
-    const storedState = await this.paceStateStore.readState();
-    const providerReadout = await this.quotaReader.read().catch(() => ({
-      providerId: null,
-      weeklyWindow: null,
-      fiveHourWindow: null,
-      dataState: 'missing' as const,
-      budgetPace: null,
-    }));
-    const sameProvider = storedState.providerId === providerReadout.providerId;
-    const configuredInterval = Number(await SullaSettingsModel.get('heartbeatDelayMinutes', 15).catch(() => 15));
-    const baseIntervalMinutes = Number.isFinite(configuredInterval) ? Math.max(1, configuredInterval) : 15;
-    const decision = this.quotaPacer.decide({
-      ...providerReadout,
-      baseIntervalMinutes,
-      currentIntervalMinutes: sameProvider ? storedState.lastIntervalMinutes ?? baseIntervalMinutes : baseIntervalMinutes,
-      currentWorkSize: sameProvider ? storedState.lastWorkSize ?? 1 : 1,
-      previousBurnEstimate: sameProvider ? storedState.previousBurnEstimate : null,
-      previousSnapshot: sameProvider ? storedState.previousSnapshot : null,
-      pauseUntil: sameProvider ? storedState.pauseUntil : null,
-      holdUntil: sameProvider ? storedState.holdUntil : null,
-      lastRunStartedAtMs: this.lastTriggerMs || null,
-    });
-    await this.paceStateStore.save({
-      providerId: providerReadout.providerId,
-      // The pacer advances this anchor only after it has enough elapsed time
-      // to compute a new burn sample; persisting every readout freezes burn.
-      previousSnapshot: decision.nextSnapshot,
-      previousBurnEstimate: decision.burnEstimate,
-      pauseUntil: decision.pauseUntil,
-      holdUntil: decision.holdUntil,
-      lastIntervalMinutes: decision.intervalMinutes,
-      lastWorkSize: decision.workSize,
-    }, decision);
-    return decision;
+  /** The human's interval (heartbeatDelayMinutes); nothing else stretches or shrinks it. */
+  private async intervalMinutes(): Promise<number> {
+    const configured = Number(await SullaSettingsModel.get('heartbeatDelayMinutes', 15).catch(() => 15));
+    return Number.isFinite(configured) ? Math.max(1, configured) : 15;
   }
 
-  private paceAuditFields(decision: HeartbeatQuotaPaceDecision | null): {
-    quotaProvider?: string | null;
-    paceMode?: HeartbeatQuotaPaceDecision['mode'];
-    paceReason?: string;
-    quotaUsedPercent?: number | null;
-    fairSharePercent?: number | null;
-    projectedEndPercent?: number | null;
-    nextIntervalMinutes?: number;
-    workSize?: number;
-    quotaDataState?: HeartbeatQuotaPaceDecision['dataState'];
-    quotaCapturedAt?: string | null;
-  } {
-    if (!decision) return {};
-    return {
-      quotaProvider: decision.providerId,
-      paceMode: decision.mode,
-      paceReason: decision.reason,
-      quotaUsedPercent: decision.usedPercent,
-      fairSharePercent: decision.fairSharePercent,
-      projectedEndPercent: decision.projectedEndPercent,
-      nextIntervalMinutes: decision.intervalMinutes,
-      workSize: decision.workSize,
-      quotaDataState: decision.dataState,
-      quotaCapturedAt: decision.quotaCapturedAt,
-    };
+  /**
+   * The removed quota pacer stored hold/pause decisions here; an install that
+   * upgrades with a future holdUntil must not keep anything reading it.
+   */
+  private async clearRetiredPaceState(): Promise<void> {
+    for (const key of ['heartbeatPaceState', 'heartbeatPaceDecision']) {
+      try {
+        await SullaSettingsModel.delete(key);
+      } catch (error) {
+        console.warn(`[HeartbeatService] Could not clear retired ${ key }:`, error);
+      }
+    }
   }
 
   private actualProviderId(state: { metadata?: Record<string, any> }): string | null {
     const metadata = state.metadata ?? {};
     const raw = metadata.resolvedProvider ?? metadata.resolvedModelStatus?.provider;
     if (typeof raw !== 'string' || !raw.trim()) return null;
-    return this.quotaReader.canonicalProviderId(raw) || null;
+    return this.providerIds.canonicalProviderId(raw) || null;
   }
 
-  private schedulePacedWake(decision: HeartbeatQuotaPaceDecision): void {
-    const wakeAt = Date.parse(decision.nextDueAt);
-    if (!Number.isFinite(wakeAt) || wakeAt <= Date.now()) return;
-    if (decision.mode !== 'pause' && decision.mode !== 'hold' && decision.intervalMinutes <= 5) return;
-    if (this.lastScheduledWakeAt === decision.nextDueAt) return;
-    const nextHeartbeat = new Date(wakeAt);
+  /** Best-effort Mac wake for the next due run; the minute timer covers short intervals. */
+  private scheduleMacWake(wakeAtMs: number, intervalMinutes: number): void {
+    if (!Number.isFinite(wakeAtMs) || wakeAtMs <= Date.now() || intervalMinutes <= 5) return;
+    const wakeAtIso = new Date(wakeAtMs).toISOString();
+    if (this.lastScheduledWakeAt === wakeAtIso) return;
+    const nextHeartbeat = new Date(wakeAtMs);
     scheduleWake(nextHeartbeat);
-    this.lastScheduledWakeAt = decision.nextDueAt;
-    this.recordEvent('wake_scheduled', `Scheduled paced Mac wake for ${ nextHeartbeat.toLocaleTimeString() } (${ decision.mode })`);
+    this.lastScheduledWakeAt = wakeAtIso;
+    this.recordEvent('wake_scheduled', `Scheduled Mac wake for ${ nextHeartbeat.toLocaleTimeString() }`);
   }
 
   /** The wake's first user message: a short neutral trigger, never a behaviour directive. */
-  private buildHeartbeatPrompt(reason: string, instructions: string, workSize = 1): string {
+  private buildHeartbeatPrompt(reason: string, instructions: string): string {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const timeStr = new Date().toLocaleString('en-US', {
       timeZone: tz,
@@ -1117,19 +1060,17 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       minute:   '2-digit',
       hour12:   true,
     });
-    const delegationLimit = Math.max(1, Math.min(4, Math.floor(workSize)));
 
     return [
       `Heartbeat wake: ${ timeStr } (${ tz })`,
       `Wake reason: ${ reason }`,
-      `Delegation cap: at most ${ delegationLimit } parallel delegations this wake.`,
       instructions.trim() ? `\nCurrent instructions from the human (existing approval boundaries still apply):\n${ instructions.trim() }` : '',
     ].filter(Boolean).join('\n');
   }
 
   /**
    * Request a wake through the same run lease as scheduled cycles. Active-run
-   * wakes are atomically coalesced; idle wakes enter the pacing check.
+   * wakes are atomically coalesced; idle wakes enter the run gate.
    */
   requestWake(reason: string): void {
     const normalizedReason = reason.trim() || 'unspecified wake';
@@ -1166,7 +1107,6 @@ export class HeartbeatService implements HeartbeatWakeRequester {
   /** Call from UI after settings change to force immediate check */
   async forceCheck(): Promise<void> {
     if (!this.initialized) return;
-    this.refreshPaceOnNextCheck = true;
     await this.checkAndMaybeTrigger();
   }
 
@@ -1185,7 +1125,6 @@ export class HeartbeatService implements HeartbeatWakeRequester {
    */
   async handleResume(): Promise<void> {
     if (!this.initialized) return;
-    this.refreshPaceOnNextCheck = true;
 
     // Prefer the suspend stamp. macOS sometimes delivers resume without
     // suspend (clamshell, some lid events); fall back to how long the

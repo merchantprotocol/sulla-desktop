@@ -105,18 +105,6 @@ export class ProviderUsageService extends Service {
     }
   }
 
-  async heartbeatPaceDecision(): Promise<Record<string, unknown> | null> {
-    const raw = await this.repository.setting('heartbeatPaceDecision', null);
-    if (this.codec.object(raw)) return raw;
-    if (typeof raw !== 'string') return null;
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      return this.codec.object(parsed) ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-
   summary(hours = 24, profileId = 'default', providerFilter?: string): Promise<UsageSummary> {
     return this.summaryBuilder.build(hours, profileId, providerFilter);
   }

@@ -12,7 +12,7 @@ import type {
 
 export type QuotaFreshnessState = 'fresh' | 'stale' | 'missing';
 
-/** One provider reading as the pacer and budget/status both see it. */
+/** One provider reading as budget/status sees it. */
 export interface QuotaReadingAssessment {
   state:          QuotaFreshnessState;
   weeklyWindow:   UsageLimitWindow | null;
@@ -21,8 +21,7 @@ export interface QuotaReadingAssessment {
 
 /**
  * Decides whether a captured quota window may be shown or trusted as live.
- * Pacing (assess/classify) is the one rule the heartbeat pacer and budget/status
- * share: 30 minutes for 5-hour windows, 6 hours for longer windows. Display
+ * Freshness (assess/classify) used by budget/status: 30 minutes for 5-hour windows, 6 hours for longer windows. Display
  * (assessWindow/report) is stricter: a window is never shown live once its reset
  * time has passed or once its capture is more than an hour old.
  */

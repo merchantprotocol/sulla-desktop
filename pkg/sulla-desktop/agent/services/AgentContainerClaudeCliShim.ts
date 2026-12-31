@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { AgentSessionDirectory } from './AgentSessionDirectory';
 import type { GuestRuntimeIdentity } from './GuestRuntimeTransport';
 import { CLAUDE_CODE_VAULT_NOT_CONNECTED_MESSAGE } from './ProviderBridgeLeasePool';
 
@@ -10,9 +11,9 @@ export type GuestClaudeShimCommand = (args: string[], input?: string) => Promise
 
 /** Installs a lifecycle-scoped `claude` launcher in the already-mounted secret directory. */
 export class AgentContainerClaudeCliShim {
-  static readonly SESSION_MOUNT_PATH = '/run/secrets/sulla-agent';
+  static readonly SESSION_MOUNT_PATH = AgentSessionDirectory.DEFAULT;
   static readonly BRIDGE_URL_ENV = 'SULLA_CLAUDE_BRIDGE_URL';
-  static readonly SESSION_DIR_ENV = 'SULLA_AGENT_SESSION_DIR';
+  static readonly SESSION_DIR_ENV = AgentSessionDirectory.ENV;
   private static readonly DEFAULT_IMAGE_PATH = '/mnt/data/npm-global/bin:/opt/sulla-media/bin:/opt/sulla-media/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
   constructor(private readonly guestCommand: GuestClaudeShimCommand) {}
@@ -43,7 +44,7 @@ export class AgentContainerClaudeCliShim {
     return {
       ...cliEnvironment,
       [AgentContainerClaudeCliShim.BRIDGE_URL_ENV]: bridgeEndpoint,
-      [AgentContainerClaudeCliShim.SESSION_DIR_ENV]: secretMountPath,
+      ...AgentSessionDirectory.environment(secretMountPath),
     };
   }
 
@@ -153,7 +154,7 @@ class ClaudeCodeChildLauncher {
     const candidates = [
       path.dirname(path.resolve(process.argv[1] || 'claude')),
       this.environment.${ AgentContainerClaudeCliShim.SESSION_DIR_ENV },
-      '/run/secrets/sulla-agent',
+      ${ JSON.stringify(AgentSessionDirectory.DEFAULT) },
     ];
     for (const mountPath of candidates) {
       if (!mountPath || !mountPath.startsWith('/run/secrets/')) continue;

@@ -92,5 +92,5 @@ export interface ShareActivity {
 }
 
 export interface FilesSaveRequest { fileId:string; baseVersionId:string; content:string }
-export interface FilesSaveSuccess { status:'saved' | 'merged'; fileId:string; path:string; mime:string; content:string; versionId:string }
+export interface FilesSaveSuccess { status:'saved' | 'merged' | 'unchanged'; fileId:string; path:string; mime:string; content:string; versionId:string }
 export interface FilesSaveConflict { code:'VERSION_CONFLICT'; error:string; currentVersionId:string }
