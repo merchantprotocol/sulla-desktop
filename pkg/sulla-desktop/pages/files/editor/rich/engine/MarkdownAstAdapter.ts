@@ -234,27 +234,6 @@ export class MarkdownAstAdapter {
     }, content);
   }
 
-  private addTextEntry(value: string, raw: string, sourceFrom: number, sourceTo: number, pmFrom: number, _marks: ProseMirrorNode['marks'], sourceMap: MarkdownSourceMap): void {
-    const offsets: Array<{ from: number; to: number }> = [];
-    let rawOffset = 0;
-    for (let index = 0; index < value.length; index += 1) {
-      const from = rawOffset;
-      const character = value[index];
-      if (character === '\n' && raw.startsWith('\r\n', rawOffset)) rawOffset += 2;
-      else if (raw[rawOffset] === character) rawOffset += 1;
-      else {
-        const matchingOffset = raw.indexOf(character, rawOffset);
-        rawOffset = matchingOffset >= 0 ? matchingOffset + 1 : Math.min(raw.length, rawOffset + 1);
-      }
-      offsets.push({ from: sourceFrom + from, to: sourceFrom + rawOffset });
-    }
-    sourceMap.add({
-      kind: 'text', nodeType: 'text', sourceRange: { from: sourceFrom, to: sourceTo },
-      pmFrom, pmTo: pmFrom + value.length, raw, value, offsets,
-      linePrefix: sourceMap.linePrefix(sourceFrom), continuationPrefix: sourceMap.continuationPrefix(sourceFrom),
-    });
-  }
-
   private mapTable(node: AstNode, pmFrom: number, source: string, sourceMap: MarkdownSourceMap, range: MarkdownSourceRange): ProseMirrorNode {
     const rows: ProseMirrorNode[] = [];
     let rowPosition = pmFrom + 1;

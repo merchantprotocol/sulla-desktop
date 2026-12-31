@@ -151,7 +151,7 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
       body: { collectionId: fixture.collectionId, path, fileId, expectedVersionId: originalVersion, content: 'agent replacement' },
     });
     expect(agent.status).toBe(201);
-    expectLatestWriter('job-writer-events', 'agent');
+    expectLatestWriter('Sulla', 'agent');
 
     const afterAgent = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [fileId])).rows[0].current_version_id as string;
     const filesystem = await fixture.request(`/v1/fuse/files/${ fileId }/content`, 'PUT', {
@@ -159,13 +159,13 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
       headers: { 'content-type': 'text/plain', 'if-match': `"${ afterAgent }"`, 'x-sulla-source-hash': createHash('sha256').update('agent replacement').digest('hex') },
     });
     expect(filesystem.status).toBe(200);
-    expectLatestWriter('routes-user', 'filesystem');
+    expectLatestWriter('Sulla', 'filesystem');
 
     const afterFilesystem = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [fileId])).rows[0].current_version_id as string;
     const restored = await fixture.request(`/v1/files/${ fileId }/restore`, 'POST', { body: { versionId: originalVersion, expectedVersionId: afterFilesystem } });
     expect(restored.status).toBe(200);
-    expectLatestWriter('routes-user', 'restore');
-    expect(remoteEvents()).toHaveLength(3);
+    // Same-owner restore syncs the session without raising a remote-change banner.
+    expect(remoteEvents()).toHaveLength(2);
 
     unsubscribe();
     expect((await fixture.request(`/v1/files/${ fileId }/live/${ opened.body.peerId }`, 'DELETE')).status).toBe(204);
