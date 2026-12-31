@@ -7,6 +7,7 @@ import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetC
 import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
 import { SpreadsheetCodecRegistry } from '@pkg/pages/files/spreadsheet/SpreadsheetCodecRegistry';
 import { FilesTool } from '../common';
+import { SheetDatabaseOpenerRegistry } from './database/SheetDatabaseOpenerRegistry';
 import { SpreadsheetA1RangeParser } from './SpreadsheetA1RangeParser';
 import { SpreadsheetAgentService, type SpreadsheetFilesPort } from './SpreadsheetAgentService';
 
@@ -28,7 +29,12 @@ export abstract class SpreadsheetFilesWorker extends FilesTool {
 
   protected spreadsheetService():SpreadsheetAgentService {
     const codecs = new SpreadsheetCodecRegistry([new CsvSpreadsheetCodec(), new OoxmlSpreadsheetCodec()]);
-    return new SpreadsheetAgentService(this as unknown as SpreadsheetFilesPort, codecs, new SpreadsheetA1RangeParser());
+    return new SpreadsheetAgentService(this as unknown as SpreadsheetFilesPort, codecs, new SpreadsheetA1RangeParser(), this.sheetDatabaseOpenerRegistry());
+  }
+
+  /** Epic C's shared database opener is wired here once the core branch lands. */
+  protected sheetDatabaseOpenerRegistry():SheetDatabaseOpenerRegistry {
+    return new SheetDatabaseOpenerRegistry();
   }
 
   protected result(value:unknown, success = true):ToolResponse {
