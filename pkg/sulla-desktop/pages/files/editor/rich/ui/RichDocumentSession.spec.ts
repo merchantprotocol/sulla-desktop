@@ -146,4 +146,15 @@ describe('RichDocumentSession', () => {
     expect(view.state.doc.textContent).toBe('remote text');
     harness.destroy();
   });
+
+  // risk: visual overlap — opening a file with leading front-matter must not show a floating selection toolbar over the main toolbar.
+  it('omits selectionBox for leading front-matter node selections without text selection', () => {
+    const harness=new RichSessionHarness('---\nstatus: Draft\n---\n\n# Heading');
+    const states:Array<{selectionBox:{left:number;top:number}|null;selectedText:string}>=[];
+    harness.callbacks.onUiState=state=>{states.push({selectionBox:state.selectionBox,selectedText:state.selectedText})};
+    harness.mount();
+
+    expect(states.at(-1)).toEqual({selectionBox:null,selectedText:''});
+    harness.destroy();
+  });
 });

@@ -7,6 +7,7 @@
 <template>
   <div class="rich-toolbar-scroll">
     <div class="rich-toolbar" role="toolbar" aria-label="Formatting">
+      <template v-if="!sourceMode">
       <button class="rich-tool" type="button" title="Undo · ⌘Z" aria-label="Undo" :disabled="disabled || !canUndo" @mousedown.prevent @click="emit('command','undo')">
         <svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-2"/></svg>
       </button>
@@ -43,6 +44,7 @@
       <button class="rich-tool" type="button" title="Table" aria-label="Table" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','table')"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16"/></svg></button>
       <button class="rich-tool" type="button" title="Divider" aria-label="Divider" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','divider')"><svg viewBox="0 0 24 24"><path d="M4 12h16"/></svg></button>
       <button class="rich-tool" type="button" title="Image" aria-label="Image" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','image')"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m21 15-5-5L5 20"/></svg></button>
+      </template>
 
       <div v-if="sourceMode" class="rich-source-mode"><span class="rich-pill">Markdown</span><span>Raw file. Edits here show up formatted when you switch back.</span></div>
       <button class="rich-source-toggle" type="button" :aria-pressed="sourceMode" :disabled="disabled" title="View source" @mousedown.prevent @click="emit('toggle-source')">

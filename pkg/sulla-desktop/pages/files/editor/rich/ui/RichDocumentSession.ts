@@ -6,7 +6,7 @@
 import { baseKeymap, setBlockType, toggleMark, wrapIn } from 'prosemirror-commands';
 import { Fragment, Slice, type MarkType, type Node as ProseMirrorNode, type NodeType, type Schema } from 'prosemirror-model';
 import { keymap } from 'prosemirror-keymap';
-import { EditorState, TextSelection, type Command, type Transaction } from 'prosemirror-state';
+import { EditorState, Selection, TextSelection, type Command, type Transaction } from 'prosemirror-state';
 import { findWrapping, liftTarget } from 'prosemirror-transform';
 import { EditorView, type NodeViewConstructor } from 'prosemirror-view';
 import type { EditorCollaboration } from '../../codeMirror';
@@ -134,11 +134,15 @@ export class RichDocumentSession {
   mount(host:HTMLElement):void{
     const loaded=this.engine.load(this.source);
     this.schema=loaded.doc.type.schema;
-    const state=EditorState.create({doc:loaded.doc,plugins:[
-      this.engine.dirtyTrackingPlugin(),
-      keymap(this.createKeymap()),
-      keymap(baseKeymap),
-    ]});
+    const state=EditorState.create({
+      doc:loaded.doc,
+      selection:Selection.findFrom(loaded.doc.resolve(0),1,true)??undefined,
+      plugins:[
+        this.engine.dirtyTrackingPlugin(),
+        keymap(this.createKeymap()),
+        keymap(baseKeymap),
+      ],
+    });
     this.view=new EditorView(host,{
       state,
       nodeViews:this.createNodeViews(),
@@ -645,13 +649,14 @@ export class RichDocumentSession {
       if(name==='orderedList'||name==='ordered_list'){activeBlock='orderedList';break}
       if(name==='taskList'||name==='task_list'){activeBlock='checklist';break}
     }
-    const selectionBox=this.selectionBox(selection.from,selection.to);
+    const textSelection = selection instanceof TextSelection && !selection.empty && this.selectedPlainText.trim().length > 0;
+    const selectionBox=textSelection?this.selectionBox(selection.from,selection.to):null;
     const blockTop=this.blockTop();
     this.callbacks.onUiState({
       active:{bold:hasMark('strong'),italic:hasMark('em','emphasis'),strike:hasMark('strike','strikethrough'),code:hasMark('code','inlineCode'),link:hasMark('link'),bulletList:activeBlock==='bulletList',orderedList:activeBlock==='orderedList',checklist:activeBlock==='checklist',quote:activeBlock==='quote',codeBlock:activeBlock==='codeBlock'},
       styleLabel,
       selectedText:this.selectedPlainText,
-      selectionBox:selection.empty?null:selectionBox,
+      selectionBox,
       blockTop,
       canUndo:Boolean(this.collaboration.undoManager.undoStack.length),
       canRedo:Boolean(this.collaboration.undoManager.redoStack.length),
@@ -663,7 +668,9 @@ export class RichDocumentSession {
     if(!view)return null;
     try{
       const start=view.coordsAtPos(from),end=view.coordsAtPos(to),host=view.dom.getBoundingClientRect();
-      return{left:(start.left+end.right)/2-host.left,top:start.top-host.top-46};
+      const above=start.top-host.top-46;
+      const top=above>=8?above:end.bottom-host.top+8;
+      return{left:(start.left+end.right)/2-host.left,top};
     }catch{return null}
   }
 

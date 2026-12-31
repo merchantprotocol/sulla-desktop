@@ -121,7 +121,7 @@ function locateOverlay(left:number,top:number,width=300):{left:number;top:number
 
 function onUiState(state:RichEditorUiState):void{
   const offset=overlayOffset();
-  uiState.value={...state,blockTop:state.blockTop+offset.top,selectionBox:state.selectionBox?{left:state.selectionBox.left+offset.left,top:state.selectionBox.top+offset.top}:null};
+  uiState.value={...state,blockTop:state.blockTop+offset.top,selectionBox:state.selectionBox?locateOverlay(state.selectionBox.left-100,state.selectionBox.top,220):null};
 }
 
 function onLinkRequest(request:RichLinkRequest):void{
