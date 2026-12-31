@@ -8,7 +8,7 @@ import {
   type LinkRoute as LinkRouteKind,
   type PeerDeviceId,
 } from '../MacLinkContract';
-import type { PairedPeerRecord, PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
+import type { PairedPeerRecord, PeerDirectory } from '../PeerDirectory';
 import type { LinkClock } from './LinkClock';
 
 export type AuthenticatedLinkRoute = Exclude<LinkRouteKind, 'offline'>;
@@ -27,11 +27,10 @@ export interface LinkHandshakeTranscript {
 }
 
 /**
- * Required S1 authenticator extension. The v1 PeerAuthenticator API only
- * signs one nonce and cannot prove a two-nonce transcript. Pairing implements
- * these methods with its device-key signer and pinned-key verifier.
+ * Device-key proof service for the route-independent handshake transcript.
  */
 export interface LinkTranscriptProofProvider {
+  createChallenge(): string;
   proveTranscript(input: {
     transcript: LinkHandshakeTranscript;
     localDeviceId: PeerDeviceId;
@@ -71,7 +70,7 @@ export interface LinkHandshakeSessionOptions {
   sourceAddress: string;
   localDeviceId: () => PeerDeviceId;
   directory: PeerDirectory;
-  authenticator: PeerAuthenticator;
+  proofProvider: LinkTranscriptProofProvider;
   clock: LinkClock;
   timeoutMs: number;
   send: (frame: LinkHandshakeFrame) => void | Promise<void>;
@@ -107,7 +106,7 @@ export class LinkHandshakeSession {
     this.initiatorId = this.options.localDeviceId();
     this.responderId = expected.deviceId;
     this.remoteEpoch = expected.epoch;
-    this.initiatorNonce = this.options.authenticator.createChallenge();
+    this.initiatorNonce = this.options.proofProvider.createChallenge();
     void this.send({
       kind: 'hello',
       deviceId: this.initiatorId,
@@ -169,7 +168,7 @@ export class LinkHandshakeSession {
     this.initiatorId = hello.deviceId;
     this.responderId = localId;
     this.initiatorNonce = hello.nonce;
-    this.responderNonce = this.options.authenticator.createChallenge();
+    this.responderNonce = this.options.proofProvider.createChallenge();
     this.remoteEpoch = record.epoch;
     await this.send({
       kind: 'challenge',
@@ -196,7 +195,7 @@ export class LinkHandshakeSession {
     const transcript = this.transcript('initiator');
     let signature: string;
     try {
-      signature = await this.transcriptProvider().proveTranscript({
+      signature = await this.options.proofProvider.proveTranscript({
         transcript,
         localDeviceId: localId,
         peerDeviceId: expected.deviceId,
@@ -220,7 +219,7 @@ export class LinkHandshakeSession {
     const transcript = this.transcript(proof.role);
     let verified: PairedPeerRecord | null;
     try {
-      verified = await this.transcriptProvider().verifyTranscript({
+      verified = await this.options.proofProvider.verifyTranscript({
         transcript,
         challengeNonce: this.options.direction === 'inbound' ? responderNonce : initiatorNonce,
         deviceId: peerId,
@@ -240,7 +239,7 @@ export class LinkHandshakeSession {
       // The responder signs only after the initiator proof has verified.
       let signature: string;
       try {
-        signature = await this.transcriptProvider().proveTranscript({
+        signature = await this.options.proofProvider.proveTranscript({
           transcript: this.transcript('responder'),
           localDeviceId: this.options.localDeviceId(),
           peerDeviceId: peerId,
@@ -283,14 +282,6 @@ export class LinkHandshakeSession {
       route: this.options.route,
       epoch: this.remoteEpoch!,
     };
-  }
-
-  private transcriptProvider(): LinkTranscriptProofProvider {
-    const provider = this.options.authenticator as PeerAuthenticator & Partial<LinkTranscriptProofProvider>;
-    if (typeof provider.proveTranscript !== 'function' || typeof provider.verifyTranscript !== 'function') {
-      throw new Error('PeerAuthenticator must implement transcript-bound MacLink proofs');
-    }
-    return provider as PeerAuthenticator & LinkTranscriptProofProvider;
   }
 
   private validHello(value: LinkHandshakeFrame & { kind: 'hello' }): boolean {
