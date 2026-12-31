@@ -1,7 +1,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { bindings, receiveRemoteA2a } = vi.hoisted(() => ({
   bindings: {
@@ -42,12 +42,12 @@ const frame = {
 };
 
 /** A fresh module graph per test, so each one starts with an unconfigured ledger provider. */
-async function startSlackBeforeA2a() {
+async function startSlackBeforeA2a(processor?: { handle: (frame: unknown) => Promise<void> }) {
   vi.resetModules();
   const { SlackInboundRuntime } = await import('@pkg/main/cloud/slack/SlackInboundRuntime');
   const { conversationServerA2aThreadLedgerProvider } = await import('@pkg/main/cloud/ConversationServerA2aThreadLedgerProvider');
-  const cloud = { ack: vi.fn(async() => {}), pending: vi.fn(async() => []) };
-  return { runtime: new SlackInboundRuntime(cloud as any), provider: conversationServerA2aThreadLedgerProvider, cloud };
+  const cloud = { ack: vi.fn(async() => {}), pending: vi.fn(async(): Promise<unknown[]> => []) };
+  return { runtime: new SlackInboundRuntime(cloud as any, processor as any), provider: conversationServerA2aThreadLedgerProvider, cloud };
 }
 
 function expectNoLegacyBinding() {
@@ -58,31 +58,99 @@ function expectNoLegacyBinding() {
 
 // Story: A Slack message routed to an agent reaches that agent even when Slack starts before agent messaging
 // Asked: Slack software factory epic · Source: PR #4824 brief from the Coding Manager
-// Catches: a ledger captured at startup, or agent-routed traffic silently dropped into the legacy Slack inbox
+// Catches: a waiting message stuck until reconnect, acked before delivery, or dropped into the legacy Slack inbox
 describe('Slack inbound runtime started before the A2A ledger', () => {
-  beforeEach(() => { vi.clearAllMocks(); });
+  beforeEach(() => { vi.clearAllMocks(); vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
 
-  it('delivers to the configured agent once the ledger is configured after startup', async() => {
+  it('keeps a pending event unacknowledged, then delivers it as soon as the ledger is configured', async() => {
     const { runtime, provider, cloud } = await startSlackBeforeA2a();
-    provider.set({ getOrCreateLocalThreadId: async() => 'ledger-thread-1', getLocalThreadId: async() => undefined } as any);
+    cloud.pending.mockResolvedValue([frame]);
 
-    await runtime.handle(frame);
-
-    expect(receiveRemoteA2a).toHaveBeenCalledWith(expect.objectContaining({
-      recipientLocalAgentId: 'factory-agent', localThreadId: 'ledger-thread-1',
-    }));
-    expect(cloud.ack).toHaveBeenCalledWith(['queue-1']);
-    expectNoLegacyBinding();
-  });
-
-  it('leaves the event retryable and unacknowledged while no ledger is configured', async() => {
-    const { runtime, cloud } = await startSlackBeforeA2a();
-
-    await expect(runtime.handle(frame)).rejects.toMatchObject({ retryable: true });
-
+    await expect(runtime.drain()).rejects.toMatchObject({ errors: [expect.objectContaining({ retryable: true })] });
     expect(bindings.releaseReceipt).toHaveBeenCalledWith('slack', 'event-1');
     expect(cloud.ack).not.toHaveBeenCalled();
     expect(receiveRemoteA2a).not.toHaveBeenCalled();
+
+    // waitFor stays under the 2s retry delay, so only the configuration signal can deliver this.
+    provider.set({ getOrCreateLocalThreadId: async() => 'ledger-thread-1', getLocalThreadId: async() => undefined } as any);
+    await vi.waitFor(() => expect(cloud.ack).toHaveBeenCalled());
+
+    expect(cloud.ack.mock.calls).toEqual([[['queue-1']]]);
+    expect(receiveRemoteA2a).toHaveBeenCalledTimes(1);
+    expect(receiveRemoteA2a).toHaveBeenCalledWith(expect.objectContaining({
+      recipientLocalAgentId: 'factory-agent', localThreadId: 'ledger-thread-1',
+    }));
     expectNoLegacyBinding();
+    runtime.dispose();
+  });
+});
+
+// Story: A Slack message that cannot be delivered yet is retried without hammering Cloud
+// Asked: Slack software factory epic · Source: PR #4824 fix_first review, brief from the Coding Manager
+// Catches: stacked retry timers, unbounded or never-reset backoff, retries continuing after stop or shutdown
+describe('Slack inbound drain retry backoff', () => {
+  beforeEach(() => { vi.clearAllMocks(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  async function startWithFailingDelivery() {
+    const processor = { handle: vi.fn(async(_frame: unknown): Promise<void> => { throw Object.assign(new Error('not ready'), { retryable: true }); }) };
+    const started = await startSlackBeforeA2a(processor);
+    started.cloud.pending.mockResolvedValue([frame]);
+    vi.useFakeTimers();
+    return { ...started, processor };
+  }
+
+  async function expectNextRetryAfter(cloud: { pending: ReturnType<typeof vi.fn> }, delayMs: number) {
+    const before = cloud.pending.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(delayMs - 1);
+    expect(cloud.pending).toHaveBeenCalledTimes(before);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.pending).toHaveBeenCalledTimes(before + 1);
+  }
+
+  it('keeps one timer and doubles the delay from 2s to a 60s cap', async() => {
+    const { runtime, cloud } = await startWithFailingDelivery();
+
+    await expect(runtime.handle(frame)).rejects.toThrow('not ready');
+    await expect(runtime.drain()).rejects.toThrow();
+    await expect(runtime.drain()).rejects.toThrow();
+    expect(vi.getTimerCount()).toBe(1);
+
+    for (const delayMs of [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]) {
+      await expectNextRetryAfter(cloud, delayMs);
+      expect(vi.getTimerCount()).toBe(1);
+    }
+    runtime.dispose();
+  });
+
+  it('cancels the retry and restarts at 2s after a successful drain or a stop', async() => {
+    const { runtime, cloud, processor } = await startWithFailingDelivery();
+    await expect(runtime.drain()).rejects.toThrow();
+    await expectNextRetryAfter(cloud, 2_000);
+
+    processor.handle.mockResolvedValueOnce(undefined);
+    await runtime.drain();
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(runtime.drain()).rejects.toThrow();
+    await expectNextRetryAfter(cloud, 2_000);
+
+    runtime.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(runtime.drain()).rejects.toThrow();
+    await expectNextRetryAfter(cloud, 2_000);
+    runtime.dispose();
+  });
+
+  it('does no more work after dispose', async() => {
+    const { runtime, cloud, provider } = await startWithFailingDelivery();
+    await expect(runtime.drain()).rejects.toThrow();
+
+    runtime.dispose();
+    provider.set({} as any);
+    await runtime.drain();
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(cloud.pending).toHaveBeenCalledTimes(1);
   });
 });

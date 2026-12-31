@@ -283,6 +283,24 @@ describe('Slack routing settings and inbound agent routing', () => {
     expect(create).toHaveBeenCalledTimes(1);
   });
 
+  // Story: A Slack message routed to an agent waits for agent messaging without doing Slack lookups it must repeat
+  // Asked: Slack software factory epic · Source: PR #4824 fix_first review, brief from the Coding Manager
+  // Catches: every retry of an undeliverable message spending Slack API calls on trust and thread context
+  it('fails an agent-routed message before any trust or context lookup while the ledger is unavailable', async() => {
+    const trust = { allows: vi.fn(async() => true) };
+    const recent = { fetchRecent: vi.fn(async() => []) };
+    const router = new InboundRouterService(new InMemoryConversationBindingRepository(), trust, { create: async() => 'unused' } as any,
+      recent, undefined, settings({ channels: [channelRule] }), envelopeAdapter().adapter, undefined, {
+        assertConfigured: () => { throw new Error('ledger unavailable'); },
+        getLocalThreadId: async() => undefined,
+      });
+
+    await expect(router.route({ ...message, conversationId: 'C1', isDirectMessage: false })).rejects.toThrow('ledger unavailable');
+
+    expect(trust.allows).not.toHaveBeenCalled();
+    expect(recent.fetchRecent).not.toHaveBeenCalled();
+  });
+
   it('keeps replies in an A2A-owned mentions-only thread on the configured agent without a fresh mention', async() => {
     // risk: a reply inside an agent-owned thread must not fall into the legacy inbox
     const ledger = { getLocalThreadId: vi.fn(async() => 'local:factory-agent') };
