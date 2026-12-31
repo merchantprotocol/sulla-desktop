@@ -175,7 +175,7 @@ export class MacPairingService {
     return { ok: true, peer: this.peerView(record) };
   }
 
-  async acceptIncomingPair(request: unknown, headers: Record<string, string | string[] | undefined>, sourceKey = 'unknown'): Promise<
+  async acceptIncomingPair(request: unknown, headers: Record<string, string | string[] | undefined>, sourceKey = 'unknown', sourceAddress = 'unknown'): Promise<
     | { ok: true; peer: PairResponse }
     | { ok: false; reason: 'bad-code' | 'expired' | 'locked' | 'different-login' | 'already-paired' | 'error'; message: string }
   > {
@@ -187,7 +187,7 @@ export class MacPairingService {
     if (callerLogin && (!ownerLogin || !this.authenticator.sameLogin(ownerLogin, callerLogin))) {
       return this.incomingFailure('different-login', 'This request came through Tailscale, but the login does not match this Mac’s pinned owner.');
     }
-    if (value.transport === 'tailnet' && !callerLogin) {
+    if (!callerLogin && (value.transport === 'tailnet' || this.isTailscaleServeSource(sourceAddress))) {
       return this.incomingFailure('different-login', 'Tailscale did not provide the Tailscale-User-Login header. This can happen with tagged nodes; try the Mac’s .local or LAN address instead.');
     }
     const pairedLogin = callerLogin && ownerLogin ? ownerLogin : null;
@@ -465,6 +465,11 @@ export class MacPairingService {
     const octets = host.split('.').map(Number);
     return octets.length === 4 && octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255)
       && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+  }
+
+  private isTailscaleServeSource(address: string): boolean {
+    const normalized = address.trim().toLowerCase().replace(/^::ffff:/, '');
+    return normalized === '::1' || normalized.startsWith('127.') || this.isTailscaleIp(normalized);
   }
 
   private agentForAddress(url: string) {

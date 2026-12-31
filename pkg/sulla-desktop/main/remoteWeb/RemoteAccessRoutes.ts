@@ -90,7 +90,7 @@ export class RemoteAccessRoutes {
       const services = MacLinkServices.current();
       if (!services) { res.status(503).json({ ok: false, reason: 'error', message: 'Mac pairing is not initialized on this Mac.' }); return; }
       try {
-        const result = await services.pairing.acceptIncomingPair(req.body, req.headers, this.macPairingSource(req));
+        const result = await services.pairing.acceptIncomingPair(req.body, req.headers, this.macPairingSource(req), req.socket.remoteAddress ?? 'unknown-address');
         if (!result.ok) {
           const status = result.reason === 'bad-code' ? 401 : result.reason === 'expired' ? 410 : result.reason === 'locked' ? 429 : result.reason === 'different-login' ? 403 : result.reason === 'already-paired' ? 409 : 400;
           res.status(status).json(result);
