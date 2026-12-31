@@ -18,7 +18,7 @@ export interface BoardSnapshot {
   unassigned: readonly SheetDbRow[];
 }
 export interface BoardRowsProvider { load(database: SheetDatabase, sheetId: string, view: SheetDbView): BoardSnapshot }
-export interface BoardVirtualizer { window(scrollTop: number, viewportHeight: number, rowCount: number): { start: number; end: number; before: number; after: number } }
+export interface BoardVirtualizer { readonly rowHeight: number; window(scrollTop: number, viewportHeight: number, rowCount: number): { start: number; end: number; before: number; after: number } }
 export interface ColumnPolicy { visible(columns: readonly SheetDbColumn[]): SheetDbColumn[] }
 export interface ViewController {
   views(): readonly SheetDbView[];

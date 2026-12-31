@@ -133,7 +133,7 @@ describe.skipIf(!views.built)('Board lanes group by Status (C3)', () => {
   it('pages each lane through a scroll window that covers the first and last card', () => {
     const virtualizer = views.virtualizer();
     const top = virtualizer.window(0, 620, 10_000);
-    const bottom = virtualizer.window(10_000 * 152, 620, 10_000);
+    const bottom = virtualizer.window(10_000 * virtualizer.rowHeight, 620, 10_000);
 
     expect(top.start).toBe(0);
     expect(top.end - top.start).toBeLessThan(30);
