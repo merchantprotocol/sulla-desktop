@@ -29,7 +29,11 @@ export class RichBlockMenuModel {
   get items():readonly RichBlockMenuItem[]{
     const query=this.searchText.trim().toLowerCase();
     if(!query)return this.itemSet;
-    return this.itemSet.filter(item=>`${item.label} ${item.description} ${item.keywords}`.toLowerCase().includes(query));
+    const terms=query.split(/\s+/).filter(Boolean);
+    return this.itemSet.filter(item=>{
+      const words=`${item.label} ${item.description} ${item.keywords}`.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+      return terms.every(term=>words.some(word=>word.startsWith(term)));
+    });
   }
   get selected():RichBlockMenuItem|undefined{return this.items[this.currentIndex]}
 

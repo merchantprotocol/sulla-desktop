@@ -76,6 +76,7 @@ export class RichTableNodeView implements NodeView {
     this.dom.addEventListener('focusin',this.handleFocusIn);
     this.dom.addEventListener('click',this.handleInteraction);
     this.view.dom.addEventListener('keyup',this.handleInteraction);
+    queueMicrotask(()=>this.syncCellAffordances());
   }
 
   update(node:ProseMirrorNode):boolean{
@@ -137,10 +138,17 @@ export class RichTableNodeView implements NodeView {
 
   private syncCellAffordances():void{
     const active=this.selectionIsInsideTable()?this.activeCellIndices():undefined;
-    Array.from(this.contentDOM.rows).forEach((row,rowIndex)=>{
+    const rows=Array.from(this.contentDOM.rows);
+    const statusColumn=Array.from(rows[0]?.cells??[]).findIndex(cell=>cell.textContent?.trim().toLocaleLowerCase()==='status');
+    rows.forEach((row,rowIndex)=>{
       Array.from(row.cells).forEach((cell,columnIndex)=>{
         cell.classList.toggle('rich-cell-focused',active?.row===rowIndex&&active.column===columnIndex);
         cell.classList.toggle('rich-cell-column-selected',active?.column===columnIndex);
+        cell.classList.remove('rich-status-done','rich-status-review','rich-status-open','rich-status-not-started');
+        if(rowIndex===0||columnIndex!==statusColumn)return;
+        const status=cell.textContent?.trim().toLocaleLowerCase();
+        const statusClass=status==='done'?'rich-status-done':status==='in review'?'rich-status-review':status==='2 bugs open'?'rich-status-open':status==='not started'?'rich-status-not-started':undefined;
+        if(statusClass)cell.classList.add(statusClass);
       });
     });
   }
