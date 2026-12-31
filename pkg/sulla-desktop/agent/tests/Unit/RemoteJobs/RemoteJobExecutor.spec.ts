@@ -78,7 +78,10 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
   };
 
   /** One "app run" on the executor Mac. The launcher never resolves, like a long agent run. */
-  async function boot(linkSource: () => LoopbackMacLink = () => executor) {
+  async function boot(
+    linkSource: () => LoopbackMacLink = () => executor,
+    findBySlug: (slug: string) => Promise<any> = async slug => ({ slug, enabled: true, status: 'production' }),
+  ) {
     const processor = new RemoteJobInboxProcessor(inboxRows);
     const provider = new RemoteJobServiceProvider({
       jobs: jobs as any,
@@ -91,7 +94,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
       recovery: { registerPendingCompletionSink: () => {} },
       launcher: { launch: (request: any) => { launched.push(request.job.jobId); return new Promise<void>(() => {}) } },
       messages: { route: async(input: any) => { routed.push(input) } },
-      agentResolver: { findBySlug: async(slug: string) => ({ slug, enabled: true, status: 'production' }) },
+      agentResolver: { findBySlug },
       link: linkSource,
     } as any);
     const inbox = new RemoteJobInbox(inboxRows, linkSource);
@@ -178,6 +181,39 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     await drained();
     expect(launched).toEqual(['exec-1']);
     expect(stored.size).toBe(1);
+  });
+
+  // Story: Spawning on the iMac without naming an agent uses the default agent, like a local spawn
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC8
+  // Catches: the built-in default agent being rejected as unknown because it has no stored definition
+  it('runs the default agent when no agent is named and it has no stored definition', async() => {
+    await boot(undefined, async slug => slug === 'sulla-desktop' ? null : { slug, enabled: true, status: 'production' });
+    await spawn('req-default');
+    await drained();
+
+    await vi.waitFor(() => expect(launched).toEqual(['exec-1']));
+    expect(replies('job.rejected')).toEqual([]);
+    expect(replies('job.accepted')).toHaveLength(1);
+    expect(stored.get('exec-1').tasks[0].agentId).toBe('sulla-desktop');
+  });
+
+  // Story: The iMac never starts a second Heartbeat for a paired Mac
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC8
+  // Catches: the default-agent fallback also letting a named Heartbeat through
+  it('still refuses a named Heartbeat when the default agent has no stored definition', async() => {
+    await boot(undefined, async slug => slug === 'sulla-desktop' ? null : { slug, enabled: true, status: 'production' });
+    await deliver(parent, 'job.spawn', {
+      v: 1,
+      requestId: 'req-heartbeat',
+      parent: { deviceId: 'P', jobId: 'parent-job', taskIndex: 0, threadId: 'thread-p', depth: 0 },
+      task: { taskIndex: 0, prompt: 'synthetic task', agentId: 'heartbeat' },
+    }, { id: 'spawn-P-req-heartbeat' });
+    await drained();
+
+    await vi.waitFor(() => expect(replies('job.rejected')).toHaveLength(1));
+    expect(replies('job.rejected')[0].body).toMatchObject({ requestId: 'req-heartbeat', code: 'heartbeat_singleton' });
+    expect(launched).toEqual([]);
+    expect(stored.size).toBe(0);
   });
 
   // Story: A stop pressed before the iMac has accepted the job is still honoured
