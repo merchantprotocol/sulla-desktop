@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+import { beforeEach, describe, expect, it } from 'vitest';
+
+import { AGENT, BrightlineJobsWorkbook } from '../../../Support/Spreadsheets/Database/BrightlineJobsWorkbook';
+import { SheetDatabaseLocator } from '../../../Support/Spreadsheets/Database/SheetDatabaseLocator';
+import { VersionedFilesServer } from '../../../Support/Spreadsheets/Database/VersionedFilesServer';
+import { SpreadsheetCodecRegistry } from '../../../../../pages/files/spreadsheet/SpreadsheetCodecRegistry';
+import { OoxmlSpreadsheetCodec } from '../../../../../shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
+import { filesToolManifests } from '../../../../tools/files/manifests';
+import { SpreadsheetA1RangeParser } from '../../../../tools/files/spreadsheet/SpreadsheetA1RangeParser';
+import { SpreadsheetAgentService } from '../../../../tools/files/spreadsheet/SpreadsheetAgentService';
+
+import type { ToolManifest } from '../../../../tools/registry';
+
+// @ts-ignore -- import.meta.glob is provided by Vitest
+const core = new SheetDatabaseLocator(import.meta.glob('../../../../../shared/spreadsheet/database/**/!(*.spec|*.d|SheetDatabaseContracts).ts', { eager: true }));
+const FILE = 'file-jobs';
+const PATH = 'Brightline/Jobs.xlsx';
+const sheetDbTools = filesToolManifests.filter(manifest => manifest.name.startsWith('files_sheetdb_'));
+const service = (server: VersionedFilesServer) => new (SpreadsheetAgentService as any)(
+  server, new SpreadsheetCodecRegistry([new OoxmlSpreadsheetCodec()]), new SpreadsheetA1RangeParser(), { open: (document: any) => core.open(document) },
+);
+const hasDatabaseService = typeof (SpreadsheetAgentService.prototype as any).applyDatabaseOperations === 'function';
+
+/** Builds a tool worker the way ToolRegistry does, with only the Files network edge replaced. */
+async function worker(manifest: ToolManifest, server: VersionedFilesServer): Promise<{ call(input: unknown): Promise<any> }> {
+  const module = await manifest.loader();
+  const type = Object.values(module as object).find((value: any) => typeof value === 'function' && typeof value.prototype?._validatedCall === 'function') as any;
+  const instance = new type();
+
+  Object.assign(instance, { schemaDef: manifest.schemaDef, name: manifest.name, description: manifest.description });
+  instance.metadata.category = manifest.category;
+  instance.metadata.operationTypes = [...(manifest.operationTypes ?? [])];
+  instance.containerRequest = (requestPath: string, _input: unknown, init?: RequestInit) => server.request(requestPath, init);
+  instance.sheetDatabaseOpenerRegistry = () => ({ open: (document: any) => core.open(document) });
+
+  return instance;
+}
+const outcome = async(call: Promise<any>) => call.then(result => result, (error: Error) => ({ success: false, error: error.message }));
+
+describe.skipIf(!core.built || !hasDatabaseService)('Sheet database agent tools save through versioned Files (C12, C4)', () => {
+  let server: VersionedFilesServer;
+  let fixture: BrightlineJobsWorkbook;
+  let job: string;
+  let v1: string;
+
+  beforeEach(() => {
+    let workbook = BrightlineJobsWorkbook.typed(core);
+
+    job = workbook.addRow('Jobs', { Job: 'Water heater swap', Status: 'Scheduled' });
+    fixture = workbook = workbook.reopen();
+    server = new VersionedFilesServer();
+    v1 = server.seed(FILE, PATH, workbook.bytes);
+  });
+
+  const statusTo = (label: string) => [{ op: 'update-row', sheetId: fixture.sheetId('Jobs'), rowId: job, values: fixture.values('Jobs', { Status: label }) }];
+
+  // Story: an agent changes a job's status and it is saved as a new Files version
+  // Asked: 2026-12-30 · Source: Feature Brief C (C4, C12)
+  // Catches: agent database writes that bypass the versioned upload or forget the base version
+  // risk: data accuracy / irreversible side effects
+  it('uploads one new version from the base version and returns its id with the activity', async() => {
+    const result = await service(server).applyDatabaseOperations(FILE, {}, v1, statusTo('Done'), AGENT);
+
+    expect(result).toMatchObject({ status: 'saved', base_version_id: v1, version_id: server.current(FILE).id });
+    expect(server.uploads).toHaveLength(1);
+    expect(server.uploads[0].path).toContain(`baseVersionId=${ v1 }`);
+    expect(result.activity).toEqual([expect.objectContaining({ actor: AGENT, action: 'update', before: 'Scheduled', after: 'Done', versionId: result.version_id })]);
+    const saved = BrightlineJobsWorkbook.open(core, server.current(FILE).bytes);
+
+    expect(saved.value('Jobs', job, 'Status')).toMatchObject({ type: 'status', label: 'Done' });
+    expect(server.history(FILE)).toHaveLength(2);
+  });
+
+  // risk: data accuracy -- a stale agent must not overwrite a person's newer save
+  it('refuses a stale base version with VERSION_CONFLICT and uploads nothing', async() => {
+    const newer = server.writeBehindTheAgentsBack(FILE, fixture.bytes);
+    const result = await service(server).applyDatabaseOperations(FILE, {}, v1, statusTo('Done'), AGENT);
+
+    expect(result).toMatchObject({ status: 'conflict', code: 'VERSION_CONFLICT', current_version_id: newer });
+    expect(server.uploads).toHaveLength(0);
+  });
+
+  it('turns a conflict at upload time into VERSION_CONFLICT', async() => {
+    const files = service(server);
+    const original = server.request.bind(server);
+
+    // A person saves between the agent's read and its upload.
+    server.request = async(requestPath: string, init?: RequestInit) => {
+      if (requestPath.startsWith('/v1/files/upload')) server.writeBehindTheAgentsBack(FILE, fixture.bytes);
+
+      return original(requestPath, init);
+    };
+    const result = await files.applyDatabaseOperations(FILE, {}, v1, statusTo('Done'), AGENT);
+
+    expect(result).toMatchObject({ status: 'conflict', code: 'VERSION_CONFLICT' });
+    expect(BrightlineJobsWorkbook.open(core, server.current(FILE).bytes).value('Jobs', job, 'Status')).toMatchObject({ label: 'Scheduled' });
+  });
+
+  // risk: data accuracy -- invalid input is rejected before anything is written
+  it('rejects an invalid value and uploads nothing', async() => {
+    const result = await service(server).applyDatabaseOperations(FILE, {}, v1, statusTo('Cancelled'), AGENT);
+
+    expect(result.status).toBe('rejected');
+    expect(server.uploads).toHaveLength(0);
+    expect(server.history(FILE)).toHaveLength(1);
+  });
+
+  // risk: permissions -- the agent read honours a column projection
+  it('lists rows through the tool service with only the requested columns', async() => {
+    const jobColumn = fixture.columnId('Jobs', 'Job');
+    const listed = await service(server).listDatabaseRows(FILE, {}, fixture.sheetId('Jobs'), { columnIds: [jobColumn] });
+
+    expect(listed.rows).toHaveLength(1);
+    expect(Object.keys(listed.rows[0].values)).toEqual([jobColumn]);
+    expect(listed.base_version_id).toBe(v1);
+  });
+});
+
+describe.skipIf(!core.built || sheetDbTools.length === 0)('files_sheetdb_* tools validate input (C12)', () => {
+  // Story: an agent can do everything a person can, and every change is a version that can be undone
+  // Asked: 2026-12-30 · Source: Feature Brief C (C12)
+  // Catches: a write tool that saves without a base version, or silently accepts a malformed call
+  const writeTools = () => sheetDbTools.filter(manifest => 'base_version_id' in (manifest.schemaDef ?? {}));
+
+  it('has a base_version_id on every write tool', () => {
+    const writes = sheetDbTools.filter(manifest => (manifest.operationTypes ?? []).some(type => type !== 'read') && manifest.name !== 'files_sheetdb_undo');
+
+    expect(writes.length).toBeGreaterThan(0);
+    for (const manifest of writes) expect(Object.keys(manifest.schemaDef ?? {}), manifest.name).toContain('base_version_id');
+  });
+
+  // risk: data accuracy -- no write without the version it started from
+  it.each(writeTools().map(manifest => [manifest.name, manifest]))('%s refuses a call without base_version_id and writes nothing', async(_name, manifest) => {
+    const server = new VersionedFilesServer();
+    const workbook = BrightlineJobsWorkbook.typed(core);
+
+    server.seed(FILE, PATH, workbook.bytes);
+    const tool = await worker(manifest as ToolManifest, server);
+    const result = await outcome(tool.call({ file_id: FILE, sheet_id: workbook.sheetId('Jobs') }));
+
+    expect(result.success).toBe(false);
+    expect(server.uploads).toHaveLength(0);
+    expect(server.textFiles.size).toBe(0);
+  });
+
+  // risk: data accuracy
+  it('adds a row end to end through files_sheetdb_add_row and is idempotent on request_id', async() => {
+    const manifest = sheetDbTools.find(candidate => candidate.name === 'files_sheetdb_add_row');
+
+    expect(manifest).toBeDefined();
+    const server = new VersionedFilesServer();
+    const workbook = BrightlineJobsWorkbook.typed(core);
+    const v1 = server.seed(FILE, PATH, workbook.bytes);
+    const tool = await worker(manifest!, server);
+    const input = (base: string) => ({ file_id: FILE, base_version_id: base, sheet_id: workbook.sheetId('Jobs'), values: workbook.values('Jobs', { Job: 'Quote: patio' }), request_id: 'quote-patio-1' });
+    const first = await outcome(tool.call(input(v1)));
+
+    expect(first.success, first.error).toBe(true);
+    const v2 = server.current(FILE).id;
+    const second = await outcome(tool.call(input(v2)));
+    const stale = await outcome(tool.call(input(v1)));
+    const saved = BrightlineJobsWorkbook.open(core, server.current(FILE).bytes);
+
+    expect(second.success).toBe(true);
+    expect(saved.db.countRows(saved.sheetId('Jobs'))).toBe(1);
+    expect(stale.success).toBe(false);
+    expect(JSON.stringify(stale)).toContain('VERSION_CONFLICT');
+  });
+
+  // Story (C12): every agent change can be undone with Files restore
+  it('undoes to the previous version through files_sheetdb_undo', async() => {
+    const manifest = sheetDbTools.find(candidate => candidate.name === 'files_sheetdb_undo');
+
+    expect(manifest).toBeDefined();
+    const server = new VersionedFilesServer();
+    const workbook = BrightlineJobsWorkbook.typed(core);
+    const v1 = server.seed(FILE, PATH, workbook.bytes);
+    const changed = workbook.reopen();
+
+    changed.addRow('Jobs', { Job: 'Mistake' }, AGENT);
+    const v2 = server.writeBehindTheAgentsBack(FILE, changed.save());
+    const result = await outcome((await worker(manifest!, server)).call({ file_id: FILE, expected_version_id: v2 }));
+
+    expect(result.success, result.error).toBe(true);
+    expect(server.current(FILE).bytes.equals(server.history(FILE).find(entry => entry.id === v1)!.bytes)).toBe(true);
+    expect(server.current(FILE).id).not.toBe(v1);
+  });
+});
