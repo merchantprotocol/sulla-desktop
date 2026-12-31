@@ -263,5 +263,11 @@ export class FilesSurfaceService {
       callback(!this.surfaceContents.has(requester));
     });
     session.setPermissionCheckHandler((requester) => !(requester && this.surfaceContents.has(requester)));
+    session.on('will-download', (event, item, contents) => {
+      if (!contents || !this.surfaceContents.has(contents)) return;
+      event.preventDefault();
+      item.cancel();
+      void this.rendererShim.recordDialog(contents, 'download', item.getFilename(), false);
+    });
   }
 }

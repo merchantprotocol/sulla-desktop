@@ -46,7 +46,7 @@ export class SullaFilesIpcDownloadService {
     if (!application) {
       const owner = this.desktop.ownerWindow(event.sender);
       const options:OpenDialogOptions = { title:'Open with application', defaultPath:'/Applications', properties:['openFile'], filters:[{ name:'Applications', extensions:['app'] }] };
-      const picked = await this.desktop.showOpenDialog(owner, options);
+      const picked = await this.desktop.showOpenDialog(owner, options, event.sender);
       if (picked.canceled || !picked.filePaths[0]) return { recentApplications:(await this.recentApplications())[extension] ?? [] };
       application = picked.filePaths[0];
     }
@@ -61,7 +61,7 @@ export class SullaFilesIpcDownloadService {
 
   async downloadReference(event:IpcMainInvokeEvent, input:{ fileId:string; versionId?:string; name:string }):Promise<boolean> {
     const owner = this.desktop.ownerWindow(event.sender);
-    const picked = await this.desktop.showSaveDialog(owner, { defaultPath: path.basename(input.name) });
+    const picked = await this.desktop.showSaveDialog(owner, { defaultPath: path.basename(input.name) }, event.sender);
     if (picked.canceled || !picked.filePath) return false;
     const query = input.versionId ? `?versionId=${ encodeURIComponent(input.versionId) }` : '';
     const response = await this.api.client.stream(`/v1/files/${ encodeURIComponent(input.fileId) }/download${ query }`);
@@ -80,7 +80,7 @@ export class SullaFilesIpcDownloadService {
   async downloadReferences(event:IpcMainInvokeEvent, items:{ fileId: string; name: string; versionId?: string }[]):Promise<{ count: number; error?: string }> {
     if (!Array.isArray(items) || !items.length || items.length > 250 || items.some(item => !item.fileId || !item.name || path.basename(item.name) !== item.name)) throw new Error('Choose between 1 and 250 valid files to download.');
     const owner = this.desktop.ownerWindow(event.sender);
-    const picked = await this.desktop.showOpenDialog(owner, { title: 'Download selected Files', properties: ['openDirectory', 'createDirectory'] });
+    const picked = await this.desktop.showOpenDialog(owner, { title: 'Download selected Files', properties: ['openDirectory', 'createDirectory'] }, event.sender);
     if (picked.canceled || !picked.filePaths[0]) return { count: 0 };
     const directory = picked.filePaths[0]; const names = items.map(item => path.basename(item.name));
     if (new Set(names).size !== names.length) throw new Error('Two selected files have the same name. Move them into separate folders before downloading together.');

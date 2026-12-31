@@ -7,7 +7,7 @@ import { FilesChangeFeed, type FilesChangeFeedSummary } from './sullaFilesChange
 import { FilesApiError } from './sullaFilesClient';
 import { FilesPreviewFolderIndexCache } from './FilesPreviewFolderIndexCache';
 import { SULLA_FILES_UUID, type SullaFilesIpcApi, type SullaFilesIpcRegistrar } from './SullaFilesIpcSupport';
-import { isAgentWindowSender } from '@pkg/window/agentWindowTrust';
+import { isAgentWindowSenderForChannel } from '@pkg/window/agentWindowTrust';
 
 import type { IpcMainInvokeEvent, WebContents } from 'electron';
 
@@ -69,7 +69,7 @@ export class SullaFilesIpcSpreadsheetHandlers {
   }
 
   private async saveBytes(event:IpcMainInvokeEvent, input:SpreadsheetBytesSaveInput):Promise<unknown> {
-    this.requireTrustedSender(event);
+    this.requireTrustedSender(event, 'sulla-files:spreadsheet-save-bytes');
     this.validateSaveInput(input);
     const query = new URLSearchParams({
       collectionId:input.collectionId,
@@ -103,7 +103,7 @@ export class SullaFilesIpcSpreadsheetHandlers {
   }
 
   private async startWatch(event:IpcMainInvokeEvent, input:SpreadsheetWatchInput):Promise<{ watchId:string }> {
-    this.requireTrustedSender(event);
+    this.requireTrustedSender(event, 'sulla-files:spreadsheet-watch-start');
     this.validateWatchInput(input);
     const sender = event.sender;
     let collections = this.feeds.get(sender.id);
@@ -148,7 +148,7 @@ export class SullaFilesIpcSpreadsheetHandlers {
   }
 
   private stopWatch(event:IpcMainInvokeEvent, input:{ watchId:string }):{ stopped:boolean } {
-    this.requireTrustedSender(event);
+    this.requireTrustedSender(event, 'sulla-files:spreadsheet-watch-stop');
     if (!input || typeof input.watchId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(input.watchId)) {
       throw new Error('Invalid spreadsheet watch id.');
     }
@@ -227,8 +227,8 @@ export class SullaFilesIpcSpreadsheetHandlers {
     }
   }
 
-  private requireTrustedSender(event:IpcMainInvokeEvent):void {
-    if (!isAgentWindowSender(event.sender) || event.senderFrame !== event.sender.mainFrame) {
+  private requireTrustedSender(event:IpcMainInvokeEvent, channel:string):void {
+    if (!isAgentWindowSenderForChannel(event.sender, channel) || event.senderFrame !== event.sender.mainFrame) {
       throw new Error('Untrusted spreadsheet Files sender.');
     }
   }
