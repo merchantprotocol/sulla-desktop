@@ -67,9 +67,15 @@
         data-testid="slack-routing-registration-error"
         class="rounded-lg border border-[var(--status-error)] bg-[var(--status-error-soft)] px-4 py-3 text-sm text-[var(--status-error)]"
       >
-        <span>{{ registrationErrorMessage }}</span>
-        <code class="ml-1 font-mono">{{ status.lastRegistrationError }}</code>
+        {{ registrationErrorMessage }}
       </div>
+      <p
+        v-if="registrationErrorCode"
+        data-testid="slack-routing-registration-error-code"
+        class="text-xs text-[var(--text-muted)]"
+      >
+        Error code: <code class="font-mono">{{ registrationErrorCode }}</code>
+      </p>
 
       <fieldset
         :disabled="saving"
@@ -454,6 +460,17 @@ const registrationErrorMessage = computed(() => {
   }
 });
 
+/** Known registrar codes are shown verbatim for diagnosis; unknown remote codes stay hidden. */
+const KNOWN_REGISTRATION_ERROR_CODES = new Set([
+  'workspace_claimed', 'ownership_mismatch', 'slack_verification_unavailable', 'verification_unavailable', 'registration_failed',
+  'account_list_failed', 'missing_team_id', 'missing_bot_id', 'missing_app_id', 'signing_secret_missing', 'invalid_signing_secret',
+  'secret_store_unavailable',
+]);
+const registrationErrorCode = computed(() => {
+  const error = status.value?.lastRegistrationError;
+  return error && KNOWN_REGISTRATION_ERROR_CODES.has(error) ? error : '';
+});
+
 /** Empty slug = Sulla's default agent, always first. */
 const agentOptions = computed<SlackAgentOption[]>(() => [{ slug: '', name: 'Sulla' }, ...agents.value.filter(agent => agent.slug)]);
 
@@ -510,7 +527,7 @@ async function save() {
 }
 
 function refreshRegistrationStatus(): void {
-  void client.status().then(nextStatus => { status.value = nextStatus; });
+  void client.status().then(nextStatus => { status.value = nextStatus; }).catch(() => { /* Keep the last known status. */ });
 }
 
 onMounted(async() => {

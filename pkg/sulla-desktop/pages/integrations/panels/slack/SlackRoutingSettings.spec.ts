@@ -147,8 +147,8 @@ describe('Slack Routing tab', () => {
     expect(listener).toBeDefined();
     listener?.();
     await flushPromises();
-    expect(wrapper.get('[data-testid="slack-routing-registration-error"]').text()).toContain('This Slack bot doesn’t belong to that workspace or app');
-    expect(wrapper.get('[data-testid="slack-routing-registration-error"] code').text()).toBe('ownership_mismatch');
+    expect(wrapper.get('[data-testid="slack-routing-registration-error"]').text()).toBe("This Slack bot doesn't belong to that workspace or app");
+    expect(wrapper.get('[data-testid="slack-routing-registration-error-code"] code').text()).toBe('ownership_mismatch');
 
     registrationError = undefined;
     workspaceRegistered = true;
