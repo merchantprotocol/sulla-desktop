@@ -31,6 +31,7 @@ import crypto from 'crypto';
 
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import type { ScopedRelayBinding, ScopedRelayRunBinding } from '@pkg/main/cloud/relay/DesktopRelayPorts';
+import { MacLinkRelayDispatchWriter } from '@pkg/main/macLink/chat/Repositories/MacLinkRelayDispatchWriter';
 import { getActiveContractorId, getCurrentUserId } from '@pkg/main/sullaCloudAuth';
 
 import { enqueueSyncOp } from './syncQueue';
@@ -80,7 +81,16 @@ interface MirrorInput {
    */
   id?:            string;
   delivery?: ScopedRelayRunBinding & { run: string };
+  pairedDispatch?: {
+    hostDeviceId: string;
+    peerDeviceId: string;
+    providerId: string;
+    modelId: string;
+    agentId?: string;
+  };
 }
+
+type PairedDispatch = NonNullable<MirrorInput['pairedDispatch']>;
 
 // Mobile user turns relayed into a desktop thread, waiting for the logger
 // mirror to write them. The phone already saved each turn under its own id;
@@ -169,10 +179,12 @@ export async function scribeRelayTurn(input: MirrorInput): Promise<void> {
 export async function acceptRelayUserTurn(input: MirrorInput & { id: string; scope?: ScopedRelayBinding }): Promise<'accepted' | 'duplicate' | 'conflict'> {
   const { conversationId, content, ts, id, scope } = input;
   const pending = input.delivery;
+  const dispatch = input.pairedDispatch;
   const contractorId = await getActiveContractorId();
   if (!contractorId || !id || !conversationId || !content.trim()) throw new Error('relay_acceptance_unavailable');
   if (conversationId.startsWith('remote_') !== Boolean(scope)
       || (scope && (contractorId !== scope.accountId || await getCurrentUserId() !== scope.accountId))) return 'conflict';
+  if (dispatch && (!scope || scope.hostDeviceId !== dispatch.hostDeviceId || dispatch.peerDeviceId === dispatch.hostDeviceId)) return 'conflict';
   // Keep scoped content on the accepting host until the shared writer can
   // authenticate the immutable workspace/host and current consent.
   const sync = !scope && await conversationSyncEnabled();
@@ -212,6 +224,7 @@ export async function acceptRelayUserTurn(input: MirrorInput & { id: string; sco
       // A queued/synced or foreign row does not prove acceptance. Fail closed
       // instead of acknowledging it or attempting a potentially ambiguous repeat.
       if (!receipt.rowCount) throw new RelayMessageConflict();
+      if (dispatch) await new MacLinkRelayDispatchWriter().enqueue(client, input, dispatch);
       return 'duplicate';
     }
 
@@ -219,6 +232,7 @@ export async function acceptRelayUserTurn(input: MirrorInput & { id: string; sco
       `UPDATE claude_conversations SET last_message_at = $2, last_message_preview = $3, updated_at = $2 WHERE id = $1`,
       [conversationId, ts, truncate(content, 100)],
     );
+    if (dispatch) await new MacLinkRelayDispatchWriter().enqueue(client, input, dispatch);
     if (sync) {
       for (const [table, key] of [['claude_conversation', conversationId], ['claude_message', id]]) {
         await client.query(

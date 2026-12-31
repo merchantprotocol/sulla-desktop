@@ -36,7 +36,7 @@ import { A2aWakeCatchUpService } from './A2aWakeCatchUpService';
 import { CloudResumeSync } from './cloudResumeSync';
 import { getDeviceKeyFingerprint } from './deviceKey';
 import { DeviceSyncGate } from './device/DeviceSyncGate';
-import { SecureDesktopChannel } from './secureChannel';
+import { SecureDesktopChannel, type MacLinkClientFrame } from './secureChannel';
 import { ConversationSyncService } from './conversationSync';
 import { ServerFrameRouter } from '@pkg/agent/channels/ServerFrameRouter';
 import { SlackCloudClient } from './slack/SlackCloudClient';
@@ -249,6 +249,11 @@ function getChannel(): SecureDesktopChannel {
   return channel;
 }
 
+/** Allows the Cloud MacLink route to receive only frames already verified by SecureDesktopChannel. */
+export function onMacLinkCloudFrame(listener: (frame: MacLinkClientFrame) => Promise<void> | void): () => void {
+  return getChannel().onMacLinkFrame(listener);
+}
+
 // Linked chats are opted in one by one (or all at once via the
 // `conversations` preference), so ConversationSyncService runs whenever the
 // Desktop is signed in; it only ever touches conversations that have a link.
@@ -384,7 +389,11 @@ export async function getCloudConnectionStatus(): Promise<CloudConnectionStatus>
     channel:         channel?.getStatus() ?? null,
     device:          DevicesCloudApi.getState(),
     keyFingerprint:  fingerprint,
-    approvedClients: ApprovedClients.list().map(({ publicKey: _pk, ...rest }) => rest),
+    // Paired Macs use the same internal trust store for the Cloud transport,
+    // but they are managed through MacLink pairing, not the browser/phone UI.
+    approvedClients: ApprovedClients.list()
+      .filter(client => client.surface !== 'mac-link' && client.surface !== 'desktop')
+      .map(({ publicKey: _pk, ...rest }) => rest),
     objectSync:      [...VaultSyncV3.getStatus(), ...CloudDataSync.getStatus()],
   };
 }

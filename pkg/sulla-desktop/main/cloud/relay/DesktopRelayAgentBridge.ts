@@ -11,6 +11,9 @@ import { logVoiceSpan } from '@pkg/agent/utils/voiceTurn';
 import type { DesktopRelayConversationOutbox } from './DesktopRelayConversationOutbox';
 import type { DesktopRelayAgentChannel, DesktopRelayChatPorts, DesktopRelayLog } from './DesktopRelayPorts';
 import type { DesktopRelayTurnScribe } from './DesktopRelayTurnScribe';
+import { MacLinkChatEgressGuard } from '@pkg/main/macLink/chat/MacLinkChatEgressGuard';
+import { MacLinkChatHistoryRedactor } from '@pkg/main/macLink/chat/MacLinkChatHistoryRedactor';
+import type { MacLinkChatDispatchRepository } from '@pkg/main/macLink/chat/Repositories/MacLinkChatDispatchRepository';
 
 // Local WebSocket channel that BackendGraphWebSocketService watches for
 // mobile-originated chats. Must match the constant in that file.
@@ -39,6 +42,7 @@ interface AgentChannelMessage { type: string; data?: unknown }
  * `done` overtake a segment or stall other chats.
  */
 export class DesktopRelayAgentBridge {
+  private readonly pairedCardRedactor = new MacLinkChatHistoryRedactor(new MacLinkChatEgressGuard());
   private bridged = false;
   // Per-thread state, keyed by thread_id so two simultaneous mobile
   // conversations don't corrupt each other.
@@ -61,6 +65,7 @@ export class DesktopRelayAgentBridge {
     private readonly deviceId: () => Promise<string>,
     private readonly log: DesktopRelayLog,
     private readonly terminalDelivery?: Pick<DesktopRelayTerminalDelivery, 'record'>,
+    private readonly pairedDispatches?: MacLinkChatDispatchRepository,
   ) {}
 
   /** Install the one-time subscription to the mobile-relay channel. Idempotent. */
@@ -117,7 +122,7 @@ export class DesktopRelayAgentBridge {
       ? this.scribe.deriveProducerId(threadId, run, producerIdentity)
       : this.scribe.deriveId(threadId, 'assistant', text, ts);
     const binding = run ? this.outbox.scopedBinding(threadId, run) : undefined;
-    if (threadId.startsWith('remote_') && !binding) return;
+    if (threadId.startsWith('remote_') && !binding && !this.isPairedMacThread(threadId)) return;
     const delivery = binding && run && await this.cards.allowScopedHistory?.() === true ? { ...binding, run } : undefined;
     await this.scribe.scribe(threadId, 'assistant', text, { id, ts, ...(delivery ? { delivery } : {}) });
     this.lastActivityByThread.delete(threadId);
@@ -128,7 +133,9 @@ export class DesktopRelayAgentBridge {
   }
 
   private async sendCard(threadId: string, card: Record<string, unknown>): Promise<void> {
-    const content = JSON.stringify({ sullaCard: card });
+    const rawContent = JSON.stringify({ sullaCard: card });
+    const content = this.isPairedMacThread(threadId) ? this.pairedCardRedactor.toolCardContent(rawContent) : rawContent;
+    if (!content) return;
     const id = await this.scribe.scribeDerived(threadId, 'tool', content);
     this.outbox.sendChatFrame(threadId, { type: 'card', content, id });
   }
@@ -147,7 +154,8 @@ export class DesktopRelayAgentBridge {
   private async handleToolProgress(raw: unknown): Promise<void> {
     const data = (raw || {}) as any;
     const threadId = typeof data.thread_id === 'string' ? data.thread_id : '';
-    if (!threadId || threadId.startsWith('remote_') || !['tool_call', 'tool_result'].includes(data.phase)) return;
+    if (!threadId || (threadId.startsWith('remote_') && !this.isPairedMacThread(threadId))
+        || !['tool_call', 'tool_result'].includes(data.phase)) return;
     await this.sendCard(threadId, { version: 1, kind: 'tool', deviceId: await this.deviceId(), toolCard: {
       toolName: data.toolName || 'Tool', status: data.phase === 'tool_call' ? 'running' : data.success === false ? 'failed' : 'success',
       args: data.args, result: data.result, error: data.error,
@@ -163,8 +171,9 @@ export class DesktopRelayAgentBridge {
       this.producerIdentityByThread.set(threadId, producerIdentity);
     }
     if (threadId && RICH_CARD_KINDS.includes(kind)) {
-      if (threadId.startsWith('remote_')) return;
-      await this.cards.registerMobileCard(threadId, kind, data);
+      const pairedMac = this.isPairedMacThread(threadId);
+      if (threadId.startsWith('remote_') && !pairedMac) return;
+      if (!pairedMac) await this.cards.registerMobileCard(threadId, kind, data);
       // Persist a versioned envelope through the existing durable history path.
       // Never serialize arbitrary event metadata, tokens or execution context.
       await this.sendCard(threadId, { version: 1, kind, deviceId: await this.deviceId(), content: data.content || '',
@@ -247,8 +256,9 @@ export class DesktopRelayAgentBridge {
       if (outcome !== 'stopped' && trailing) await this.commitAssistantText(threadId, trailing, false, this.producerIdentityByThread.get(threadId));
       const finalText = this.finalTextByThread.get(threadId) ?? '';
       const id = this.lastCommittedIdByThread.get(threadId);
-      if (threadId.startsWith('remote_') && outcome !== 'unknown' && !statusCommitted) throw new Error('relay_history_unavailable');
-      const eventId = threadId.startsWith('remote_') ? undefined
+      const pairedMac = this.isPairedMacThread(threadId);
+      if (threadId.startsWith('remote_') && outcome !== 'unknown' && !statusCommitted && !pairedMac) throw new Error('relay_history_unavailable');
+      const eventId = threadId.startsWith('remote_') && !pairedMac ? undefined
         : await this.scribe.scribeDerived(threadId, 'tool', JSON.stringify({
           sullaCard: { version: 1, kind: 'run_outcome', runId, outcome },
         }));
@@ -265,6 +275,14 @@ export class DesktopRelayAgentBridge {
     this.producerIdentityByThread.delete(threadId);
     this.graphOutcome.delete(threadId);
     this.commitFailed.delete(threadId);
+    if (this.isPairedMacThread(threadId) && terminal.type !== 'error' && this.pairedDispatches) {
+      try { await this.pairedDispatches.markCompleted(await this.deviceId(), threadId, runId) }
+      catch { this.log.warn('[DesktopRelay] Paired chat dispatch completion could not be recorded') }
+    }
     this.outbox.completeRun(threadId, terminal);
+  }
+
+  private isPairedMacThread(threadId: string): boolean {
+    return threadId.startsWith('remote_') && this.outbox.hasSecureRoute(threadId);
   }
 }

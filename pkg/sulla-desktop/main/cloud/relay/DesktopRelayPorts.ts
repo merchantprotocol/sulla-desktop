@@ -23,7 +23,7 @@ export const RELAY_SOCKET_OPEN = 1;
 export const DURABLE_RELAY_FRAME_TYPES: readonly string[] = ['done', 'stopped', 'error', 'message', 'card', 'ack'];
 
 export type RelayFrame = Record<string, unknown>;
-export type RelayFrameSink = (frame: RelayFrame) => void;
+export type RelayFrameSink = (frame: RelayFrame) => void | Promise<void>;
 
 export interface ScopedRelayBinding {
   accountId: string;
@@ -99,6 +99,8 @@ export interface RelayIncomingFrame {
    * the mobile's copy the same row after sync, instead of a duplicate pair.
    */
   userMessageId?:  string;
+  text?: string;
+  subscriptionId?: string;
   clientRunId?:    string;
   outcome?:        string;
   role?:           'desktop' | 'mobile';
@@ -174,13 +176,14 @@ export interface DesktopRelayAgentChannel {
 
 export interface DesktopRelayHistoryPorts {
   scribe(turn: { conversationId: string; role: 'user' | 'assistant' | 'tool'; content: string; ts: string; id?: string; delivery?: ScopedRelayRunBinding & { run: string } }): Promise<void>;
-  acceptUserTurn(turn: { conversationId: string; role: 'user'; content: string; ts: string; id: string; scope?: ScopedRelayBinding; delivery?: ScopedRelayRunBinding & { run: string } }): Promise<'accepted' | 'duplicate' | 'conflict'>;
+  acceptUserTurn(turn: { conversationId: string; role: 'user'; content: string; ts: string; id: string; scope?: ScopedRelayBinding; delivery?: ScopedRelayRunBinding & { run: string }; pairedDispatch?: { hostDeviceId: string; peerDeviceId: string; providerId: string; modelId: string; agentId?: string } }): Promise<'accepted' | 'duplicate' | 'conflict'>;
   deriveMessageId(conversationId: string, role: string, content: string, ts: string): string;
 }
 
 export interface DesktopRelayChatPorts {
   currentRelayAccount?(): Promise<string>;
   allowScopedHistory?(): Promise<boolean>;
+  isPairedMacViewer?(id: string): boolean;
   approveViewer?(id: string, key: string): Promise<boolean>;
   hasScopedReceipt?(thread: string, message: string, scope: ScopedRelayBinding): Promise<boolean>;
   discoverThreads?(scope: ScopedRelayBinding): Promise<{ id: string; updatedAt: number }[]>;

@@ -324,6 +324,17 @@ export interface IpcMainEvents {
  * invoke on the main process, i.e. ipcRenderer.invoke() -> ipcMain.handle()
  */
 export interface IpcMainInvokeEvents {
+  'mac-link:discover': () => {
+    tailscale: 'ok' | 'not-installed' | 'not-running' | 'logged-out';
+    selfLogin?: string;
+    macs: Array<{ name: string; dnsName: string; online: boolean; paired: boolean; deviceId?: string }>;
+  };
+  'mac-link:pair-code-start': () => { code: string; expiresAt: number };
+  'mac-link:pair-code-cancel': () => void;
+  'mac-link:pair-join': (input: { address: string; code: string }) => import('@pkg/main/macLink/pairing/MacPairingService').PairJoinResult;
+  'mac-link:peers': () => import('@pkg/main/macLink/pairing/MacPairingService').PeerView[];
+  'mac-link:revoke': (input: { deviceId: string }) => { ok: boolean };
+  'mac-link:rename': (input: { deviceId: string; name: string }) => { ok: boolean };
   'remote-web:status': (options?: { probe?: boolean }) => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   'remote-web:enable': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   'remote-web:disable': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
@@ -1574,6 +1585,7 @@ export interface IpcMainInvokeEvents {
  * process, i.e. webContents.send() -> ipcRenderer.on().
  */
 export interface IpcRendererEvents {
+  'mac-link:changed': (peers: import('@pkg/main/macLink/pairing/MacPairingService').PeerView[]) => void;
   'remote-web:status-changed': (status: import('@pkg/shared/remoteAccess').RemoteAccessStatus) => void;
   /** Any chat's heartbeat changed; Live Agents re-reads heartbeats-admin:list. */
   'heartbeats-admin:changed': () => void;

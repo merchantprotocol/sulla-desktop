@@ -21,8 +21,8 @@ export class RemoteUnsentMessages {
   constructor(private readonly chat: UnsentMessageChat) {}
 
   /** Add `text` to the thread now, shown and saved, to be sent later. */
-  hold(text: string): UserMessage {
-    const message: UserMessage = { kind: 'user', id: asMessageId(crypto.randomUUID()), text, createdAt: Date.now(), delivery: 'unsent' };
+  hold(text: string, stableId: MessageId = asMessageId(crypto.randomUUID())): UserMessage {
+    const message: UserMessage = { kind: 'user', id: stableId, text, createdAt: Date.now(), delivery: 'unsent' };
     this.chat.appendMessage(message);
     this.chat.persistThread();
     return message;

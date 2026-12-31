@@ -11,6 +11,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import PrefCard from '../PrefCard.vue';
 import PrefRow from '../PrefRow.vue';
 import PrefToggle from '../PrefToggle.vue';
+import MacLinkPairingPanel from './MacLinkPairingPanel.vue';
 
 import type { RemoteAccessStatus } from '@pkg/shared/remoteAccess';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -279,6 +280,8 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </PrefCard>
+
+    <MacLinkPairingPanel />
 
     <PrefCard v-if="enabled && !status?.pairingUrl" title="Connect & Install Mobile PWA">
       <div class="ts-pair-info">

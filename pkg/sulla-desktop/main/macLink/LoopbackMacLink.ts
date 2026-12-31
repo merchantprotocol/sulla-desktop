@@ -116,7 +116,11 @@ export class LoopbackMacLink implements MacLink {
     if (this.seen.has(dedupe)) return;
     this.seen.add(dedupe);
     const key = `${ envelope.from }\u0000${ envelope.channel }\u0000${ envelope.urgent ? 'u' : 'n' }`;
-    this.queue.set(key, [...(this.queue.get(key) ?? []), envelope]);
+    // Append to the live array: drain() holds this same reference while it awaits a handler,
+    // so replacing the array here would strand envelopes that arrive mid-drain.
+    const list = this.queue.get(key);
+    if (list) list.push(envelope);
+    else this.queue.set(key, [envelope]);
     sender.emit({ type: 'delivered', deviceId: this.deviceId, id: envelope.id, channel: envelope.channel, seq: envelope.seq, deliveredAt: Date.now() });
     void this.drain(key, sender);
   }
@@ -125,8 +129,7 @@ export class LoopbackMacLink implements MacLink {
     if (this.draining.has(key)) return;
     this.draining.add(key);
     try {
-      const list = this.queue.get(key) ?? [];
-      while (list.length) {
+      for (let list = this.queue.get(key); list?.length; list = this.queue.get(key)) {
         const envelope = list[0];
         const handler = this.handlers.get(envelope.channel);
         if (!handler) return;
