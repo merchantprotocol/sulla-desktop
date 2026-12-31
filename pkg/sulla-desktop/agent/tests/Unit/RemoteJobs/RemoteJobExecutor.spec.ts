@@ -37,6 +37,9 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
   let stored: Map<string, any>;
   let launched: string[];
   let stopped: string[];
+  let routed: { jobId: string; messageId: string; text: string }[];
+  let holdClaims: boolean;
+  let duringClaim: (() => Promise<void>) | undefined;
   const cleanups: (() => void)[] = [];
 
   const save = (job: any) => database.query(
@@ -60,6 +63,17 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     },
     async stopJobCascade(jobId: string) { for (let i = 0; i < stored.get(jobId).tasks.length; i++) await jobs.stopJobTask(jobId, i) },
     async markTaskCompletionDelivered() {},
+    // Same contract as AgentJobService: only a queued task can be claimed for launch.
+    async claimQueuedRemoteTaskLaunch(jobId: string, taskIndex: number) {
+      const job = stored.get(jobId);
+      if (holdClaims || job.tasks[taskIndex].status !== 'queued') return undefined;
+      job.tasks[taskIndex].status = 'running';
+      await save(job);
+      await duringClaim?.();
+      return job;
+    },
+    ensureTaskAbortSignal() {},
+    async failJob(_jobId: string, message: string) { throw new Error(message) },
   };
 
   /** One "app run" on the executor Mac. The launcher never resolves, like a long agent run. */
@@ -75,7 +89,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
       delivery: { registerRemoteParentRouter: () => {} },
       recovery: { registerPendingCompletionSink: () => {} },
       launcher: { launch: (request: any) => { launched.push(request.job.jobId); return new Promise<void>(() => {}) } },
-      messages: { route: async() => {} },
+      messages: { route: async(input: any) => { routed.push(input) } },
       agentResolver: { findBySlug: async() => ({}) },
       link: executor,
     } as any);
@@ -104,6 +118,17 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     expect(await unprocessed()).toEqual([]);
   });
 
+  /** The pairing proof the inbox saved for the parent Mac's envelopes. */
+  async function binding() {
+    const [row] = await database.query('SELECT peer_epoch FROM remote_job_inbox WHERE peer_device_id = $1 LIMIT 1', ['P']);
+    const peer = executor.peer('P')!;
+    return { peerDeviceId: 'P', peerEpoch: row.peer_epoch as string, peerKeyFingerprint: peer.keyFingerprint, peerPairedAt: peer.pairedAt };
+  }
+
+  const message = (from: LoopbackMacLink, messageId: string, requestId: string, extra: object = {}) => from.send('E', 'jobs', 'job.message', {
+    v: 1, parentDeviceId: from.localDeviceId(), requestId, messageId, text: `synthetic ${ messageId }`, fromLabel: 'parent', ...extra,
+  }, { id: messageId });
+
   beforeAll(async() => { await database.initialize() }, 60_000);
   beforeEach(async() => {
     await database.query('TRUNCATE agent_job_remote_links, remote_job_inbox, agent_jobs CASCADE');
@@ -111,6 +136,9 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     launched = [];
     stopped = [];
     received = [];
+    routed = [];
+    holdClaims = false;
+    duringClaim = undefined;
     parent = new LoopbackMacLink('P');
     executor = new LoopbackMacLink('E');
     LoopbackMacLink.connect(parent, executor);
@@ -188,7 +216,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     executor.revoke('P');
 
     await vi.waitFor(() => expect(stopped).toEqual(['exec-1#0']));
-    expect(stored.get('exec-2').tasks[0].status).toBe('queued');
+    expect(stored.get('exec-2').tasks[0].status).toBe('running');
   });
 
   // Story: A check-in or result resent after a reconnect or restart shows up once here
@@ -222,23 +250,120 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC10/AC11
   // Catches: restart recovery launching a tombstoned job, or forgetting a queued one
   it('relaunches queued jobs after a restart but never a stopped one', async() => {
+    holdClaims = true; // the app quits before either job reaches the runner
     const first = await boot();
     await spawn('req-keep');
-    await vi.waitFor(() => expect(launched).toHaveLength(1));
     await spawn('req-stop');
-    await vi.waitFor(() => expect(launched).toHaveLength(2));
+    await vi.waitFor(() => expect(replies('job.accepted')).toHaveLength(2));
+    await drained();
     first.shutdown();
     // The stop was saved, then the app quit before acting on it.
     await inboxRows.insert({
-      envelopeId: 'stop-saved', peerDeviceId: 'P', sequence: 99, type: 'job.stop', receivedAt: Date.now(),
+      envelopeId: 'stop-saved', ...await binding(), sequence: 99, type: 'job.stop', receivedAt: Date.now(),
       body: { v: 1, stopId: 'stop-saved', requestId: 'req-stop', parentDeviceId: 'P', mode: 'now', reason: 'test', sentAt: new Date().toISOString() },
     });
-    launched = [];
+    holdClaims = false;
 
     await boot();
 
     await vi.waitFor(() => expect(launched).toContain('exec-1'));
     await drained();
     expect(launched).toEqual(['exec-1']);
+  });
+
+  // Story: A Mac that was unpaired or re-paired cannot use work it saved under the old pairing
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC12
+  // Catches: a saved spawn, message or stop acting after the pairing key or pairing time changed
+  it.each([
+    ['key fingerprint', { peerKeyFingerprint: 'fp-old' }],
+    ['pairing time', { peerPairedAt: 1 }],
+    ['epoch', { peerEpoch: 'epoch-old' }],
+  ])('ignores saved work whose %s does not match the pairing', async(label, stale) => {
+    const first = await boot();
+    await spawn('req-1');
+    await vi.waitFor(() => expect(launched).toEqual(['exec-1']));
+    const current = await binding();
+    first.shutdown();
+    const save = (type: string, envelopeId: string, sequence: number, body: object) => inboxRows.insert({
+      envelopeId, ...current, ...stale, sequence, type, receivedAt: Date.now(), body: { v: 1, parentDeviceId: 'P', requestId: 'req-1', ...body },
+    });
+    await save('job.message', `stale-message-${ label }`, 97, { messageId: 'm-stale', text: 'synthetic', fromLabel: 'parent' });
+    await save('job.stop', `stale-stop-${ label }`, 98, { stopId: 'stop-stale', mode: 'now', reason: 'test', sentAt: new Date().toISOString() });
+
+    await boot();
+    await drained();
+
+    expect(routed).toEqual([]);
+    expect(stopped).toEqual([]);
+    expect(replies('job.stopped')).toEqual([]);
+  });
+
+  // Story: A spawn id can never be reused to run different work
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC10
+  // Catches: a replayed request id with another brief launching a second agent or being silently accepted
+  it('rejects a different brief under the same request id as request_conflict', async() => {
+    await boot();
+    await spawn('req-1');
+    await vi.waitFor(() => expect(launched).toEqual(['exec-1']));
+
+    await parent.send('E', 'jobs', 'job.spawn', {
+      v: 1,
+      requestId: 'req-1',
+      parent: { deviceId: 'P', jobId: 'parent-job', taskIndex: 0, threadId: 'thread-p', depth: 0 },
+      task: { taskIndex: 0, prompt: 'different synthetic task' },
+    }, { id: 'spawn-replayed-differently' });
+
+    await vi.waitFor(() => expect(replies('job.rejected')).toHaveLength(1));
+    expect(replies('job.rejected')[0].body).toMatchObject({ requestId: 'req-1', code: 'request_conflict' });
+    await drained();
+    expect(launched).toEqual(['exec-1']);
+    expect(stored.size).toBe(1);
+    expect(replies('job.accepted')).toHaveLength(1);
+  });
+
+  // Story: A message or stop from the parent reaches the one job it was meant for
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC9/AC11
+  // Catches: steering or stopping a sibling job, another Mac's job, or losing the stop receipt
+  it('routes a message and a stop to the job named by the parent and request id', async() => {
+    const other = new LoopbackMacLink('X');
+    LoopbackMacLink.connect(other, executor);
+    await boot();
+    await spawn('req-1');
+    await vi.waitFor(() => expect(launched).toHaveLength(1));
+    await spawn('req-2');
+    await vi.waitFor(() => expect(launched).toHaveLength(2));
+
+    await message(other, 'm-other', 'req-2');
+    await message(parent, 'm-wrong-job', 'req-2', { remoteJobId: 'exec-1' });
+    await message(parent, 'm-good', 'req-2');
+    await vi.waitFor(() => expect(routed).toEqual([expect.objectContaining({ jobId: 'exec-2', messageId: 'm-good', text: 'synthetic m-good' })]));
+    await drained();
+    expect(routed).toHaveLength(1);
+
+    await stop(parent, 'stop-2', { requestId: 'req-2' });
+    await vi.waitFor(() => expect(replies('job.stopped')).toHaveLength(1));
+    expect(replies('job.stopped')[0].body).toMatchObject({ stopId: 'stop-2', requestId: 'req-2', remoteJobId: 'exec-2' });
+    expect(stopped).toEqual(['exec-2#0']);
+    expect(stored.get('exec-1').tasks[0].status).toBe('running');
+  });
+
+  // Story: A stop that lands while the job is being started still prevents the agent from running
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC11
+  // Catches: the agent launching after Jonathon already pressed stop
+  it('does not launch a job whose stop arrives during the queued to running claim', async() => {
+    await boot();
+    duringClaim = async() => {
+      duringClaim = undefined;
+      await inboxRows.insert({
+        envelopeId: 'stop-racing', ...await binding(), sequence: 99, type: 'job.stop', receivedAt: Date.now(),
+        body: { v: 1, stopId: 'stop-racing', requestId: 'req-1', parentDeviceId: 'P', mode: 'now', reason: 'test', sentAt: new Date().toISOString() },
+      });
+    };
+
+    await spawn('req-1');
+
+    await vi.waitFor(() => expect(stopped).toEqual(['exec-1#0']));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(launched).toEqual([]);
   });
 });

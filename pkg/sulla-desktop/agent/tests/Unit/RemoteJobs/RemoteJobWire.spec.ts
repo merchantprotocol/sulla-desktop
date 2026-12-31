@@ -4,10 +4,11 @@
 
 import { describe, expect, it } from 'vitest';
 
+import { RemoteCompletionForwarder } from '../../../app/Services/remoteJobs/RemoteCompletionForwarder';
 import { RemoteJobPayloadCodec } from '../../../app/Services/remoteJobs/RemoteJobPayloadCodec';
 import { RemoteJobProtocol, type RemoteJobBody } from '../../../app/Services/remoteJobs/RemoteJobProtocol';
 import { LoopbackMacLink } from '../../../../main/macLink/LoopbackMacLink';
-import { MAC_LINK_MAX_BODY_BYTES, type LinkEnvelope } from '../../../../main/macLink/MacLinkContract';
+import { MAC_LINK_MAX_BODY_BYTES, MacLinkError, type LinkEnvelope } from '../../../../main/macLink/MacLinkContract';
 
 const codec = new RemoteJobPayloadCodec();
 const spawn = {
@@ -99,5 +100,34 @@ describe('jobs channel wire format', () => {
       v: 1, stopId: 's', requestId: 'req-1', parentDeviceId: 'P', mode: 'now', reason: 'stop', sentAt: 't',
     });
     expect(RemoteJobProtocol.parse('job.stop', message.body)).toMatchObject({ requestId: 'req-1', parentDeviceId: 'P' });
+  });
+});
+
+describe('a result the link refuses as sensitive', () => {
+  // Story: Secrets never cross between Macs, and the parent still hears that its job ended
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC13
+  // Catches: the secret being retried across the link, or the parent waiting forever for a result
+  it('sends a withheld-result notice instead of the credential', async() => {
+    const delivered: any[] = [];
+    const sender = { send: async(_peer: string, _type: string, body: any) => {
+      if (JSON.stringify(body).includes('SYNTHETIC-CREDENTIAL')) throw new MacLinkError('secret_detected', 'blocked');
+      delivered.push(body);
+      return true;
+    } };
+    const links = { findByLocalTask: async() => ({ role: 'executor', peerDeviceId: 'P' }) };
+    const marked: string[] = [];
+    const forwarder = new RemoteCompletionForwarder(links as any, sender as any, {
+      markTaskCompletionDelivered: async(jobId: string) => { marked.push(jobId) },
+    });
+    const job = {
+      jobId: 'exec-1', parentChannel: 'remote', parentThreadId: 'remote-parent:P:parent-job:0',
+      tasks: [{ label: 'agent', status: 'completed', returnedAt: 1_000, summary: 'SYNTHETIC-CREDENTIAL' }],
+    };
+
+    await forwarder.forward(job as any, 0, { label: 'agent', status: 'completed', output: 'SYNTHETIC-CREDENTIAL', threadId: 't' } as any);
+
+    expect(delivered).toEqual([expect.objectContaining({ remoteJobId: 'exec-1', taskIndex: 0, status: 'error' })]);
+    expect(JSON.stringify(delivered)).not.toContain('SYNTHETIC-CREDENTIAL');
+    expect(marked).toEqual(['exec-1']);
   });
 });
