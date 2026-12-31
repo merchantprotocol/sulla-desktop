@@ -68,6 +68,39 @@ describe('SlackRegistrationScheduler', () => {
     scheduler.dispose();
   });
 
+  it('makes registerAll await the all-accounts follow-up after an in-flight account check', async() => {
+    // risk: inbound processing must not run after a partial registration pass while other Slack teams remain unknown
+    vi.useFakeTimers();
+    let resolveAccountCheck!: () => void;
+    let resolveAllCheck!: () => void;
+    const register = vi.fn(async(accountIds?: readonly string[]) => {
+      if (accountIds) await new Promise<void>(resolve => { resolveAccountCheck = resolve });
+      else await new Promise<void>(resolve => { resolveAllCheck = resolve });
+    });
+    const scheduler = new SlackRegistrationScheduler({
+      registerConnectedWorkspaces: register,
+      registrationSnapshots: () => [],
+    });
+
+    scheduler.credentialChanged('a1');
+    await vi.advanceTimersByTimeAsync(SlackRegistrationScheduler.CREDENTIAL_DEBOUNCE_MS);
+    expect(register).toHaveBeenCalledTimes(1);
+    expect(register.mock.calls[0][0]).toEqual(['a1']);
+
+    let allCheckFinished = false;
+    const allCheck = scheduler.registerAll().then(() => { allCheckFinished = true });
+    resolveAccountCheck();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(register).toHaveBeenCalledTimes(2);
+    expect(register.mock.calls[1][0]).toBeUndefined();
+    expect(allCheckFinished).toBe(false);
+    resolveAllCheck();
+    await allCheck;
+    expect(allCheckFinished).toBe(true);
+    scheduler.dispose();
+  });
+
   it('retries with 1, 2, 4, 8 and 10 minute delays, then stays capped at 10 minutes', async() => {
     // risk: transient Cloud/network failures must recover without a tight retry loop
     vi.useFakeTimers();
@@ -126,6 +159,29 @@ describe('SlackRegistrationScheduler', () => {
     await vi.advanceTimersByTimeAsync(SlackRegistrationScheduler.MISSING_SECRET_RECHECK_MS - 1);
     expect(register).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
+    expect(register).toHaveBeenCalledTimes(2);
+    scheduler.dispose();
+  });
+
+  it('retries a global account-list failure with the same capped backoff and clears it on success', async() => {
+    // risk: a transient Vault metadata outage must not strand every Slack account without registration
+    vi.useFakeTimers();
+    let globalFailure: string | undefined = 'account_list_failed';
+    const register = vi.fn(async() => {
+      if (register.mock.calls.length === 2) globalFailure = undefined;
+    });
+    const scheduler = new SlackRegistrationScheduler({
+      registerConnectedWorkspaces: register,
+      registrationSnapshots: () => [],
+      globalRegistrationFailure: () => globalFailure,
+    });
+
+    await scheduler.start();
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(register).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(register).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(SlackRegistrationScheduler.RETRY_DELAYS_MS.at(-1)! * 2);
     expect(register).toHaveBeenCalledTimes(2);
     scheduler.dispose();
   });

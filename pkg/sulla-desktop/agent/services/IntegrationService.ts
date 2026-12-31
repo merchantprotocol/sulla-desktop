@@ -42,6 +42,14 @@ export interface IntegrationCredentialChange {
   property: string;
 }
 
+/** Main-process lifecycle signal for an isolated integration editor view. */
+export interface IntegrationVaultViewChange {
+  integrationId: string;
+  accountId?: string;
+  viewId: string;
+  action: 'opened' | 'hidden';
+}
+
 export interface IntegrationConnectionStatus {
   integration_id: string;
   account_id:     string;
@@ -86,6 +94,7 @@ const LOCAL_METADATA_PROPERTIES = new Set([
 ]);
 type IntegrationValueCallback = (value: IntegrationValue, action: 'created' | 'updated' | 'deleted') => void;
 type IntegrationCredentialChangeCallback = (change: IntegrationCredentialChange) => void;
+type IntegrationVaultViewChangeCallback = (change: IntegrationVaultViewChange) => void;
 
 let integrationServiceInstance: IntegrationService | null = null;
 
@@ -100,6 +109,8 @@ export class IntegrationService {
   private initialized = false;
   private valueCallbacks: IntegrationValueCallback[] = [];
   private readonly credentialChangeCallbacks = new Set<IntegrationCredentialChangeCallback>();
+  private readonly vaultViewChangeCallbacks = new Set<IntegrationVaultViewChangeCallback>();
+  private readonly activeVaultViews = new Map<string, IntegrationVaultViewChange>();
   private readonly activeAccountCache = new Map<string, { accountId: string; expiresAt: number }>();
   private readonly activeAccountInflight = new Map<string, Promise<string>>();
 
@@ -150,6 +161,35 @@ export class IntegrationService {
   /** Publishes only property names for account writes; the values remain in Vault. */
   notifyCredentialChanges(integrationId: string, accountId: string, properties: Iterable<string>): void {
     for (const property of new Set(properties)) this.notifyCredentialChange(integrationId, accountId, property);
+  }
+
+  /** Signal isolated Vault editor lifecycle without crossing credential values. */
+  onVaultViewChange(callback: IntegrationVaultViewChangeCallback): () => void {
+    this.vaultViewChangeCallbacks.add(callback);
+    return () => this.vaultViewChangeCallbacks.delete(callback);
+  }
+
+  notifyVaultViewChange(change: IntegrationVaultViewChange): void {
+    const integrationId = change.integrationId.trim();
+    const viewId = change.viewId.trim();
+    const accountId = change.accountId?.trim();
+    if (!integrationId || !viewId || (change.action !== 'opened' && change.action !== 'hidden')) return;
+    const signal: IntegrationVaultViewChange = {
+      integrationId,
+      viewId,
+      action: change.action,
+      ...(accountId ? { accountId } : {}),
+    };
+    if (signal.action === 'opened') this.activeVaultViews.set(viewId, signal);
+    else this.activeVaultViews.delete(viewId);
+    for (const callback of this.vaultViewChangeCallbacks) {
+      try { callback(signal) }
+      catch { /* One observer must not affect isolated Vault view lifecycle. */ }
+    }
+  }
+
+  getActiveVaultViews(integrationId?: string): IntegrationVaultViewChange[] {
+    return [...this.activeVaultViews.values()].filter(view => !integrationId || view.integrationId === integrationId);
   }
 
   /** Vault item revision is a non-secret change marker when credential plaintext is not readable. */

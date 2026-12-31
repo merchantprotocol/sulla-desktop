@@ -26,6 +26,7 @@ export interface VaultStatusMonitorDependencies<S extends VaultStatusLike> {
   refreshMasterCache(): Promise<unknown>;
   publish(unlocked: boolean): Promise<void>;
   hasActiveVaultView(): boolean;
+  onViewLost?(): void;
 }
 
 /**
@@ -59,6 +60,7 @@ export class VaultStatusMonitor<S extends VaultStatusLike = VaultStatusLike> {
       if (!this.deps.hasActiveVaultView()) {
         clearInterval(this.poll);
         this.poll = undefined;
+        this.deps.onViewLost?.();
         return;
       }
       if (this.running) return;

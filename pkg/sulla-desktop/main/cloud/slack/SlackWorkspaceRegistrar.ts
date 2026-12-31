@@ -184,6 +184,10 @@ export class SlackWorkspaceRegistrar {
     }));
   }
 
+  globalRegistrationFailure(): string | undefined {
+    return this.globalRegistrationError?.reason;
+  }
+
   private async registrationCredentialFingerprint(accountId: string): Promise<string | undefined> {
     if (this.integrations.getIntegrationValue) {
       try {

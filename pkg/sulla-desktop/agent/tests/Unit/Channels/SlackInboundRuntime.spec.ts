@@ -2,17 +2,35 @@
 // Copyright (c) 2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SlackRegistrationScheduler } from '@pkg/main/cloud/slack/SlackRegistrationScheduler';
 
 const { bindings, receiveRemoteA2a, integrationState, integrationService } = vi.hoisted(() => {
-  const state: { accounts: Array<Record<string, unknown>>; listeners: Set<(change: { integrationId: string; accountId: string; property: string }) => void> } = {
-    accounts: [], listeners: new Set(),
+  const state: {
+    accounts: Array<Record<string, unknown>>;
+    revisions: Map<string, number>;
+    listeners: Set<(change: { integrationId: string; accountId: string; property: string }) => void>;
+    viewListeners: Set<(change: { integrationId: string; accountId?: string; viewId: string; action: 'opened' | 'hidden' }) => void>;
+    views: Map<string, { integrationId: string; accountId?: string; viewId: string; action: 'opened' | 'hidden' }>;
+  } = {
+    accounts: [], revisions: new Map(), listeners: new Set(), viewListeners: new Set(), views: new Map(),
   };
   const service = {
     getAccounts: vi.fn(async() => state.accounts),
+    getIntegrationAccountRevision: vi.fn(async(_integrationId: string, accountId: string) => state.revisions.get(accountId)),
     onCredentialChange: vi.fn((listener: (change: { integrationId: string; accountId: string; property: string }) => void) => {
       state.listeners.add(listener);
       return () => state.listeners.delete(listener);
     }),
+    onVaultViewChange: vi.fn((listener: (change: { integrationId: string; accountId?: string; viewId: string; action: 'opened' | 'hidden' }) => void) => {
+      state.viewListeners.add(listener);
+      return () => state.viewListeners.delete(listener);
+    }),
+    getActiveVaultViews: vi.fn((integrationId?: string) => [...state.views.values()].filter(view => !integrationId || view.integrationId === integrationId)),
+    notifyVaultViewChange: (change: { integrationId: string; accountId?: string; viewId: string; action: 'opened' | 'hidden' }) => {
+      if (change.action === 'opened') state.views.set(change.viewId, change);
+      else state.views.delete(change.viewId);
+      for (const listener of state.viewListeners) listener(change);
+    },
     notifyCredentialChange: (integrationId: string, accountId: string, property: string) => {
       for (const listener of state.listeners) listener({ integrationId, accountId, property });
     },
@@ -81,7 +99,7 @@ function expectNoLegacyBinding() {
 // Asked: Slack software factory epic · Source: PR #4824 brief from the Coding Manager
 // Catches: a waiting message stuck until reconnect, acked before delivery, or dropped into the legacy Slack inbox
 describe('Slack inbound runtime started before the A2A ledger', () => {
-  beforeEach(() => { vi.clearAllMocks(); integrationState.accounts = []; integrationState.listeners.clear(); vi.useFakeTimers(); });
+  beforeEach(() => { vi.clearAllMocks(); integrationState.accounts = []; integrationState.revisions.clear(); integrationState.listeners.clear(); integrationState.viewListeners.clear(); integrationState.views.clear(); vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
   it('keeps a pending event unacknowledged, then delivers it as soon as the ledger is configured', async() => {
@@ -111,7 +129,7 @@ describe('Slack inbound runtime started before the A2A ledger', () => {
 // Asked: Slack software factory epic · Source: PR #4824 fix_first review, brief from the Coding Manager
 // Catches: stacked retry timers, unbounded or never-reset backoff, retries continuing after stop or shutdown
 describe('Slack inbound drain retry backoff', () => {
-  beforeEach(() => { vi.clearAllMocks(); integrationState.accounts = []; integrationState.listeners.clear(); });
+  beforeEach(() => { vi.clearAllMocks(); integrationState.accounts = []; integrationState.revisions.clear(); integrationState.listeners.clear(); integrationState.viewListeners.clear(); integrationState.views.clear(); });
   afterEach(() => { vi.useRealTimers(); });
 
   async function startWithFailingDelivery() {
@@ -177,7 +195,7 @@ describe('Slack inbound drain retry backoff', () => {
 });
 
 describe('Slack registration credential-change trigger', () => {
-  beforeEach(() => { vi.clearAllMocks(); integrationState.accounts = []; integrationState.listeners.clear(); vi.useFakeTimers(); });
+  beforeEach(() => { vi.clearAllMocks(); integrationState.accounts = []; integrationState.revisions.clear(); integrationState.listeners.clear(); integrationState.viewListeners.clear(); integrationState.views.clear(); vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
   it('registers the saved account when the UI publishes a credential change', async() => {
@@ -188,6 +206,59 @@ describe('Slack registration credential-change trigger', () => {
 
     integrationService.notifyCredentialChange('slack', 'workspace-account', 'signing_secret');
     await vi.advanceTimersByTimeAsync(1_500);
+
+    expect(cloud.registerWorkspace).toHaveBeenCalledWith('A1', 'T1', 'workspace-account');
+    runtime.dispose();
+  });
+
+  it('registers a changed Vault revision during an open Slack editor without a credential notification', async() => {
+    // risk: a container-Vault save must register within seconds even when the isolated view remains open
+    const { runtime, cloud } = await startSlackBeforeA2a();
+    await vi.advanceTimersByTimeAsync(0);
+    integrationState.accounts = [{ account_id: 'workspace-account', connected: true, credentialRequired: true }];
+    integrationState.revisions.set('workspace-account', 1);
+    integrationService.notifyVaultViewChange({ integrationId: 'slack', accountId: 'workspace-account', viewId: 'slack-editor', action: 'opened' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cloud.registerWorkspace).toHaveBeenCalledTimes(1);
+
+    integrationState.revisions.set('workspace-account', 2);
+    await vi.advanceTimersByTimeAsync(6_500);
+
+    expect(cloud.registerWorkspace).toHaveBeenCalledTimes(2);
+    expect(cloud.registerWorkspace).toHaveBeenLastCalledWith('A1', 'T1', 'workspace-account');
+    integrationService.notifyVaultViewChange({ integrationId: 'slack', accountId: 'workspace-account', viewId: 'slack-editor', action: 'hidden' });
+    runtime.dispose();
+  });
+
+  it('rechecks all Slack accounts when the isolated Vault view hides', async() => {
+    // risk: a save that races the last metadata poll must still register when the user closes the Vault editor
+    const { runtime, cloud } = await startSlackBeforeA2a();
+    await vi.advanceTimersByTimeAsync(0);
+    integrationState.accounts = [{ account_id: 'workspace-account', connected: true, credentialRequired: true }];
+    integrationState.revisions.set('workspace-account', 1);
+    integrationService.notifyVaultViewChange({ integrationId: 'slack', accountId: 'workspace-account', viewId: 'slack-editor', action: 'opened' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cloud.registerWorkspace).toHaveBeenCalledTimes(1);
+
+    integrationState.revisions.set('workspace-account', 2);
+    integrationService.notifyVaultViewChange({ integrationId: 'slack', accountId: 'workspace-account', viewId: 'slack-editor', action: 'hidden' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(cloud.registerWorkspace).toHaveBeenCalledTimes(2);
+    runtime.dispose();
+  });
+
+  it('replays a credential change received while stopped on the next inbound start', async() => {
+    // risk: a Slack credential save during Cloud disconnect must not be lost until an app restart
+    const { runtime, cloud } = await startSlackBeforeA2a();
+    await vi.advanceTimersByTimeAsync(0);
+    runtime.stop();
+    integrationState.accounts = [{ account_id: 'workspace-account', connected: true, credentialRequired: true }];
+    integrationService.notifyCredentialChange('slack', 'workspace-account', 'signing_secret');
+    await vi.advanceTimersByTimeAsync(SlackRegistrationScheduler.CREDENTIAL_DEBOUNCE_MS);
+    expect(cloud.registerWorkspace).not.toHaveBeenCalled();
+
+    await runtime.drain();
 
     expect(cloud.registerWorkspace).toHaveBeenCalledWith('A1', 'T1', 'workspace-account');
     runtime.dispose();

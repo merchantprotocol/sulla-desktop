@@ -11,6 +11,7 @@ export interface SlackWorkspaceRegistrationSnapshot {
 export interface SlackRegistrationSchedulerTarget {
   registerConnectedWorkspaces(accountIds?: readonly string[], forceAccountIds?: ReadonlySet<string>): Promise<void>;
   registrationSnapshots(): SlackWorkspaceRegistrationSnapshot[];
+  globalRegistrationFailure?(): string | undefined;
 }
 
 /** Debounces credential writes and self-heals transient Slack/Cloud registration failures. */
@@ -21,11 +22,12 @@ export class SlackRegistrationScheduler {
   private credentialDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly retryStepByAccount = new Map<string, number>();
+  private globalRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private globalRetryStep = 0;
   private readonly pendingAccounts = new Set<string>();
   private readonly pendingForcedAccounts = new Set<string>();
   private pendingAllAccounts = false;
   private inFlight: Promise<void> | null = null;
-  private inFlightAllAccounts = false;
   private stopped = false;
   private disposed = false;
 
@@ -46,21 +48,28 @@ export class SlackRegistrationScheduler {
   registerAll(): Promise<void> {
     if (this.disposed) return Promise.resolve();
     this.stopped = false;
-    if (this.inFlightAllAccounts) return this.inFlight ?? Promise.resolve();
     if (this.credentialDebounceTimer) clearTimeout(this.credentialDebounceTimer);
     this.credentialDebounceTimer = null;
     this.pendingAllAccounts = true;
     return this.runPending();
   }
 
+  /** Re-check all workspaces while respecting a stopped Cloud channel. */
+  credentialsMayHaveChanged(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    this.pendingAllAccounts = true;
+    return this.stopped ? Promise.resolve() : this.runPending();
+  }
+
   /** Force the affected account past both success and failure caches after a saved credential. */
   credentialChanged(accountId: string): void {
     const normalizedAccountId = accountId.trim();
-    if (this.stopped || this.disposed || !normalizedAccountId) return;
+    if (this.disposed || !normalizedAccountId) return;
     this.clearRetry(normalizedAccountId);
     this.retryStepByAccount.delete(normalizedAccountId);
     this.pendingAccounts.add(normalizedAccountId);
     this.pendingForcedAccounts.add(normalizedAccountId);
+    if (this.stopped) return;
     if (this.credentialDebounceTimer) clearTimeout(this.credentialDebounceTimer);
     this.credentialDebounceTimer = setTimeout(() => {
       this.credentialDebounceTimer = null;
@@ -72,11 +81,11 @@ export class SlackRegistrationScheduler {
     this.stopped = true;
     if (this.credentialDebounceTimer) clearTimeout(this.credentialDebounceTimer);
     this.credentialDebounceTimer = null;
-    this.pendingAllAccounts = false;
-    this.pendingAccounts.clear();
-    this.pendingForcedAccounts.clear();
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
+    if (this.globalRetryTimer) clearTimeout(this.globalRetryTimer);
+    this.globalRetryTimer = null;
+    this.globalRetryStep = 0;
     this.retryStepByAccount.clear();
   }
 
@@ -96,7 +105,6 @@ export class SlackRegistrationScheduler {
     this.pendingAllAccounts = false;
     this.pendingAccounts.clear();
     this.pendingForcedAccounts.clear();
-    this.inFlightAllAccounts = allAccounts;
 
     const registration = (async() => {
       try {
@@ -105,19 +113,36 @@ export class SlackRegistrationScheduler {
         try { this.onFailure(error) }
         catch { /* Logging or diagnostics must not break the scheduler. */ }
       }
-      if (!this.stopped && !this.disposed) this.scheduleRetries();
+      if (!this.stopped && !this.disposed) {
+        try { this.scheduleRetries() }
+        catch (error) {
+          try { this.onFailure(error) }
+          catch { /* Logging or diagnostics must not break the scheduler. */ }
+        }
+      }
     })();
-    this.inFlight = registration.finally(() => {
-      this.inFlight = null;
-      this.inFlightAllAccounts = false;
+    let run: Promise<void>;
+    run = registration.then(() => {
+      if (this.inFlight === run) this.inFlight = null;
       if (!this.stopped && !this.disposed && (this.pendingAllAccounts || this.pendingAccounts.size > 0)) {
-        void this.runPending();
+        return this.runPending();
       }
     });
-    return this.inFlight;
+    this.inFlight = run;
+    return run;
   }
 
   private scheduleRetries(): void {
+    if (this.target.globalRegistrationFailure?.()) {
+      for (const accountId of this.retryTimers.keys()) this.clearRetry(accountId);
+      this.retryStepByAccount.clear();
+      this.scheduleGlobalRetry();
+      return;
+    }
+    if (this.globalRetryTimer) clearTimeout(this.globalRetryTimer);
+    this.globalRetryTimer = null;
+    this.globalRetryStep = 0;
+
     const snapshots = this.target.registrationSnapshots();
     const knownAccounts = new Set(snapshots.map(snapshot => snapshot.accountId));
     for (const accountId of this.retryTimers.keys()) {
@@ -146,6 +171,18 @@ export class SlackRegistrationScheduler {
       this.retryStepByAccount.set(snapshot.accountId, Math.min(retryStep + 1, SlackRegistrationScheduler.RETRY_DELAYS_MS.length - 1));
       this.scheduleRetry(snapshot.accountId, delay);
     }
+  }
+
+  private scheduleGlobalRetry(): void {
+    if (this.stopped || this.disposed || this.globalRetryTimer) return;
+    const delay = SlackRegistrationScheduler.RETRY_DELAYS_MS[this.globalRetryStep] ?? SlackRegistrationScheduler.RETRY_DELAYS_MS.at(-1)!;
+    this.globalRetryStep = Math.min(this.globalRetryStep + 1, SlackRegistrationScheduler.RETRY_DELAYS_MS.length - 1);
+    this.globalRetryTimer = setTimeout(() => {
+      this.globalRetryTimer = null;
+      if (this.stopped || this.disposed) return;
+      this.pendingAllAccounts = true;
+      void this.runPending();
+    }, delay);
   }
 
   private scheduleRetry(accountId: string, delayMs: number): void {
