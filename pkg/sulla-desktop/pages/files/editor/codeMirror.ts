@@ -13,9 +13,37 @@ import type * as Y from 'yjs';
 /** Live editing binds CodeMirror to the Automerge-backed Y.Text; undo then covers only this user's edits. */
 export interface EditorCollaboration { ytext:Y.Text; undoManager:Y.UndoManager }
 
-export function createEditor(parent:HTMLElement, content:string, readOnly:boolean, markdownMode:boolean, onChange:(content:string) => void, extra:Extension[] = [], collab?:EditorCollaboration|null, readOnlyCompartment?:Compartment):EditorView {
+/** Allows a large document editor to publish a debounced text snapshot and flush it before save. */
+export interface EditorSnapshotDebounce {
+  delayMs:number;
+  registerFlush(flush:(() => string | undefined) | undefined):void;
+}
+
+export function createEditor(parent:HTMLElement, content:string, readOnly:boolean, markdownMode:boolean, onChange:(content:string) => void, extra:Extension[] = [], collab?:EditorCollaboration|null, readOnlyCompartment?:Compartment, snapshotDebounce?:EditorSnapshotDebounce):EditorView {
   const readOnlyConfig:Extension = [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
-  return new EditorView({
+  let editorView:EditorView | undefined;
+  let snapshotTimer:ReturnType<typeof setTimeout> | undefined;
+  let snapshotPending = false;
+  const flushSnapshot = ():string | undefined => {
+    if (snapshotTimer !== undefined) clearTimeout(snapshotTimer);
+    snapshotTimer = undefined;
+    if (!snapshotPending || !editorView) return undefined;
+    snapshotPending = false;
+    const snapshot = editorView.state.doc.toString();
+    onChange(snapshot);
+    return snapshot;
+  };
+  const changeListener = EditorView.updateListener.of(update => {
+    if (!update.docChanged) return;
+    if (!snapshotDebounce) {
+      onChange(update.state.doc.toString());
+      return;
+    }
+    snapshotPending = true;
+    if (snapshotTimer !== undefined) clearTimeout(snapshotTimer);
+    snapshotTimer = setTimeout(flushSnapshot, snapshotDebounce.delayMs);
+  });
+  const view = new EditorView({
     parent,
     state: EditorState.create({
       doc: collab ? collab.ytext.toString() : content,
@@ -24,7 +52,6 @@ export function createEditor(parent:HTMLElement, content:string, readOnly:boolea
         keymap.of([...(collab ? yUndoManagerKeymap : []), ...defaultKeymap, ...(collab ? [] : historyKeymap), indentWithTab]),
         readOnlyCompartment ? readOnlyCompartment.of(readOnlyConfig) : readOnlyConfig,
         markdownMode ? [markdown({ base: markdownLanguage }), EditorView.lineWrapping] : [], ...extra,
-        EditorView.updateListener.of(update => { if (update.docChanged) onChange(update.state.doc.toString()) }),
         EditorView.theme({
           '&': { color: 'var(--text-primary)', backgroundColor: 'transparent', height: '100%' },
           '.cm-content': { caretColor: 'var(--accent)', padding: '4px 0 80px', fontFamily: markdownMode ? '-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif' : 'var(--font-mono)', fontSize: markdownMode ? '16px' : '14.5px', lineHeight: markdownMode ? '1.75' : '1.8' },
@@ -33,9 +60,13 @@ export function createEditor(parent:HTMLElement, content:string, readOnly:boolea
           '.cm-scroller': { overflow: 'visible' },
           '&.cm-focused': { outline: 'none' },
         }),
+        changeListener,
       ],
     }),
   });
+  editorView = view;
+  snapshotDebounce?.registerFlush(flushSnapshot);
+  return view;
 }
 
 /** Minimal source patch lets CodeMirror map cursors through remote changes. */
