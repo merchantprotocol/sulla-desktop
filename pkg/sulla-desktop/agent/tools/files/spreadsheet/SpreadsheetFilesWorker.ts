@@ -9,6 +9,7 @@ import { SpreadsheetCodecRegistry } from '@pkg/pages/files/spreadsheet/Spreadshe
 import { FilesTool } from '../common';
 import { SpreadsheetA1RangeParser } from './SpreadsheetA1RangeParser';
 import { SpreadsheetAgentService, type SpreadsheetFilesPort } from './SpreadsheetAgentService';
+import { UniverSpreadsheetFormulaEvaluator } from './UniverSpreadsheetFormulaEvaluator';
 
 import type { ToolResponse } from '../../base';
 
@@ -28,7 +29,12 @@ export abstract class SpreadsheetFilesWorker extends FilesTool {
 
   protected spreadsheetService():SpreadsheetAgentService {
     const codecs = new SpreadsheetCodecRegistry([new CsvSpreadsheetCodec(), new OoxmlSpreadsheetCodec()]);
-    return new SpreadsheetAgentService(this as unknown as SpreadsheetFilesPort, codecs, new SpreadsheetA1RangeParser());
+    return new SpreadsheetAgentService(
+      this as unknown as SpreadsheetFilesPort,
+      codecs,
+      new SpreadsheetA1RangeParser(),
+      new UniverSpreadsheetFormulaEvaluator(),
+    );
   }
 
   protected result(value:unknown, success = true):ToolResponse {

@@ -97,6 +97,34 @@ export class OoxmlWorkbookIndex {
     return this.encodeXml(xml, this.parts.workbookBytes);
   }
 
+  writeFullCalcOnLoad(workbookBytes:Uint8Array = this.parts.workbookBytes):Uint8Array {
+    const workbookXml = this.textCodec.decode(workbookBytes);
+    const tokenizer = new StreamingXmlTokenizer(workbookXml);
+    const patches:Array<{ start:number; end:number; replacement:string }> = [];
+    const calcPr = [] as Array<{ start:number; end:number; raw:string }>;
+    const beforeCalcPr = new Set(['customWorkbookViews', 'pivotCaches', 'smartTagPr', 'webPublishing', 'fileRecoveryPr', 'webPublishItems', 'extLst']);
+    let insertionPoint:number | undefined;
+    let prefix = '';
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && token.localName === 'workbook') prefix = token.name.includes(':') ? `${ token.name.split(':')[0] }:` : '';
+      if (token.kind === 'start' && token.localName === 'calcPr') calcPr.push({ start:token.start, end:token.end, raw:token.raw });
+      if (token.kind === 'start' && token.localName !== 'workbook' && beforeCalcPr.has(token.localName) && insertionPoint === undefined) insertionPoint = token.start;
+      if (token.kind === 'end' && token.localName === 'workbook' && insertionPoint === undefined) insertionPoint = token.start;
+    }
+
+    if (calcPr.length) {
+      const existing = calcPr[calcPr.length - 1];
+      patches.push({ start:existing.start, end:existing.end, replacement:this.setAttribute(existing.raw, 'fullCalcOnLoad', '1') });
+    } else {
+      const point = insertionPoint ?? workbookXml.length;
+      patches.push({ start:point, end:point, replacement:`<${ prefix }calcPr fullCalcOnLoad="1"/>` });
+    }
+
+    return this.encodeXml(this.applyPatches(workbookXml, patches), workbookBytes);
+  }
+
   validateSheetPositions(sheets: readonly OoxmlSheetInfo[]): void {
     const oldToNewIndex = this.sheetIndexMapping(sheets);
 

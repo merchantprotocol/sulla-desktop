@@ -69,6 +69,7 @@
     "@slack/bolt": "4.6.0",
     "@slack/web-api": "7.14.1",
     "@univerjs/core": "1.7.0",
+    "@univerjs/engine-formula": "1.7.0",
     "@univerjs/preset-sheets-core": "1.7.0",
     "@univerjs/presets": "1.7.0",
     "@univerjs/sheets": "1.7.0",

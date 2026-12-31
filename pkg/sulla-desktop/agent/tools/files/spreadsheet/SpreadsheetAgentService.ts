@@ -6,6 +6,7 @@
 import { FilesHttpError } from '@pkg/agent/files/containerClient';
 import { SpreadsheetCodecRegistry } from '@pkg/pages/files/spreadsheet/SpreadsheetCodecRegistry';
 import { SpreadsheetA1RangeParser } from './SpreadsheetA1RangeParser';
+import { UniverSpreadsheetFormulaEvaluator, type SpreadsheetFormulaEvaluation } from './UniverSpreadsheetFormulaEvaluator';
 
 import type { SpreadsheetCell, SpreadsheetDocument, SpreadsheetEdit } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 
@@ -64,6 +65,7 @@ export class SpreadsheetAgentService {
     private readonly files:SpreadsheetFilesPort,
     private readonly codecs:SpreadsheetCodecRegistry,
     private readonly ranges:SpreadsheetA1RangeParser,
+    private readonly formulaEvaluator:UniverSpreadsheetFormulaEvaluator,
   ) {}
 
   async listSheets(fileId:string, input:unknown):Promise<Record<string, unknown>> {
@@ -133,6 +135,10 @@ export class SpreadsheetAgentService {
 
     const blocked = workbook.document.apply(edits);
     if (blocked.length) throw new Error(`Spreadsheet codec refused the range: ${ blocked.map(issue => issue.reason).join('; ') }`);
+    if (workbook.document.format !== 'csv' && workbook.document.editCount > 0) {
+      await this.recalculate(workbook.document);
+      workbook.document.requireFullCalculationOnLoad?.();
+    }
     const saved = workbook.document.save();
     if (!saved.ok) throw new Error(`Spreadsheet codec refused the range: ${ saved.blocked.map(issue => issue.reason).join('; ') }`);
     if (saved.unchanged) {
@@ -154,6 +160,68 @@ export class SpreadsheetAgentService {
       if (!(error instanceof FilesHttpError) || error.status !== 409) throw error;
       return this.conflict(fileId, fileName, baseVersionId, error.currentVersionId ?? null, error.message);
     }
+  }
+
+  async createSpreadsheet(
+    collectionId:string,
+    parentPath:string,
+    fileName:string,
+    format:'xlsx' | 'csv',
+    sheetNames:unknown,
+    initialRows:unknown,
+    input:unknown,
+  ):Promise<Record<string, unknown>> {
+    const finalName = this.creationFileName(fileName, format);
+    const path = this.creationPath(parentPath, finalName);
+    if (format === 'csv' && sheetNames !== undefined) throw new Error('sheet_names only applies to .xlsx files.');
+    const bytes = this.codecs.createNewFile(finalName);
+    const opened = this.codecs.forFileName(finalName).open(bytes, finalName);
+    if (!opened.ok) throw new Error(`Cannot create ${ finalName }: ${ opened.refusal.message }`);
+    const document = opened.document;
+
+    if (format === 'xlsx') this.applySheetNames(document, sheetNames);
+    this.applyInitialRows(document, initialRows);
+    if (format === 'xlsx' && document.editCount > 0) {
+      await this.recalculate(document);
+      document.requireFullCalculationOnLoad?.();
+    }
+    const saved = document.save();
+    if (!saved.ok) throw new Error(`Spreadsheet codec refused to create ${ finalName }: ${ saved.blocked.map(issue => issue.reason).join('; ') }`);
+
+    const query = new URLSearchParams({ collectionId, path, createOnly:'true', message:'Created spreadsheet with agent tool' });
+    let response:Response;
+    try {
+      response = await this.files.agentFilesRequest(`/v1/files/upload?${ query }`, input, {
+        method:'PUT',
+        headers:{
+          'content-type':format === 'csv' ? 'text/csv' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'x-sulla-expected-bytes':String(saved.bytes.byteLength),
+        },
+        body:Buffer.from(saved.bytes),
+      });
+    } catch (error) {
+      if (error instanceof FilesHttpError && error.status === 409) throw new Error(`A Files item already exists at ${ path }; choose a different spreadsheet name.`, { cause:error });
+      throw error;
+    }
+    if (!response.ok) {
+      if (response.status === 409) throw new Error(`A Files item already exists at ${ path }; choose a different spreadsheet name.`);
+      throw new Error(`Files could not create ${ finalName } (${ response.status }).`);
+    }
+    const uploaded = await response.json() as Record<string, unknown>;
+    const fileId = uploaded.id ?? uploaded.file_id ?? uploaded.fileId;
+    const versionId = uploaded.current_version_id ?? uploaded.currentVersionId ?? uploaded.versionId;
+    if (typeof fileId !== 'string' || !fileId || typeof versionId !== 'string' || !versionId) {
+      throw new Error('Files did not return the new spreadsheet id and version. Check Files before retrying.');
+    }
+
+    return {
+      file_id:fileId,
+      file_name:finalName,
+      path,
+      version_id:versionId,
+      sheets:document.sheets,
+      ...(format === 'csv' ? { formula_behavior:'CSV stores leading = values as literal text; it has no formula cache and does not calculate them.' } : {}),
+    };
   }
 
   private async openCurrent(fileId:string, input:unknown):Promise<OpenedAgentSpreadsheet> {
@@ -250,6 +318,121 @@ export class SpreadsheetAgentService {
       base_version_id:baseVersionId, current_version_id:currentVersionId,
       message:message ?? 'The spreadsheet changed after the supplied base_version_id. No cells were written.',
     };
+  }
+
+  private async recalculate(document:SpreadsheetDocument):Promise<void> {
+    let results:SpreadsheetFormulaEvaluation[];
+
+    try {
+      results = await this.formulaEvaluator.evaluate(document);
+    } catch {
+      results = this.formulaCells(document).map((item):SpreadsheetFormulaEvaluation => ({
+        ...item,
+        value:{ kind:'empty' },
+        unevaluated:true,
+      }));
+    }
+
+    for (const result of results) {
+      const blocked = document.apply([{
+        op:'set-cell-result',
+        sheetId:result.sheetId,
+        address:result.address,
+        value:result.value,
+        ...(result.unevaluated ? { unevaluated:true } : {}),
+      }]);
+      if (blocked.length && blocked.some(issue => issue.reason !== 'Formula result is not downstream of an edit in this session'
+        && !issue.reason.includes('sheet is read-only'))) {
+        throw new Error(`Spreadsheet formula result could not be saved: ${ blocked.map(issue => issue.reason).join('; ') }`);
+      }
+    }
+  }
+
+  private formulaCells(document:SpreadsheetDocument):Array<Pick<SpreadsheetFormulaEvaluation, 'sheetId' | 'address'>> {
+    const formulas:Array<Pick<SpreadsheetFormulaEvaluation, 'sheetId' | 'address'>> = [];
+
+    for (const sheet of document.sheets) {
+      if (!sheet.rowCount || !sheet.colCount) continue;
+      const chunkRows = Math.max(1, Math.floor(250_000 / sheet.colCount));
+
+      for (let startRow = 0; startRow < sheet.rowCount; startRow += chunkRows) {
+        const endRow = Math.min(sheet.rowCount - 1, startRow + chunkRows - 1);
+        const rows = document.readRange(sheet.id, {
+          start:{ row:startRow, col:0 },
+          end:{ row:endRow, col:sheet.colCount - 1 },
+        });
+
+        for (let row = 0; row < rows.length; row++) for (let col = 0; col < (rows[row]?.length ?? 0); col++) {
+          const cell = rows[row][col];
+          if ((cell.formula !== undefined || cell.formulaSharedIndex !== undefined) && !cell.formulaRepresentation) {
+            formulas.push({ sheetId:sheet.id, address:{ row:startRow + row, col } });
+          }
+        }
+      }
+    }
+
+    return formulas;
+  }
+
+  private applySheetNames(document:SpreadsheetDocument, rawNames:unknown):void {
+    const names = rawNames === undefined ? ['Sheet1'] : this.sheetNameInputs(rawNames);
+    if (!names.length) throw new Error('sheet_names must contain at least one worksheet name.');
+    const first = document.sheets[0];
+    const edits:SpreadsheetEdit[] = [];
+
+    if (first && names[0] !== first.name) edits.push({ op:'rename-sheet', sheetId:first.id, name:names[0] });
+    for (let index = 1; index < names.length; index++) edits.push({ op:'add-sheet', name:names[index], index });
+    if (edits.length) {
+      const blocked = document.apply(edits);
+      if (blocked.length) throw new Error(`Spreadsheet codec refused sheet names: ${ blocked.map(issue => issue.reason).join('; ') }`);
+    }
+  }
+
+  private applyInitialRows(document:SpreadsheetDocument, rawRows:unknown):void {
+    if (rawRows === undefined) return;
+    if (!Array.isArray(rawRows) || rawRows.some(row => !Array.isArray(row))) throw new Error('initial_rows must be a two-dimensional array.');
+    const sheet = document.sheets[0];
+    if (!sheet) throw new Error('The new spreadsheet has no first sheet.');
+    const edits:SpreadsheetEdit[] = [];
+
+    for (let row = 0; row < rawRows.length; row++) {
+      const values = rawRows[row] as unknown[];
+      for (let col = 0; col < values.length; col++) {
+        const value = values[col];
+        if (value !== null && typeof value !== 'string' && !(typeof value === 'number' && Number.isFinite(value))) {
+          throw new Error('initial_rows cells must be strings, finite numbers, or null.');
+        }
+        edits.push({ op:'set-cell', sheetId:sheet.id, address:{ row, col }, input:value === null ? '' : String(value) });
+      }
+    }
+    if (edits.length) {
+      const blocked = document.apply(edits);
+      if (blocked.length) throw new Error(`Spreadsheet codec refused initial rows: ${ blocked.map(issue => issue.reason).join('; ') }`);
+    }
+  }
+
+  private sheetNameInputs(value:unknown):string[] {
+    if (!Array.isArray(value) || value.some(name => typeof name !== 'string')) throw new Error('sheet_names must be an array of worksheet names.');
+    return (value as string[]).map(name => name.trim());
+  }
+
+  private creationFileName(value:string, format:'xlsx' | 'csv'):string {
+    const fileName = value.trim();
+    if (!fileName || /[\\/\u0000-\u001f\u007f]/u.test(fileName) || fileName === '.' || fileName === '..') {
+      throw new Error('file_name must be a name without a path.');
+    }
+    const suffix = /\.(xlsx|csv)$/iu.exec(fileName)?.[1]?.toLocaleLowerCase('en-US');
+    if (suffix && suffix !== format) throw new Error(`file_name uses .${ suffix }, but format is ${ format }.`);
+    if (suffix) return fileName;
+    if (/\.[^.]+$/u.test(fileName)) throw new Error('file_name must use .xlsx or .csv, or omit the extension and supply format.');
+    return `${ fileName }.${ format }`;
+  }
+
+  private creationPath(parentPath:string, fileName:string):string {
+    const normalized = parentPath.trim().replaceAll('\\', '/').replace(/^\/mnt\/sulla-files\/?/u, '').replace(/^\/+|\/+$/gu, '');
+    const parts = normalized ? normalized.split('/') : [];
+    if (parts.some(part => !part || part === '.' || part === '..')) throw new Error('parent_path must stay inside Sulla Files.');
+    return [...parts, fileName].join('/');
   }
 
   private versionId(metadata:SpreadsheetFileMetadata):string {

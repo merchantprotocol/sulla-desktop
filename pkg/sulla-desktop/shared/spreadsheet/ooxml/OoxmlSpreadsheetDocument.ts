@@ -38,6 +38,7 @@ export interface OoxmlDocumentState {
   styles: OoxmlStylesPart | null;
   charts: SpreadsheetChart[];
   addedCharts: SpreadsheetChart[];
+  fullCalcOnLoadRequired: boolean;
 }
 
 /** Workbook facade backed by immutable source bytes and a replayable ordered edit log. */
@@ -123,6 +124,10 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     return this.editLog.length;
   }
 
+  requireFullCalculationOnLoad():void {
+    this.state.fullCalcOnLoadRequired = true;
+  }
+
   readCell(sheetId: string, address: CellAddress): SpreadsheetCell {
     const sheet = this.state.sheets.find(item => item.info.id === sheetId);
 
@@ -203,7 +208,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
     return {
       sheets, workbookChanged: false, structureChanged: false, styles: this.baseStyles?.clone() ?? null,
-      charts: this.chartPackage.readCharts(this.index.initialSheets), addedCharts: [],
+      charts: this.chartPackage.readCharts(this.index.initialSheets), addedCharts: [], fullCalcOnLoadRequired:false,
     };
   }
 
@@ -232,6 +237,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       styles: state.styles?.clone() ?? null,
       charts: state.charts.map(chart => this.copyChart(chart)),
       addedCharts: state.addedCharts.map(chart => this.copyChart(chart)),
+      fullCalcOnLoadRequired:state.fullCalcOnLoadRequired,
     };
   }
 
@@ -245,7 +251,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     if (edit.op === 'set-cell') {
       if (!this.validAddress(edit.address)) return this.block(edit, 'Cell address is outside Excel worksheet limits');
       const current = this.readCellFromState(state, sheet, edit.address);
-      if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
+      if (current.formulaRepresentation) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
       const parsed = this.parseInput(edit.input);
       const next = current.styleRef === undefined ? parsed : {
         ...parsed, styleRef: current.styleRef, ...(current.style ? { style: current.style } : {}),
@@ -265,10 +271,14 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
       if (current.formula === undefined
         && current.formulaSharedIndex === undefined) return this.block(edit, 'Only a formula cell can receive an evaluated result');
-      if (this.sameValue(current.value, edit.value)) return { changed: false };
-      if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
+      if (current.formulaRepresentation) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
+      if (this.sameValue(current.value, edit.value) && Boolean(current.unevaluated) === (edit.unevaluated ?? false)) return { changed: false };
       if (!this.dependencies.isDownstreamOfEdit(state, sheet, edit.address, prior)) return this.block(edit, 'Formula result is not downstream of an edit in this session');
-      sheet.overrides.set(sheet.part.cellKey(edit.address), { ...current, value: this.copyValue(edit.value) });
+      sheet.overrides.set(sheet.part.cellKey(edit.address), {
+        ...current,
+        value:this.copyValue(edit.value),
+        ...(edit.unevaluated ? { unevaluated:true } : { unevaluated:undefined }),
+      });
 
       return { changed: true };
     }
@@ -820,7 +830,8 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       && left.formulaSharedIndex === undefined && left.styleRef === undefined;
 
     return JSON.stringify(left.value) === JSON.stringify(right.value) && left.formula === right.formula
-      && left.formulaSharedIndex === right.formulaSharedIndex && left.styleRef === right.styleRef;
+      && left.formulaSharedIndex === right.formulaSharedIndex && left.formulaRepresentation === right.formulaRepresentation
+      && left.unevaluated === right.unevaluated && left.styleRef === right.styleRef;
   }
 
   private sameValue(left: CellValue, right: CellValue): boolean {
