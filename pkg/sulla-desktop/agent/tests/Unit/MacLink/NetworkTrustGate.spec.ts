@@ -149,7 +149,7 @@ describe('Story 7: network trust gate', () => {
   // Catches: "Trust" clicked on an old prompt opening LAN surfaces on a different network
   it('rejects an IPC answer carrying a stale network key', async() => {
     const { gate, store, surface, join } = await createGate();
-    new NetworkTrustIpcController(gate).register();
+    new NetworkTrustIpcController(gate, store).register();
     const mainFrame = { url: 'app://./index.html' };
     ipc.window.current = {};
     const answer = (key: string) => ipc.handlers.get(NetworkTrustChannels.answer)!(
@@ -172,14 +172,14 @@ describe('Story 7: network trust gate', () => {
   // Asked: 2026-12-30 · Source: Epic A coding-manager brief, network trust gate (#4917)
   // Catches: the prompt never appearing, so the person can never trust a network
   it('sends the trust question to a loaded app window', async() => {
-    const { gate, join } = await createGate();
+    const { gate, store, join } = await createGate();
     // Like Electron, the page URL lives on webContents; BrowserWindow has no getURL().
     const send = vi.fn();
     ipc.windows.push({
       isDestroyed: () => false,
       webContents: { isDestroyed: () => false, isLoading: () => false, getURL: () => 'app://./index.html', send },
     });
-    new NetworkTrustIpcController(gate).register();
+    new NetworkTrustIpcController(gate, store).register();
 
     join(cafe);
     await wait(DEBOUNCE_MS);
