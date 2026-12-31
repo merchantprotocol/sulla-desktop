@@ -3,23 +3,43 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { bindings, receiveRemoteA2a } = vi.hoisted(() => ({
-  bindings: {
-    claimReceipt: vi.fn(async() => true), isReceiptComplete: vi.fn(async() => false),
-    completeReceipt: vi.fn(async() => {}), releaseReceipt: vi.fn(async() => {}),
-    findThread: vi.fn(async() => null), findFallback: vi.fn(async() => null), save: vi.fn(async(binding: unknown) => binding),
-  },
-  receiveRemoteA2a: vi.fn(async(_envelope: unknown) => 'queued' as const),
-}));
+const { bindings, receiveRemoteA2a, integrationState, integrationService } = vi.hoisted(() => {
+  const state: { accounts: Array<Record<string, unknown>>; listeners: Set<(change: { integrationId: string; accountId: string; property: string }) => void> } = {
+    accounts: [], listeners: new Set(),
+  };
+  const service = {
+    getAccounts: vi.fn(async() => state.accounts),
+    onCredentialChange: vi.fn((listener: (change: { integrationId: string; accountId: string; property: string }) => void) => {
+      state.listeners.add(listener);
+      return () => state.listeners.delete(listener);
+    }),
+    notifyCredentialChange: (integrationId: string, accountId: string, property: string) => {
+      for (const listener of state.listeners) listener({ integrationId, accountId, property });
+    },
+  };
+  return {
+    bindings: {
+      claimReceipt: vi.fn(async() => true), isReceiptComplete: vi.fn(async() => false),
+      completeReceipt: vi.fn(async() => {}), releaseReceipt: vi.fn(async() => {}),
+      findThread: vi.fn(async() => null), findFallback: vi.fn(async() => null), save: vi.fn(async(binding: unknown) => binding),
+    },
+    receiveRemoteA2a: vi.fn(async(_envelope: unknown) => 'queued' as const),
+    integrationState: state,
+    integrationService: service,
+  };
+});
 
 vi.mock('@pkg/agent/app/Repositories/PostgresConversationBindingRepository', () => ({
   PostgresConversationBindingRepository: class { constructor() { return bindings; } },
 }));
-vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => ({ getAccounts: async() => [] }) }));
+vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => integrationService }));
 vi.mock('@pkg/agent/integrations/slack/BrokerSlackApiTransport', () => ({ BrokerSlackApiTransport: class {} }));
 vi.mock('@pkg/agent/integrations/slack/SlackAccountResolver', () => ({ SlackAccountResolver: class {} }));
-vi.mock('@pkg/agent/integrations/slack/SlackWebApiClient', () => ({ SlackWebApiClient: class {} }));
-vi.mock('@pkg/agent/integrations/slack/SlackSystemContextIssuer', () => ({ SlackSystemContextIssuer: class {} }));
+vi.mock('@pkg/agent/integrations/slack/SlackWebApiClient', () => ({ SlackWebApiClient: class {
+  authTest = vi.fn(async() => ({ team_id: 'T1', user_id: 'UBOT', bot_id: 'B1' }));
+  botsInfo = vi.fn(async() => ({ bot: { app_id: 'A1' } }));
+} }));
+vi.mock('@pkg/agent/integrations/slack/SlackSystemContextIssuer', () => ({ SlackSystemContextIssuer: class { issue = vi.fn(async() => ({})) } }));
 vi.mock('@pkg/agent/channels/ChannelInboundDelivery', () => ({ ChannelInboundDelivery: class {} }));
 vi.mock('@pkg/agent/channels/SlackThreadContextSource', () => ({ SlackThreadContextSource: class { fetchRecent = async() => [] } }));
 vi.mock('@pkg/agent/channels/SlackWorkspaceMemberTrust', () => ({ SlackWorkspaceMemberTrust: class { allows = async() => true } }));
@@ -46,7 +66,8 @@ async function startSlackBeforeA2a(processor?: { handle: (frame: unknown) => Pro
   vi.resetModules();
   const { SlackInboundRuntime } = await import('@pkg/main/cloud/slack/SlackInboundRuntime');
   const { conversationServerA2aThreadLedgerProvider } = await import('@pkg/main/cloud/ConversationServerA2aThreadLedgerProvider');
-  const cloud = { ack: vi.fn(async() => {}), pending: vi.fn(async(): Promise<unknown[]> => []) };
+  const cloud = { ack: vi.fn(async() => {}), pending: vi.fn(async(): Promise<unknown[]> => []),
+    registerWorkspace: vi.fn(async() => ({ ok: true, signingSecretStored: true, claimStatus: 'verified' as const })) };
   return { runtime: new SlackInboundRuntime(cloud as any, processor as any), provider: conversationServerA2aThreadLedgerProvider, cloud };
 }
 
@@ -60,7 +81,7 @@ function expectNoLegacyBinding() {
 // Asked: Slack software factory epic · Source: PR #4824 brief from the Coding Manager
 // Catches: a waiting message stuck until reconnect, acked before delivery, or dropped into the legacy Slack inbox
 describe('Slack inbound runtime started before the A2A ledger', () => {
-  beforeEach(() => { vi.clearAllMocks(); vi.useFakeTimers(); });
+  beforeEach(() => { vi.clearAllMocks(); integrationState.accounts = []; integrationState.listeners.clear(); vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
   it('keeps a pending event unacknowledged, then delivers it as soon as the ledger is configured', async() => {
@@ -90,7 +111,7 @@ describe('Slack inbound runtime started before the A2A ledger', () => {
 // Asked: Slack software factory epic · Source: PR #4824 fix_first review, brief from the Coding Manager
 // Catches: stacked retry timers, unbounded or never-reset backoff, retries continuing after stop or shutdown
 describe('Slack inbound drain retry backoff', () => {
-  beforeEach(() => { vi.clearAllMocks(); });
+  beforeEach(() => { vi.clearAllMocks(); integrationState.accounts = []; integrationState.listeners.clear(); });
   afterEach(() => { vi.useRealTimers(); });
 
   async function startWithFailingDelivery() {
@@ -152,5 +173,23 @@ describe('Slack inbound drain retry backoff', () => {
     await vi.advanceTimersByTimeAsync(120_000);
 
     expect(cloud.pending).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Slack registration credential-change trigger', () => {
+  beforeEach(() => { vi.clearAllMocks(); integrationState.accounts = []; integrationState.listeners.clear(); vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('registers the saved account when the UI publishes a credential change', async() => {
+    // risk: a container-vault save must trigger Cloud registration while the Slack runtime is already running
+    const { runtime, cloud } = await startSlackBeforeA2a();
+    await vi.advanceTimersByTimeAsync(0);
+    integrationState.accounts = [{ account_id: 'workspace-account', connected: true, credentialRequired: true }];
+
+    integrationService.notifyCredentialChange('slack', 'workspace-account', 'signing_secret');
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    expect(cloud.registerWorkspace).toHaveBeenCalledWith('A1', 'T1', 'workspace-account');
+    runtime.dispose();
   });
 });

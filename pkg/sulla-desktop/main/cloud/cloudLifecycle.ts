@@ -222,7 +222,13 @@ function getChannel(): SecureDesktopChannel {
   if (!channel) {
     const dispatch = (body: Record<string, any>, reply: (frame: Record<string, unknown>) => void, respond: (frame: Record<string, unknown>) => void) => getDesktopRelayClient().handleRemoteCommand(body as any, reply, respond);
     ConversationSyncService.setDispatcher(dispatch);
-    const slackInbound = new SlackInboundRuntime(new SlackCloudClient(), undefined, conversationServersA2aDeliveries);
+    const slackInbound = new SlackInboundRuntime(new SlackCloudClient(), undefined, conversationServersA2aDeliveries, () => {
+      for (const window of BrowserWindow.getAllWindows()) {
+        try {
+          if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('slack-routing:status-changed');
+        } catch { /* A window can close while a registration status is being published. */ }
+      }
+    });
     const frameRouter = new ServerFrameRouter(slackInbound, frame => ConversationSyncService.handleServerFrame(frame));
     channel = new SecureDesktopChannel({
       prompt:   promptPairing,

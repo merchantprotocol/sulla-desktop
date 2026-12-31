@@ -53,13 +53,22 @@
       >
         Waiting for the first Slack event to verify this workspace
       </p>
+      <p
+        v-if="status?.workspaceRegistered && !status.lastRegistrationError"
+        role="status"
+        data-testid="slack-routing-registration-status"
+        class="rounded-lg border border-[var(--status-success)] bg-[var(--status-success-soft)] px-4 py-3 text-sm font-medium text-[var(--status-success)]"
+      >
+        Registered with Sulla Cloud
+      </p>
       <div
         v-if="status?.lastRegistrationError"
         role="alert"
         data-testid="slack-routing-registration-error"
         class="rounded-lg border border-[var(--status-error)] bg-[var(--status-error-soft)] px-4 py-3 text-sm text-[var(--status-error)]"
       >
-        {{ registrationErrorMessage }}
+        <span>{{ registrationErrorMessage }}</span>
+        <code class="ml-1 font-mono">{{ status.lastRegistrationError }}</code>
       </div>
 
       <fieldset
@@ -404,7 +413,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, toRaw } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, toRaw } from 'vue';
 
 import { SlackRoutingConfig } from './SlackRoutingConfig';
 import { SlackRoutingSettingsClient } from './SlackRoutingSettingsClient';
@@ -500,7 +509,12 @@ async function save() {
   }
 }
 
+function refreshRegistrationStatus(): void {
+  void client.status().then(nextStatus => { status.value = nextStatus; });
+}
+
 onMounted(async() => {
+  ipcRenderer.on('slack-routing:status-changed', refreshRegistrationStatus);
   try {
     const [loaded, agentList, channelList, userList, intakeStatus] = await Promise.all([client.load(), client.listAgents(), client.listChannels(), client.listUsers(), client.status()]);
     Object.assign(state, loaded);
@@ -514,6 +528,8 @@ onMounted(async() => {
     loading.value = false;
   }
 });
+
+onBeforeUnmount(() => ipcRenderer.removeListener('slack-routing:status-changed', refreshRegistrationStatus));
 </script>
 
 <style scoped>

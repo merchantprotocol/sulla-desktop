@@ -46,6 +46,7 @@ export class IntegrationSetCredentialWorker extends BaseTool {
         const result = await configuredVaultBrokerProvider.requireConfiguredCredentialBroker().setIntegrationCredential(this.executionContext, {
           integrationId: String(account_type), accountId: account_id || 'default', property: String(property), value: String(value),
         });
+        service.notifyCredentialChange(String(account_type), account_id || 'default', String(property));
         return {
           successBoolean: true,
           responseString: `Credential saved as vault item ${ result.itemId }. The value was not returned.`,

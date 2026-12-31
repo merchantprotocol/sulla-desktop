@@ -9,6 +9,7 @@ import { SlackSystemContextIssuer } from '@pkg/agent/integrations/slack/SlackSys
 import { SlackWebApiClient } from '@pkg/agent/integrations/slack/SlackWebApiClient';
 import type { SlackWorkspaceAccountRegistry } from '@pkg/agent/channels/SlackWorkspaceAccountRegistry';
 import type { SlackCloudClient, SlackWorkspaceClaimStatus } from './SlackCloudClient';
+import type { SlackWorkspaceRegistrationSnapshot } from './SlackRegistrationScheduler';
 
 export interface SlackWorkspaceRegistrationStatus {
   signingSecretConfigured: boolean;
@@ -40,28 +41,32 @@ export class SlackWorkspaceRegistrar {
   constructor(
     private readonly cloud: SlackCloudClient,
     private readonly accountsByTeam: SlackWorkspaceAccountRegistry,
-    private readonly integrations: Pick<IntegrationService, 'getActiveAccountId' | 'getAccounts'> & Partial<Pick<IntegrationService, 'getIntegrationValue'>> = getIntegrationService(),
+    private readonly integrations: Pick<IntegrationService, 'getActiveAccountId' | 'getAccounts'> & Partial<Pick<IntegrationService, 'getIntegrationValue' | 'getIntegrationAccountRevision'>> = getIntegrationService(),
     private readonly issuer: Pick<SlackSystemContextIssuer, 'issue'> = new SlackSystemContextIssuer(),
     api?: SlackWebApiClient,
     private readonly logger: WarningLogger = console,
+    private readonly onStatusChanged: () => void = () => {},
   ) {
     this.api = api ?? new SlackWebApiClient(new BrokerSlackApiTransport(), new SlackAccountResolver(integrations));
   }
 
-  async registerConnectedWorkspaces(): Promise<void> {
+  async registerConnectedWorkspaces(accountIds?: readonly string[], forceAccountIds: ReadonlySet<string> = new Set()): Promise<void> {
     let accounts: Awaited<ReturnType<IntegrationService['getAccounts']>>;
     try { accounts = await this.integrations.getAccounts('slack') }
     catch (error) {
       this.globalRegistrationError = { reason: 'account_list_failed', sequence: ++this.errorSequence };
+      this.publishStatusChange();
       this.warnOnce('all:account_list_failed', 'account_list_failed', undefined, error);
       return;
     }
     this.globalRegistrationError = undefined;
+    this.publishStatusChange();
     if (!accounts.length) {
       this.warnOnce('none:no_slack_accounts', 'no_slack_accounts');
       return;
     }
     for (const account of accounts) {
+      if (accountIds && !accountIds.includes(account.account_id)) continue;
       if (account.credentialRequired === false) {
         this.warnOnce(`${account.account_id}:credential_not_required`, 'credential_not_required', account.account_id);
         continue;
@@ -77,9 +82,9 @@ export class SlackWorkspaceRegistrar {
       this.registeringAccounts.add(account.account_id);
       let secretFingerprint: string | undefined;
       try {
-        secretFingerprint = await this.signingSecretFingerprint(account.account_id);
+        secretFingerprint = await this.registrationCredentialFingerprint(account.account_id);
         const prior = this.registeredAccounts.get(account.account_id);
-        if (prior && secretFingerprint !== undefined && prior.secretFingerprint === secretFingerprint) {
+        if (!forceAccountIds.has(account.account_id) && prior && secretFingerprint !== undefined && prior.secretFingerprint === secretFingerprint) {
           const ageMs = Date.now() - prior.registeredAt;
           if ((prior.registered && ageMs < SlackWorkspaceRegistrar.REGISTERED_CACHE_MS) ||
               (!prior.registered && ageMs < SlackWorkspaceRegistrar.FAILED_CACHE_MS)) {
@@ -118,25 +123,27 @@ export class SlackWorkspaceRegistrar {
             errorSequence: ++this.errorSequence,
           } : {}),
         });
+        this.publishStatusChange();
         if (!result.signingSecretStored) {
           this.warnOnce(`${account.account_id}:signing_secret_missing`, 'signing_secret_missing', account.account_id);
         }
         this.logger.info('[SlackWorkspaceRegistrar] workspace_registered', {
-          teamId,
           accountId: account.account_id,
-          signingSecretConfigured: result.signingSecretStored,
-          signingSecretStored: result.signingSecretStored,
+          reason: result.signingSecretStored ? 'registered' : 'signing_secret_missing',
         });
       } catch (error) {
         const cloudError = error instanceof Error ? error.message : '';
-        if (['workspace_claimed', 'ownership_mismatch', 'slack_verification_unavailable'].includes(cloudError)) {
-          this.recordFailure(account.account_id, cloudError, secretFingerprint);
-          this.warnOnce(`${account.account_id}:${cloudError}`, cloudError, account.account_id);
+        const reason = ['workspace_claimed', 'ownership_mismatch', 'slack_verification_unavailable', 'verification_unavailable'].includes(cloudError)
+          ? cloudError
+          : 'registration_failed';
+        if (reason === 'workspace_claimed' || reason === 'ownership_mismatch') {
+          this.recordFailure(account.account_id, reason, secretFingerprint);
+          this.warnOnce(`${account.account_id}:${reason}`, reason, account.account_id, error);
           continue;
         }
-        this.recordFailure(account.account_id, 'registration_failed', secretFingerprint);
+        this.recordFailure(account.account_id, reason, secretFingerprint);
         this.logger.warn('[SlackWorkspaceRegistrar] workspace_registration_failed', {
-          reason: 'registration_failed',
+          reason,
           accountId: account.account_id,
           errorName: error instanceof Error ? error.name : 'unknown',
         });
@@ -169,15 +176,30 @@ export class SlackWorkspaceRegistrar {
     };
   }
 
-  private async signingSecretFingerprint(accountId: string): Promise<string | undefined> {
-    if (!this.integrations.getIntegrationValue) return undefined;
-    try {
-      const value = await this.integrations.getIntegrationValue('slack', 'signing_secret', accountId);
-      return createHash('sha256').update(value?.value ?? '').digest('hex');
-    } catch {
-      // If Vault cannot provide a fingerprint, bypass the cache instead of reusing stale registration state.
-      return undefined;
+  registrationSnapshots(): SlackWorkspaceRegistrationSnapshot[] {
+    return [...this.registeredAccounts].map(([accountId, registration]) => ({
+      accountId,
+      registered: registration.registered,
+      ...(registration.lastRegistrationError ? { lastRegistrationError: registration.lastRegistrationError } : {}),
+    }));
+  }
+
+  private async registrationCredentialFingerprint(accountId: string): Promise<string | undefined> {
+    if (this.integrations.getIntegrationValue) {
+      try {
+        const value = await this.integrations.getIntegrationValue('slack', 'signing_secret', accountId);
+        return `secret:${ createHash('sha256').update(value?.value ?? '').digest('hex') }`;
+      } catch {
+        // Container Vault never releases signing_secret to Desktop; fall back to its metadata revision below.
+      }
     }
+    if (this.integrations.getIntegrationAccountRevision) {
+      try {
+        const revision = await this.integrations.getIntegrationAccountRevision('slack', accountId);
+        if (typeof revision === 'number' && Number.isSafeInteger(revision)) return `vault-revision:${ revision }`;
+      } catch { /* Explicit credential-change triggers still force a check if metadata is unavailable. */ }
+    }
+    return undefined;
   }
 
   private recordFailure(accountId: string, reason: string, secretFingerprint?: string): void {
@@ -190,6 +212,7 @@ export class SlackWorkspaceRegistrar {
       lastRegistrationError: reason,
       errorSequence: ++this.errorSequence,
     });
+    this.publishStatusChange();
   }
 
   private skip(reason: string, accountId: string, secretFingerprint?: string): void {
@@ -208,5 +231,10 @@ export class SlackWorkspaceRegistrar {
       ...(accountId ? { accountId } : {}),
       ...(error ? { errorName: error instanceof Error ? error.name : 'unknown' } : {}),
     });
+  }
+
+  private publishStatusChange(): void {
+    try { this.onStatusChanged() }
+    catch { /* Status broadcasts must not interrupt Vault or Cloud registration. */ }
   }
 }

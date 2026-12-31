@@ -10,6 +10,7 @@ import { BrokerSlackApiTransport } from '@pkg/agent/integrations/slack/BrokerSla
 import { SlackWebApiClient } from '@pkg/agent/integrations/slack/SlackWebApiClient';
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import { SlackWorkspaceRegistrar } from './SlackWorkspaceRegistrar';
+import { SlackRegistrationScheduler } from './SlackRegistrationScheduler';
 import { InboundEventProcessor } from '@pkg/agent/channels/InboundEventProcessor';
 import { InboundRouterService } from '@pkg/agent/channels/InboundRouterService';
 import { PostgresConversationBindingRepository } from '@pkg/agent/app/Repositories/PostgresConversationBindingRepository';
@@ -72,18 +73,20 @@ export class SlackInboundRuntime {
   private readonly processor: InboundEventProcessor;
   private readonly accountsByTeam = new SlackWorkspaceAccountRegistry();
   private readonly workspaceRegistrar: SlackWorkspaceRegistrar;
+  private readonly registrationScheduler: SlackRegistrationScheduler;
   private draining: Promise<void> | null = null;
-  private workspaceRegistration: Promise<void> | null = null;
   private retryDrainTimer: ReturnType<typeof setTimeout> | null = null;
   private retryDrainDelayMs = RETRY_DRAIN_BASE_MS;
   private stopped = false;
   private disposed = false;
   private unsubscribeLedgerConfiguration: (() => void) | null = null;
+  private unsubscribeCredentialChange: (() => void) | null = null;
 
   constructor(
     private readonly cloud: SlackCloudClient,
     processor?: InboundEventProcessor,
     private readonly sharedDeliveries: ConversationServersA2aDeliveryEventStore = new ConversationServersA2aDeliveryEventStore(),
+    private readonly onRegistrationStatusChanged: () => void = () => {},
   ) {
     const bindings = new PostgresConversationBindingRepository();
     const integrations = getIntegrationService();
@@ -97,8 +100,19 @@ export class SlackInboundRuntime {
     const a2aEnvelope = new SlackA2aEnvelopeAdapter(a2aThreadLedger);
     const router = new InboundRouterService(bindings, trust, new ConversationHistorySlackThreadFactory(), context, this.accountsByTeam,
       routingSettings, a2aEnvelope, undefined, a2aThreadLedger);
-    this.workspaceRegistrar = new SlackWorkspaceRegistrar(cloud, this.accountsByTeam, integrations, issuer, api);
-    void this.registerWorkspacesBestEffort();
+    this.workspaceRegistrar = new SlackWorkspaceRegistrar(cloud, this.accountsByTeam, integrations, issuer, api, console,
+      this.onRegistrationStatusChanged);
+    this.registrationScheduler = new SlackRegistrationScheduler(this.workspaceRegistrar, error => {
+      console.warn('[SlackInboundRuntime] Workspace registration failed; continuing with inbound processing', {
+        errorName: error instanceof Error ? error.name : 'unknown',
+      });
+    });
+    this.unsubscribeCredentialChange = integrations.onCredentialChange(change => {
+      if (change.integrationId === 'slack' && ['signing_secret', 'bot_token'].includes(change.property)) {
+        this.registrationScheduler.credentialChanged(change.accountId);
+      }
+    });
+    void this.registrationScheduler.start();
     const delivery = new ChannelInboundDelivery(new LocalSlackChatSender(), new ExistingSlackJobSender());
     const a2aInbox = {
       receiveRemoteA2a: async(envelope: A2aInboundEnvelope) => (await import('@pkg/agent/services/BackendGraphWebSocketService')).getBackendGraphWebSocketService().receiveRemoteA2a(envelope),
@@ -115,7 +129,7 @@ export class SlackInboundRuntime {
   async handle(frame: Record<string, unknown>): Promise<void> {
     if (this.disposed) return;
     this.stopped = false;
-    await this.registerWorkspacesBestEffort();
+    await this.registrationScheduler.registerAll();
     try { await this.processor.handle(frame); }
     catch (error) {
       if (this.hasRetryableLedgerFailure(error)) this.scheduleRetryDrain();
@@ -127,7 +141,7 @@ export class SlackInboundRuntime {
     if (this.disposed) return Promise.resolve();
     this.stopped = false;
     if (this.draining) return this.draining;
-    this.draining = this.registerWorkspacesBestEffort().then(() => this.processPending())
+    this.draining = this.registrationScheduler.registerAll().then(() => this.processPending())
       .then(() => { this.clearRetryDrain(); })
       .catch(error => {
         if (this.hasRetryableLedgerFailure(error)) this.scheduleRetryDrain();
@@ -140,14 +154,18 @@ export class SlackInboundRuntime {
   stop(): void {
     this.stopped = true;
     this.clearRetryDrain();
+    this.registrationScheduler.stop();
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.stop();
     this.disposed = true;
+    this.registrationScheduler.dispose();
     this.unsubscribeLedgerConfiguration?.();
     this.unsubscribeLedgerConfiguration = null;
+    this.unsubscribeCredentialChange?.();
+    this.unsubscribeCredentialChange = null;
   }
 
   private onLedgerConfigured(): void {
@@ -197,18 +215,6 @@ export class SlackInboundRuntime {
     console.warn('[SlackInboundRuntime] Slack inbound drain failed', {
       errorName: error instanceof Error ? error.name : 'unknown',
     });
-  }
-
-  /** Registration is best-effort: a failure is logged and never blocks inbound processing. */
-  private async registerWorkspacesBestEffort(): Promise<void> {
-    if (this.workspaceRegistration) return this.workspaceRegistration;
-    const registration = this.workspaceRegistrar.registerConnectedWorkspaces().catch(error => {
-      console.warn('[SlackInboundRuntime] Workspace registration failed; continuing with inbound processing', {
-        errorName: (error as Error)?.name ?? 'unknown',
-      });
-    }).finally(() => { this.workspaceRegistration = null; });
-    this.workspaceRegistration = registration;
-    return registration;
   }
 
   private async processPending(): Promise<void> {

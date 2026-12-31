@@ -35,6 +35,13 @@ export interface IntegrationValueInput {
   value:          string;
 }
 
+/** Metadata-only signal for a successful integration credential mutation. */
+export interface IntegrationCredentialChange {
+  integrationId: string;
+  accountId: string;
+  property: string;
+}
+
 export interface IntegrationConnectionStatus {
   integration_id: string;
   account_id:     string;
@@ -78,6 +85,7 @@ const LOCAL_METADATA_PROPERTIES = new Set([
   'scope',
 ]);
 type IntegrationValueCallback = (value: IntegrationValue, action: 'created' | 'updated' | 'deleted') => void;
+type IntegrationCredentialChangeCallback = (change: IntegrationCredentialChange) => void;
 
 let integrationServiceInstance: IntegrationService | null = null;
 
@@ -91,6 +99,7 @@ export function getIntegrationService(): IntegrationService {
 export class IntegrationService {
   private initialized = false;
   private valueCallbacks: IntegrationValueCallback[] = [];
+  private readonly credentialChangeCallbacks = new Set<IntegrationCredentialChangeCallback>();
   private readonly activeAccountCache = new Map<string, { accountId: string; expiresAt: number }>();
   private readonly activeAccountInflight = new Map<string, Promise<string>>();
 
@@ -122,7 +131,37 @@ export class IntegrationService {
     this.valueCallbacks.push(callback);
   }
 
+  /** Subscribe to credential writes without exposing credential values to the listener. */
+  onCredentialChange(callback: IntegrationCredentialChangeCallback): () => void {
+    this.credentialChangeCallbacks.add(callback);
+    return () => this.credentialChangeCallbacks.delete(callback);
+  }
+
+  /** Publish a completed write from a broker-backed UI or agent-tool path. */
+  notifyCredentialChange(integrationId: string, accountId: string, property: string): void {
+    const change = { integrationId: integrationId.trim(), accountId: accountId.trim(), property: property.trim() };
+    if (!change.integrationId || !change.accountId || !change.property) return;
+    for (const callback of this.credentialChangeCallbacks) {
+      try { callback(change) }
+      catch { /* One observer must not make a successful Vault write look like a failure. */ }
+    }
+  }
+
+  /** Publishes only property names for account writes; the values remain in Vault. */
+  notifyCredentialChanges(integrationId: string, accountId: string, properties: Iterable<string>): void {
+    for (const property of new Set(properties)) this.notifyCredentialChange(integrationId, accountId, property);
+  }
+
+  /** Vault item revision is a non-secret change marker when credential plaintext is not readable. */
+  async getIntegrationAccountRevision(integrationId: string, accountId: string): Promise<number | undefined> {
+    if (!usesContainerVaultAuthority()) return undefined;
+    const metadata = await this.getLocalMetadata(integrationId, accountId);
+    const revision = metadata.accounts.find(account => account.accountId === accountId)?.revision;
+    return typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0 ? revision : undefined;
+  }
+
   private notifyValueChange(value: IntegrationValue, action: 'created' | 'updated' | 'deleted'): void {
+    this.notifyCredentialChange(value.integration_id, value.account_id, value.property);
     for (const callback of this.valueCallbacks) {
       try {
         callback(value, action);
@@ -138,6 +177,7 @@ export class IntegrationService {
         const { ipcRenderer } = require('electron');
         ipcRenderer.send('integration-value-changed', {
           integration_id: value.integration_id,
+          account_id:     value.account_id,
           property:       value.property,
           action,
         });
