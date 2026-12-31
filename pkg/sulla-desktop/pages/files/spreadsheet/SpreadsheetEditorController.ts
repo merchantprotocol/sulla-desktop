@@ -114,7 +114,7 @@ export class SpreadsheetEditorController {
       this.lastSavedEditCount = 0;
       this.scheduler = this.saveSchedulerFactory.create(this.gateway, fileRef, file.version);
       this.saveSubscription = this.scheduler.subscribe(save => this.onSaveSnapshot(save));
-      const firstSheet = this.document.sheets.find(sheet => !sheet.hidden) ?? this.document.sheets[0];
+      const firstSheet = this.document.sheets.find(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_')) ?? this.document.sheets.find(sheet => !sheet.hidden) ?? this.document.sheets[0];
 
       this.publish({
         loading:false,
@@ -148,7 +148,7 @@ export class SpreadsheetEditorController {
     if (!this.document || !this.grid) return;
     const sheet = this.document.sheets.find(candidate => candidate.id === sheetId);
 
-    if (!sheet || sheet.hidden || !this.grid.activateSheet(sheetId)) return;
+    if (!sheet || sheet.hidden || sheet.name.startsWith('_sulla_') || !this.grid.activateSheet(sheetId)) return;
     this.publish({ activeSheetId:sheetId, sortFilter:this.grid.filterSnapshot() });
   }
 
@@ -446,6 +446,10 @@ export class SpreadsheetEditorController {
       this.publish({ error:'The previous edit could not be rolled back safely. Reload this spreadsheet before editing again.' });
       return false;
     }
+    if (edits.some(edit => (edit.op === 'set-cell' || edit.op === 'set-cell-result') && this.database?.isTable(edit.sheetId))) {
+      this.publish({ error:'Typed records must be edited in the database grid so their values and activity are saved together.' });
+      return false;
+    }
 
     const beforeEditCount = this.document.editCount;
 
@@ -595,7 +599,8 @@ export class SpreadsheetEditorController {
         message => this.publish({ error:message }),
         sheetId => this.refreshGrid(sheetId),
       );
-      const active = this.document.sheets.find(sheet => sheet.id === activeSheetId && !sheet.hidden)
+      const active = this.document.sheets.find(sheet => sheet.id === activeSheetId && !sheet.hidden && !sheet.name.startsWith('_sulla_'))
+        ?? this.document.sheets.find(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_'))
         ?? this.document.sheets.find(sheet => !sheet.hidden)
         ?? this.document.sheets[0];
 
@@ -721,7 +726,7 @@ export class SpreadsheetEditorController {
 
   private usableSheetId(sheetId?:string, preferredIndex?:number):string {
     if (!this.document) return '';
-    const visible = this.document.sheets.filter(sheet => !sheet.hidden);
+    const visible = this.document.sheets.filter(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_'));
     const preferred = visible.find(sheet => sheet.id === sheetId);
 
     if (preferred) return preferred.id;

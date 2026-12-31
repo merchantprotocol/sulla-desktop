@@ -289,7 +289,7 @@ const controller = new SpreadsheetEditorController(
   databaseProvider,
   databaseActorProvider,
 );
-const visibleSheets = computed(() => state.value.sheets.filter(sheet => !sheet.hidden));
+const visibleSheets = computed(() => state.value.sheets.filter(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_')));
 const activeSheet = computed(() => state.value.sheets.find(sheet => sheet.id === state.value.activeSheetId));
 const activeVisibleSheetIndex = computed(() => visibleSheets.value.findIndex(sheet => sheet.id === state.value.activeSheetId));
 const activeSheetReadOnly = computed(() => activeSheet.value?.readOnly ?? false);
