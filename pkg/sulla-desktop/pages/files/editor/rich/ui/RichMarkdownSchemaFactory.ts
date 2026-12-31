@@ -5,10 +5,11 @@
 
 import { Schema, type DOMOutputSpec, type MarkSpec, type Node as ProseMirrorNode, type NodeSpec } from 'prosemirror-model';
 import { MarkdownSchema } from '../engine/MarkdownSchema';
+import { LinkTargetPolicy } from './LinkTargetPolicy';
 
 /** Adds view-only DOM serializers without changing the engine-owned schema contract. */
 export class RichMarkdownSchemaFactory {
-  constructor(private readonly engineSchema:Schema=MarkdownSchema){}
+  constructor(private readonly engineSchema:Schema=MarkdownSchema,private readonly linkTargets=new LinkTargetPolicy()){}
 
   create():Schema{
     const nodes:Record<string,NodeSpec>={},marks:Record<string,MarkSpec>={};
@@ -32,7 +33,7 @@ export class RichMarkdownSchemaFactory {
       case'tableHeader':return['th',0];
       case'tableCell':return['td',0];
       case'hardBreak':return['br'];
-      case'image':return['img',{src:String(node.attrs.src??''),alt:String(node.attrs.alt??''),...(node.attrs.title?{title:String(node.attrs.title)}:{})}];
+      case'image':return['img',{src:this.linkTargets.normalize(String(node.attrs.src??''))??'',alt:String(node.attrs.alt??''),...(node.attrs.title?{title:String(node.attrs.title)}:{})}];
       case'htmlBlock':return['div',{class:'rich-opaque-chip','contenteditable':'false'},'HTML block'];
       case'htmlInline':return['span',{class:'rich-opaque-chip','contenteditable':'false'},'Inline HTML'];
       case'footnoteRef':return['span',{class:'rich-opaque-chip','contenteditable':'false'},'Footnote reference'];
@@ -51,7 +52,7 @@ export class RichMarkdownSchemaFactory {
     if(name==='em')return['em',0];
     if(name==='strike')return['s',0];
     if(name==='code')return['code',0];
-    if(name==='link')return['a',{href:String(attrs.href??''),...(attrs.title?{title:String(attrs.title)}:{})},0];
+    if(name==='link')return['a',{href:this.linkTargets.normalize(String(attrs.href??''))??'',...(attrs.title?{title:String(attrs.title)}:{})},0];
     return['span',0];
   }
 }

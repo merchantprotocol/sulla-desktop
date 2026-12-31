@@ -174,15 +174,16 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
   it('refuses a stale live flush after replacement, then saves new web and live edits without old state', async() => {
     // risk: a CRDT session from a prior backing document must not resurrect replaced bytes.
     const fileId = await fixture.createFile('live/external.md');
-    const text = 'body of live/external.md';
     const url = `/v1/files/${ fileId }`;
     const contentUrl = `/v1/fuse/files/${ fileId }/content`;
     const opened = await fixture.request(`${ url }/live`, 'POST', { body: {} });
     const peer = opened.body.peerId;
     const client = await sync(fileId, peer, Automerge.init<TextDocument>(), Automerge.initSyncState());
-    const replacement = await fixture.request(contentUrl, 'PUT', { body: Buffer.from('external'),
-      headers: { 'content-type':'text/plain', 'if-match': `"${ opened.body.versionId }"`,
-        'x-sulla-source-hash': createHash('sha256').update(text).digest('hex') },
+    const source = await fixture.request(`/v1/fuse/files?collectionId=${ fixture.collectionId }&path=live/external-source.md`, 'POST', { body: Buffer.from('external'), headers: { 'content-type': 'text/plain' } });
+    expect(source.status).toBe(201);
+    const replacement = await fixture.request(`/v1/fuse/files/${ fileId }/replace`, 'POST', {
+      body: { sourceFileId: source.body.id },
+      headers: { 'if-match': `"${ opened.body.versionId }"` },
     });
     expect(replacement.status).toBe(200);
     await sync(fileId, peer, editTextDocument(client.doc, 'obsolete edits'), client.state);
@@ -224,10 +225,13 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
       expect(client.ytext.toString()).toBe(offlineText);
       const payload=replace?'replacement':`${ original } + online`;
       const write=replace
-        ? await fixture.request(contentUrl,'PUT',{body:Buffer.from(payload),headers:{
-          'content-type':'text/plain','if-match':`"${ originalJoin.versionId }"`,
-          'x-sulla-source-hash':createHash('sha256').update(original).digest('hex'),
-        }})
+        ? await (async()=>{
+          const source=await fixture.request(`/v1/fuse/files?collectionId=${ fixture.collectionId }&path=live/reconnect-source.md`,'POST',{body:Buffer.from(payload),headers:{'content-type':'text/plain'}});
+          expect(source.status).toBe(201);
+          return fixture.request(`/v1/fuse/files/${ fileId }/replace`,'POST',{
+            body:{sourceFileId:source.body.id},headers:{'if-match':`"${ originalJoin.versionId }"`},
+          });
+        })()
         : await fixture.request(`/v1/files/${ fileId }/content`,'PUT',{
           body:{baseVersionId:originalJoin.versionId,content:payload},
         });
@@ -276,6 +280,28 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
     expect(status).toBe(409);
     expect((await fixture.request(url,'DELETE')).status).toBe(204);
     expect((await fixture.request(`/v1/fuse/files/${ fileId }/content`)).body).toBe('body of live/independent.md');
+  });
+
+  it('adopts concurrent FUSE content edits into an open live session with a Sulla writer notice', async() => {
+    const fileId=await fixture.createFile('live/fuse-adopt.md');
+    const url=`/v1/files/${ fileId }`,contentUrl=`/v1/fuse/files/${ fileId }/content`;
+    const opened=await fixture.request(`${ url }/live`,'POST',{body:{}});
+    expect(opened.status).toBe(200);
+    const peer=opened.body.peerId;
+    const synced=await sync(fileId,peer,Automerge.init<TextDocument>(),Automerge.initSyncState());
+    const original=synced.doc.text;
+    const write=await fixture.request(contentUrl,'PUT',{
+      body:Buffer.from('updated by sulla via fuse'),
+      headers:{'content-type':'text/plain','if-match':`"${ opened.body.versionId }"`,'x-sulla-source-hash':createHash('sha256').update(original).digest('hex')},
+    });
+    expect(write.status).toBe(200);
+    const second=await fixture.request(`${ url }/live`,'POST',{body:{}});
+    expect(second.status).toBe(200);
+    expect(second.body.lineage).toBe(opened.body.lineage);
+    const next=await sync(fileId,second.body.peerId,Automerge.init<TextDocument>(),Automerge.initSyncState());
+    expect(next.doc.text).toBe('updated by sulla via fuse');
+    expect((await fixture.request(`${ url }/live/${ second.body.peerId }`,'DELETE')).status).toBe(204);
+    expect((await fixture.request(`${ url }/live/${ peer }`,'DELETE')).status).toBe(204);
   });
 
   it('spools service audit events behind the local token', async() => {

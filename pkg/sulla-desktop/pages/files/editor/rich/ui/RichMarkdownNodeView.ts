@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { Node as ProseMirrorNode } from 'prosemirror-model';
-import type { EditorView, NodeView } from 'prosemirror-view';
+import type { EditorView, NodeView, ViewMutationRecord } from 'prosemirror-view';
 
 export interface RichSourceRange { from:number; to:number }
 export type RichSourceEditHandler=(range:RichSourceRange)=>void;
@@ -70,7 +70,7 @@ export class RichMarkdownNodeView implements NodeView {
   setReadOnly(readOnly:boolean):void{if(this.editButton)this.editButton.disabled=readOnly}
 
   stopEvent(event:Event):boolean{return Boolean(this.editButton?.contains(event.target as Node))}
-  ignoreMutation(mutation:MutationRecord):boolean{return Boolean(this.editButton?.contains(mutation.target as Node))}
+  ignoreMutation(mutation:ViewMutationRecord):boolean{return mutation.target instanceof Node&&Boolean(this.editButton?.contains(mutation.target))}
 
   destroy():void{
     this.editButton?.removeEventListener('mousedown',this.preventSelectionChange);

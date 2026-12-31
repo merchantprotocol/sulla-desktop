@@ -9,7 +9,7 @@
     <template v-if="mode==='preview'">
       <svg class="rich-link-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1.1 1.1"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1.1-1.1"/></svg>
       <span class="rich-link-preview-text" :title="href">{{ linkTitle || href }}</span>
-      <button class="rich-link-button" type="button" @click="emit('open',href)">Open</button>
+      <button class="rich-link-button" type="button" :disabled="!normalizedHref" @click="openTarget">Open</button>
       <button class="rich-link-button" type="button" @click="startEditing">Edit</button>
       <button class="rich-link-icon-button" type="button" title="Remove link" aria-label="Remove link" @click="emit('remove')"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
     </template>
@@ -33,7 +33,7 @@
         </button>
         <p v-else class="rich-link-web-hint">Paste a web address to link to a page outside Files.</p>
       </div>
-      <footer class="rich-link-footer"><span class="rich-link-shortcut">⌘K</span><span class="rich-link-footnote">to open this anytime</span><span class="rich-link-spacer" /><button class="rich-link-button ghost" type="button" :disabled="!href" @click="emit('remove')">Remove</button><button class="rich-link-button primary" type="button" :disabled="!model.hasDestination" @click="apply">Apply</button></footer>
+      <footer class="rich-link-footer"><span class="rich-link-shortcut">⌘K</span><span class="rich-link-footnote">to open this anytime</span><span class="rich-link-spacer" /><button class="rich-link-button ghost" type="button" :disabled="!href" @click="emit('remove')">Remove</button><button class="rich-link-button primary" type="button" :disabled="!normalizedHref" @click="apply">Apply</button></footer>
     </template>
   </section>
 </template>
@@ -41,14 +41,17 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue';
 import { RichLinkPopoverModel, type RichLinkCandidate } from './RichLinkPopoverModel';
+import { LinkTargetPolicy } from './LinkTargetPolicy';
 
 const props=withDefaults(defineProps<{open:boolean;mode?:'preview'|'edit'|'create';href?:string;linkTitle?:string;candidates?:readonly RichLinkCandidate[];showLabel?:boolean}>(),{mode:'create',href:'',linkTitle:'',candidates:()=>[],showLabel:false});
 const emit=defineEmits<{ close:[]; open:[href:string]; remove:[]; apply:[value:{href:string;label:string}]; 'update-label':[label:string] }>();
 const model=reactive(new RichLinkPopoverModel(props.candidates,props.href));
+const linkTargets=new LinkTargetPolicy();
+const normalizedHref=computed(()=>linkTargets.normalize(model.href));
 const mode=ref(props.mode);
 const labelValue=ref(props.linkTitle);
 const hrefInput=ref<HTMLInputElement>();
-const isWebQuery=computed(()=>/^(?:https?:\/\/|www\.|[\w.-]+\.[a-z]{2,}(?:\/|$))/i.test(model.query));
+const isWebQuery=computed(()=>{const target=linkTargets.normalize(model.query);return Boolean(target&&/^https?:\/\//i.test(target))});
 watch(()=>props.candidates,candidates=>model.replaceCandidates(candidates));
 watch(()=>props.mode,value=>{mode.value=value});
 watch(()=>props.open,open=>{if(open)mode.value=props.mode});
@@ -58,7 +61,8 @@ function setQuery(value:string){model.setQuery(value)}
 function choose(candidate:RichLinkCandidate){model.choose(candidate)}
 function startEditing(){mode.value='edit';model.setQuery(props.href);void nextTick(()=>{hrefInput.value?.focus({preventScroll:true});hrefInput.value?.select()})}
 function updateLabel(value:string){labelValue.value=value;emit('update-label',value)}
-function apply(){if(!model.hasDestination)return;emit('apply',{href:model.href,label:labelValue.value})}
+function openTarget(){if(normalizedHref.value)emit('open',normalizedHref.value)}
+function apply(){if(normalizedHref.value)emit('apply',{href:normalizedHref.value,label:labelValue.value})}
 </script>
 
 <style scoped>

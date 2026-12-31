@@ -25,7 +25,7 @@ export class RichDocumentEngine {
   private readonly parser: MarkdownAstAdapter;
   private readonly splicer: MarkdownSourceSplicer;
   private readonly dirtyKey = new PluginKey<DirtyPluginState>('sullaMarkdownDirtyRanges');
-  private readonly remoteMeta = { name: 'sullaMarkdownRemoteSource' };
+  private readonly remoteMeta = 'sullaMarkdownRemoteSource';
   private source = '';
   private sourceMap: MarkdownSourceMap | null = null;
   private explicitDirty: DirtyRange[] = [];
@@ -84,15 +84,35 @@ export class RichDocumentEngine {
   }
 
   applyRemote(prevSource: string, nextSource: string, state: EditorState): Transaction {
-    if (this.source !== prevSource) this.load(prevSource);
-    const oldMap = this.loadSourceMap;
+    const previousSource = this.source;
+    const previousMap = this.sourceMap;
+    const dirtyState = this.dirtyKey.getState(state);
+    const baseSelection = dirtyState?.mapping.invert().map(state.selection.head) ?? state.selection.head;
+    const previousSelectionOffset = previousMap?.sourceRangeForPm(baseSelection, baseSelection)?.sourceRange.from ?? 0;
+    const sourceWasAligned = previousSource === prevSource;
+    const previousToLoadedChange = sourceWasAligned ? undefined : this.sourceChange(previousSource, prevSource);
+    const loaded = this.load(prevSource, previousMap?.kind ?? 'markdown');
+    const oldMap = loaded.sourceMap;
     const change = this.sourceChange(prevSource, nextSource);
+    const oldSelectionOffset = previousToLoadedChange
+      ? this.mapRemoteOffset(previousSelectionOffset, previousToLoadedChange)
+      : previousSelectionOffset;
+    const mappedOffset = this.mapRemoteOffset(oldSelectionOffset, change);
+    if (!sourceWasAligned || !loaded.doc.eq(state.doc)) {
+      const parsed = this.parser.parse(nextSource, oldMap.kind);
+      const mappedPosition = parsed.sourceMap.pmRangeForSource(mappedOffset, mappedOffset)?.pmFrom ?? 0;
+      const transaction = state.tr.replaceWith(0, state.doc.content.size, parsed.doc.content);
+      transaction.setSelection(TextSelection.near(transaction.doc.resolve(Math.min(mappedPosition, transaction.doc.content.size)), state.selection.empty ? 1 : state.selection.anchor <= state.selection.head ? 1 : -1));
+      transaction.setMeta(this.remoteMeta, true);
+      this.source = nextSource;
+      this.sourceMap = parsed.sourceMap;
+      this.explicitDirty = [];
+      return transaction;
+    }
     const region = this.affectedRegion(oldMap, change, state.doc.content.size, prevSource.length);
     const newRegionTo = Math.max(region.source.from, Math.min(nextSource.length, region.source.to + change.newTo - change.oldTo));
     const fragment = nextSource.slice(region.source.from, newRegionTo);
     const parsed = this.parser.parse(fragment, oldMap.kind);
-    const oldSourceOffset = oldMap.sourceRangeForPm(state.selection.head, state.selection.head)?.sourceRange.from ?? 0;
-    const mappedOffset = this.mapRemoteOffset(oldSourceOffset, change);
     const newSourceMap = oldMap.splice(
       nextSource,
       region.source,
@@ -117,13 +137,15 @@ export class RichDocumentEngine {
     const before = previous.mapping.invert();
     transaction.mapping.maps.forEach((stepMap, index) => {
       const preceding = transaction.mapping.slice(0, index).invert();
+      let mappedAny = false;
       stepMap.forEach((oldFrom, oldTo) => {
+        mappedAny = true;
         const currentFrom = preceding.map(oldFrom, -1);
         const currentTo = preceding.map(oldTo, 1);
         ranges.push({ from: before.map(currentFrom, -1), to: before.map(currentTo, 1) });
       });
       const step = transaction.steps[index] as { from?: number; to?: number } | undefined;
-      if (stepMap.ranges.length === 0 && typeof step?.from === 'number' && typeof step.to === 'number') {
+      if (!mappedAny && typeof step?.from === 'number' && typeof step.to === 'number') {
         const currentFrom = preceding.map(step.from, -1);
         const currentTo = preceding.map(step.to, 1);
         ranges.push({ from: before.map(currentFrom, -1), to: before.map(currentTo, 1) });

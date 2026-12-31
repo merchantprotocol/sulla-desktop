@@ -390,7 +390,7 @@ export class MarkdownSourceSplicer {
       if (entry && !this.isDirty(entry.pmFrom, entry.pmTo, dirtyRanges)) {
         rows.push({ text: this.prefixLines(sourceMap.source.slice(entry.sourceRange.from, entry.sourceRange.to), prefix, eol), entry });
       } else {
-        rows.push({ text: this.prefixLines(this.serializeTableRow(sourceMap, state, row, rowPos, entry, rowEntries, unmapPosition, tableRange), prefix, eol), entry });
+        rows.push({ text: this.prefixLines(this.serializeTableRow(sourceMap, state, row, rowPos, entry, rowEntries, unmapPosition, tableRange ?? undefined), prefix, eol), entry });
       }
       rowPos += row.nodeSize;
     });

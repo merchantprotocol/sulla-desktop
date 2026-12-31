@@ -57,6 +57,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import type { FilesItem } from '../types';
 import type { EditorCollaboration } from './codeMirror';
+import { DocumentLineEndings, type DocumentLineEndingInfo } from './DocumentLineEndings';
 import TextEditingArea from './TextEditingArea.vue';
 import { RichDocumentEngine } from './rich/engine/RichDocumentEngine';
 import { RichMarkdownSchemaFactory } from './rich/ui/RichMarkdownSchemaFactory';
@@ -69,6 +70,7 @@ import { RichFileLinkCandidateFactory } from './rich/ui/RichFileLinkCandidateFac
 import RichLinkPopover from './rich/ui/RichLinkPopover.vue';
 import type { RichLinkCandidate } from './rich/ui/RichLinkPopoverModel';
 import { RichLocalCollaboration } from './rich/ui/RichLocalCollaboration';
+import { LinkTargetPolicy } from './rich/ui/LinkTargetPolicy';
 import { RichDocumentSession, type RichDocumentSessionCallbacks, type RichEditorUiState, type RichLinkRequest } from './rich/ui/RichDocumentSession';
 import RichSelectionToolbar from './rich/ui/RichSelectionToolbar.vue';
 
@@ -79,6 +81,7 @@ const props=withDefaults(defineProps<{
   filePath?:string;
   files?:FilesItem[];
   onNavigate?:(href:string)=>void;
+  onOpenExternal?:(href:string)=>void;
 }>(),{live:null,filePath:'',files:()=>[]});
 const emit=defineEmits<{ 'update:modelValue':[value:string] }>();
 const canvas=ref<HTMLElement>(),pmHost=ref<HTMLElement>();
@@ -88,6 +91,8 @@ const activeBinding=shallowRef<EditorCollaboration|null>(null);
 const blockMenuOpen=ref(false),blockMenuPoint=ref({left:8,top:8});
 const contextMenuOpen=ref(false),contextMenuPoint=ref({left:8,top:8});
 const linkOpen=ref(false),linkPosition=ref({left:8,top:8}),pendingImage=ref(false);
+const documentLineEndings=new DocumentLineEndings(),linkTargets=new LinkTargetPolicy();
+let lineEndingInfo:DocumentLineEndingInfo=documentLineEndings.inspect(props.modelValue);
 const linkRequest=ref<RichLinkRequest>({mode:'create',href:'',label:'',left:8,top:8});
 const uiState=ref<RichEditorUiState>({active:{},styleLabel:'Normal text',selectedText:'',selectionBox:null,blockTop:0,canUndo:false,canRedo:false});
 const candidateFactory=new RichFileLinkCandidateFactory();
@@ -137,7 +142,7 @@ function createSession():void{
   const binding=resolveCollaboration();
   activeBinding.value=binding;
   const callbacks:RichDocumentSessionCallbacks={
-    onChange(source){sourceValue.value=source;emit('update:modelValue',source)},
+    onChange(source){const value=localCollaboration?.toSource(source)??documentLineEndings.toSource(source,lineEndingInfo);sourceValue.value=value;emit('update:modelValue',value)},
     onUiState,
     onOpenBlockMenu(point){blockMenuPoint.value=locateOverlay(point.left,point.top);blockMenuOpen.value=true;linkOpen.value=false},
     onCloseBlockMenu(){blockMenuOpen.value=false},
@@ -150,7 +155,7 @@ function createSession():void{
 }
 
 onMounted(createSession);
-watch(()=>props.modelValue,value=>{sourceValue.value=value;session?.syncExternalSource(value)});
+watch(()=>props.modelValue,value=>{if(value!==sourceValue.value)lineEndingInfo=documentLineEndings.inspect(value);sourceValue.value=value;if(!props.live)session?.syncExternalSource(localCollaboration?.toEditor(value)??value)});
 watch(()=>props.live,async()=>{await nextTick();sourceGeneration.value+=1;createSession()});
 watch(()=>props.readOnly,value=>session?.setReadOnly(value));
 watch(()=>props.files,()=>undefined);
@@ -192,17 +197,13 @@ function closePopups():void{blockMenuOpen.value=false;linkOpen.value=false;conte
 function closeLink():void{linkOpen.value=false;pendingImage.value=false}
 function updateLinkLabel(label:string):void{linkRequest.value={...linkRequest.value,label}}
 
-function normalizedSourceOffset(source:string,offset:number):number{
-  return source.slice(0,Math.max(0,Math.min(offset,source.length))).replace(/\r\n|\r|\n/g,'\n').length;
-}
-
 function editSourceRange(range:RichSourceRange):void{
   const currentRange=session?.resolveCurrentSourceRange(range)??range;
   session?.flushDeferredSource();
   sourceMode.value=true;
   sourceGeneration.value+=1;
   closePopups();
-  void nextTick(()=>sourceEditor.value?.selectRange(normalizedSourceOffset(sourceValue.value,currentRange.from),normalizedSourceOffset(sourceValue.value,currentRange.to)));
+  void nextTick(()=>sourceEditor.value?.selectRange(currentRange.from,currentRange.to));
 }
 
 function openContextMenu(event:MouseEvent):void{
@@ -245,16 +246,18 @@ function applyLink(value:{href:string;label:string}):void{
 function removeLink():void{session?.removeLink();closeLink()}
 
 function openLinkedTarget(href:string):void{
-  if(/^(?:https?:)?\/\//i.test(href)){window.open(href,'_blank','noopener,noreferrer');return}
-  props.onNavigate?.(href);
+  const target=linkTargets.normalize(href);
+  if(!target){closeLink();return}
+  if(linkTargets.isExternal(target))props.onOpenExternal?.(target);
+  else if(!target.startsWith('#'))props.onNavigate?.(target);
   closeLink();
 }
 
 function addProperty():void{
   if(props.readOnly||!session)return;
-  const source=sourceValue.value;
-  const eol=source.startsWith('---\r\n')?'\r\n':'\n';
-  const match=/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(source);
+  const source=session.currentSource;
+  const eol='\n';
+  const match=/^---\n[\s\S]*?\n---(?:\n|$)/.exec(source);
   let next:string;
   if(match){const close=match[0].lastIndexOf(`${eol}---`),from=close+eol.length;next=source.slice(0,from)+`property: value${eol}`+source.slice(from)}
   else next=`---${eol}property: value${eol}---${eol}${source}`;
