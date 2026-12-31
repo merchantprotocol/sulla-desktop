@@ -25,6 +25,14 @@ export async function stopAgentJob(jobId: string, principal: StopPrincipalValue 
   const job = await getJob(jobId);
   const taskIndex = options.taskIndex;
   if (taskIndex !== undefined && (!Number.isInteger(taskIndex) || taskIndex < 0)) return { successBoolean: false, responseString: 'taskIndex must be a non-negative integer.' };
+  try {
+    // Ensure persisted mirror abort scopes are restored before a cascade or
+    // task stop mutates local status; otherwise a very early post-restart stop
+    // could settle the mirror without ever queuing the remote stop.
+    await agentJobProvider.startRemoteJobs();
+  } catch (error) {
+    return { successBoolean: false, responseString: `Cannot safely stop job while paired-Mac job recovery is unavailable: ${(error as Error).message}` };
+  }
   if (options.mode === 'wrap_up') {
     const authorization = await authorizeJobStop(jobId, principal);
     if (authorization === 'forbidden') return { successBoolean: false, responseString: `Cannot stop job "${ jobId }": it is owned by ${ job?.parentAgentId ?? job?.parentChannel ?? 'another agent' }.` };

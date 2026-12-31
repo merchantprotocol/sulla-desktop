@@ -6,6 +6,7 @@ import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
 import type { AgentJobCheckin, AgentJobTaskTelemetry } from '../../database/models/AgentJobMessagingModel';
 import type { ConversationTitleRepository } from '../Repositories/ConversationTitleRepository';
 import type { AgentJobReviewItem } from '../Repositories/AgentJobReviewItemRepository';
+import type { AgentJobRemoteLink } from './remoteJobs/AgentJobRemoteLinkRepository';
 import type { AgentStateService } from './AgentStateService';
 import { AgentLineageIndex } from './AgentLineageIndex';
 import type { FleetJobView, FleetReviewItemView, FleetTaskView } from './AgentFleetTypes';
@@ -20,6 +21,10 @@ export interface AgentFleetTelemetryReader {
 /** Reads open tracked review items; closed items are excluded by the reader. */
 export interface AgentFleetReviewReader {
   openReviewItemsForTasks(jobIds: string[]): Promise<Record<string, AgentJobReviewItem[]>>;
+}
+
+export interface AgentFleetRemoteLinkReader {
+  listForJobs(jobIds: readonly string[]): Promise<AgentJobRemoteLink[]>;
 }
 
 export interface AgentFleetRequest {
@@ -46,6 +51,7 @@ interface FleetReadContext {
   stranded: Map<string, { stateKey: string; reason: string }>;
   openTasksOnly: boolean;
   reviews: Record<string, AgentJobReviewItem[]>;
+  remoteLinks: Map<string, AgentJobRemoteLink>;
 }
 
 /** Authoritative, lineage-enriched fleet read model consumed by agent supervision tools. */
@@ -63,6 +69,7 @@ export class AgentFleetProjectionService {
     private readonly stranded?: { deliveredForManagers(): Promise<Map<string, { stateKey: string; reason: string }>> },
     private readonly activity = new AgentTaskActivityProjector({ lastActivityAt: () => undefined }, now),
     private readonly reviews?: AgentFleetReviewReader,
+    private readonly remoteLinks?: AgentFleetRemoteLinkReader,
   ) {}
 
   async list(request: AgentFleetRequest): Promise<FleetJobView[]> {
@@ -156,8 +163,12 @@ export class AgentFleetProjectionService {
   ): Promise<FleetJobView[]> {
     const index = new AgentLineageIndex(all);
     const roots = [...new Set(selected.map(job => index.lineage(job).rootThreadId).filter((value): value is string => !!value))];
-    const titles = await this.titles.titlesForThreadIds(roots);
-    const view: FleetReadContext = { index, waits: new DescendantWaitCounter(index), titles, detailed, stranded, openTasksOnly, reviews };
+    const [titles, remoteLinkRows] = await Promise.all([
+      this.titles.titlesForThreadIds(roots),
+      this.remoteLinks?.listForJobs(selected.map(job => job.jobId)) ?? Promise.resolve([]),
+    ]);
+    const remoteLinks = new Map(remoteLinkRows.map(link => [`${ link.localJobId }#${ link.localTaskIndex }`, link]));
+    const view: FleetReadContext = { index, waits: new DescendantWaitCounter(index), titles, detailed, stranded, openTasksOnly, reviews, remoteLinks };
     return selected
       .map(job => this.jobView(job, view, telemetry[job.jobId] ?? {}))
       .filter(job => !openTasksOnly || job.tasks.length > 0);
@@ -197,6 +208,7 @@ export class AgentFleetProjectionService {
   private taskView(job: AgentJob, task: AgentJobTask, taskIndex: number, fields: FleetObject, context: FleetReadContext, telemetry?: AgentJobTaskTelemetry): FleetTaskView {
     const { detailed, stranded: strandedMap } = context;
     const stranded = strandedMap.get(`${ job.jobId }#${ taskIndex }`);
+    const remoteLink = context.remoteLinks.get(`${ job.jobId }#${ taskIndex }`);
     const latestCheckin = telemetry?.latestCheckin ?? null;
     const startedAt = task.startedAt ?? job.createdAt;
     const activity = this.activity.project(job, task, taskIndex, latestCheckin, telemetry?.lastMessageDeliveredAt ?? null);
@@ -206,7 +218,8 @@ export class AgentFleetProjectionService {
       label: task.label,
       taskId: task.taskId,
       status: activity.state,
-      lifecycleStatus: task.status,
+      lifecycleStatus: task.lifecycleStatus ?? task.status,
+      ...(task.stateReason ? { stateReason: task.stateReason } : {}),
       state: activity.state,
       visibility: task.visibility ?? job.visibility ?? 'hidden',
       promotedToTab: task.promotedToTab === true,
@@ -220,6 +233,13 @@ export class AgentFleetProjectionService {
       lastActivityAt: new Date(activity.lastActivityAt).toISOString(),
       elapsed: this.elapsed(task.startedAt ?? job.createdAt, task.finishedAt),
       threadId: task.threadId ?? null,
+      ...(remoteLink ? {
+        device: { id: remoteLink.peerDeviceId, name: remoteLink.peerDeviceName },
+        linkState: remoteLink.linkState,
+        remoteJobId: remoteLink.remoteJobId,
+        stopReceipt: remoteLink.stopReceipt,
+        stopPending: Boolean(remoteLink.stopSentAt && !remoteLink.stopReceipt),
+      } : {}),
       branch: task.branch ?? null,
       lastState: task.lastState ?? null,
       parentJobId: fields.parentJobId as string | null,

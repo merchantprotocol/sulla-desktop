@@ -15,6 +15,8 @@ export class RemoteJobInboxProcessor {
   private started = false;
   private urgentDrain?: Promise<void>;
   private normalDrain?: Promise<void>;
+  private urgentRerun = false;
+  private normalRerun = false;
 
   constructor(
     private readonly inbox: Pick<RemoteJobInboxRepository, 'nextPerPeer' | 'findResultParts' | 'markProcessed' | 'markProcessedMany' | 'markFailed' | 'markFailedMany'> = new RemoteJobInboxRepository(),
@@ -28,13 +30,42 @@ export class RemoteJobInboxProcessor {
   }
 
   start(): void { this.started = true; this.wake(); }
-  stop(): void { this.started = false; }
+  stop(): void { this.started = false; this.urgentRerun = false; this.normalRerun = false; }
 
   /** Fire-and-forget by design: link handlers only persist inbox rows and never run launches. */
   wake(): void {
     if (!this.started) return;
-    if (!this.urgentDrain) this.urgentDrain = this.drain(true).finally(() => { this.urgentDrain = undefined; });
-    if (!this.normalDrain) this.normalDrain = this.drain(false).finally(() => { this.normalDrain = undefined; });
+    if (this.urgentDrain) this.urgentRerun = true;
+    else this.startUrgentDrain();
+    if (this.normalDrain) this.normalRerun = true;
+    else this.startNormalDrain();
+  }
+
+  private startUrgentDrain(): void {
+    const drain = this.drain(true);
+    this.urgentDrain = drain.finally(() => {
+      this.urgentDrain = undefined;
+      if (this.started && this.urgentRerun) {
+        this.urgentRerun = false;
+        this.startUrgentDrain();
+      }
+    });
+  }
+
+  private startNormalDrain(): void {
+    const urgent = this.urgentDrain;
+    const drain = (async() => {
+      if (urgent) await urgent;
+      while (this.urgentDrain) await this.urgentDrain;
+      if (this.started) await this.drain(false);
+    })();
+    this.normalDrain = drain.finally(() => {
+      this.normalDrain = undefined;
+      if (this.started && this.normalRerun) {
+        this.normalRerun = false;
+        this.startNormalDrain();
+      }
+    });
   }
 
   private async drain(urgent: boolean): Promise<void> {
