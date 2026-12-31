@@ -28,6 +28,9 @@ export class OoxmlSpreadsheetPackageSaver {
     const currentIds = new Set(state.sheets.map(sheet => sheet.info.id));
 
     for (const sheet of state.sheets) {
+      // Read-only sheets may carry placeholder worksheet bytes (for example, chartsheets).
+      // Leave them out of the changed map so the ZIP writer copies their original records.
+      if (sheet.info.readOnly) continue;
       const bytes = sheet.part.write(sheet.overrides, sheet.freeze, sheet.columnWidths);
       const original = this.zip.hasPart(sheet.info.partName) ? this.zip.readPart(sheet.info.partName) : null;
 
