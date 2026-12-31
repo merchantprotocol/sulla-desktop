@@ -61,7 +61,7 @@ export class RemoteSpawnDispatcher {
     const device = resolution.device;
     const link = this.link();
     const pairedPeer = link.peer(device.deviceId);
-    if (!pairedPeer) throw new Error(`Device "${ device.name }" is no longer paired. Use agents/list_devices to refresh the paired Macs.`);
+    if (!pairedPeer) throw new Error(`Device "${ device.name }" is no longer paired. Use agents/list_paired_macs to refresh the paired Macs.`);
     const agentId = task.agentId?.trim() || parent.parentAgentId || parent.parentChannel;
     const taskRecord: AgentJobTask = {
       agentId,

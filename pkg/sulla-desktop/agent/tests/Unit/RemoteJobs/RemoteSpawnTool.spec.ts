@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Drives the real spawn_agent and list_devices tools, device directory, dispatcher
+// Drives the real spawn_agent and list_paired_macs tools, device directory, dispatcher
 // and abort scope over loopback Mac links. Only the durable stores are fakes.
 
 import '../../Support/TestHomeEnv';
@@ -15,7 +15,7 @@ import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
 import { MacLinkPort } from '../../../app/Services/remoteJobs/MacLinkPort';
 
 import { agentToolManifests } from '@pkg/agent/tools/agents/manifests';
-import { ListDevicesWorker } from '@pkg/agent/tools/agents/list_devices';
+import { ListPairedMacsWorker } from '@pkg/agent/tools/agents/list_paired_macs';
 import { SpawnAgentWorker } from '@pkg/agent/tools/agents/spawn_agent';
 import { RemoteDeviceDirectory } from '@pkg/agent/app/Services/remoteJobs/RemoteDeviceDirectory';
 import { RemoteSpawnDispatcher } from '@pkg/agent/app/Services/remoteJobs/RemoteSpawnDispatcher';
@@ -181,7 +181,7 @@ describe('spawn_agent refusals for a paired Mac', () => {
   });
 });
 
-describe('agents/list_devices', () => {
+describe('agents/list_paired_macs', () => {
   // Story: An agent can see which Macs it may target, without seeing pairing keys or tailnet identity
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, device targeting; acceptance AC13
   // Catches: the iMac missing, a revoked Mac still offered, or key and login details reaching a transcript
@@ -191,7 +191,7 @@ describe('agents/list_devices', () => {
     LoopbackMacLink.connect(w.local, old);
     w.local.revoke('mac-old');
 
-    const response: any = await (new ListDevicesWorker(new RemoteDeviceDirectory(w.local, () => 'MacBook')) as any)._validatedCall({});
+    const response: any = await (new ListPairedMacsWorker(new RemoteDeviceDirectory(w.local, () => 'MacBook')) as any)._validatedCall({});
 
     expect(response.result.devices.map((d: any) => [d.deviceId, d.name, d.self])).toEqual([
       ['mac-local', 'MacBook', true], ['mac-imac', 'iMac', false],

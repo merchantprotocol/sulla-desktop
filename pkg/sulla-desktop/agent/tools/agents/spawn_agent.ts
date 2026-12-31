@@ -446,7 +446,7 @@ export class SpawnAgentWorker extends BaseTool {
     const remoteTargets = new Map<SpawnTask, RemoteDeviceSummary>();
     for (const task of tasks) {
       if (task.targetDevice === undefined) continue;
-      if (typeof task.targetDevice !== 'string') return { successBoolean: false, responseString: 'targetDevice must be a paired Mac deviceId or exact name from agents/list_devices.' };
+      if (typeof task.targetDevice !== 'string') return { successBoolean: false, responseString: 'targetDevice must be a paired Mac deviceId or exact name from agents/list_paired_macs.' };
       const resolution = this.remoteDevices.resolve(task.targetDevice);
       if (!resolution.ok) return { successBoolean: false, responseString: resolution.error };
       if (resolution.device.self) { delete task.targetDevice; continue; }
