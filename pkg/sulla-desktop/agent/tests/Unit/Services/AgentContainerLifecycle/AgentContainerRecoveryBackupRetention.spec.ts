@@ -181,7 +181,7 @@ describe('AgentContainerRecoveryBackupRetention', () => {
 
     expect(backups.deleted).toEqual([`${ ROOT }/job-next-abcdef012346-2`]);
     expect(result).toMatchObject({ removedCount: 1, reclaimedBytes: 100, failures: 1 });
-    expect(logger.warnMessages).toContain(expect.stringContaining('name=job-oldest-abcdef012345-1'));
+    expect(logger.warnMessages).toEqual(expect.arrayContaining([expect.stringContaining('name=job-oldest-abcdef012345-1')]));
   });
 
   it('handles an unparseable guest listing as a failure for the pass owner to catch', async() => {

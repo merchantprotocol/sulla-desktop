@@ -300,6 +300,11 @@ export class AgentContainerPruner {
   }): Promise<AgentContainerPruneLastResult> {
     const { trigger, dryRun, startedAt, before, simulatedUsagePercent, inventory, lifecycle } = input;
     const { settings } = lifecycle;
+    const freeBefore = this.vmFreeBytes(before);
+    const usedBefore = this.vmUsedPercent(before);
+    const usedTrigger = settings.lowDiskTriggerUsedPercent;
+    const overUsedTrigger = usedTrigger !== undefined && usedBefore !== undefined && usedBefore >= usedTrigger;
+    const underTrigger = (freeBefore !== undefined && freeBefore <= settings.lowDiskTriggerFreeBytes) || overUsedTrigger;
     const mode: AgentContainerLifecycleMode = this.isLowDiskPass(input.path, before) ? 'low-disk' : 'timer';
     const path: AgentContainerPrunePath = mode === 'low-disk' || input.path === 'pressure' ? 'pressure' : 'timer';
     const skippedCounts: Record<string, number> = {};
