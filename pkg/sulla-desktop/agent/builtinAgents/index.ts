@@ -27,6 +27,7 @@ import path from 'node:path';
 import bundle from './builtin-agents.json';
 import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
 import { AgentModelCategoryPolicy } from '../languagemodels/AgentModelCategoryPolicy';
+import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
 
 import type { AgentCostTier, AgentDefinition, AgentModelSlot, AgentRunLocation, ModelPriorityEntry } from '../database/models/AgentDefinitionModel';
 
@@ -141,7 +142,7 @@ export function getBuiltinAgentSpecs(): BuiltinAgentSpec[] {
     name:        HeartbeatAgentDefinition.displayName,
     description: HeartbeatAgentDefinition.description,
     provider:    null,
-    runLocation: 'vm',
+    runLocation: 'container',
     card: {
       frontDoor:    false,
       whenToCall:   'Background Heartbeat operator; selected in Preferences → AI models → Defaults → Heartbeat.',
@@ -151,10 +152,10 @@ export function getBuiltinAgentSpecs(): BuiltinAgentSpec[] {
       costTier:     'low',
       canCall:      [],
     },
-    tools:   [],
+    tools:   [...FULL_AGENT_TOOL_NAMES],
     skills:  [],
     routines: [],
-    config:  { type: 'worker', front_door: false },
+    config:  { type: 'lead', front_door: false },
     prompt:  HeartbeatAgentDefinition.prompt,
   };
   // The persona and prompt have one source in HeartbeatAgentDefinition; replace any stale JSON
