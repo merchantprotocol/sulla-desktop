@@ -67,7 +67,8 @@ export class RemoteJobStateForwarder {
 
   private async sendStopReceipt(job: AgentJob, taskIndex: number, stoppedBy: AgentJob['stoppedBy'] | AgentJob['tasks'][number]['stoppedBy'], link: AgentJobRemoteLink): Promise<void> {
     const component = stoppedBy && typeof stoppedBy === 'object' && 'system' in stoppedBy ? stoppedBy.system : '';
-    // Revocation closes the link before local stop completes; there is no authorized route for a receipt.
+    // Revocation closes the link before local stop completes, so no authorized receipt can be sent.
+    // The parent mirror's peer-revoked handler marks the task lost and delivers its terminal wake instead.
     if (component === 'peer-revoked') return;
     if (component.startsWith('remote-job-stop:')) return;
     const wrapUp = component.startsWith('remote-wrap-up:');
