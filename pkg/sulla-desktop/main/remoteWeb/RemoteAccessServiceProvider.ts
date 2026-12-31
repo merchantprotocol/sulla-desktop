@@ -102,8 +102,12 @@ export class RemoteAccessServiceProvider {
   private ensure() {
     if (this.instance) return this.instance;
 
-    const auth = new RemoteAccessAuth(new SettingsRemoteAuthStorage());
-    const tailscale = new TailscaleServeService({ cliProvider: new BuiltInTailscaleCliProvider() });
+    const networkDnsDomain = this.getNetworkDnsDomain();
+    const auth = new RemoteAccessAuth(new SettingsRemoteAuthStorage(), undefined, networkDnsDomain);
+    const tailscale = new TailscaleServeService({
+      cliProvider:      new BuiltInTailscaleCliProvider(),
+      networkDnsDomain,
+    });
     const tabs = new RemoteTabRegistry(new ElectronRemoteTabWindowDispatcher());
     const chat = new RemoteChatBridge(
       () => new DesktopRemoteAgentChannelAdapter(),
@@ -123,6 +127,7 @@ export class RemoteAccessServiceProvider {
       heartbeat:          new DesktopRemoteHeartbeatController(),
       staticDir:          this.resolvePwaStaticDir(),
       getTailscaleStatus: () => coordinatorRef!.getLastTailscaleStatus(),
+      networkDnsDomain,
       getAppVersion:      () => {
         try { return app.getVersion(); } catch { return 'dev'; }
       },
@@ -145,6 +150,11 @@ export class RemoteAccessServiceProvider {
 
     this.instance = { coordinator, tabs, server };
     return this.instance;
+  }
+
+  private getNetworkDnsDomain(): string {
+    return process.env.SULLA_NET_DNS_DOMAIN?.trim().toLowerCase().replace(/^\.+|\.+$/g, '')
+      || 'n.sulladesktop.com';
   }
 
   private resolvePwaStaticDir(): string {
