@@ -494,6 +494,20 @@ describe('container-vault network-token fallback and account-scoped revocation (
     expect(t.commands.some(c => c.includes('--force-reauth') && c.includes('--login-server=http://127.0.0.1:43123/'))).toBe(true);
   });
 
+  it('writes the .sulla-net-v1 marker on a fresh state directory so subsequent restarts preserve tailscaled.state (B1)', async() => {
+    const stateDirectory = path.join(userData, 'tailscale');
+    const t = rig();
+    await t.tailscale.start();
+
+    await expect(fs.stat(path.join(stateDirectory, '.sulla-net-v1'))).resolves.toBeDefined();
+    await fs.writeFile(path.join(stateDirectory, 'tailscaled.state'), 'sulla-net-profile');
+    await t.tailscale.stop();
+    await t.tailscale.start();
+
+    await expect(fs.readFile(path.join(stateDirectory, 'tailscaled.state'), 'utf8')).resolves.toBe('sulla-net-profile');
+    await expect(fs.stat(path.join(stateDirectory, 'tailscaled.state.legacy-backup'))).rejects.toThrow();
+  });
+
   it('stops the built-in daemon as well as netd when Sulla Cloud signs out (B2)', async() => {
     let signedIn = true;
     const t = rig({ cloudSession: { isSignedIn: async() => signedIn } });

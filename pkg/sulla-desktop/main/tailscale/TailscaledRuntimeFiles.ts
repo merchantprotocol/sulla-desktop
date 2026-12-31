@@ -100,8 +100,8 @@ export class TailscaledRuntimeFiles {
       if (details.isFile() || details.isSymbolicLink()) {
         await this.renamePath(legacyStatePath, `${ legacyStatePath }.legacy-backup`);
       }
-      await this.writeText(markerPath, '1\n');
     } catch { /* fresh state directory with no legacy tailscaled.state */ }
+    await this.writeText(markerPath, '1\n');
   }
 
   async readProcessRecord(): Promise<TailscaledProcessRecord | null> {
