@@ -120,6 +120,112 @@ describe('Files surface renderer shim: iframes and keyboard pickers (round 2)', 
   });
 });
 
+describe('Files surface renderer shim: script-driven pickers (round 3)', () => {
+  // Story: S1 script-driven pickers (detached input.click(), showPicker()) never open OS popups over the human's screen
+  // Asked: 2026-12-31 · Source: Opus epic re-review round 2 must-fix (#5061)
+  // Catches: a detached <input type=file> clicked from script, which never passes through the document listeners
+  it('turns click() on detached picker inputs into a recorded no-op while ordinary inputs still click', () => {
+    surfaceState().dialogs.length = 0;
+    const file = document.createElement('input');
+    file.type = 'file';
+    const color = document.createElement('input');
+    color.type = 'COLOR';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    const clicks: string[] = [];
+    for (const input of [file, color, checkbox]) input.addEventListener('click', () => clicks.push(input.type));
+    file.click();
+    color.click();
+    checkbox.click();
+    expect(clicks).toEqual(['checkbox']);
+    expect(checkbox.checked).toBe(true);
+    expect(surfaceState().dialogs.map(({ type, message, result }) => [type, message, result])).toEqual([['picker', 'file', false], ['picker', 'color', false]]);
+  });
+
+  it('turns showPicker() on inputs and selects into a recorded no-op', () => {
+    // jsdom has no showPicker; give it a native one that would "open" a picker, as Chromium does, then re-inject.
+    const opened: string[] = [];
+    for (const proto of [HTMLInputElement.prototype, HTMLSelectElement.prototype] as any[]) {
+      if (!('showPicker' in proto)) proto.showPicker = function(this: HTMLElement) { opened.push(this.tagName); };
+    }
+    new Function(script)();
+    surfaceState().dialogs.length = 0;
+    const date = document.createElement('input');
+    date.type = 'date';
+    const select = document.createElement('select');
+    (date as any).showPicker();
+    (select as any).showPicker();
+    expect(opened).toEqual([]);
+    expect(surfaceState().dialogs.map(({ type, message, result }) => [type, message, result])).toEqual([['picker', 'date', false], ['picker', 'select', false]]);
+  });
+});
+
+describe('Files surface renderer shim: main-process dialog backstop (round 3)', () => {
+  class FakeDebugger {
+    attached = true;
+    readonly listeners: Array<(...args: any[]) => void> = [];
+    readonly sendCommand = vi.fn(async(..._args: any[]) => ({}));
+    isAttached() { return this.attached; }
+    on(_event: string, listener: (...args: any[]) => void) { this.listeners.push(listener); }
+    removeListener(_event: string, listener: (...args: any[]) => void) { this.listeners.splice(this.listeners.indexOf(listener), 1); }
+  }
+  const setup = async() => {
+    const debuggerApi = new FakeDebugger();
+    const scripts: string[] = [];
+    const wc = { isDestroyed: () => false, debugger: debuggerApi, executeJavaScript: vi.fn(async(source: string) => { scripts.push(source); }) } as any;
+    await new FilesSurfaceRendererShim().installBeforeNavigation(wc);
+    return { debuggerApi, wc, scripts, emit: (...args: any[]) => debuggerApi.listeners[0]({}, ...args) };
+  };
+
+  // Story: S1 a native file chooser never opens from the hidden surface, in the page or in any frame
+  // Asked: 2026-12-31 · Source: Opus epic re-review round 2 must-fix (#5061)
+  // Catches: Page.setInterceptFileChooserDialog not enabled, so Chromium shows the OS file picker
+  it('intercepts file choosers on the page and on attached frames', async() => {
+    const { debuggerApi, emit } = await setup();
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.setInterceptFileChooserDialog', { enabled: true });
+    emit('Target.attachedToTarget', { sessionId: 'frame-9', targetInfo: { type: 'iframe' } });
+    await vi.waitFor(() => expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.setInterceptFileChooserDialog', { enabled: true }, 'frame-9'));
+  });
+
+  it('records an intercepted file chooser as refused and never accepts it', async() => {
+    const { debuggerApi, scripts, emit } = await setup();
+    debuggerApi.sendCommand.mockClear();
+    emit('Page.fileChooserOpened', { mode: 'selectMultiple', frameId: 'f' });
+    await vi.waitFor(() => expect(scripts).toHaveLength(1));
+    expect(scripts[0]).toContain('"type":"file-chooser"');
+    expect(scripts[0]).toContain('"message":"selectMultiple"');
+    expect(scripts[0]).toContain('"result":false');
+    expect(debuggerApi.sendCommand.mock.calls.map(([method]) => method)).not.toContain('Page.handleFileChooser');
+  });
+
+  // Story: S1 a JavaScript dialog the in-page shim missed is answered off-screen instead of blocking the renderer
+  // Asked: 2026-12-31 · Source: Opus epic re-review round 2 must-fix (#5061)
+  // Catches: a native alert/confirm left open (hung surface) or accepted (destructive confirm auto-approved)
+  it('dismisses missed JavaScript dialogs on the session they opened in, accepting only beforeunload', async() => {
+    const { debuggerApi, scripts, emit } = await setup();
+    debuggerApi.sendCommand.mockClear();
+    emit('Page.javascriptDialogOpening', { type: 'confirm', message: 'Delete everything?' }, 'frame-3');
+    await vi.waitFor(() => expect(scripts).toHaveLength(1));
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.handleJavaScriptDialog', { accept: false }, 'frame-3');
+    expect(scripts[0]).toContain('"type":"native-confirm"');
+    expect(scripts[0]).toContain('"result":false');
+
+    emit('Page.javascriptDialogOpening', { type: 'beforeunload', message: '' });
+    await vi.waitFor(() => expect(scripts).toHaveLength(2));
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.handleJavaScriptDialog', { accept: true }, undefined);
+    expect(scripts[1]).toContain('"type":"native-beforeunload"');
+  });
+
+  it('still records the dialog when the debugger already detached', async() => {
+    const { debuggerApi, scripts, emit } = await setup();
+    debuggerApi.sendCommand.mockClear();
+    debuggerApi.attached = false;
+    emit('Page.javascriptDialogOpening', { type: 'alert', message: 'hi' });
+    await vi.waitFor(() => expect(scripts).toHaveLength(1));
+    expect(debuggerApi.sendCommand).not.toHaveBeenCalled();
+  });
+});
+
 describe('Files surface renderer shim: pre-navigation install (round 2)', () => {
   class FakeDebugger {
     attached = true;
