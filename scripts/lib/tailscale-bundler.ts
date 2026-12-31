@@ -8,6 +8,7 @@
 
 import { createHash } from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 import { spawnFile } from '@pkg/utils/childProcess';
@@ -48,6 +49,8 @@ export interface GoCommandOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   capture: boolean;
+  /** Go executable to run; defaults to `go` on PATH. */
+  goBinary?: string;
 }
 
 export interface TailscaleGoCommandRunner {
@@ -57,7 +60,7 @@ export interface TailscaleGoCommandRunner {
 class NodeTailscaleGoCommandRunner implements TailscaleGoCommandRunner {
   async run(args: string[], options: GoCommandOptions): Promise<string> {
     if (options.capture) {
-      const { stdout } = await spawnFile('go', args, {
+      const { stdout } = await spawnFile(options.goBinary ?? 'go', args, {
         cwd: options.cwd,
         env: options.env,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -65,9 +68,80 @@ class NodeTailscaleGoCommandRunner implements TailscaleGoCommandRunner {
 
       return stdout;
     }
-    await spawnFile('go', args, { cwd: options.cwd, env: options.env, stdio: 'inherit' });
+    await spawnFile(options.goBinary ?? 'go', args, { cwd: options.cwd, env: options.env, stdio: 'inherit' });
 
     return '';
+  }
+}
+
+/**
+ * Finds the exact pinned Go toolchain for the Tailscale build without the human managing Go by hand.
+ * Order: `go` on PATH when it is the pin, then ~/sdk/go<pin>/bin/go, then installs it through
+ * golang.org/dl/go<pin> using whatever `go` is on PATH. Every probe runs with GOTOOLCHAIN=local so
+ * the result is the exact pinned toolchain, never a silently downloaded or drifted one.
+ */
+export class PinnedGoToolchainResolver {
+  constructor(
+    private readonly runner: TailscaleGoCommandRunner,
+    private readonly homeDirectory: string = os.homedir(),
+    private readonly fileExists: (file: string) => boolean = file => fs.existsSync(file),
+  ) {}
+
+  /** Returns the Go executable to use for the pinned version, installing it when needed. */
+  async resolve(goVersion: string, env: NodeJS.ProcessEnv): Promise<string> {
+    const wanted = `go${ goVersion }`;
+    const probeEnv = this.hostEnv(env);
+    const pathVersion = await this.version('go', probeEnv);
+
+    if (pathVersion === wanted) return 'go';
+
+    const sdkGo = path.join(this.homeDirectory, 'sdk', wanted, 'bin', 'go');
+
+    if (!this.fileExists(sdkGo)) {
+      if (pathVersion === undefined) {
+        throw new Error(`Go is not installed; the Mac build needs Go ${ goVersion }. Install it with: brew install go && go install golang.org/dl/${ wanted }@latest && ${ wanted } download`);
+      }
+      console.log(`Go on PATH is ${ pathVersion || 'unknown' }; installing pinned ${ wanted } with golang.org/dl.`);
+      await this.install(wanted, probeEnv);
+    } else if (pathVersion !== undefined) {
+      console.log(`Go on PATH is ${ pathVersion || 'unknown' }; using pinned ${ sdkGo }.`);
+    }
+
+    const sdkVersion = this.fileExists(sdkGo) ? await this.version(sdkGo, probeEnv) : undefined;
+
+    if (sdkVersion !== wanted) {
+      throw new Error(`Go toolchain mismatch: expected ${ wanted } at ${ sdkGo }, got ${ sdkVersion || 'no version' }.`);
+    }
+
+    return sdkGo;
+  }
+
+  private async install(wanted: string, env: NodeJS.ProcessEnv): Promise<void> {
+    await this.runner.run(['install', `golang.org/dl/${ wanted }@latest`], { cwd: this.homeDirectory, env, capture: false });
+    const [goBin = '', goPath = ''] = (await this.runner.run(
+      ['env', 'GOBIN', 'GOPATH'],
+      { cwd: this.homeDirectory, env, capture: true },
+    )).split(/\r?\n/).map(line => line.trim());
+    const binDirectory = goBin || path.join(goPath.split(path.delimiter)[0] || path.join(this.homeDirectory, 'go'), 'bin');
+
+    await this.runner.run(['download'], { cwd: this.homeDirectory, env, capture: false, goBinary: path.join(binDirectory, wanted) });
+  }
+
+  private async version(goBinary: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+    try {
+      return (await this.runner.run(['env', 'GOVERSION'], { cwd: this.homeDirectory, env, capture: true, goBinary })).trim();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Host-native environment: installs the toolchain for this Mac, not the cross-compile target. */
+  private hostEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    const host: NodeJS.ProcessEnv = { ...env, GOTOOLCHAIN: 'local' };
+
+    for (const variable of ['GOOS', 'GOARCH', 'CGO_ENABLED', 'GOWORK']) delete host[variable];
+
+    return host;
   }
 }
 
@@ -77,13 +151,15 @@ export class TailscaleBinaryBundler {
   private readonly licensePath: string;
   private readonly netshimDirectory: string;
   private readonly runner: TailscaleGoCommandRunner;
+  private readonly goResolver: PinnedGoToolchainResolver;
   private readonly buildTags = 'ts_omit_captiveportal,ts_omit_clientupdate,ts_omit_logtail';
 
-  constructor(private readonly root = process.cwd(), runner?: TailscaleGoCommandRunner) {
+  constructor(private readonly root = process.cwd(), runner?: TailscaleGoCommandRunner, goResolver?: PinnedGoToolchainResolver) {
     this.pinPath = path.join(root, 'packaging', 'tailscale-version.json');
     this.licensePath = path.join(root, 'LICENSES', 'Tailscale-BSD-3-Clause.txt');
     this.netshimDirectory = path.join(root, 'packages', 'sulla-netshim');
     this.runner = runner ?? new NodeTailscaleGoCommandRunner();
+    this.goResolver = goResolver ?? new PinnedGoToolchainResolver(this.runner);
   }
 
   async ensureBuilt(arch: string): Promise<void> {
@@ -127,17 +203,18 @@ export class TailscaleBinaryBundler {
       for (const variable of ['GOFLAGS', 'GONOSUMDB', 'GONOSUMCHECK', 'GOPRIVATE', 'GOINSECURE', 'GONOPROXY']) {
         delete env[variable];
       }
+      const goBinary = await this.goResolver.resolve(pin.goVersion, env);
 
       const goVersion = (await this.runner.run(
         ['env', 'GOVERSION'],
-        { cwd: moduleDirectory, env, capture: true },
+        { cwd: moduleDirectory, env, capture: true, goBinary },
       )).trim();
       if (goVersion !== `go${ pin.goVersion }`) {
         throw new Error(`Go toolchain mismatch: expected go${ pin.goVersion }, got ${ goVersion || 'no version' }.`);
       }
       const netshimGoVersion = (await this.runner.run(
         ['env', 'GOVERSION'],
-        { cwd: this.netshimDirectory, env, capture: true },
+        { cwd: this.netshimDirectory, env, capture: true, goBinary },
       )).trim();
       if (netshimGoVersion !== `go${ pin.goVersion }`) {
         throw new Error(`sulla-netd Go toolchain mismatch: expected go${ pin.goVersion }, got ${ netshimGoVersion || 'no version' }.`);
@@ -145,7 +222,7 @@ export class TailscaleBinaryBundler {
 
       const moduleDownload = await this.runner.run(
         ['mod', 'download', '-json', `tailscale.com@${ pin.version }`],
-        { cwd: moduleDirectory, env, capture: true },
+        { cwd: moduleDirectory, env, capture: true, goBinary },
       );
       let source: GoModuleDownload;
 
@@ -163,7 +240,7 @@ export class TailscaleBinaryBundler {
       // go.sum and verifies every module against GOSUMDB; without it the readonly build below fails.
       await this.runner.run(
         ['get', `tailscale.com/cmd/tailscale@${ pin.version }`, `tailscale.com/cmd/tailscaled@${ pin.version }`],
-        { cwd: moduleDirectory, env, capture: false },
+        { cwd: moduleDirectory, env, capture: false, goBinary },
       );
 
       const goSum = (await fs.promises.readFile(path.join(moduleDirectory, 'go.sum'), 'utf8'))
@@ -184,7 +261,7 @@ export class TailscaleBinaryBundler {
       for (const command of ['tailscale', 'tailscaled']) {
         await this.runner.run(
           ['build', `-tags=${ this.buildTags }`, '-trimpath', `-ldflags=${ ldflags }`, '-o', path.join(stage, command), `tailscale.com/cmd/${ command }`],
-          { cwd: moduleDirectory, env, capture: false },
+          { cwd: moduleDirectory, env, capture: false, goBinary },
         );
       }
       await this.runner.run(
@@ -192,7 +269,7 @@ export class TailscaleBinaryBundler {
           'build', '-mod=readonly', `-tags=${ this.buildTags }`, '-trimpath', '-ldflags=-s -w',
           '-o', path.join(stage, 'sulla-netd'), './cmd/sulla-netd',
         ],
-        { cwd: this.netshimDirectory, env, capture: false },
+        { cwd: this.netshimDirectory, env, capture: false, goBinary },
       );
 
       const sourceLicense = await fs.promises.readFile(this.licensePath);
