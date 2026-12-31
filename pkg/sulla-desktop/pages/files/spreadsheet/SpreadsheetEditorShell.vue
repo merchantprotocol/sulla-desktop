@@ -272,21 +272,44 @@ onBeforeUnmount(() => {
   void controller.flushAndDispose();
 });
 
-let observedGridHeader:HTMLElement | null = null;
+let observedGridCanvas:HTMLElement | null = null;
+let gridMeasureRetries = 0;
 
-// The Univer formula bar sits above the sheet's column headers, so the filter arrows start below it.
+// The sheet canvas (column headers + cells) is the largest canvas Univer renders; the formula bar has its own,
+// smaller canvas above it. Filter arrows sit on the sheet canvas's top edge, which is the column-header row.
+function findSheetCanvas(root:HTMLElement):HTMLElement | null {
+  let best:HTMLElement | null = null;
+  let bestArea = 0;
+
+  for (const canvas of Array.from(root.querySelectorAll<HTMLElement>('canvas'))) {
+    const rect = canvas.getBoundingClientRect();
+    const area = rect.width * rect.height;
+
+    if (area > bestArea) {
+      best = canvas;
+      bestArea = area;
+    }
+  }
+
+  return best;
+}
+
 function measureGridFrame():void {
   const root = gridRoot.value;
 
   gridWidth.value = root?.clientWidth ?? 0;
-  const header = root?.querySelector<HTMLElement>('header.univer-w-screen') ?? null;
+  const canvas = root ? findSheetCanvas(root) : null;
 
-  if (header !== observedGridHeader) {
-    if (observedGridHeader) resizeObserver?.unobserve(observedGridHeader);
-    if (header) resizeObserver?.observe(header);
-    observedGridHeader = header;
+  if (canvas !== observedGridCanvas) {
+    if (observedGridCanvas) resizeObserver?.unobserve(observedGridCanvas);
+    if (canvas) resizeObserver?.observe(canvas);
+    observedGridCanvas = canvas;
   }
-  gridHeaderTop.value = header && root ? Math.max(0, header.getBoundingClientRect().bottom - root.getBoundingClientRect().top) : 0;
+  if (!canvas && root && gridMeasureRetries < 20) {
+    gridMeasureRetries += 1;
+    window.requestAnimationFrame(() => { measureGridFrame(); });
+  }
+  gridHeaderTop.value = canvas && root ? Math.max(0, canvas.getBoundingClientRect().top - root.getBoundingClientRect().top) : 0;
 }
 
 watch(() => state.value.activeSheetId, () => {
