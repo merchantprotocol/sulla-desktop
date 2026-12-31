@@ -150,9 +150,10 @@ describe.skipIf(!core.built || !hasDatabaseService)('Sheet database agent tools 
   it.each([
     ['the hidden row id column', 'id'],
     ['the very-hidden schema sheet', 'schema'],
+    ['an ordinary typed data cell', 'data'],
   ])('blocks files_sheet_write_range into %s', async(_label, target) => {
     const sheet = target === 'schema' ? SHEET_DB_SCHEMA_SHEET : 'Jobs';
-    const col = target === 'schema' ? 0 : fixture.headerCol('Jobs', SHEET_DB_ROW_ID_HEADER);
+    const col = target === 'schema' ? 0 : fixture.headerCol('Jobs', target === 'data' ? 'Job' : SHEET_DB_ROW_ID_HEADER);
     const cell = `${ String.fromCharCode(65 + col) }2`;
     const write = service(server).writeRange(FILE, {}, v1, sheet, cell, [['hijack']]);
 

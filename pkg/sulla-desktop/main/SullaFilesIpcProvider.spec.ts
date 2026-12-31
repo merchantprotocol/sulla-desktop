@@ -154,6 +154,12 @@ const PROXIED_CHANNELS = [
   'files-ui:import-path-references',
   'files:preview:open',
   'files:preview:revoke',
+  // Epic C: connected sheet page SDK bridge (C7/C8) and public page publish/revoke (C11).
+  'sheetdb:page:open',
+  'sheetdb:page:request',
+  'sheetdb:page:close',
+  'files-ui:publish-sheet-page',
+  'files-ui:revoke-sheet-page',
 ];
 const LIVE_CHANNELS = ['sulla-files:live-join', 'sulla-files:live-start', 'sulla-files:live-sync', 'sulla-files:live-leave'];
 
@@ -221,7 +227,8 @@ describe('SullaFilesIpcProvider', () => {
     expect(fileProvider.start).toHaveBeenCalledTimes(1);
     expect(registerUseCaseSuggestions).toHaveBeenCalledWith({ id: 'watcher' });
     expect(fileProvider.stop).not.toHaveBeenCalled();
-    desktop.onceWillQuit.mock.calls[0][0]();
+    // Quit runs every registered will-quit callback; the File Provider must stop exactly once among them.
+    for (const [onQuit] of desktop.onceWillQuit.mock.calls) onQuit();
     expect(fileProvider.stop).toHaveBeenCalledTimes(1);
   });
 
@@ -232,6 +239,7 @@ describe('SullaFilesIpcProvider', () => {
     protocol.isProtocolHandled.mockImplementation(() => { throw failure });
     new SullaFilesIpcProvider(deps).register();
     expect(logger.error).toHaveBeenCalledWith('Files media protocol failed to initialize:', failure);
+    expect(logger.error).toHaveBeenCalledWith('Connected sheet page SDK protocol failed to initialize:', failure);
     expect(ipc.handlers.size).toBe(PROXIED_CHANNELS.length);
   });
 
