@@ -20,8 +20,20 @@ export class AgentSessionDirectory {
   static readonly DEFAULT = '/run/secrets/sulla-agent';
   static readonly SHARED_ROOT = '/run/secrets/sulla-ws';
 
+  /** Command prefix that starts a process, and so all its children, without the variable. */
+  static readonly DROP_ENV: readonly string[] = ['env', '-u', AgentSessionDirectory.ENV];
+
   /** The env that selects `directory`: nothing for the default, the variable for a shared session. */
   static environment(directory: string): Record<string, string> {
     return directory === AgentSessionDirectory.DEFAULT ? {} : { [AgentSessionDirectory.ENV]: directory };
+  }
+
+  /**
+   * True when a container's saved env names the default. Launchers before this
+   * class did that, and the CLI in those containers refuses the value. Docker
+   * cannot change a container's env, so each command in one starts with DROP_ENV.
+   */
+  static namesDefault(containerEnv: unknown): boolean {
+    return Array.isArray(containerEnv) && containerEnv.includes(`${ AgentSessionDirectory.ENV }=${ AgentSessionDirectory.DEFAULT }`);
   }
 }
