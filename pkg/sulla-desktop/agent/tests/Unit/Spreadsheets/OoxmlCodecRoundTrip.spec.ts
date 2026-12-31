@@ -188,6 +188,19 @@ describe.skipIf(!codecs.built)('OOXML codec', () => {
     expect(comparator.integrityProblems(after)).toEqual(comparator.integrityProblems(before));
   });
 
+  // Story: Jonathon cannot break formulas or named ranges by renaming or deleting the sheet they point at
+  // Asked: 2026-12-30 · Source: Feature Brief B (B3, B9); refusal confirmed by the Epic B manager 2026-12-31
+  // Catches: a rename or delete that leaves a named range pointing at a sheet that is gone
+  it.each(['rename-sheet', 'delete-sheet'] as const)('refuses %s of a sheet a named range points at', (op) => {
+    const before = edgeCases();
+    const document = open(before);
+    const sheetId = sheet(document, 'Hidden').id;
+    const blocked = document.apply([op === 'rename-sheet' ? { op, sheetId, name: 'Rates' } : { op, sheetId }]);
+
+    expect(blocked).toHaveLength(1);
+    expect(document.save()).toMatchObject({ ok: true, unchanged: true });
+  });
+
   // Story: Jonathon cannot create duplicate or empty sheet names or delete every sheet so that the file stays openable
   // Asked: 2026-12-30 · Source: Feature Brief B (B3)
   // Catches: an invalid workbook being written, or part of a refused batch being applied
