@@ -17,8 +17,10 @@ interface IdempotencyEntry {
 }
 
 export type IdempotencyResult<T> =
-  | { kind: 'executed' | 'replayed'; value: T }
-  | { kind: 'conflict' | 'capacity' };
+  | { kind: 'executed'; value: T }
+  | { kind: 'replayed'; value: T }
+  | { kind: 'conflict' }
+  | { kind: 'capacity' };
 
 /** Keeps bounded, session-scoped idempotency results for Remote Access mutations. */
 export class RemoteIdempotencyStore {
