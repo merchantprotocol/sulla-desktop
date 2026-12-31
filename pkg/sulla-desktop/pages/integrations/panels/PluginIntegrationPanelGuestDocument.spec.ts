@@ -1,0 +1,85 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { JSDOM } from 'jsdom';
+import { describe, expect, it, vi } from 'vitest';
+
+import { PluginIntegrationPanelGuestDocument, PluginIntegrationPanelGuestTransport } from './PluginIntegrationPanelGuestDocument';
+
+/** Runs the real guest shell; the transport talks to it the way it talks to a webview. */
+function openGuest(panelHtml: string) {
+  const url = new PluginIntegrationPanelGuestDocument().toDataUrl(panelHtml);
+  const dom = new JSDOM(decodeURIComponent(url.slice(url.indexOf(',') + 1, url.lastIndexOf('#'))), { runScripts: 'dangerously' });
+  const frame = dom.window.document.querySelector('iframe')!;
+  const panel = frame.contentWindow as any;
+  const received = vi.fn();
+  panel.postMessage = received;
+  const transport = new PluginIntegrationPanelGuestTransport(() => ({
+    executeJavaScript: async(code: string) => dom.window.eval(code),
+  }) as any);
+  const say = (data: unknown, source: unknown = panel) => {
+    const event = new dom.window.MessageEvent('message', { data });
+    Object.defineProperty(event, 'source', { value: source });
+    dom.window.dispatchEvent(event);
+  };
+  const load = () => frame.dispatchEvent(new dom.window.Event('load'));
+  return { dom, frame, received, transport, say, load };
+}
+
+describe('PluginIntegrationPanelGuestDocument', () => {
+  // Story: a person can use a plugin's integration panel, contained, exactly as the plugin wrote it
+// Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+// Catches: the panel HTML or its CSP being altered or cut off, or the inner frame gaining popup, navigation or origin rights
+  it('loads the wrapped panel document unchanged into a scripts-only frame', () => {
+    const html = `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'"><!-- note -->
+<script>const s = "</script>";</script><script>run(\'\u2028 # % é\')</script></body></html>`;
+    const { dom, frame } = openGuest(html);
+    expect(frame.srcdoc).toBe(html);
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
+    dom.window.close();
+  });
+
+  // Story: a plugin's integration panel receives what Sulla sends it, even before it has finished loading
+// Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+// Catches: the theme message being lost because it arrived before the panel loaded
+  it('forwards host messages to the panel frame, holding early ones until it loads', async() => {
+    const { dom, received, transport, load } = openGuest('<p>panel</p>');
+    transport.postMessage({ type: 'sulla-integration-panel:init', isDark: true }, '*');
+    await Promise.resolve();
+    expect(received).not.toHaveBeenCalled();
+    load();
+    transport.postMessage({ type: 'sulla-integration-panel:settings', values: { a: 1 } }, '*');
+    await Promise.resolve();
+    expect(received.mock.calls.map(call => call[0])).toEqual([
+      { type: 'sulla-integration-panel:init', isDark: true },
+      { type: 'sulla-integration-panel:settings', values: { a: 1 } },
+    ]);
+    dom.window.close();
+  });
+
+  // Story: only a plugin's own panel can ask Sulla for anything, and only to resize or use its own settings
+// Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+// Catches: another window or an unapproved message type reaching the host, or a flooding panel growing the queue without limit
+  it('queues only the three approved messages from its own frame, up to a bound', async() => {
+    const { dom, transport, say, load } = openGuest('<p>panel</p>');
+    load();
+    const approved = [
+      { type: 'sulla-integration-panel:resize', height: 500 },
+      { type: 'sulla-integration-panel:get-settings' },
+      { type: 'sulla-integration-panel:set-settings', values: { a: 1 } },
+    ];
+    for (const source of [dom.window, null, {}]) say(approved[2], source);
+    for (const data of [null, 'resize', { type: 42 }, { type: 'sulla-integration-panel:vault-read' }]) say(data);
+    approved.forEach(data => say(data));
+    // Spread: the queue is an array from the guest window.
+    expect([...await transport.drain()]).toEqual(approved);
+    expect(await transport.drain()).toHaveLength(0);
+
+    for (let index = 0; index < 250; index++) say({ type: 'sulla-integration-panel:resize', height: index });
+    expect(await transport.drain()).toHaveLength(100);
+    expect(await transport.drain()).toHaveLength(0);
+    dom.window.close();
+  });
+});

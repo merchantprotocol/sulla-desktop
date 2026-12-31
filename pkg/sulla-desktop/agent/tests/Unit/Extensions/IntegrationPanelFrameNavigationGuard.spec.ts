@@ -6,264 +6,69 @@ import { EventEmitter } from 'node:events';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { INTEGRATION_PANEL_FRAME_NAME } from '../../../extensions/IntegrationPanelFrameContract';
 import { IntegrationPanelFrameNavigationGuard } from '@pkg/main/IntegrationPanelFrameNavigationGuard';
+import { INTEGRATION_PANEL_DATA_URL_MARKER, INTEGRATION_PANEL_GUEST_PARTITION } from '@pkg/shared/integrationPanelGuest';
 
-interface TestFrame {
-  frameTreeNodeId: number;
-  processId: number;
-  routingId: number;
-  name: string;
-  url: string;
-  origin?: string;
-  parent?: TestFrame;
-  framesInSubtree: TestFrame[];
-}
-
-function createMainFrame(): TestFrame {
-  const frame: TestFrame = {
-    frameTreeNodeId: 1,
-    processId: 3,
-    routingId: 4,
-    name: '',
-    url: 'app://./index.html',
-    framesInSubtree: [],
-  };
-  frame.framesInSubtree = [frame];
-  return frame;
-}
-
-function addChildFrame(mainFrame: TestFrame, frame: Omit<TestFrame, 'parent' | 'framesInSubtree'>): TestFrame {
-  const child: TestFrame = { ...frame, parent: mainFrame, framesInSubtree: [] };
-  mainFrame.framesInSubtree.push(child);
-  return child;
-}
+const source = `data:text/html;charset=utf-8,panel${ INTEGRATION_PANEL_DATA_URL_MARKER }`;
 
 class FakeWebContents extends EventEmitter {
   readonly setWebRTCIPHandlingPolicy = vi.fn();
+  readonly setWindowOpenHandler = vi.fn();
+  constructor(readonly session: object = {}) { super(); }
+  getURL(): string { return ''; }
+}
 
-  constructor(readonly mainFrame = createMainFrame()) {
-    super();
-  }
+function attach(guestSession?: object) {
+  const panelSession = {};
+  const host = new FakeWebContents();
+  new IntegrationPanelFrameNavigationGuard(panelSession as never).attach(host as never);
+  const guest = new FakeWebContents(guestSession ?? panelSession);
+  host.emit('will-attach-webview', {}, {}, { partition: INTEGRATION_PANEL_GUEST_PARTITION, src: source });
+  host.emit('did-attach-webview', {}, guest);
+  return { host, guest };
+}
+
+function navigate(guest: FakeWebContents, url: string, isMainFrame: boolean): boolean {
+  const preventDefault = vi.fn();
+  guest.emit('will-frame-navigate', { url, isMainFrame, preventDefault });
+  return preventDefault.mock.calls.length > 0;
 }
 
 describe('IntegrationPanelFrameNavigationGuard', () => {
-  // risk: plugin escape — a sandboxed panel cannot navigate itself to an external document.
-  it('prevents a plugin panel self-navigation to an external URL in the main process', () => {
-    const webContents = new FakeWebContents();
-    const frame = addChildFrame(webContents.mainFrame, {
-      frameTreeNodeId: 2,
-      processId: 7,
-      routingId: 9,
-      name: INTEGRATION_PANEL_FRAME_NAME,
-      url: 'about:srcdoc',
-    });
-    const guard = new IntegrationPanelFrameNavigationGuard();
-    guard.attach(webContents as never);
+  // Story: a person's own links and other app views keep working while a plugin panel is contained
+// Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+// Catches: the panel guard changing popup or network handling on the host page or on an unrelated webview
+  it('guards only guests in the panel session and leaves the host and other webviews alone', () => {
+    const { host, guest } = attach({});
+    for (const contents of [host, guest]) {
+      expect(contents.setWebRTCIPHandlingPolicy).not.toHaveBeenCalled();
+      expect(contents.setWindowOpenHandler).not.toHaveBeenCalled();
+    }
+    expect(navigate(guest, 'https://example.com', true)).toBe(false);
+    expect(attach().host.setWindowOpenHandler).not.toHaveBeenCalled();
+    expect(attach().host.setWebRTCIPHandlingPolicy).not.toHaveBeenCalled();
+  });
+
+  // Story: a plugin's panel cannot open popups, navigate away or leak the machine's network address
+// Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+// Catches: a guest popup, an external or repeat navigation, a redirect or direct WebRTC UDP getting through
+  it('contains the panel guest to its initial document', () => {
+    const { guest } = attach();
+    expect(guest.setWebRTCIPHandlingPolicy).toHaveBeenCalledWith('disable_non_proxied_udp');
+    expect(guest.setWindowOpenHandler.mock.calls[0][0]({ url: 'https://example.com' })).toEqual({ action: 'deny' });
+
+    expect(navigate(guest, source, true)).toBe(false);
+    expect(navigate(guest, 'about:srcdoc', false)).toBe(false);
+    expect(navigate(guest, 'about:blank', false)).toBe(false);
+
+    for (const url of [source, 'https://example.com', 'app://./index.html', 'file:///etc/passwd', 'about:blank']) {
+      expect(navigate(guest, url, true), url).toBe(true);
+    }
+    for (const url of ['https://example.com', 'app://./index.html', source]) {
+      expect(navigate(guest, url, false), url).toBe(true);
+    }
     const preventDefault = vi.fn();
-
-    webContents.emit('will-frame-navigate', {
-      frame,
-      isMainFrame: false,
-      url: 'https://example.com',
-      preventDefault,
-    });
-
+    guest.emit('will-redirect', { preventDefault });
     expect(preventDefault).toHaveBeenCalledOnce();
-  });
-
-  // risk: mutable frame name — a plugin cannot clear window.name after frame creation to evade navigation checks.
-  it('keeps the frame id recorded when plugin code changes its name after creation', () => {
-    const webContents = new FakeWebContents();
-    const frame = addChildFrame(webContents.mainFrame, {
-      frameTreeNodeId: 2,
-      processId: 7,
-      routingId: 9,
-      name: INTEGRATION_PANEL_FRAME_NAME,
-      url: 'about:blank',
-    });
-    const guard = new IntegrationPanelFrameNavigationGuard();
-    guard.attach(webContents as never);
-    webContents.emit('frame-created', {}, { frame });
-    frame.name = '';
-    frame.url = 'about:srcdoc';
-    const preventDefault = vi.fn();
-
-    webContents.emit('will-frame-navigate', {
-      frame,
-      isMainFrame: false,
-      url: 'https://example.com',
-      preventDefault,
-    });
-
-    expect(preventDefault).toHaveBeenCalledOnce();
-  });
-
-  // risk: missed initial commit — a srcdoc plugin frame with a cleared name is still recognized without a prior frame-created record.
-  it('recognizes an opaque srcdoc child when its name is empty at navigation time', () => {
-    const webContents = new FakeWebContents();
-    const frame = addChildFrame(webContents.mainFrame, {
-      frameTreeNodeId: 2,
-      processId: 7,
-      routingId: 9,
-      name: '',
-      url: 'about:srcdoc',
-      origin: 'null',
-    });
-    const guard = new IntegrationPanelFrameNavigationGuard();
-    guard.attach(webContents as never);
-    const preventDefault = vi.fn();
-
-    webContents.emit('will-frame-navigate', {
-      frame,
-      isMainFrame: false,
-      url: 'https://example.com',
-      preventDefault,
-    });
-
-    expect(preventDefault).toHaveBeenCalledOnce();
-  });
-
-  // risk: host frame compatibility — same-origin host srcdoc documents are not plugin frames.
-  it('does not track a same-origin about:srcdoc child as a plugin frame', () => {
-    const webContents = new FakeWebContents();
-    const frame = addChildFrame(webContents.mainFrame, {
-      frameTreeNodeId: 2,
-      processId: 7,
-      routingId: 9,
-      name: '',
-      url: 'about:srcdoc',
-      origin: 'app://.',
-    });
-    const guard = new IntegrationPanelFrameNavigationGuard();
-    guard.attach(webContents as never);
-    const preventDefault = vi.fn();
-
-    webContents.emit('will-frame-navigate', {
-      frame,
-      isMainFrame: false,
-      url: 'https://example.com',
-      preventDefault,
-    });
-
-    expect(preventDefault).not.toHaveBeenCalled();
-  });
-
-  // risk: host popup compatibility — Sulla's own noreferrer links remain usable with a plugin frame mounted.
-  it('allows a host noreferrer popup while a plugin frame is mounted', () => {
-    const webContents = new FakeWebContents();
-    const pluginFrame = addChildFrame(webContents.mainFrame, {
-      frameTreeNodeId: 2,
-      processId: 7,
-      routingId: 9,
-      name: INTEGRATION_PANEL_FRAME_NAME,
-      url: 'about:srcdoc',
-    });
-    const guard = new IntegrationPanelFrameNavigationGuard();
-    guard.attach(webContents as never);
-    webContents.emit('frame-created', {}, { frame: pluginFrame });
-
-    expect(guard.shouldBlockWindowOpen(webContents as never, {
-      url: 'https://example.com',
-      referrer: { url: '' },
-    })).toBe(false);
-    expect(guard.shouldBlockWindowOpen(webContents as never, {
-      url: 'https://example.com',
-      referrer: { url: 'app://./index.html' },
-    })).toBe(false);
-  });
-
-  // risk: redirect escape — a response redirect cannot move a known panel frame to a network document.
-  it('blocks redirects initiated by a previously identified plugin panel frame', () => {
-    const webContents = new FakeWebContents();
-    const frame = addChildFrame(webContents.mainFrame, {
-      frameTreeNodeId: 2,
-      processId: 7,
-      routingId: 9,
-      name: INTEGRATION_PANEL_FRAME_NAME,
-      url: 'about:srcdoc',
-    });
-    const guard = new IntegrationPanelFrameNavigationGuard();
-    guard.attach(webContents as never);
-    webContents.emit('will-frame-navigate', {
-      frame,
-      isMainFrame: false,
-      url: 'about:blank',
-      preventDefault: vi.fn(),
-    });
-    const preventDefault = vi.fn();
-
-    webContents.emit('will-redirect', { preventDefault }, {
-      url: 'https://example.com/redirect',
-      isMainFrame: false,
-      frame,
-    });
-
-    expect(preventDefault).toHaveBeenCalledOnce();
-  });
-
-  // risk: stale frame identity — a destroyed frame's browser-global id cannot leave redirect protection stale.
-  it('drops a tracked frame id after the frame leaves the live frame tree', () => {
-    const webContents = new FakeWebContents();
-    const frame = addChildFrame(webContents.mainFrame, {
-      frameTreeNodeId: 2,
-      processId: 7,
-      routingId: 9,
-      name: INTEGRATION_PANEL_FRAME_NAME,
-      url: 'about:srcdoc',
-    });
-    const guard = new IntegrationPanelFrameNavigationGuard();
-    guard.attach(webContents as never);
-    webContents.emit('frame-created', {}, { frame });
-    frame.name = '';
-    frame.origin = undefined;
-    frame.url = 'about:srcdoc';
-    webContents.mainFrame.framesInSubtree = [webContents.mainFrame];
-    const preventDefault = vi.fn();
-
-    webContents.emit('will-frame-navigate', {
-      frame,
-      isMainFrame: false,
-      url: 'https://example.com',
-      preventDefault,
-    });
-
-    expect(preventDefault).not.toHaveBeenCalled();
-  });
-
-  // risk: stale frame identity — renderer teardown clears plugin frame ids before a replacement process navigates.
-  it('clears tracked frame ids when the renderer process goes away', () => {
-    const webContents = new FakeWebContents();
-    const frame = addChildFrame(webContents.mainFrame, {
-      frameTreeNodeId: 2,
-      processId: 7,
-      routingId: 9,
-      name: INTEGRATION_PANEL_FRAME_NAME,
-      url: 'about:srcdoc',
-    });
-    const guard = new IntegrationPanelFrameNavigationGuard();
-    guard.attach(webContents as never);
-    webContents.emit('frame-created', {}, { frame });
-    frame.name = '';
-    webContents.emit('render-process-gone');
-    const preventDefault = vi.fn();
-
-    webContents.emit('will-frame-navigate', {
-      frame,
-      isMainFrame: false,
-      url: 'https://example.com',
-      preventDefault,
-    });
-
-    expect(preventDefault).not.toHaveBeenCalled();
-  });
-
-  // risk: network leaks — panels cannot expose direct WebRTC UDP addresses.
-  it('restricts WebRTC IP handling for the panel host contents', () => {
-    const webContents = new FakeWebContents();
-    const guard = new IntegrationPanelFrameNavigationGuard();
-    guard.attach(webContents as never);
-
-    expect(webContents.setWebRTCIPHandlingPolicy).toHaveBeenCalledWith('disable_non_proxied_udp');
   });
 });

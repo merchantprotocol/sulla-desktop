@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 const { browserWindowFromWebContents } = vi.hoisted(() => ({ browserWindowFromWebContents: vi.fn(() => null) }));
 vi.mock('electron', () => ({
-  default: { app: { isPackaged: true } },
+  default: { session: { fromPartition: () => ({}) }, app: { isPackaged: true } },
   app: { isPackaged: true },
   BrowserWindow: { fromWebContents: browserWindowFromWebContents },
   WebContentsView: class {
