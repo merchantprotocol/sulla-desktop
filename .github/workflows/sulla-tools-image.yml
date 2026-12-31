@@ -16,6 +16,8 @@ on:
       - 'pkg/sulla-desktop/runtime/**'
       - 'pkg/sulla-desktop/vault-broker/**'
       - 'pkg/sulla-desktop/utils/**'
+      - 'pkg/sulla-desktop/pages/files/spreadsheet/SpreadsheetCodecRegistry.ts'
+      - 'pkg/sulla-desktop/pages/files/SpreadsheetFileType.ts'
       - 'contracts/server-split/**'
       - '.github/workflows/sulla-tools-image.yml'
   push:
@@ -34,6 +36,8 @@ on:
       - 'pkg/sulla-desktop/runtime/**'
       - 'pkg/sulla-desktop/vault-broker/**'
       - 'pkg/sulla-desktop/utils/**'
+      - 'pkg/sulla-desktop/pages/files/spreadsheet/SpreadsheetCodecRegistry.ts'
+      - 'pkg/sulla-desktop/pages/files/SpreadsheetFileType.ts'
       - 'contracts/server-split/**'
       - 'scripts/contracts/write-base-image-metadata.mjs'
       - '.github/workflows/sulla-tools-image.yml'
