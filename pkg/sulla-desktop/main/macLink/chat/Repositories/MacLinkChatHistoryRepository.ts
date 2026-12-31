@@ -15,6 +15,8 @@ export type MacLinkChatHistoryRow = {
   status?: string;
   created_at: string;
   updated_at: string;
+  contentTruncated?: boolean;
+  contentLength?: number;
 };
 
 export type MacLinkChatHistoryPage = {
@@ -32,6 +34,8 @@ type HistoryScope = { accountId: string; workspaceId: string; hostDeviceId: stri
 
 const PAGE_SIZE = 100;
 const MAX_PAGE_BYTES = 400 * 1024;
+const MAX_ROW_CONTENT_CHARS = 16 * 1024;
+const MAX_CONTENT_PART_CHARS = 16 * 1024;
 const MESSAGE_ID = /^[A-Za-z0-9_.:%-]{1,200}$/;
 
 /** Reads a paired thread only from this Mac's local Postgres mirror. */
@@ -96,6 +100,26 @@ export class MacLinkChatHistoryRepository {
     return rows.map(row => ({ id: row.id, updatedAt: new Date(row.updated_at).getTime() })).filter(row => Number.isFinite(row.updatedAt));
   }
 
+  /** Returns a bounded, already-redacted slice for history rows too large for one link envelope. */
+  async contentPart(scope: HistoryScope, messageId: string, offset: number, length = MAX_CONTENT_PART_CHARS): Promise<{ messageId: string; offset: number; nextOffset: number; content: string; contentLength: number } | undefined> {
+    if (!this.isValidScope(scope) || !MESSAGE_ID.test(messageId) || !Number.isSafeInteger(offset) || offset < 0
+        || !Number.isSafeInteger(length) || length < 1 || length > MAX_CONTENT_PART_CHARS || !await this.ownsThread(scope)) return undefined;
+    const rows = await this.database.withStatementTimeout(8_000, () => this.database.query<{ content: string | null; role: string }>(`
+      SELECT m.content, m.role
+      FROM claude_messages m
+      JOIN claude_conversations c ON c.id = m.conversation_id AND c.contractor_id = m.contractor_id
+      WHERE c.id = $1 AND c.contractor_id = $2 AND c.relay_workspace_id = $3 AND c.relay_host_device_id = $4
+        AND c.deleted_at IS NULL AND m.deleted_at IS NULL AND m.id = $5
+        AND m.role IN ('user', 'assistant', 'tool')
+      LIMIT 1
+    `, [scope.conversationId, scope.accountId, scope.workspaceId, scope.hostDeviceId, messageId]));
+    const row = rows[0];
+    const content = row ? this.safeContent(row.role, row.content) : undefined;
+    if (!content || offset >= content.length) return undefined;
+    const part = content.slice(offset, offset + length);
+    return { messageId, offset, nextOffset: offset + part.length, content: part, contentLength: content.length };
+  }
+
   private async ownsThread(scope: HistoryScope): Promise<boolean> {
     const rows = await this.database.withStatementTimeout(8_000, () => this.database.query<{ id: string }>(`
       SELECT id FROM claude_conversations
@@ -129,13 +153,18 @@ export class MacLinkChatHistoryRepository {
     if (!MESSAGE_ID.test(row.id) || typeof row.content !== 'string') return undefined;
     const createdAt = this.iso(row.created_at);
     const updatedAt = this.iso(row.updated_at);
-    if (row.role === 'tool') {
-      const card = this.redactor.toolCardContent(row.content);
-      if (!card) return undefined;
-      return { id: row.id, content: card, role: 'tool', status: row.status, created_at: createdAt, updated_at: updatedAt };
-    }
-    if (row.role !== 'user' && row.role !== 'assistant') return undefined;
-    return { id: row.id, content: this.guard.sanitizeText(row.content), role: row.role, status: row.status, created_at: createdAt, updated_at: updatedAt };
+    const content = this.safeContent(row.role, row.content);
+    if (content === undefined) return undefined;
+    const contentTruncated = content.length > MAX_ROW_CONTENT_CHARS;
+    return { id: row.id, content: contentTruncated ? content.slice(0, MAX_ROW_CONTENT_CHARS) : content,
+      role: row.role as MacLinkChatHistoryRow['role'], status: row.status, created_at: createdAt, updated_at: updatedAt,
+      ...(contentTruncated ? { contentTruncated: true, contentLength: content.length } : {}) };
+  }
+
+  private safeContent(role: string, content: string | null): string | undefined {
+    if (typeof content !== 'string') return undefined;
+    if (role === 'tool') return this.redactor.toolCardContent(content);
+    return role === 'user' || role === 'assistant' ? this.guard.sanitizeText(content) : undefined;
   }
 
   private isValidScope(scope: HistoryScope): boolean {

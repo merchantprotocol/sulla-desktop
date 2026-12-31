@@ -4,9 +4,41 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 type Frame = Record<string, unknown>;
+type StreamBuffer = { snapshot: string; safeSnapshot: string };
 
 /** Keeps MacLink chat egress to text and explicitly allowlisted, non-actionable cards. */
 export class MacLinkChatEgressGuard {
+  private readonly streamBuffers = new Map<string, StreamBuffer>();
+
+  /** Hold back a rolling tail so credentials split across snapshots are never emitted piecemeal. */
+  streamSnapshot(streamId: string, snapshot: string): string | undefined {
+    if (!streamId || typeof snapshot !== 'string') return undefined;
+    let buffer = this.streamBuffers.get(streamId);
+    if (!buffer || !snapshot.startsWith(buffer.snapshot)) {
+      buffer = { snapshot: '', safeSnapshot: '' };
+      this.streamBuffers.set(streamId, buffer);
+    }
+    buffer.snapshot = snapshot;
+    let cutoff = Math.max(0, snapshot.length - 256);
+    const lastWhitespace = Math.max(snapshot.lastIndexOf(' ', cutoff), snapshot.lastIndexOf('\n', cutoff), snapshot.lastIndexOf('\t', cutoff));
+    if (lastWhitespace >= Math.max(0, cutoff - 256)) cutoff = lastWhitespace + 1;
+    const safeSnapshot = this.sanitizeText(snapshot.slice(0, cutoff));
+    if (safeSnapshot === buffer.safeSnapshot) return undefined;
+    buffer.safeSnapshot = safeSnapshot;
+    return safeSnapshot;
+  }
+
+  /** Flush the held tail before a terminal frame and clear per-run content from memory. */
+  flushStream(streamId: string): string | undefined {
+    const buffer = this.streamBuffers.get(streamId);
+    if (!buffer) return undefined;
+    this.streamBuffers.delete(streamId);
+    const safeSnapshot = this.sanitizeText(buffer.snapshot);
+    return safeSnapshot === buffer.safeSnapshot ? undefined : safeSnapshot;
+  }
+
+  clearStream(streamId: string): void { this.streamBuffers.delete(streamId) }
+
   sanitizeText(value: string): string {
     return value
       .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi, '[redacted private key]')
@@ -109,7 +141,9 @@ export class MacLinkChatEgressGuard {
       return [{ id: raw.id, role: raw.role, content,
         ...(typeof raw.status === 'string' ? { status: raw.status.slice(0, 64) } : {}),
         ...(typeof raw.created_at === 'string' ? { created_at: raw.created_at } : {}),
-        ...(typeof raw.updated_at === 'string' ? { updated_at: raw.updated_at } : {}) }];
+        ...(typeof raw.updated_at === 'string' ? { updated_at: raw.updated_at } : {}),
+        ...(raw.contentTruncated === true && Number.isSafeInteger(raw.contentLength) && Number(raw.contentLength) > content.length
+          ? { contentTruncated: true, contentLength: Number(raw.contentLength) } : {}) }];
     });
     const removedMessageIds = Array.isArray(value.removedMessageIds)
       ? [...new Set(value.removedMessageIds.filter((id): id is string => this.safeId(id)))].slice(0, 96)

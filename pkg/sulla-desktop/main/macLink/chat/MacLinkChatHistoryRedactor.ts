@@ -17,7 +17,7 @@ export class MacLinkChatHistoryRedactor {
 
   frame(value: Frame): Frame | undefined {
     const result = { ...value };
-    for (const key of ['content', 'delta', 'message', 'reason']) {
+    for (const key of ['content', 'message', 'reason']) {
       if (typeof result[key] === 'string') result[key] = this.secretGuard.sanitizeText(result[key] as string);
     }
     if (result.type === 'card') {
@@ -39,7 +39,9 @@ export class MacLinkChatHistoryRedactor {
       return [{ id: raw.id, content, role: raw.role,
         ...(typeof raw.status === 'string' ? { status: raw.status.slice(0, 64) } : {}),
         ...(typeof raw.created_at === 'string' ? { created_at: raw.created_at } : {}),
-        ...(typeof raw.updated_at === 'string' ? { updated_at: raw.updated_at } : {}) }];
+        ...(typeof raw.updated_at === 'string' ? { updated_at: raw.updated_at } : {}),
+        ...(raw.contentTruncated === true && Number.isSafeInteger(raw.contentLength) && Number(raw.contentLength) > content.length
+          ? { contentTruncated: true, contentLength: Number(raw.contentLength) } : {}) }];
     });
     const removedMessageIds = Array.isArray(value.removedMessageIds)
       ? [...new Set(value.removedMessageIds.filter((id): id is string => typeof id === 'string' && ID.test(id)))].slice(0, 96)

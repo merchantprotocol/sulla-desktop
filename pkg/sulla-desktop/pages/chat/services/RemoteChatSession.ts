@@ -477,6 +477,10 @@ export class RemoteChatSession {
   private async receive(frame: Frame): Promise<void> {
     if (this.disposed) return;
     const directBinding = this.bound.value && this.isMacLinkDevice(this.bound.value.deviceId);
+    if (frame.type === 'mac_link_peer_online' && typeof frame.deviceId === 'string') {
+      if (this.bound.value?.deviceId === frame.deviceId || this.selected.value?.id === frame.deviceId) void this.refresh();
+      return;
+    }
     if (frame.type === 'viewer_invalidated') { if (!directBinding) this.offline(true, true); return }
     if (frame.type === 'viewer_disconnected') { if (!directBinding || frame.transport === 'mac-link') this.offline(false, false); return }
     if (frame.type === 'relay_device_ready' && typeof frame.accountId === 'string' && typeof frame.workspaceId === 'string') {

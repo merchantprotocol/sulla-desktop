@@ -10,16 +10,21 @@ import type { MacLinkChatEgressGuard } from '@pkg/main/macLink/chat/MacLinkChatE
 import type { MacLinkChatMetrics } from '@pkg/main/macLink/chat/MacLinkChatMetrics';
 
 type Frame = Record<string, unknown>;
-type HistoryPage = { messages: unknown[]; removedMessageIds?: string[]; nextCursor: string; hasMore: boolean };
+type HistoryRow = Frame & { id: string; content: string; contentTruncated?: boolean; contentLength?: number };
+type HistoryPage = { messages: HistoryRow[]; removedMessageIds?: string[]; nextCursor: string; hasMore: boolean };
 type HistoryReply = { status: number; page?: HistoryPage };
 type PendingHistory = { peerId: PeerDeviceId; resolve: (reply: HistoryReply) => void; timer: ReturnType<typeof setTimeout> };
+type HistoryPartReply = { status: number; messageId?: string; offset?: number; nextOffset?: number; content?: string; contentLength?: number };
+type PendingHistoryPart = { peerId: PeerDeviceId; resolve: (reply: HistoryPartReply) => void; timer: ReturnType<typeof setTimeout> };
 
 /** Renderer-facing adapter for the existing remote-chat frame protocol over the durable MacLink channel. */
 export class MacLinkChatViewer {
   private readonly threadPeers = new Map<string, PeerDeviceId>();
   private readonly pendingHistory = new Map<string, PendingHistory>();
+  private readonly pendingHistoryParts = new Map<string, PendingHistoryPart>();
   private readonly streamOffsets = new Map<string, number>();
   private readonly runThreads = new Map<string, string>();
+  private stopEvents?: () => void;
 
   constructor(
     private readonly link: MacLink,
@@ -27,11 +32,39 @@ export class MacLinkChatViewer {
     private readonly guard: MacLinkChatEgressGuard,
     private readonly metrics: MacLinkChatMetrics,
     private readonly debug: (line: string) => void = () => undefined,
+    private readonly isAuthorizedPeer: (peerId: PeerDeviceId) => boolean = peerId => !!link.peer(peerId),
   ) {}
+
+  start(): void {
+    if (this.stopEvents) return;
+    this.stopEvents = this.link.on(event => {
+      if (event.type === 'route-changed') {
+        if (event.from !== 'offline' && event.to === 'offline') {
+          this.emit({ type: 'viewer_disconnected', transport: 'mac-link', deviceId: event.deviceId });
+        } else if (event.from === 'offline' && event.to !== 'offline') {
+          this.emit({ type: 'mac_link_peer_online', transport: 'mac-link', deviceId: event.deviceId });
+        }
+      }
+      if (event.type === 'peer-revoked') {
+        this.emit({ type: 'viewer_disconnected', transport: 'mac-link', deviceId: event.deviceId });
+        for (const key of this.streamOffsets.keys()) if (key.startsWith(`${ event.deviceId }:`)) this.streamOffsets.delete(key);
+        for (const key of this.runThreads.keys()) if (key.startsWith(`${ event.deviceId }:`)) this.runThreads.delete(key);
+      }
+    });
+  }
+
+  dispose(): void {
+    this.stopEvents?.();
+    this.stopEvents = undefined;
+    for (const pending of this.pendingHistory.values()) { clearTimeout(pending.timer); pending.resolve({ status: 503 }); }
+    for (const pending of this.pendingHistoryParts.values()) { clearTimeout(pending.timer); pending.resolve({ status: 503 }); }
+    this.pendingHistory.clear();
+    this.pendingHistoryParts.clear();
+  }
 
   canRoute(frame: Frame): boolean {
     const target = typeof frame.targetDeviceId === 'string' ? frame.targetDeviceId : '';
-    return !!target && !!this.link.peer(target);
+    return !!target && !!this.link.peer(target) && this.isAuthorizedPeer(target);
   }
 
   async send(frame: Frame): Promise<boolean> {
@@ -51,7 +84,7 @@ export class MacLinkChatViewer {
       const runId = String(command.userMessageId);
       this.runThreads.set(`${ target }:${ runId }`, conversationId);
       this.metrics.sent(runId);
-      const sent = await this.sendDurable(target, 'chat.command', command, runId, true);
+      const sent = await this.sendDurable(target, 'chat.command', command, runId, true, false, 15_000);
       if (!sent) {
         this.metrics.complete(runId);
         this.runThreads.delete(`${ target }:${ runId }`);
@@ -70,7 +103,7 @@ export class MacLinkChatViewer {
       if (typeof frame.clientRunId !== 'string') return false;
       this.metrics.stopRequested(frame.clientRunId);
       const sent = await this.sendDurable(target, 'chat.cancel', { conversationId, targetDeviceId: target, clientRunId: frame.clientRunId },
-        `cancel:${ conversationId }:${ frame.clientRunId }`, false, true);
+        `cancel:${ conversationId }:${ frame.clientRunId }`, false, true, 15_000);
       if (!sent) this.metrics.complete(frame.clientRunId);
       return sent;
     }
@@ -99,11 +132,26 @@ export class MacLinkChatViewer {
       const pending = this.pendingHistory.get(requestId);
       if (pending) { clearTimeout(pending.timer); this.pendingHistory.delete(requestId); pending.resolve({ status: 503 }); }
     }
-    return reply;
+    const result = await reply;
+    if (result.status !== 200 || !result.page) return result;
+    return await this.completeTruncatedRows(peerId, thread, result.page) ? result : { status: 503 };
   }
 
   receive(peerId: PeerDeviceId, type: string, body: unknown): void {
-    if (!this.link.peer(peerId)) return;
+    if (!this.link.peer(peerId) || !this.isAuthorizedPeer(peerId)) return;
+    if (type === 'chat.history.part') {
+      if (!this.isRecord(body) || typeof body.requestId !== 'string') return;
+      const pending = this.pendingHistoryParts.get(body.requestId);
+      if (!pending || pending.peerId !== peerId) return;
+      clearTimeout(pending.timer);
+      this.pendingHistoryParts.delete(body.requestId);
+      pending.resolve(typeof body.status === 'number'
+        ? { status: body.status }
+        : { status: 200, messageId: typeof body.messageId === 'string' ? body.messageId : undefined,
+          offset: Number(body.offset), nextOffset: Number(body.nextOffset), content: typeof body.content === 'string' ? body.content : undefined,
+          contentLength: Number(body.contentLength) });
+      return;
+    }
     if (type === 'chat.history.page' || type === 'chat.history.error') {
       if (!this.isRecord(body) || typeof body.requestId !== 'string') return;
       const pending = this.pendingHistory.get(body.requestId);
@@ -148,9 +196,50 @@ export class MacLinkChatViewer {
 
   metricsSnapshot(): ReturnType<MacLinkChatMetrics['snapshot']> { return this.metrics.snapshot() }
 
-  private async sendDurable(peerId: PeerDeviceId, type: string, body: unknown, id?: string, requireOnline = false, urgent = false): Promise<boolean> {
+  private async completeTruncatedRows(peerId: PeerDeviceId, conversationId: string, page: HistoryPage): Promise<boolean> {
+    for (const row of page.messages) {
+      if (!row.contentTruncated) continue;
+      if (!Number.isSafeInteger(row.contentLength) || Number(row.contentLength) <= row.content.length || Number(row.contentLength) > 8 * 1024 * 1024) return false;
+      let content = row.content;
+      let offset = content.length;
+      while (offset < Number(row.contentLength)) {
+        const part = await this.requestHistoryPart(peerId, conversationId, row.id, offset);
+        if (part.status !== 200 || part.messageId !== row.id || part.offset !== offset
+            || typeof part.content !== 'string' || !Number.isSafeInteger(part.nextOffset)
+            || Number(part.nextOffset) <= offset || Number(part.nextOffset) > Number(row.contentLength)
+            || part.contentLength !== row.contentLength) return false;
+        content += part.content;
+        offset = Number(part.nextOffset);
+      }
+      row.content = content;
+      delete row.contentTruncated;
+      delete row.contentLength;
+    }
+    return true;
+  }
+
+  private requestHistoryPart(peerId: PeerDeviceId, conversationId: string, messageId: string, offset: number): Promise<HistoryPartReply> {
+    const requestId = randomUUID();
+    const reply = new Promise<HistoryPartReply>(resolve => {
+      const timer = setTimeout(() => {
+        this.pendingHistoryParts.delete(requestId);
+        resolve({ status: 503 });
+      }, 12_000);
+      this.pendingHistoryParts.set(requestId, { peerId, resolve, timer });
+    });
+    void this.sendDurable(peerId, 'chat.history.part.request', { requestId, conversationId, messageId, offset }, requestId, true)
+      .then(sent => {
+        if (sent) return;
+        const pending = this.pendingHistoryParts.get(requestId);
+        if (pending) { clearTimeout(pending.timer); this.pendingHistoryParts.delete(requestId); pending.resolve({ status: 503 }); }
+      });
+    return reply;
+  }
+
+  private async sendDurable(peerId: PeerDeviceId, type: string, body: unknown, id?: string, requireOnline = false, urgent = false, ttlMs?: number): Promise<boolean> {
     try {
-      await this.link.send(peerId, 'chat', type, body, { ...(id ? { id } : {}), ...(requireOnline ? { requireOnline: true } : {}), ...(urgent ? { urgent: true } : {}) });
+      await this.link.send(peerId, 'chat', type, body, { ...(id ? { id } : {}), ...(requireOnline ? { requireOnline: true } : {}),
+        ...(urgent ? { urgent: true } : {}), ...(ttlMs ? { ttlMs } : {}) });
       return true;
     } catch (error) {
       if (!(error instanceof MacLinkError)) this.debug('MacLink chat request could not be queued');
@@ -175,7 +264,8 @@ export class MacLinkChatViewer {
 
   private isHistoryPage(value: unknown): value is HistoryPage {
     if (!this.isRecord(value)) return false;
-    return Array.isArray(value.messages) && typeof value.nextCursor === 'string' && value.nextCursor.length > 0 && typeof value.hasMore === 'boolean';
+    return Array.isArray(value.messages) && value.messages.every(row => this.isRecord(row) && typeof row.id === 'string' && typeof row.content === 'string')
+      && typeof value.nextCursor === 'string' && value.nextCursor.length > 0 && typeof value.hasMore === 'boolean';
   }
 
   private isRecord(value: unknown): value is Frame { return !!value && typeof value === 'object' && !Array.isArray(value) }
