@@ -132,7 +132,7 @@ export class MacLinkChatEgressGuard {
         return [{ id: thread.id, updatedAt: Number(thread.updatedAt) }];
       }) : [];
       return { type: 'relay_inventory_device', requestId: this.sanitizeText(value.requestId), device: {
-        id: device.id, name: this.sanitizeText(typeof device.name === 'string' ? device.name : 'Mac').slice(0, 100),
+        id: device.id, name: this.sanitizeText(typeof device.name === 'string' ? device.name : 'Device').slice(0, 100),
         models, threads, source: 'mac-link',
       } };
     }

@@ -255,7 +255,7 @@ export class MacPairingService implements ILanLinkSurface {
 
   async join(address: string, code: string): Promise<PairJoinResult> {
     const addressHint = this.parseAddress(address);
-    if (!addressHint) return this.failure('error', 'Enter a Mac hostname or IP address, with an optional port.');
+    if (!addressHint) return this.failure('error', 'Enter a device hostname or IP address, with an optional port.');
     let found: TailnetMacDiscoveryResult = { tailscale: 'not-running', selfAddresses: [], macs: [] };
     if (addressHint.usesTailnetNetwork) {
       try {
@@ -287,11 +287,11 @@ export class MacPairingService implements ILanLinkSurface {
       }
     }
     const normalizedCode = this.auth.normalizeMacPairingCode(code);
-    if (!normalizedCode) return this.failure('bad-code', 'Enter the eight-character code shown on the other Mac.');
+    if (!normalizedCode) return this.failure('bad-code', 'Enter the eight-character code shown on the other device.');
 
     let localListener: { port: number; status: TailnetProviderStatus };
     try { localListener = await this.ensureMacLinkListener() }
-    catch (error) { return this.failure('error', this.errorText(error, 'Could not enable the local Mac pairing endpoint.')) }
+    catch (error) { return this.failure('error', this.errorText(error, 'Could not enable the local device pairing endpoint.')) }
     try {
       const localDeviceId = await this.identity.deviceId();
       const nonce = this.authenticator.createChallenge();
@@ -299,17 +299,17 @@ export class MacPairingService implements ILanLinkSurface {
       const endpoint = new URL('/api/remote/v1/mac-pair/challenge', parsedAddress.url.origin).toString();
       let challengeResult: { status: number; body: unknown };
       try { challengeResult = await this.http.request(endpoint, 'GET', undefined, await this.tailnetSocketAgentForAddress(endpoint), 8_000) }
-      catch (error) { return this.failure('unreachable', this.errorText(error, 'Could not reach the selected Mac for a pairing challenge.')) }
+      catch (error) { return this.failure('unreachable', this.errorText(error, 'Could not reach the selected device for a pairing challenge.')) }
       const challengeBody = challengeResult.body && typeof challengeResult.body === 'object' ? challengeResult.body as Record<string, unknown> : {};
       const hostNonce = typeof challengeBody.nonce === 'string' ? challengeBody.nonce : '';
       if (challengeResult.status < 200 || challengeResult.status >= 300 || challengeBody.ok !== true || !/^[A-Za-z0-9_-]{32,64}$/.test(hostNonce)) {
-        return this.failure('expired', 'The selected Mac is not accepting pairing right now. Start a new code there and retry.');
+        return this.failure('expired', 'The selected device is not accepting pairing right now. Start a new code there and retry.');
       }
       const selfDnsName = `${this.hostName()}.local`;
       const addresses = this.addressesForTransport(parsedAddress.transport, localListener.status, localListener.port);
-      if (addresses.length === 0) return this.failure('error', 'The dedicated Mac listener has no advertisable address for this route.');
+      if (addresses.length === 0) return this.failure('error', 'The dedicated device listener has no advertisable address for this route.');
       const codeProof = this.auth.createMacPairingCodeProof(normalizedCode, localDeviceId, localPublicKey, nonce, hostNonce);
-      if (!codeProof) return this.failure('bad-code', 'Enter the eight-character code shown on the other Mac.');
+      if (!codeProof) return this.failure('bad-code', 'Enter the eight-character code shown on the other device.');
       const request: PairRequest = {
         codeProof,
         deviceId: localDeviceId,
@@ -329,18 +329,18 @@ export class MacPairingService implements ILanLinkSurface {
 
       let result: { status: number; body: unknown };
       try { result = await this.http.request(pairEndpoint, 'POST', request, await this.tailnetSocketAgentForAddress(pairEndpoint), 8_000) }
-      catch (error) { return this.failure('unreachable', this.errorText(error, 'Could not reach the selected Mac.')) }
-      if (!result.body || typeof result.body !== 'object') return this.failure('error', 'The selected Mac returned an unreadable pairing response.');
+      catch (error) { return this.failure('unreachable', this.errorText(error, 'Could not reach the selected device.')) }
+      if (!result.body || typeof result.body !== 'object') return this.failure('error', 'The selected device returned an unreadable pairing response.');
       const body = result.body as Record<string, unknown>;
       if (result.status < 200 || result.status >= 300 || body.ok !== true) {
         const reason = body.reason;
         const mapped = reason === 'bad-code' || reason === 'expired' || reason === 'locked' || reason === 'different-login' || reason === 'already-paired'
           ? reason : 'error';
-        return this.failure(mapped, typeof body.message === 'string' ? body.message : 'The selected Mac refused pairing.');
+        return this.failure(mapped, typeof body.message === 'string' ? body.message : 'The selected device refused pairing.');
       }
       const peer = this.readPairResponse(body);
       const signature = typeof body.signature === 'string' ? body.signature : '';
-      if (!peer || !signature || peer.deviceId === localDeviceId || peer.transport !== parsedAddress.transport) return this.failure('error', 'The selected Mac returned invalid identity details.');
+      if (!peer || !signature || peer.deviceId === localDeviceId || peer.transport !== parsedAddress.transport) return this.failure('error', 'The selected device returned invalid identity details.');
       if (!this.auth.verifyMacPairingResponseProof(normalizedCode, peer.responseProof, {
         joinerDeviceId: localDeviceId,
         hostDeviceId: peer.deviceId,
@@ -349,10 +349,10 @@ export class MacPairingService implements ILanLinkSurface {
         initiatorNonce: nonce,
         hostNonce,
         epoch: peer.epoch,
-      })) return this.failure('error', 'The selected Mac could not prove knowledge of the one-time pairing code.');
+      })) return this.failure('error', 'The selected device could not prove knowledge of the one-time pairing code.');
       if (parsedAddress.transport === 'tailnet' && found.selfLogin && peer.tailnetLogin &&
           !this.authenticator.sameLogin(found.selfLogin, peer.tailnetLogin)) {
-        return this.failure('different-login', 'The selected Mac belongs to a different tailnet owner.');
+        return this.failure('different-login', 'The selected device belongs to a different tailnet owner.');
       }
       if (!this.authenticator.verifyInitialPeerProof({
         publicKey: peer.publicKey,
@@ -369,12 +369,12 @@ export class MacPairingService implements ILanLinkSurface {
         platform: peer.platform,
         dnsName: peer.dnsName,
         httpsPort: peer.httpsPort,
-      })) return this.failure('error', 'The selected Mac could not prove possession of its device key.');
+      })) return this.failure('error', 'The selected device could not prove possession of its device key.');
 
       const record = this.record(peer, peer.tailnetLogin, undefined, peer.addresses, peer.transport);
       try { await this.directory.add(record) }
       catch (error) {
-        const message = this.errorText(error, 'Could not save the paired Mac record.');
+        const message = this.errorText(error, 'Could not save the paired device record.');
         return this.failure(/already paired/i.test(message) ? 'already-paired' : 'error', message);
       }
       return { ok: true, peer: this.peerView(record) };
@@ -402,7 +402,7 @@ export class MacPairingService implements ILanLinkSurface {
           !this.authenticator.sameLogin(ownerLogin, identity.login))) {
         return this.incomingFailure('different-login', identity.status === 'tagged'
           ? 'Tagged Tailscale nodes cannot pair. Use a user-owned node or pair over the home LAN.'
-          : 'This Mac could confirm that the tailnet node belongs to a different owner.');
+          : 'This device could confirm that the tailnet node belongs to a different owner.');
       }
       if (identity.status === 'confirmed') callerLogin = identity.login;
     } else if (loopback) {
@@ -412,21 +412,21 @@ export class MacPairingService implements ILanLinkSurface {
       return this.incomingFailure('different-login', 'Pairing without a verified tailnet owner is allowed only from the home LAN.');
     }
     if (!this.authenticator.verifyPairingRequest(value)) {
-      return this.incomingFailure('error', 'The requesting Mac could not prove possession of its device key.');
+      return this.incomingFailure('error', 'The requesting device could not prove possession of its device key.');
     }
     const activeCode = auth.getActivePairing()?.token;
     const consumed = await auth.consumeMacPairingCodeProof(value.codeProof, value.nonce, value.hostNonce, value.deviceId, value.publicKey, sourceKey);
-    if (consumed === 'expired') return this.incomingFailure('expired', 'The pairing code or its one-time challenge expired or was already used. Start a new code on this Mac.');
+    if (consumed === 'expired') return this.incomingFailure('expired', 'The pairing code or its one-time challenge expired or was already used. Start a new code on this device.');
     if (consumed === 'locked') return this.incomingFailure('locked', 'Too many incorrect codes from this source. Try again after the 15-minute lockout.');
     if (consumed === 'bad-code') return this.incomingFailure('bad-code', 'The pairing code is incorrect.');
 
     const pairedLogin = callerLogin && ownerLogin ? ownerLogin : null;
     const localDeviceId = await this.identity.deviceId();
-    if (value.deviceId === localDeviceId) return this.incomingFailure('error', 'A Mac cannot pair with itself.');
+    if (value.deviceId === localDeviceId) return this.incomingFailure('error', 'A device cannot pair with itself.');
     const existing = this.directory.list().find(peer => peer.deviceId === value.deviceId);
     if (existing) {
       const message = existing.publicKey === value.publicKey
-        ? 'That Mac is already paired. Revoke it first to pair again.'
+        ? 'That device is already paired. Revoke it first to pair again.'
         : 'That device ID is pinned to a different key. Revoke it locally before pairing a replacement device.';
       return this.incomingFailure('already-paired', message);
     }
@@ -436,7 +436,7 @@ export class MacPairingService implements ILanLinkSurface {
     const name = this.cleanName(this.hostName());
     const localListener = await this.ensureMacLinkListener();
     const addresses = this.addressesForTransport(value.transport, localListener.status, localListener.port);
-    if (addresses.length === 0) return this.incomingFailure('error', 'The dedicated Mac listener has no advertisable address for this route.');
+    if (addresses.length === 0) return this.incomingFailure('error', 'The dedicated device listener has no advertisable address for this route.');
     const dnsName = `${this.hostName()}.local`;
     const httpsPort = auth.getConfig().httpsPort;
     const signature = await this.authenticator.signPairingResponse({
@@ -466,7 +466,7 @@ export class MacPairingService implements ILanLinkSurface {
     if (!responseProof) return this.incomingFailure('error', 'The one-time pairing code expired before the response could be signed.');
     try { await this.directory.add(peer) }
     catch (error) {
-      const message = this.errorText(error, 'Could not save the paired Mac record.');
+      const message = this.errorText(error, 'Could not save the paired device record.');
       return this.incomingFailure(/already paired/i.test(message) ? 'already-paired' : 'error', message);
     }
     return {
@@ -740,7 +740,7 @@ export class MacPairingService implements ILanLinkSurface {
 
   private normalizeAddresses(addresses: string[]): string[] {
     const normalized = this.readAddresses(addresses);
-    if (!normalized?.length) throw new Error('A paired Mac must have at least one valid direct address.');
+    if (!normalized?.length) throw new Error('A paired device must have at least one valid direct address.');
     return normalized;
   }
 

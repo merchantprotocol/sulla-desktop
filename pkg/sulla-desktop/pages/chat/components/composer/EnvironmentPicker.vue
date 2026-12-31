@@ -38,7 +38,7 @@
       </button>
       <div class="environment-separator" />
       <button type="button" role="menuitem" class="environment-add" @click="openPairing">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9" /></svg>Pair another Mac…
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9" /></svg>Pair another device…
       </button>
       <p>{{ bound ? 'Choosing another device opens a new chat. This thread stays here.' : 'Choose where this draft will run when you send it.' }}</p>
     </div>
@@ -72,7 +72,7 @@ const peers = ref<MacLinkPeer[]>([]);
 const client = new MacLinkPeersClient(ipcRenderer as unknown as ConstructorParameters<typeof MacLinkPeersClient>[0]);
 const remoteIcon = 'M2 2.5h12v9H2zM8 12v2M5 14h6';
 const localIcon = 'M3 3h10v8H3zM1 13h14';
-const selfName = computed(() => props.selfName || 'This Mac');
+const selfName = computed(() => props.selfName || 'This device');
 
 const displayDevices = computed<PickerDevice[]>(() => props.devices.map(device => {
   const peer = peers.value.find(candidate => candidate.deviceId === device.id);

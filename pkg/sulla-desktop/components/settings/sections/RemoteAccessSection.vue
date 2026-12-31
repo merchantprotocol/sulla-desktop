@@ -151,7 +151,7 @@ onBeforeUnmount(() => {
             <svg v-else viewBox="0 0 16 16"><path d="M3 3.5h10v7H3zM1.5 12.5h13" /></svg>
           </span>
           <div class="sn-device-main">
-            <b>{{ device.hostName }} <span v-if="networkDevices.isCurrentDevice(device)" class="sn-you">This Mac</span></b>
+            <b>{{ device.hostName }} <span v-if="networkDevices.isCurrentDevice(device)" class="sn-you">This device</span></b>
             <small>{{ networkDevices.deviceTypeLabel(device.deviceType) }} · {{ networkDevices.presenceLabel(device) }}</small>
           </div>
           <span class="sn-route"><i :class="device.online ? 'online' : 'offline'" aria-hidden="true" />{{ networkDevices.routeLabel(device) }}</span>
@@ -164,15 +164,15 @@ onBeforeUnmount(() => {
           >Revoke</button>
         </div>
       </div>
-      <p class="sn-footnote">This Mac can't revoke itself. Use Turn off in the network card above.</p>
+      <p class="sn-footnote">This device can't revoke itself. Use Turn off in the network card above.</p>
     </PrefCard>
 
     <PrefCard
       v-if="networkDevices.otherPeopleMacs.length"
-      title="Other people’s Macs"
+      title="Other people’s devices"
       subtitle="Linked directly from another Sulla account on your local network."
     >
-      <div class="sn-device-list" role="list" aria-label="Other people’s Macs">
+      <div class="sn-device-list" role="list" aria-label="Other people’s devices">
         <div v-for="device in networkDevices.otherPeopleMacs" :key="device.deviceId" class="sn-device-row" role="listitem">
           <span class="sn-device-icon" aria-hidden="true">
             <svg viewBox="0 0 16 16"><path d="M3 3.5h10v7H3zM1.5 12.5h13" /></svg>
@@ -197,11 +197,11 @@ onBeforeUnmount(() => {
     <MacLinkPairingPanel />
 
     <PrefCard title="Mobile Remote Access">
-      <PrefRow title="Enable Remote Access on this Mac" :subtitle="toggleSubtitle">
+      <PrefRow title="Enable Remote Access on this device" :subtitle="toggleSubtitle">
         <PrefToggle
           :model-value="enabled"
           :disabled="busy || (!enabled && hasBlockingIssue)"
-          label="Enable Remote Access on this Mac"
+          label="Enable Remote Access on this device"
           @update:model-value="onToggle"
         />
       </PrefRow>

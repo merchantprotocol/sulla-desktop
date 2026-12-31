@@ -75,6 +75,16 @@
       "sideEffect": "read",
       "credential": "none"
     },
+    "agents/list_paired_devices": {
+      "category": "agents",
+      "name": "list_paired_devices",
+      "placements": [
+        "desktop"
+      ],
+      "relayable": false,
+      "sideEffect": "read",
+      "credential": "none"
+    },
     "agents/list_paired_macs": {
       "category": "agents",
       "name": "list_paired_macs",

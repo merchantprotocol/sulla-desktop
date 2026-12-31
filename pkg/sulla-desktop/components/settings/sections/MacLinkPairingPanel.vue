@@ -59,10 +59,10 @@ const otherAccountPeers = computed(() => peers.value.filter(peer => peer.isOther
 const tailnetGuidance = computed(() => {
   switch (discovery.value?.tailscale) {
     case 'not-installed': return 'Tailscale discovery is unavailable. You can still pair over your local network with a .local name or LAN IP.';
-    case 'not-running': return 'Tailnet discovery is unavailable while Tailscale is stopped. You can still enter a Mac address below.';
-    case 'logged-out': return 'Tailnet discovery is unavailable while Tailscale is signed out. You can still enter a Mac address below.';
-    case 'ok': return 'Tailnet discovery is available. You can also enter a Mac address directly.';
-    default: return 'Checking for Macs on your tailnet… You can enter a Mac address directly.';
+    case 'not-running': return 'Tailnet discovery is unavailable while Tailscale is stopped. You can still enter a device address below.';
+    case 'logged-out': return 'Tailnet discovery is unavailable while Tailscale is signed out. You can still enter a device address below.';
+    case 'ok': return 'Tailnet discovery is available. You can also enter a device address directly.';
+    default: return 'Checking for devices on your tailnet… You can enter a device address directly.';
   }
 });
 const codeRemaining = computed(() => {
@@ -104,7 +104,7 @@ function onKeyMismatch(event: MacLinkKeyMismatch): void {
   pendingPeers.value = pendingPeers.value.filter(peer => peer.deviceId !== event.deviceId);
   if (!keyMismatches.value.some(current => current.deviceId === event.deviceId)) keyMismatches.value = [...keyMismatches.value, event];
   if (outgoingRequest.value?.deviceId === event.deviceId) {
-    outgoingRequest.value = { ...outgoingRequest.value, state: 'error', message: 'The Mac presented a different key. The request was refused.' };
+    outgoingRequest.value = { ...outgoingRequest.value, state: 'error', message: 'The device presented a different key. The request was refused.' };
   }
 }
 
@@ -121,7 +121,7 @@ function onAccessStatus(event: MacLinkAccessStatus): void {
 async function requestNearbyMac(): Promise<void> {
   const address = selectedAddress.value.trim();
   if (!address) {
-    errorText.value = 'Choose a nearby Mac or enter its .local name or private LAN address.';
+    errorText.value = 'Choose a nearby device or enter its .local name or private LAN address.';
     return;
   }
   if (outgoingRequest.value?.state === 'pending') {
@@ -135,9 +135,9 @@ async function requestNearbyMac(): Promise<void> {
   notice.value = '';
   try {
     const own = await client.ownFingerprint();
-    if (!own) throw new Error('This Mac fingerprint is unavailable, so it cannot request access.');
+    if (!own) throw new Error('This device fingerprint is unavailable, so it cannot request access.');
     const result = await client.requestAccess(address, hostName);
-    if (!result.ok) throw new Error(result.message || 'The Mac access request did not finish.');
+    if (!result.ok) throw new Error(result.message || 'The device access request did not finish.');
     outgoingRequest.value = {
       deviceId: result.deviceId,
       hostName,
@@ -160,12 +160,12 @@ async function acceptPending(peer: MacLinkPendingPeer): Promise<void> {
     const result = await client.acceptPending(peer.deviceId);
     if (!result.ok) {
       errorText.value = result.reason === 'key-mismatch'
-        ? 'This Mac presented a different key. Do not accept it.'
-        : 'This request is no longer pending. Refresh the Mac list.';
+        ? 'This device presented a different key. Do not accept it.'
+        : 'This request is no longer pending. Refresh the device list.';
       return;
     }
     pendingPeers.value = pendingPeers.value.filter(item => item.deviceId !== peer.deviceId);
-    notice.value = `${ peer.displayName } can now use this Mac.`;
+    notice.value = `${ peer.displayName } can now use this device.`;
     await refresh();
   } catch (error) {
     errorText.value = error instanceof Error ? error.message : String(error);
@@ -180,7 +180,7 @@ async function rejectPending(peer: MacLinkPendingPeer): Promise<void> {
   try {
     const result = await client.rejectPending(peer.deviceId);
     if (!result.ok) {
-      errorText.value = 'This request is no longer pending. Refresh the Mac list.';
+      errorText.value = 'This request is no longer pending. Refresh the device list.';
       return;
     }
     pendingPeers.value = pendingPeers.value.filter(item => item.deviceId !== peer.deviceId);
@@ -194,14 +194,14 @@ async function rejectPending(peer: MacLinkPendingPeer): Promise<void> {
 
 function showPairError(result: Extract<MacLinkPairResult, { ok: false }>): string {
   const messages: Record<typeof result.reason, string> = {
-    'bad-code': 'That code doesn’t match. Check the other Mac and try again.',
-    expired: 'That code expired. Ask the other Mac to show a new one.',
+    'bad-code': 'That code doesn’t match. Check the other device and try again.',
+    expired: 'That code expired. Ask the other device to show a new one.',
     'different-login': 'The tailnet provider reports a different owner or a tagged node. Choose a user-owned peer or pair over the home LAN.',
-    unreachable: 'That Mac isn’t reachable. Check that Sulla is open on it and both Macs are on the same network or tailnet.',
-    'tailscale-missing': 'Pairing couldn’t reach that Mac. Check that Sulla is open and both Macs are on the same network or tailnet.',
-    locked: 'Too many wrong codes. Ask the other Mac to show a new code.',
-    'already-paired': 'These Macs are already paired.',
-    error: result.message || 'Pairing didn’t finish. Check both Macs and try again.',
+    unreachable: 'That device isn’t reachable. Check that Sulla is open on it and both devices are on the same network or tailnet.',
+    'tailscale-missing': 'Pairing couldn’t reach that device. Check that Sulla is open and both devices are on the same network or tailnet.',
+    locked: 'Too many wrong codes. Ask the other device to show a new code.',
+    'already-paired': 'These devices are already paired.',
+    error: result.message || 'Pairing didn’t finish. Check both devices and try again.',
   };
   return messages[result.reason];
 }
@@ -212,11 +212,11 @@ async function joinMac(): Promise<void> {
   const address = selectedAddress.value.trim();
   const code = joinCode.value.replace(/[-\s]/g, '').toUpperCase();
   if (!address) {
-    errorText.value = 'Choose a discovered Mac or enter its address.';
+    errorText.value = 'Choose a discovered device or enter its address.';
     return;
   }
   if (!/^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{8}$/.test(code)) {
-    errorText.value = 'Enter the 8-character Crockford code shown on that Mac.';
+    errorText.value = 'Enter the 8-character Crockford code shown on that device.';
     return;
   }
   busy.value = true;
@@ -262,7 +262,7 @@ function beginRename(peer: MacLinkPeer): void {
 
 async function saveRename(peer: MacLinkPeer): Promise<void> {
   const name = renameValue.value.trim();
-  if (!name) { errorText.value = 'Enter a name for this Mac.'; return; }
+  if (!name) { errorText.value = 'Enter a name for this device.'; return; }
   busy.value = true;
   errorText.value = '';
   try {
@@ -307,13 +307,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <PrefCard title="Pair a Mac">
+  <PrefCard title="Pair a device">
     <div class="mac-link-pairing">
-      <p class="mac-link-intro">Let another of your Macs chat with this one and run agents here. Pair with a one-time code; the phone QR pairing remains in the mobile access card below.</p>
+      <p class="mac-link-intro">Let another of your devices chat with this one and run agents here. Pair with a one-time code; the phone QR pairing remains in the mobile access card below.</p>
       <div class="mac-link-columns">
         <section class="mac-link-side" aria-labelledby="mac-link-show-title">
           <div class="mac-link-side-heading">
-            <div><h3 id="mac-link-show-title">Show a pairing code</h3><p>On this Mac, show a code for the other Mac to enter.</p></div>
+            <div><h3 id="mac-link-show-title">Show a pairing code</h3><p>On this device, show a code for the other device to enter.</p></div>
             <span class="mac-link-pill ok">Ready</span>
           </div>
           <p v-if="!pairCode" class="mac-link-guidance">{{ tailnetGuidance }}</p>
@@ -331,20 +331,20 @@ onBeforeUnmount(() => {
 
         <section class="mac-link-side" aria-labelledby="mac-link-join-title">
           <div class="mac-link-side-heading">
-            <div><h3 id="mac-link-join-title">Pair another Mac</h3><p>Choose a discovered Mac or enter its address, then enter the code it shows.</p></div>
+            <div><h3 id="mac-link-join-title">Pair another device</h3><p>Choose a discovered device or enter its address, then enter the code it shows.</p></div>
             <button type="button" class="mac-link-button" :disabled="busy" @click="refresh">Refresh list</button>
           </div>
           <p v-if="discovery?.tailscale !== 'ok'" class="mac-link-guidance" role="status">{{ tailnetGuidance }}</p>
-          <label class="mac-link-label" for="mac-link-target">Discovered Macs</label>
+          <label class="mac-link-label" for="mac-link-target">Discovered devices</label>
           <div class="mac-link-target-row">
             <select id="mac-link-target" v-model="selectedAddress" class="mac-link-select" :disabled="busy || nearbyTargets.length === 0">
-              <option value="">Select a Mac</option>
+              <option value="">Select a device</option>
               <option v-for="mac in nearbyTargets" :key="mac.deviceId || mac.dnsName" :value="mac.dnsName" :disabled="!mac.online">
                 {{ mac.name }} · {{ mac.online ? mac.dnsName : 'Offline' }}
               </option>
             </select>
             <div class="mac-link-address-field">
-              <label class="mac-link-label" for="mac-link-address">Mac address</label>
+              <label class="mac-link-label" for="mac-link-address">Device address</label>
               <input id="mac-link-address" v-model="selectedAddress" class="mac-link-select" type="text" placeholder="imac.local or 192.168.1.12" autocomplete="off" spellcheck="false" :disabled="busy" />
             </div>
           </div>
@@ -361,34 +361,34 @@ onBeforeUnmount(() => {
             <span v-else-if="outgoingRequest.state === 'expired'">The request to {{ outgoingRequest.hostName }} expired.</span>
             <span v-else>{{ outgoingRequest.message || 'The request could not be completed.' }}</span>
             <div class="mac-link-fingerprints">
-              <div><small>This Mac's fingerprint</small><code>{{ outgoingRequest.ownFingerprint }}</code></div>
+              <div><small>This device's fingerprint</small><code>{{ outgoingRequest.ownFingerprint }}</code></div>
               <div><small>{{ outgoingRequest.hostName }}'s fingerprint</small><code>{{ outgoingRequest.hostFingerprint }}</code></div>
             </div>
           </div>
-          <label class="mac-link-label" for="mac-link-code">Code shown on that Mac</label>
+          <label class="mac-link-label" for="mac-link-code">Code shown on that device</label>
           <div class="mac-link-code-entry">
             <input id="mac-link-code" v-model="joinCode" maxlength="16" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false" :aria-invalid="Boolean(errorText)" @keyup.enter="joinMac" />
             <button type="button" class="mac-link-button primary" :disabled="busy" @click="joinMac">{{ busy ? 'Pairing…' : 'Pair' }}</button>
           </div>
-          <p v-if="discovery?.tailscale === 'ok' && nearbyTargets.length === 0" class="mac-link-muted">No unlinked Macs were found. Enter a local Mac address to request access directly.</p>
+          <p v-if="discovery?.tailscale === 'ok' && nearbyTargets.length === 0" class="mac-link-muted">No unlinked devices were found. Enter a local device address to request access directly.</p>
         </section>
       </div>
 
       <p v-if="errorText" class="mac-link-message error" role="alert">{{ errorText }}</p>
       <p v-if="notice" class="mac-link-message success" role="status">{{ notice }}</p>
 
-      <section v-if="keyMismatches.length" class="mac-link-mismatch" aria-label="Mac key mismatch warnings">
-        <strong>Mac key mismatch — request refused</strong>
-        <p v-for="mismatch in keyMismatches" :key="mismatch.deviceId">{{ mismatch.displayName }} presented {{ mismatch.presentedFingerprint }}<template v-if="mismatch.expectedFingerprint">; expected {{ mismatch.expectedFingerprint }}</template>. Do not accept this Mac.</p>
+      <section v-if="keyMismatches.length" class="mac-link-mismatch" aria-label="Device key mismatch warnings">
+        <strong>Device key mismatch — request refused</strong>
+        <p v-for="mismatch in keyMismatches" :key="mismatch.deviceId">{{ mismatch.displayName }} presented {{ mismatch.presentedFingerprint }}<template v-if="mismatch.expectedFingerprint">; expected {{ mismatch.expectedFingerprint }}</template>. Do not accept this device.</p>
       </section>
 
       <div v-if="safePendingPeers.length" class="mac-link-pending" aria-labelledby="mac-link-pending-title">
-        <div class="mac-link-peers-heading"><div><h3 id="mac-link-pending-title">Requests to use this Mac</h3><p>Check both fingerprints before accepting.</p></div><span class="mac-link-count">{{ safePendingPeers.length }} pending</span></div>
+        <div class="mac-link-peers-heading"><div><h3 id="mac-link-pending-title">Requests to use this device</h3><p>Check both fingerprints before accepting.</p></div><span class="mac-link-count">{{ safePendingPeers.length }} pending</span></div>
         <div v-for="peer in safePendingPeers" :key="peer.deviceId" class="mac-link-request" role="listitem">
-          <div class="mac-link-request-name"><strong>{{ peer.displayName }} wants to use this Mac</strong><small>Accepting grants access to this Mac only.</small></div>
+          <div class="mac-link-request-name"><strong>{{ peer.displayName }} wants to use this device</strong><small>Accepting grants access to this device only.</small></div>
           <div class="mac-link-fingerprints">
             <div><small>Requester's fingerprint</small><code>{{ peer.keyFingerprint }}</code></div>
-            <div><small>This Mac's fingerprint</small><code>{{ ownFingerprint || 'Unavailable' }}</code></div>
+            <div><small>This device's fingerprint</small><code>{{ ownFingerprint || 'Unavailable' }}</code></div>
           </div>
           <div class="mac-link-actions">
             <button type="button" class="mac-link-button" :disabled="busy" @click="rejectPending(peer)">Reject</button>
@@ -398,16 +398,16 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="mac-link-peers" aria-labelledby="mac-link-peers-title">
-        <div class="mac-link-peers-heading"><div><h3 id="mac-link-peers-title">Linked Macs</h3><p>Each Mac keeps its own credentials and vault.</p></div><span class="mac-link-count">{{ peers.length }}</span></div>
-        <p v-if="peers.length === 0" class="mac-link-muted">No Macs paired yet.</p>
+        <div class="mac-link-peers-heading"><div><h3 id="mac-link-peers-title">Linked devices</h3><p>Each device keeps its own credentials and vault.</p></div><span class="mac-link-count">{{ peers.length }}</span></div>
+        <p v-if="peers.length === 0" class="mac-link-muted">No devices paired yet.</p>
         <template v-if="ownAccountPeers.length">
-          <h4 class="mac-link-group-title">Your Macs</h4>
+          <h4 class="mac-link-group-title">Your devices</h4>
           <div v-for="peer in ownAccountPeers" :key="peer.deviceId" class="mac-link-peer">
             <div class="mac-link-peer-status" :class="peer.online ? peer.route : 'offline'" aria-hidden="true" />
             <div v-if="editingDeviceId !== peer.deviceId" class="mac-link-peer-name">
               <strong>{{ peer.name }}</strong>
               <small :title="peer.online && peer.rttMs !== undefined ? `${ peer.route === 'direct' ? 'Direct connection' : peer.route === 'cloud' ? 'Cloud relay' : 'Offline' } · ${ peer.rttMs } ms` : undefined">{{ peer.online ? peer.route === 'direct' ? 'Direct' : peer.route === 'cloud' ? 'Cloud' : 'Offline' : `Last seen ${ lastSeen(peer.lastSeenAt) }` }}</small>
-              <span class="mac-link-grants"><small v-if="peer.grants.useThisMac">Can use this Mac</small><small v-if="peer.grants.thisMacCanUse">This Mac can use it</small></span>
+              <span class="mac-link-grants"><small v-if="peer.grants.useThisMac">Can use this device</small><small v-if="peer.grants.thisMacCanUse">This device can use it</small></span>
             </div>
             <input v-else v-model="renameValue" class="mac-link-rename-input" :aria-label="`Rename ${ peer.name }`" @keyup.enter="saveRename(peer)" />
             <button type="button" class="mac-link-button" :disabled="busy" @click="editingDeviceId === peer.deviceId ? saveRename(peer) : beginRename(peer)">{{ editingDeviceId === peer.deviceId ? 'Save' : 'Rename' }}</button>
@@ -415,13 +415,13 @@ onBeforeUnmount(() => {
           </div>
         </template>
         <template v-if="otherAccountPeers.length">
-          <h4 class="mac-link-group-title">Other people's Macs</h4>
+          <h4 class="mac-link-group-title">Other people's devices</h4>
           <div v-for="peer in otherAccountPeers" :key="peer.deviceId" class="mac-link-peer">
             <div class="mac-link-peer-status" :class="peer.online ? peer.route : 'offline'" aria-hidden="true" />
             <div v-if="editingDeviceId !== peer.deviceId" class="mac-link-peer-name">
               <strong>{{ peer.name }}</strong>
               <small :title="peer.online && peer.rttMs !== undefined ? `${ peer.route === 'direct' ? 'Direct connection' : peer.route === 'cloud' ? 'Cloud relay' : 'Offline' } · ${ peer.rttMs } ms` : undefined">{{ peer.online ? peer.route === 'direct' ? 'Direct' : peer.route === 'cloud' ? 'Cloud' : 'Offline' : `Last seen ${ lastSeen(peer.lastSeenAt) }` }}</small>
-              <span class="mac-link-grants"><small v-if="peer.grants.useThisMac">Can use this Mac</small><small v-if="peer.grants.thisMacCanUse">This Mac can use it</small></span>
+              <span class="mac-link-grants"><small v-if="peer.grants.useThisMac">Can use this device</small><small v-if="peer.grants.thisMacCanUse">This device can use it</small></span>
             </div>
             <input v-else v-model="renameValue" class="mac-link-rename-input" :aria-label="`Rename ${ peer.name }`" @keyup.enter="saveRename(peer)" />
             <button type="button" class="mac-link-button" :disabled="busy" @click="editingDeviceId === peer.deviceId ? saveRename(peer) : beginRename(peer)">{{ editingDeviceId === peer.deviceId ? 'Save' : 'Rename' }}</button>
