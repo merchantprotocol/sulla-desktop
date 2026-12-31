@@ -389,10 +389,9 @@ function onKeydown(event:KeyboardEvent):void {
     const spreadsheetTarget = target?.closest('.spreadsheet-editor-shell, [data-u-comp="editor"]');
 
     if (!spreadsheetTarget || target?.closest('input, textarea, select')) return;
-    if (controller.clearSelectedCells()) {
-      event.preventDefault();
-      event.stopPropagation();
-    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    controller.clearSelectedCells();
     return;
   }
   if (!(event.metaKey || event.ctrlKey)) return;

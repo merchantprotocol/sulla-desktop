@@ -7,6 +7,7 @@ import { FilesHttpError } from '@pkg/agent/files/containerClient';
 import { SpreadsheetCodecRegistry } from '@pkg/pages/files/spreadsheet/SpreadsheetCodecRegistry';
 import { SpreadsheetA1RangeParser } from './SpreadsheetA1RangeParser';
 import { UniverSpreadsheetFormulaEvaluator, type SpreadsheetFormulaEvaluation } from './UniverSpreadsheetFormulaEvaluator';
+import { OoxmlSpreadsheetDocument } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetDocument';
 
 import type { SpreadsheetCell, SpreadsheetDocument, SpreadsheetEdit } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 
@@ -333,19 +334,34 @@ export class SpreadsheetAgentService {
       }));
     }
 
-    for (const result of results) {
-      const blocked = document.apply([{
+    const downstreamFormulaCells = document instanceof OoxmlSpreadsheetDocument
+      ? document.downstreamFormulaCells(document.edits)
+      : undefined;
+    const readOnlySheets = new Set(document.sheets.filter(sheet => sheet.readOnly).map(sheet => sheet.id));
+    const resultEdits = results
+      .filter(result => !readOnlySheets.has(result.sheetId)
+        && (!downstreamFormulaCells || downstreamFormulaCells.has(this.formulaCellIdentity(result.sheetId, result.address))))
+      .map((result):SpreadsheetEdit => ({
         op:'set-cell-result',
         sheetId:result.sheetId,
         address:result.address,
         value:result.value,
         ...(result.unevaluated ? { unevaluated:true } : {}),
-      }]);
-      if (blocked.length && blocked.some(issue => issue.reason !== 'Formula result is not downstream of an edit in this session'
-        && !issue.reason.includes('sheet is read-only'))) {
-        throw new Error(`Spreadsheet formula result could not be saved: ${ blocked.map(issue => issue.reason).join('; ') }`);
-      }
+      }));
+
+    if (!resultEdits.length) return;
+    const blocked = document instanceof OoxmlSpreadsheetDocument
+      ? document.apply(resultEdits, downstreamFormulaCells)
+      : document.apply(resultEdits);
+
+    if (blocked.length && blocked.some(issue => issue.reason !== 'Formula result is not downstream of an edit in this session'
+      && !issue.reason.includes('sheet is read-only'))) {
+      throw new Error(`Spreadsheet formula result could not be saved: ${ blocked.map(issue => issue.reason).join('; ') }`);
     }
+  }
+
+  private formulaCellIdentity(sheetId:string, address:{ row:number; col:number }):string {
+    return `${ sheetId }:${ address.row }:${ address.col }`;
   }
 
   private formulaCells(document:SpreadsheetDocument):Array<Pick<SpreadsheetFormulaEvaluation, 'sheetId' | 'address'>> {
@@ -364,7 +380,7 @@ export class SpreadsheetAgentService {
 
         for (let row = 0; row < rows.length; row++) for (let col = 0; col < (rows[row]?.length ?? 0); col++) {
           const cell = rows[row][col];
-          if ((cell.formula !== undefined || cell.formulaSharedIndex !== undefined) && !cell.formulaRepresentation) {
+          if ((cell.formula !== undefined || cell.formulaSharedIndex !== undefined) && cell.formulaRepresentation === undefined) {
             formulas.push({ sheetId:sheet.id, address:{ row:startRow + row, col } });
           }
         }

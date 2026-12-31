@@ -116,16 +116,32 @@ export class OoxmlWorkbookIndex {
     const tokenizer = new StreamingXmlTokenizer(workbookXml);
     const patches:Array<{ start:number; end:number; replacement:string }> = [];
     const calcPr = [] as Array<{ start:number; end:number; raw:string }>;
-    const beforeCalcPr = new Set(['customWorkbookViews', 'pivotCaches', 'smartTagPr', 'webPublishing', 'fileRecoveryPr', 'webPublishItems', 'extLst']);
+    const beforeCalcPr = new Set([
+      'oleSize', 'customWorkbookViews', 'pivotCaches', 'smartTagPr', 'smartTagTypes', 'webPublishing',
+      'fileRecoveryPr', 'webPublishObjects', 'extLst',
+    ]);
     let insertionPoint:number | undefined;
     let prefix = '';
+    let workbookDepth:number | undefined;
+    let depth = 0;
     let token;
 
     while ((token = tokenizer.next())) {
-      if (token.kind === 'start' && token.localName === 'workbook') prefix = token.name.includes(':') ? `${ token.name.split(':')[0] }:` : '';
-      if (token.kind === 'start' && token.localName === 'calcPr') calcPr.push({ start:token.start, end:token.end, raw:token.raw });
-      if (token.kind === 'start' && token.localName !== 'workbook' && beforeCalcPr.has(token.localName) && insertionPoint === undefined) insertionPoint = token.start;
-      if (token.kind === 'end' && token.localName === 'workbook' && insertionPoint === undefined) insertionPoint = token.start;
+      if (token.kind === 'start') {
+        if (token.localName === 'workbook' && workbookDepth === undefined) {
+          workbookDepth = depth;
+          prefix = token.name.includes(':') ? `${ token.name.split(':')[0] }:` : '';
+        } else if (workbookDepth !== undefined && depth === workbookDepth + 1) {
+          if (token.localName === 'calcPr') calcPr.push({ start:token.start, end:token.end, raw:token.raw });
+          if (beforeCalcPr.has(token.localName) && insertionPoint === undefined) insertionPoint = token.start;
+        }
+        if (!token.selfClosing) depth++;
+      } else if (token.kind === 'end') {
+        if (workbookDepth !== undefined && token.localName === 'workbook' && depth === workbookDepth + 1 && insertionPoint === undefined) {
+          insertionPoint = token.start;
+        }
+        depth--;
+      }
     }
 
     if (calcPr.length) {

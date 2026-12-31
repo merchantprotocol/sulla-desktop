@@ -130,7 +130,6 @@ export class FileContentWriteRoutes {
       await this.audit.record(request,'upload',file,{},client);
       return {file}; });
       if ('alreadyExists' in outcome && outcome.alreadyExists) {
-        await completeUploadIntent(this.db, uploadId).catch(() => undefined);
         return response.status(409).json({ code:'FILE_ALREADY_EXISTS', error:'A file or folder already exists at this Files path.' });
       }
       if(!outcome.file)return conflict(outcome.conflict); const file=outcome.file;
