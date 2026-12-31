@@ -83,7 +83,7 @@ describe.skipIf(!core.built)('Sheet database saved views (C5)', () => {
     [{ op: 'empty' as const, column: 'Notes' }, ['heater', 'gutter', 'fence']],
     [{ op: 'not-empty' as const, column: 'Notes' }, []],
   ])('filters %o', (filter, expected) => {
-    const listed = workbook.db.listRows(workbook.sheetId('Jobs'), { filters: [{ columnId: workbook.columnId('Jobs', filter.column), op: filter.op, value: filter.value }] });
+    const listed = workbook.db.listRows(workbook.sheetId('Jobs'), { filters: [{ columnId: workbook.columnId('Jobs', filter.column), op: filter.op, ...('value' in filter ? { value: filter.value } : {}) }] });
 
     expect(listed.map(row => row.rowId).sort()).toEqual(expected.map(key => rows[key]).sort());
   });
