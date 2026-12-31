@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import { AGENT, BrightlineJobsWorkbook, PERSON } from '../../../Support/Spreadsheets/Database/BrightlineJobsWorkbook';
 import { SheetDatabaseLocator } from '../../../Support/Spreadsheets/Database/SheetDatabaseLocator';
+import { SheetDatabaseActivityPresenter } from '../../../../../pages/files/spreadsheet/database/SheetDatabaseActivityPresenter';
 
 // @ts-ignore -- import.meta.glob is provided by Vitest
 const core = new SheetDatabaseLocator(import.meta.glob('../../../../../shared/spreadsheet/database/**/!(*.spec|*.d|SheetDatabaseContracts).ts', { eager: true }));
@@ -57,8 +58,8 @@ describe.skipIf(!core.built)('Sheet database status change (C4)', () => {
 describe.skipIf(!core.built)('Sheet database activity feed (C6)', () => {
   // Story: opening a row shows who changed what, agents included
   // Asked: 2026-12-30 · Source: Feature Brief C (C6)
-  // Catches: agent changes missing from the feed, or the feed lost on save, or before/after stored in a
-  // form the row card can't show (it prints entry.before → entry.after verbatim in SheetDatabaseGridPanel.vue)
+  // Catches: agent changes missing from the feed, the feed lost on save, or a row card that shows raw stored
+  // values. Before/after are stored as JSON by design; the row card reads them through SheetDatabaseActivityPresenter.
   it('records person and agent changes with their names and keeps them after reopen', () => {
     const { workbook: start, job } = oneJob();
 
@@ -67,10 +68,19 @@ describe.skipIf(!core.built)('Sheet database activity feed (C6)', () => {
     const workbook = start.reopen();
     const feed = workbook.db.activity(workbook.sheetId('Jobs'), job);
 
-    expect(feed).toEqual(expect.arrayContaining([
-      expect.objectContaining({ actor: PERSON, rowId: job, action: 'update', columnId: workbook.columnId('Jobs', 'Notes'), before: 'start', after: 'by Jonathon' }),
-      expect.objectContaining({ actor: AGENT, rowId: job, action: 'update', columnId: workbook.columnId('Jobs', 'Status'), after: 'In progress' }),
-    ]));
+    const notes = feed.find(entry => entry.action === 'update' && entry.columnId === workbook.columnId('Jobs', 'Notes'));
+    const status = feed.find(entry => entry.action === 'update' && entry.columnId === workbook.columnId('Jobs', 'Status'));
+    const presenter = new SheetDatabaseActivityPresenter(workbook.db);
+
+    expect(notes).toMatchObject({ actor: PERSON, rowId: job });
+    expect(status).toMatchObject({ actor: AGENT, rowId: job });
+    // What the row card shows: readable sentences naming the person or agent, the column and both values.
+    const personText = presenter.text(notes!);
+    const agentText = presenter.text(status!);
+
+    expect(personText).toMatch(/^Jonathon changed Notes from start to by Jonathon\.?$/);
+    expect(agentText).toMatch(/^Sulla changed Status from Scheduled to In progress\.?$/);
+    for (const text of [personText, agentText]) expect(text).not.toMatch(/[{}"]|\btype\b/);
     expect(feed.some(entry => entry.action === 'add-row' && entry.actor.kind === 'person')).toBe(true);
     for (const entry of feed) expect(Number.isNaN(Date.parse(entry.at))).toBe(false);
   });
