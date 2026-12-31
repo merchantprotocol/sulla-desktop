@@ -24,7 +24,7 @@ describe('Mac-to-Mac inbound link endpoint', () => {
     const endpoint = { handleConnection: vi.fn() };
 
     const unmount = host.mount(MAC_LINK_SOCKET_PATH, endpoint);
-    const request = { url: MAC_LINK_SOCKET_PATH };
+    const request = { url: MAC_LINK_SOCKET_PATH, headers: {}, socket: { remoteAddress: '127.0.0.1' } };
     handler(request, {}, Buffer.alloc(0));
     expect(endpoint.handleConnection).toHaveBeenCalledWith(request, socket);
 

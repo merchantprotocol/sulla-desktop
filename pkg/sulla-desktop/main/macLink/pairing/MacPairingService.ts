@@ -131,12 +131,12 @@ export class MacPairingService {
 
   private async reconcileMacLinkListener(): Promise<void> {
     const hasActivePairing = this.auth.hasActiveMacPairing();
-    const hasLanPeer = this.directory.list().some(peer => peer.pairingRoute === 'lan' && peer.revokedAt === undefined);
+    const hasPairedPeer = this.directory.list().some(peer => peer.revokedAt === undefined);
     if (!hasActivePairing && this.pairingListenerExpiry) {
       clearTimeout(this.pairingListenerExpiry);
       this.pairingListenerExpiry = null;
     }
-    if (hasActivePairing || hasLanPeer) {
+    if (hasActivePairing || hasPairedPeer) {
       await this.coordinator.ensureMacLinkListener();
       return;
     }
@@ -170,8 +170,7 @@ export class MacPairingService {
     const normalizedCode = this.auth.normalizeMacPairingCode(code);
     if (!normalizedCode) return this.failure('bad-code', 'Enter the eight-character code shown on the other Mac.');
 
-    let localPort: number;
-    try { localPort = await this.coordinator.ensureMacLinkListener() }
+    try { await this.coordinator.ensureMacLinkListener() }
     catch (error) { return this.failure('error', this.errorText(error, 'Could not enable the local Mac pairing endpoint.')) }
     try {
       const localDeviceId = await this.identity.deviceId();
@@ -187,7 +186,8 @@ export class MacPairingService {
         return this.failure('expired', 'The selected Mac is not accepting pairing right now. Start a new code there and retry.');
       }
       const selfDnsName = found.selfDnsName || `${this.hostName()}.local`;
-      const addresses = this.localAddresses(localPort, selfDnsName, this.auth.getConfig().httpsPort, found.selfAddresses);
+      const addresses = this.coordinator.getMacLinkListenerAddresses();
+      if (addresses.length === 0) return this.failure('error', 'The dedicated Mac listener has no advertisable bound addresses.');
       const codeProof = this.auth.createMacPairingCodeProof(normalizedCode, localDeviceId, localPublicKey, nonce, hostNonce);
       if (!codeProof) return this.failure('bad-code', 'Enter the eight-character code shown on the other Mac.');
       const request: PairRequest = {
@@ -250,7 +250,7 @@ export class MacPairingService {
         httpsPort: peer.httpsPort,
       })) return this.failure('error', 'The selected Mac could not prove possession of its device key.');
 
-      const record = this.record(peer, peer.tailnetLogin, undefined, [parsedAddress.url.origin, ...peer.addresses], peer.transport);
+      const record = this.record(peer, peer.tailnetLogin, undefined, peer.addresses, peer.transport);
       try { await this.directory.add(record) }
       catch (error) {
         const message = this.errorText(error, 'Could not save the paired Mac record.');
@@ -269,17 +269,28 @@ export class MacPairingService {
     const auth = this.auth;
     const tailnetStatus = await this.tailnet.status();
     const ownerLogin = tailnetStatus.selfLogin ?? auth.getOwnerTailscaleLogin();
-    const callerLogin = auth.getTailscaleLoginHeader(headers);
     const value = this.readPairRequest(request);
     if (!value) return this.incomingFailure('error', 'The pairing request is incomplete or invalid.');
-    if (callerLogin && (!ownerLogin || !this.authenticator.sameLogin(ownerLogin, callerLogin))) {
-      return this.incomingFailure('different-login', 'This request came through Tailscale, but the login does not match this Mac’s pinned owner.');
-    }
-    if (callerLogin && (!this.isLoopbackAddress(sourceAddress) || value.transport !== 'tailnet')) {
-      return this.incomingFailure('different-login', 'Tailscale login headers are trusted only on the loopback Serve route. Use this Mac’s .local or LAN address for manual pairing.');
-    }
-    if (!callerLogin && (value.transport !== 'lan' || this.isLoopbackAddress(sourceAddress))) {
-      return this.incomingFailure('different-login', 'Tailscale did not provide the Tailscale-User-Login header. This can happen with tagged nodes; try the Mac’s .local or LAN address instead.');
+    const loopback = this.isLoopbackAddress(sourceAddress);
+    const sourceIsTailnet = this.isTailscaleIp(sourceAddress);
+    const forwardedLogin = loopback ? auth.getTailscaleLoginHeader(headers) : null;
+    let callerLogin: string | null = null;
+    if (sourceIsTailnet) {
+      const identity = await this.tailnetIdentityForAddress(sourceAddress);
+      if (identity.status !== 'confirmed' || !identity.login || !ownerLogin || !this.authenticator.sameLogin(ownerLogin, identity.login)) {
+        return this.incomingFailure('different-login', identity.status === 'tagged'
+          ? 'Tagged Tailscale nodes cannot pair. Use a user-owned node or pair over the home LAN.'
+          : 'This Mac could not confirm that the tailnet node belongs to the pinned owner login.');
+      }
+      if (value.transport !== 'tailnet') return this.incomingFailure('different-login', 'A Tailscale connection must use the tailnet pairing route.');
+      callerLogin = identity.login;
+    } else if (forwardedLogin) {
+      if (!ownerLogin || !this.authenticator.sameLogin(ownerLogin, forwardedLogin) || value.transport !== 'tailnet') {
+        return this.incomingFailure('different-login', 'This request came through Tailscale, but the login does not match this Mac’s pinned owner.');
+      }
+      callerLogin = forwardedLogin;
+    } else if (value.transport !== 'lan' || loopback || !this.isPrivateLanAddress(sourceAddress)) {
+      return this.incomingFailure('different-login', 'Pairing without a verified tailnet owner is allowed only from the home LAN.');
     }
     if (!this.authenticator.verifyPairingRequest(value)) {
       return this.incomingFailure('error', 'The requesting Mac could not prove possession of its device key.');
@@ -304,8 +315,9 @@ export class MacPairingService {
     const peer = this.record(value, pairedLogin, epoch, value.addresses, value.transport);
     const ownPublicKey = await this.authenticator.publicKey();
     const name = this.cleanName(this.hostName());
-    const localPort = await this.coordinator.ensureMacLinkListener();
-    const addresses = this.localAddresses(localPort, tailnetStatus.selfDnsName || `${this.hostName()}.local`, auth.getConfig().httpsPort, tailnetStatus.selfAddresses);
+    await this.coordinator.ensureMacLinkListener();
+    const addresses = this.coordinator.getMacLinkListenerAddresses();
+    if (addresses.length === 0) return this.incomingFailure('error', 'The dedicated Mac listener has no advertisable bound addresses.');
     const dnsName = tailnetStatus.selfDnsName || `${this.hostName()}.local`;
     const httpsPort = auth.getConfig().httpsPort;
     const signature = await this.authenticator.signPairingResponse({
@@ -363,11 +375,21 @@ export class MacPairingService {
     if (typeof value.deviceId !== 'string') return false;
     const peer = this.directory.get(value.deviceId);
     if (!peer || peer.revokedAt !== undefined) return false;
-    const callerLogin = this.auth.getTailscaleLoginHeader(headers);
-    if (peer.pairingRoute === 'tailnet') {
-      if (!this.isLoopbackAddress(sourceAddress) || peer.tailnetLogin === null || !callerLogin || !this.authenticator.sameLogin(callerLogin, peer.tailnetLogin)) return false;
-    } else if (peer.pairingRoute !== 'lan' || peer.tailnetLogin !== null || callerLogin
-      || this.isLoopbackAddress(sourceAddress) || this.isTailscaleIp(sourceAddress)) return false;
+    const loopback = this.isLoopbackAddress(sourceAddress);
+    const sourceIsTailnet = this.isTailscaleIp(sourceAddress);
+    const forwardedLogin = loopback ? this.auth.getTailscaleLoginHeader(headers) : null;
+    let callerLogin: string | null = null;
+    if (sourceIsTailnet) {
+      const identity = await this.tailnetIdentityForAddress(sourceAddress);
+      if (identity.status === 'tagged') return false;
+      if (identity.status === 'confirmed') {
+        if (!identity.login || peer.tailnetLogin === null || !this.authenticator.sameLogin(identity.login, peer.tailnetLogin)) return false;
+        callerLogin = identity.login;
+      } else if (peer.pairingRoute !== 'tailnet' && peer.pairingRoute !== 'lan') return false;
+    } else if (forwardedLogin) {
+      if (peer.pairingRoute !== 'tailnet' || peer.tailnetLogin === null || !this.authenticator.sameLogin(forwardedLogin, peer.tailnetLogin)) return false;
+      callerLogin = forwardedLogin;
+    } else if (peer.pairingRoute !== 'lan' || peer.tailnetLogin !== null || loopback || !this.isPrivateLanAddress(sourceAddress)) return false;
     if (typeof value.nonce !== 'string' || typeof value.signature !== 'string'
       || typeof value.epoch !== 'string' || typeof value.issuedAt !== 'number') return false;
     const localDeviceId = await this.identity.deviceId();
@@ -574,22 +596,6 @@ export class MacPairingService {
     return { url, transport: tailnetServe ? 'tailnet' : 'lan', usesTailnetNetwork: tailnetServe || this.isTailscaleIp(host) };
   }
 
-  private localAddresses(localPort: number, selfDnsName: string, httpsPort: number, tailnetAddresses: string[]): string[] {
-    const localHost = this.hostName().trim().toLowerCase().replace(/[^a-z0-9-]/g, '-');
-    const addresses = [`http://${localHost}.local:${localPort}`];
-    for (const ip of tailnetAddresses) {
-      if (this.isTailscaleIp(ip)) addresses.push(`http://${ip}:${localPort}`);
-    }
-    for (const values of Object.values(os.networkInterfaces())) {
-      for (const value of values ?? []) {
-        if (!value.internal && (value.family === 'IPv4' || value.family === 4)) addresses.push(`http://${value.address}:${localPort}`);
-      }
-    }
-    const normalizedDns = selfDnsName.trim().toLowerCase().replace(/\.$/, '');
-    if (normalizedDns && !normalizedDns.endsWith('.local')) addresses.unshift(`https://${normalizedDns}:${httpsPort}`);
-    return this.normalizeAddresses(addresses);
-  }
-
   private readAddresses(value: unknown): string[] | null {
     if (!Array.isArray(value) || value.length < 1 || value.length > 16) return null;
     const addresses: string[] = [];
@@ -613,6 +619,7 @@ export class MacPairingService {
 
   private isTailscaleIp(host: string): boolean {
     const normalized = host.trim().toLowerCase().replace(/^::ffff:/, '');
+    if (normalized.startsWith('fd7a:115c:a1e0:')) return true;
     const octets = normalized.split('.').map(Number);
     return octets.length === 4 && octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255)
       && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
@@ -621,6 +628,26 @@ export class MacPairingService {
   private isLoopbackAddress(address: string): boolean {
     const normalized = address.trim().toLowerCase().replace(/^::ffff:/, '');
     return normalized === '::1' || normalized === '127.0.0.1' || normalized.startsWith('127.');
+  }
+
+  private isPrivateLanAddress(address: string): boolean {
+    const normalized = address.trim().toLowerCase().replace(/^::ffff:/, '');
+    const octets = normalized.split('.').map(Number);
+    if (octets.length !== 4 || !octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255)) return false;
+    return octets[0] === 10 ||
+      (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+      (octets[0] === 192 && octets[1] === 168);
+  }
+
+  private async tailnetIdentityForAddress(address: string): Promise<{ status: 'confirmed' | 'unavailable' | 'tagged'; login: string | null }> {
+    try {
+      const normalized = address.trim().toLowerCase().replace(/^::ffff:/, '').replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      const peer = (await this.tailnet.peers()).find(candidate => candidate.addresses.some(value =>
+        value.trim().toLowerCase().replace(/^::ffff:/, '').replace(/^\[|\]$/g, '').replace(/\.$/, '') === normalized));
+      if (!peer) return { status: 'unavailable', login: null };
+      const login = peer.userLogin?.trim().toLowerCase() ?? '';
+      return login ? { status: 'confirmed', login } : { status: 'tagged', login: null };
+    } catch { return { status: 'unavailable', login: null } }
   }
 
   private async agentForAddress(url: string): Promise<import('node:http').Agent | undefined> {

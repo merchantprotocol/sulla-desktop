@@ -35,6 +35,28 @@ export interface PairedPeerRecord {
   revokedAt?: number;
 }
 
+/** Canonical device-key transcript used by every authenticated link transport. */
+export interface PeerLinkTranscript {
+  purpose: 'mac-link-v1';
+  role: 'initiator' | 'responder';
+  initiatorId: PeerDeviceId;
+  responderId: PeerDeviceId;
+  initiatorNonce: string;
+  responderNonce: string;
+  initiatorIncarnation: string;
+  responderIncarnation: string;
+  route: Exclude<LinkRoute, 'offline'>;
+  epoch: string;
+}
+
+/** Transport facts used to enforce the pairing-time login and LAN restrictions. */
+export interface PeerLinkTranscriptContext {
+  transport: 'serve' | 'lan' | 'cloud';
+  sourceAddress: string;
+  tailnetLogin: string | null;
+  tailnetIdentity?: 'confirmed' | 'unavailable' | 'tagged';
+}
+
 /** Durable store of paired Macs. Survives restarts. */
 export interface PeerDirectory {
   /** Non-revoked peers. */
@@ -64,4 +86,8 @@ export interface PeerAuthenticator {
    * Cloud requests carry no login and still require the pinned device-key signature.
    */
   verify(input: { deviceId: PeerDeviceId; localDeviceId: PeerDeviceId; nonce: string; signature: string; route: LinkRoute; epoch: string; tailnetLogin: string | null; transport: 'serve' | 'lan'; sourceAddress: string }): Promise<PairedPeerRecord | null>;
+  /** Sign the fixed-order canonical JSON transcript with this device's pinned Ed25519 identity. */
+  proveTranscript(transcript: PeerLinkTranscript): Promise<string>;
+  /** Verify a single-use challenge proof against the paired peer's pinned key and transport context. */
+  verifyTranscript(transcript: PeerLinkTranscript, proof: string, context: PeerLinkTranscriptContext): Promise<PairedPeerRecord | null>;
 }

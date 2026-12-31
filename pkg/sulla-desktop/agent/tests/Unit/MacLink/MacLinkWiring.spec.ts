@@ -60,7 +60,7 @@ vi.mock('@pkg/main/cloud/deviceKey', () => ({
 }));
 vi.mock('@pkg/main/remoteWeb/RemoteAccessServiceProvider', () => ({
   remoteAccessProvider: {
-    getCoordinator: () => ({ shutdown: async() => undefined, setMacLinkUpgradeHandler: () => undefined, stopMacLinkListener: async() => undefined }),
+    getCoordinator: () => ({ shutdown: async() => undefined, setMacLinkUpgradeHandler: () => undefined, stopMacLinkListener: async() => undefined, ensureMacLinkListener: async() => 6125 }),
     getAuth:        () => ({ initialize: async() => undefined, hasActiveMacPairing: () => false, getConfig: () => ({ httpsPort: 8443 }) }),
   },
 }));

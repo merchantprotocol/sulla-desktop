@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 
 import { NodeDeviceCrypto } from '../../cloud/device/NodeDeviceCrypto';
-import type { PairedPeerRecord, PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
+import type { PairedPeerRecord, PeerAuthenticator, PeerDirectory, PeerLinkTranscript, PeerLinkTranscriptContext } from '../PeerDirectory';
 import type { LinkRoute, PeerDeviceId } from '../MacLinkContract';
 
 export interface DeviceKeySigner {
@@ -118,6 +118,34 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     return valid ? peer : null;
   }
 
+  proveTranscript(transcript: PeerLinkTranscript): Promise<string> {
+    const canonical = this.canonicalTranscript(transcript);
+    if (!canonical) throw new Error('Invalid MacLink transcript');
+    return this.signer.sign([canonical]);
+  }
+
+  async verifyTranscript(
+    transcript: PeerLinkTranscript,
+    proof: string,
+    context: PeerLinkTranscriptContext,
+  ): Promise<PairedPeerRecord | null> {
+    const canonical = this.canonicalTranscript(transcript);
+    if (!canonical || typeof proof !== 'string' || !proof) return null;
+    const peerId = transcript.role === 'initiator' ? transcript.initiatorId : transcript.responderId;
+    const localId = transcript.role === 'initiator' ? transcript.responderId : transcript.initiatorId;
+    const peer = this.directory.get(peerId);
+    if (!peer || peer.revokedAt !== undefined || peer.epoch !== transcript.epoch || !localId) return null;
+    if (!this.acceptTranscriptContext(peer, transcript, context)) return null;
+
+    // The verifier consumes only the nonce it issued (responderNonce for an
+    // initiator proof, initiatorNonce for a responder proof). Verification
+    // happens before consumption so malformed signatures cannot burn a live
+    // session's challenge; a valid proof can consume it exactly once.
+    if (!this.verifySignature(peer.publicKey, [canonical], proof)) return null;
+    const challenge = transcript.role === 'initiator' ? transcript.responderNonce : transcript.initiatorNonce;
+    return this.consumeChallenge(challenge) ? peer : null;
+  }
+
   /** Verifies B's first response before B has been written into the local pin store. */
   verifyInitialPeerProof(input: {
     publicKey: string;
@@ -208,6 +236,55 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     ];
   }
 
+  /** JSON property order is fixed here; extra caller fields are never signed. */
+  private canonicalTranscript(transcript: PeerLinkTranscript): string | null {
+    if (!transcript || transcript.purpose !== 'mac-link-v1' ||
+        (transcript.role !== 'initiator' && transcript.role !== 'responder') ||
+        typeof transcript.initiatorId !== 'string' || !transcript.initiatorId ||
+        typeof transcript.responderId !== 'string' || !transcript.responderId ||
+        typeof transcript.initiatorNonce !== 'string' || transcript.initiatorNonce.length < 16 ||
+        typeof transcript.responderNonce !== 'string' || transcript.responderNonce.length < 16 ||
+        typeof transcript.initiatorIncarnation !== 'string' || !transcript.initiatorIncarnation || transcript.initiatorIncarnation.length > 256 ||
+        typeof transcript.responderIncarnation !== 'string' || !transcript.responderIncarnation || transcript.responderIncarnation.length > 256 ||
+        (transcript.route !== 'direct' && transcript.route !== 'cloud') ||
+        typeof transcript.epoch !== 'string' || !transcript.epoch) return null;
+    return JSON.stringify({
+      purpose: transcript.purpose,
+      role: transcript.role,
+      initiatorId: transcript.initiatorId,
+      responderId: transcript.responderId,
+      initiatorNonce: transcript.initiatorNonce,
+      responderNonce: transcript.responderNonce,
+      initiatorIncarnation: transcript.initiatorIncarnation,
+      responderIncarnation: transcript.responderIncarnation,
+      route: transcript.route,
+      epoch: transcript.epoch,
+    });
+  }
+
+  private acceptTranscriptContext(
+    peer: PairedPeerRecord,
+    transcript: PeerLinkTranscript,
+    context: PeerLinkTranscriptContext,
+  ): boolean {
+    if (transcript.route === 'cloud') return context.transport === 'cloud' && context.tailnetLogin === null;
+    if (transcript.route !== 'direct') return false;
+    if (context.transport === 'serve') {
+      if (context.tailnetIdentity === 'tagged') return false;
+      if (context.tailnetIdentity === 'confirmed') {
+        return peer.pairingRoute === 'tailnet' && peer.tailnetLogin !== null && context.tailnetLogin !== null &&
+          this.sameLogin(peer.tailnetLogin, context.tailnetLogin);
+      }
+      // An unavailable peer lookup may use only the pinned device key, and only
+      // for a peer paired under its pinned tailnet login or manually on LAN.
+      return context.tailnetLogin === null &&
+        ((peer.pairingRoute === 'tailnet' && peer.tailnetLogin !== null) || (peer.pairingRoute === 'lan' && peer.tailnetLogin === null));
+    }
+    return context.transport === 'lan' && peer.pairingRoute === 'lan' && peer.tailnetLogin === null &&
+      context.tailnetLogin === null && !this.isLoopbackAddress(context.sourceAddress) &&
+      !this.isTailscaleIp(context.sourceAddress);
+  }
+
   private verifySignature(publicKey: string, parts: ReadonlyArray<string | number>, signature: string): boolean {
     let key: Buffer;
     let sig: Buffer;
@@ -232,6 +309,7 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
 
   private isTailscaleIp(address: string): boolean {
     const normalized = address.trim().toLowerCase().replace(/^::ffff:/, '');
+    if (normalized.startsWith('fd7a:115c:a1e0:')) return true;
     const octets = normalized.split('.').map(Number);
     return octets.length === 4 && octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255)
       && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;

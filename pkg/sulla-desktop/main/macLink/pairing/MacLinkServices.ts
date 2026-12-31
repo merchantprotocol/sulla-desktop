@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
+import type { MacLinkEndpointHost } from '../link/LinkRoute';
 import type { MacPairingService } from './MacPairingService';
 import type { TailnetProvider, TailnetProviderRegistry } from './TailnetProvider';
 
@@ -17,6 +18,7 @@ export class MacLinkServices {
     readonly pairing: MacPairingService,
     readonly tailnetProvider: TailnetProvider,
     readonly tailnetProviderRegistry?: TailnetProviderRegistry,
+    readonly macLinkEndpointHost?: MacLinkEndpointHost,
   ) {}
 
   static install(services: MacLinkServices): void { MacLinkServices.currentServices = services }

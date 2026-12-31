@@ -49,6 +49,7 @@ class Mac {
       { request: (endpoint: string, _method: string, body: any) => this.send(endpoint, body) } as any,
       {
         ensureMacLinkListener: async() => { this.listening = true; return 6125 },
+        getMacLinkListenerAddresses: () => [`http://${ deviceId }.tail1.ts.net:6125`],
         stopMacLinkListener:   async() => { this.listening = false },
         cancelPairing:         async() => undefined,
       } as any,

@@ -84,6 +84,8 @@ export const fakeAuthenticator: PeerAuthenticator = {
   createChallenge: () => 'nonce-nonce-nonce-nonce',
   prove:           async() => 'proof',
   verify:          async() => null,
+  proveTranscript:  async() => 'proof',
+  verifyTranscript: async() => null,
 };
 
 /** One end of an in-memory route. Frames are JSON round-tripped and delivered asynchronously. */
