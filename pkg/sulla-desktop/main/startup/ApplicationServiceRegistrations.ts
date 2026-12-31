@@ -278,24 +278,26 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
 
     lifecycle.registerOnce('mac-link-chat-host', ['remote-web'],
       async() => {
+        // Start the real link (direct + Cloud fallback) before the chat host so
+        // the iMac hosts chats even when no renderer ever opens the capsule.
         try {
-          // S2 owns this provider and may be absent on older epic bases. Its
-          // start is idempotent; this startup edge guarantees the chat handler
-          // is registered even when no renderer ever opens the capsule.
-          const providerPath = ['..', 'macLink', 'link', 'MacLinkServiceProvider'].join('/');
-          const providerModule = module.require(providerPath) as {
-            macLinkServiceProvider?: { configureFromInstalledServices(): Promise<unknown> };
-          };
-          const link = await providerModule.macLinkServiceProvider?.configureFromInstalledServices();
-          if (!link) return;
+          const { macLinkServiceProvider } = await import('@pkg/main/macLink/link/MacLinkServiceProvider');
+          const link = await macLinkServiceProvider.configureFromInstalledServices();
+          if (!link) {
+            console.warn('[Background] MacLink not started: pairing services are not installed; Cloud chat remains available');
+            return;
+          }
           startRemoteChatMacLinkHost();
-          console.log('[Background] MacLink chat host initialized');
-        } catch {
-          // Keep legacy Cloud chat available if MacLink is not installed.
-          console.warn('[Background] MacLink chat host unavailable; Cloud chat remains available');
+          console.log('[Background] MacLink and chat host initialized');
+        } catch (error) {
+          console.error('[Background] MacLink failed to start; Cloud chat remains available', error);
         }
       },
-      async() => { stopRemoteChatMacLinkHost() },
+      async() => {
+        stopRemoteChatMacLinkHost();
+        const { macLinkServiceProvider } = await import('@pkg/main/macLink/link/MacLinkServiceProvider');
+        await macLinkServiceProvider.stop();
+      },
     );
   }
 }

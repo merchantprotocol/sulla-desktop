@@ -17,6 +17,8 @@ import { DirectLinkRoute, type LinkReconnectSignals } from './DirectLinkRoute';
 import { CloudRelayLinkRouteAdapter } from './CloudRelayLinkRouteAdapter';
 import { LinkJournal } from './LinkJournal';
 import { LinkTranscriptProofService } from './LinkTranscriptProofService';
+import { RemoteAccessMacLinkEndpointHost } from './RemoteAccessMacLinkEndpointHost';
+import { remoteAccessProvider } from '../../remoteWeb/RemoteAccessServiceProvider';
 import { MacLinkStatsIpcController, type MacLinkIpcMain } from './MacLinkStatsIpcController';
 import { RealMacLink } from './RealMacLink';
 import { MAC_LINK_SOCKET_PATH, type LinkRoute, type MacLinkEndpointHost } from './LinkRoute';
@@ -121,7 +123,7 @@ export class MacLinkServiceProvider {
   async configureFromInstalledServices(): Promise<RealMacLink | undefined> {
     const services = MacLinkServices.current();
     if (!services) return undefined;
-    const endpointHost = (services as MacLinkServices & { macLinkEndpointHost?: MacLinkEndpointHost }).macLinkEndpointHost;
+    const endpointHost = new RemoteAccessMacLinkEndpointHost(remoteAccessProvider.getCoordinator());
     await this.configure({
       peerDirectory: services.directory,
       peerAuthenticator: services.authenticator,
