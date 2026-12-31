@@ -1521,7 +1521,22 @@ export class BackendGraphWebSocketService {
   /** Execute an explicitly owner-authorized API turn through the same guest
    * lifecycle used by UI chat dispatch, so CLI and Files actor mounts exist. */
   async executeOwnerApiGraph<T>(state: AgentGraphState, channelId: string, threadId: string, action: () => T, onProgress?: (message: string) => void, signal?: AbortSignal): Promise<Awaited<T>> {
-    return this.runInConversationContainer(state, channelId, threadId, action, onProgress, signal);
+    const activeKey = this.abortKey(channelId, threadId);
+    let ownedAbort: AbortService | undefined;
+    if (!this.activeAborts.has(activeKey)) {
+      ownedAbort = new AbortService();
+      this.activeAborts.set(activeKey, ownedAbort);
+    }
+    const forwardAbort = ownedAbort && signal ? () => ownedAbort?.abort('owner API signal aborted') : undefined;
+    if (ownedAbort && signal?.aborted) ownedAbort.abort('owner API signal aborted');
+    else if (forwardAbort) signal?.addEventListener('abort', forwardAbort, { once: true });
+    const runSignal = ownedAbort?.signal ?? signal;
+    try {
+      return await this.runInConversationContainer(state, channelId, threadId, action, onProgress, runSignal);
+    } finally {
+      if (forwardAbort) signal?.removeEventListener('abort', forwardAbort);
+      if (ownedAbort && this.activeAborts.get(activeKey) === ownedAbort) this.activeAborts.delete(activeKey);
+    }
   }
 
   private async runInConversationContainer<T>(state: AgentGraphState, channelId: string, threadId: string, action: () => T, onProgress?: (message: string) => void, signal?: AbortSignal, assertOwner: () => void = () => {}): Promise<Awaited<T>> {
