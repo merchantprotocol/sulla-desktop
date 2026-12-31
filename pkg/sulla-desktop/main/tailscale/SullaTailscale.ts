@@ -6,6 +6,7 @@
 import { app } from 'electron';
 
 import { CLOUD_API_BASE } from '@pkg/main/cloud/cloudEndpoints';
+import { SessionBindProof } from '@pkg/main/cloud/device/SessionBindProof';
 import { TailscaleBinaryLocator } from './TailscaleBinaryLocator';
 import { SullaSettingsTailscaleStore } from './TailscaleEnabledStore';
 import { TailscaleError } from './TailscaleError';
@@ -35,10 +36,17 @@ interface BackendTarget {
   netdState: SullaNetdState | null;
 }
 
+/** Scoped short-lived Sulla Cloud runtime credential used when container vault hides the master JWT. */
+export interface SullaNetRuntimeToken {
+  token: string;
+  expiresAt?: string;
+}
+
 /** The Cloud session surface used by the local network runtime. */
 export interface SullaCloudSessionPort {
   isSignedIn(): Promise<boolean>;
   getAccessToken(): Promise<string>;
+  getNetToken?(): Promise<SullaNetRuntimeToken | null>;
   deviceIdentity(): Promise<DeviceProofIdentity>;
 }
 
@@ -100,6 +108,7 @@ export class SullaTailscale {
   private signedIn = false;
   private cloudDeviceId = '';
   private accessToken = '';
+  private accessTokenExpiresAtMs = 0;
   private runtimeError: string | null = null;
   private currentNetdState: SullaNetdState | null = null;
 
@@ -118,6 +127,7 @@ export class SullaTailscale {
     this.cloudSession = deps.cloudSession ?? {
       isSignedIn: async() => (await import('@pkg/main/sullaCloudAuth')).isCloudSignedIn(),
       getAccessToken: async() => (await import('@pkg/main/sullaCloudAuth')).getCurrentAccessToken(),
+      getNetToken: () => this.requestScopedNetToken(),
       deviceIdentity: async() => (await import('@pkg/main/cloud/device/DesktopDeviceIdentity')).desktopDeviceIdentity(),
     };
     this.proofServer = deps.proofServer ?? new DeviceSessionProofServer(userData, () => this.cloudSession.deviceIdentity());
@@ -287,14 +297,26 @@ export class SullaTailscale {
   }
 
   async revokeDevice(deviceId: string): Promise<void> {
+    if (!deviceId || deviceId.length > 256) throw new TypeError('A valid device id is required');
+    const isOtherAccount = this.devicesSnapshot?.find(device => device.deviceId === deviceId)?.isOtherAccount === true;
+    if (isOtherAccount) {
+      await this.revokeRegistryPeer(deviceId);
+      await this.devices();
+      await this.status();
+      return;
+    }
     await this.withNetdAction(deviceId, async(client) => {
       await client.revokeDevice(deviceId);
-      try {
-        const registry = await this.macLinkRegistry?.();
-        await registry?.revokePeer?.(deviceId);
-        await registry?.markRevokedByPeer?.(deviceId);
-      } catch { /* cross-account peer registry is optional and read-only network data must not block Cloud revoke */ }
+      await this.revokeRegistryPeer(deviceId);
     });
+  }
+
+  private async revokeRegistryPeer(deviceId: string): Promise<void> {
+    try {
+      const registry = await this.macLinkRegistry?.();
+      await registry?.revokePeer?.(deviceId);
+      await registry?.markRevokedByPeer?.(deviceId);
+    } catch { /* cross-account peer registry is optional and read-only network data must not block Cloud revoke */ }
   }
 
   /** Lists every other Tailscale node known to the built-in LocalAPI. */
@@ -401,6 +423,7 @@ export class SullaTailscale {
     this.signedIn = signedIn;
     if (!signedIn) {
       this.accessToken = '';
+      this.accessTokenExpiresAtMs = 0;
       this.cloudDeviceId = '';
       this.currentNetdState = null;
       this.runtimeError = null;
@@ -425,14 +448,32 @@ export class SullaTailscale {
       });
       this.cloudDeviceId = deviceId;
       this.accessToken = '';
+      this.accessTokenExpiresAtMs = 0;
     } else {
       this.currentNetdState = await this.netd.status();
     }
 
-    const accessToken = await this.cloudSession.getAccessToken();
+    const directToken = await this.cloudSession.getAccessToken();
+    let accessToken = directToken;
+    let nextExpiresAtMs = 0;
+    if (!accessToken) {
+      const expiringSoon = this.accessTokenExpiresAtMs > 0 && Date.now() >= this.accessTokenExpiresAtMs - 120_000;
+      if (this.accessToken && !expiringSoon && deviceId === this.cloudDeviceId) {
+        accessToken = this.accessToken;
+        nextExpiresAtMs = this.accessTokenExpiresAtMs;
+      } else {
+        const scoped = await this.cloudSession.getNetToken?.();
+        if (scoped?.token) {
+          accessToken = scoped.token;
+          const parsedExpiry = scoped.expiresAt ? Date.parse(scoped.expiresAt) : Number.NaN;
+          nextExpiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 13 * 60_000;
+        }
+      }
+    }
     if (accessToken && (accessToken !== this.accessToken || deviceId !== this.cloudDeviceId)) {
       await this.netd.control.updateAuth(accessToken, deviceId);
       this.accessToken = accessToken;
+      this.accessTokenExpiresAtMs = nextExpiresAtMs;
       this.cloudDeviceId = deviceId;
       this.currentNetdState = await this.netd.status();
       this.runtimeError = null;
@@ -440,10 +481,41 @@ export class SullaTailscale {
     return this.currentNetdState;
   }
 
+  private async requestScopedNetToken(): Promise<SullaNetRuntimeToken | null> {
+    const { cloudRequest } = await import('@pkg/main/cloud/cloudFetch');
+    const identity = await this.cloudSession.deviceIdentity();
+    const deviceId = (await identity.deviceId()).value;
+    const body = '{}';
+    const proof = SessionBindProof.frame(deviceId, Math.floor(Date.now() / 1_000), '/net/v1/token', body);
+    const proofHeaders = proof.headers(await identity.signBytes(proof.bytes()));
+    const response = await cloudRequest('POST', '/net/v1/token', {
+      headers: {
+        ...proofHeaders,
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body,
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null) as { error?: unknown } | null;
+      const code = typeof payload?.error === 'string' ? payload.error : `HTTP ${ response.status }`;
+      throw new Error(`Sulla network token request failed (${ code })`);
+    }
+    const data = await response.json() as { netToken?: unknown; expiresAt?: unknown };
+    if (typeof data.netToken !== 'string' || !data.netToken) {
+      throw new Error('Sulla Cloud returned no network runtime token');
+    }
+    return {
+      token: data.netToken,
+      ...(typeof data.expiresAt === 'string' ? { expiresAt: data.expiresAt } : {}),
+    };
+  }
+
   private async stopNetd(): Promise<void> {
     try { await this.netd.stop() } finally {
       try { await this.proofServer.stop() } finally {
         this.accessToken = '';
+        this.accessTokenExpiresAtMs = 0;
         this.cloudDeviceId = '';
         this.currentNetdState = null;
       }
