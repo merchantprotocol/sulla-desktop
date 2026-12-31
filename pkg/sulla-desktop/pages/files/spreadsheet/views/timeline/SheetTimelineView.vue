@@ -8,13 +8,13 @@
   <section class="sheet-timeline" aria-label="Timeline view">
     <header class="sheet-timeline-toolbar">
       <label><span>Start date</span><select :value="snapshot.startColumn?.id || ''" aria-label="Timeline start date field" @change="changeStartColumn"><option value="">Choose a date…</option><option v-for="column in snapshot.dateColumns" :key="column.id" :value="column.id">{{ column.name }}</option></select></label>
-      <label><span>End date</span><select :value="snapshot.endColumn?.id || ''" aria-label="Timeline end date field" @change="changeEndColumn"><option value="">Choose an end date…</option><option v-for="column in endDateColumns" :key="column.id" :value="column.id">{{ column.name }}</option></select></label>
+      <label><span>End date</span><select :value="snapshot.endColumn?.id || ''" :disabled="snapshot.dateColumns.length === 1" aria-label="Timeline end date field" @change="changeEndColumn"><option value="">Choose an end date…</option><option v-for="column in endDateColumns" :key="column.id" :value="column.id">{{ column.name }}</option></select></label>
       <label><span>Group by</span><select :value="snapshot.statusColumn?.id || ''" aria-label="Timeline group by status" @change="changeGroupColumn"><option value="">No grouping</option><option v-for="column in statusColumns" :key="column.id" :value="column.id">{{ column.name }}</option></select></label>
       <span class="sheet-timeline-count">{{ itemCount }} {{ itemCount === 1 ? 'record' : 'records' }}</span>
     </header>
-    <p v-if="snapshot.dateColumns.length < 2" class="sheet-timeline-empty" role="status">Add two Date columns to show start-to-end intervals.</p>
+    <p v-if="snapshot.dateColumns.length === 0" class="sheet-timeline-empty" role="status">Add a Date column to show items on the timeline.</p>
     <p v-else-if="!snapshot.startColumn || !snapshot.endColumn" class="sheet-timeline-empty" role="status">Choose the start and end date fields for this timeline.</p>
-    <p v-else-if="itemCount === 0" class="sheet-timeline-empty" role="status">No filtered records have both a valid start date and end date.</p>
+    <p v-else-if="itemCount === 0" class="sheet-timeline-empty" role="status">No filtered records have a valid date in the selected field or fields.</p>
     <div v-else class="sheet-timeline-scroll" aria-label="Timeline chart">
       <div class="sheet-timeline-chart" :style="{ '--timeline-width':`${chartWidth}px` }">
         <header class="sheet-timeline-axis">
@@ -48,9 +48,9 @@
                 @click="emit('open-row', sheetId, item.row.rowId)"
                 @keydown.enter.self="emit('open-row', sheetId, item.row.rowId)"
               >
-                <button type="button" class="sheet-timeline-resize-handle start" :aria-label="`Resize start of ${rowTitle(item.row)}`" @pointerdown.stop.prevent="beginResize($event, item.row.rowId, 'start')" @keydown.left.prevent="resizeByKey(item.row.rowId, 'start', -1)" @keydown.right.prevent="resizeByKey(item.row.rowId, 'start', 1)" @click="stopControlClick"></button>
+                <button v-if="snapshot.startColumn?.id !== snapshot.endColumn?.id" type="button" class="sheet-timeline-resize-handle start" :aria-label="`Resize start of ${rowTitle(item.row)}`" @pointerdown.stop.prevent="beginResize($event, item.row.rowId, 'start')" @keydown.left.prevent="resizeByKey(item.row.rowId, 'start', -1)" @keydown.right.prevent="resizeByKey(item.row.rowId, 'start', 1)" @click="stopControlClick"></button>
                 <span class="sheet-timeline-bar-label">{{ rowTitle(item.row) }}</span>
-                <button type="button" class="sheet-timeline-resize-handle end" :aria-label="`Resize end of ${rowTitle(item.row)}`" @pointerdown.stop.prevent="beginResize($event, item.row.rowId, 'end')" @keydown.left.prevent="resizeByKey(item.row.rowId, 'end', -1)" @keydown.right.prevent="resizeByKey(item.row.rowId, 'end', 1)" @click="stopControlClick"></button>
+                <button v-if="snapshot.startColumn?.id !== snapshot.endColumn?.id" type="button" class="sheet-timeline-resize-handle end" :aria-label="`Resize end of ${rowTitle(item.row)}`" @pointerdown.stop.prevent="beginResize($event, item.row.rowId, 'end')" @keydown.left.prevent="resizeByKey(item.row.rowId, 'end', -1)" @keydown.right.prevent="resizeByKey(item.row.rowId, 'end', 1)" @click="stopControlClick"></button>
               </div>
             </div>
           </div>
@@ -82,7 +82,9 @@ const snapshot = computed(() => { void props.revision; return rowsProvider.load(
 const chartWidth = computed(() => snapshot.value.axisDays.length * dayWidth);
 const dayLabels = computed(() => snapshot.value.axisDays.map(day => new Date(`${day}T00:00:00`).toLocaleDateString(undefined, { weekday:'short', day:'numeric' })));
 const statusColumns = computed(() => snapshot.value.columns.filter(column => column.type === 'status'));
-const endDateColumns = computed(() => snapshot.value.dateColumns.filter(column => column.id !== snapshot.value.startColumn?.id));
+const endDateColumns = computed(() => snapshot.value.dateColumns.length === 1
+  ? snapshot.value.dateColumns
+  : snapshot.value.dateColumns.filter(column => column.id !== snapshot.value.startColumn?.id));
 const itemCount = computed(() => snapshot.value.groups.reduce((total, group) => total + group.items.length, 0));
 
 function changeStartColumn(event:Event):void {

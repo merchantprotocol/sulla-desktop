@@ -96,7 +96,7 @@ watch(() => props.rows.length, () => {
 .sheet-board-status-pill span{width:7px;height:7px;flex:0 0 auto;border-radius:50%;background:var(--lane-color)}
 .sheet-board-lane-count{color:var(--text-secondary);font-size:11px;font-variant-numeric:tabular-nums}
 .sheet-board-lane-scroll{min-height:0;flex:1;overflow-y:auto;overscroll-behavior:contain;padding:2px 8px 8px}
-.sheet-board-virtual-item{height:152px;box-sizing:border-box;padding-bottom:8px}
+.sheet-board-virtual-item{height:244px;box-sizing:border-box;padding-bottom:8px}
 .sheet-board-lane-empty{margin:20px 4px;color:var(--text-secondary);font-size:12px;text-align:center}
 @media(max-width:600px){.sheet-board-lane{flex-basis:min(84vw,340px);scroll-snap-align:start}}
 </style>

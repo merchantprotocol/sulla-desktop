@@ -33,7 +33,7 @@
       <option v-for="row in targetRows" :key="row.rowId" :value="row.rowId">{{ targetLabel(row.rowId) }}</option>
     </select>
     <textarea v-else-if="column.type === 'files'" v-model="textDraft" :aria-label="column.name" placeholder="One Sulla Files path per line" @change="commitFiles" />
-    <output v-else-if="column.type === 'rollup'" class="database-rollup-value">{{ presenter.text(value, column) || 'Calculated from linked rows' }}</output>
+    <output v-else-if="column.type === 'rollup'" class="database-rollup-value">{{ presenter.text(value, column, database) || 'Calculated from linked rows' }}</output>
     <span v-else class="database-invalid-editor" role="status">Invalid value: {{ presenter.text(value, column) }}</span>
   </div>
 </template>
@@ -64,7 +64,7 @@ watch(() => [props.value, props.column.id], () => {
   textDraft.value = current?.type === 'invalid' ? String(current.raw ?? '')
     : current?.type === 'text' || current?.type === 'url' || current?.type === 'contact' || current?.type === 'person' ? current.text
       : current?.type === 'number' || current?.type === 'currency' ? String(current.value)
-        : current?.type === 'date' ? current.iso.slice(0, props.column.options.withTime ? 16 : 10)
+        : current?.type === 'date' ? props.column.options.withTime ? localDateTimeInput(current.iso) : current.iso.slice(0, 10)
           : current?.type === 'files' ? current.paths.join('\n') : '';
   selectedLinkIds.value = current?.type === 'link' ? [...current.rowIds] : [];
   singleLinkId.value = current?.type === 'link' ? current.rowIds[0] ?? '' : '';
@@ -80,18 +80,31 @@ function commitText():void {
 }
 
 function commitNumber():void {
-  const number = Number(textDraft.value);
-  if (!textDraft.value.trim()) { emit('commit', { type:'empty' }); return; }
+  const input = String(textDraft.value);
+  if (!input.trim()) { emit('commit', { type:'empty' }); return; }
+  const number = Number(input);
   if (!Number.isFinite(number)) return;
   emit('commit', props.column.type === 'currency' ? { type:'currency', value:number } : { type:'number', value:number });
 }
 
 function commitDate():void {
-  if (!textDraft.value) { emit('commit', { type:'empty' }); return; }
-  const parsed = props.column.options.withTime ? new Date(textDraft.value) : new Date(`${textDraft.value}T00:00:00.000Z`);
+  const input = String(textDraft.value);
+  if (!input) { emit('commit', { type:'empty' }); return; }
+  if (!props.column.options.withTime) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(input)) return;
+    emit('commit', { type:'date', iso:input });
+    return;
+  }
+  const parsed = new Date(input);
   if (Number.isNaN(parsed.getTime())) return;
-  const iso = parsed.toISOString();
-  emit('commit', { type:'date', iso });
+  emit('commit', { type:'date', iso:parsed.toISOString() });
+}
+
+function localDateTimeInput(iso:string):string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso.slice(0, 16);
+  const pad = (value:number):string => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function commitStatus(event:Event):void {

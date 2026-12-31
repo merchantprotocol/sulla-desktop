@@ -74,15 +74,15 @@ function moveFromMenu(event:Event):void {
 </script>
 
 <style scoped>
-.sheet-board-card{position:relative;display:flex;height:144px;box-sizing:border-box;flex-direction:column;overflow:hidden;border:1px solid var(--border-default);border-radius:9px;background:var(--bg-surface);box-shadow:0 2px 5px rgb(20 31 45 / 5%)}
+.sheet-board-card{display:flex;height:236px;box-sizing:border-box;flex-direction:column;overflow:hidden;border:1px solid var(--border-default);border-radius:9px;background:var(--bg-surface);box-shadow:0 2px 5px rgb(20 31 45 / 5%)}
 .sheet-board-card:hover{border-color:var(--border-focus);box-shadow:0 4px 12px rgb(20 31 45 / 9%)}
-.sheet-board-card-open{display:flex;min-width:0;flex:1;flex-direction:column;align-items:stretch;gap:5px;overflow:hidden;border:0;padding:9px 10px 4px;color:var(--text-primary);background:transparent;text-align:left;cursor:pointer}
-.sheet-board-card-open strong{display:-webkit-box;overflow:hidden;font-size:13px;font-weight:600;line-height:1.35;text-overflow:ellipsis;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.sheet-board-card-open{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column;align-items:stretch;gap:5px;overflow:hidden;border:0;padding:9px 10px 2px;color:var(--text-primary);background:transparent;text-align:left;cursor:pointer}
+.sheet-board-card-open strong{display:-webkit-box;flex:0 0 auto;overflow:hidden;font-size:13px;font-weight:600;line-height:1.35;text-overflow:ellipsis;-webkit-box-orient:vertical;-webkit-line-clamp:2}
 .sheet-board-card-number{color:var(--text-secondary);font-size:10px;font-variant-numeric:tabular-nums}
-.sheet-board-card-field{display:flex;min-width:0;align-items:center;justify-content:space-between;gap:7px;color:var(--text-secondary);font-size:11px}
+.sheet-board-card-field{display:flex;min-width:0;flex:0 0 auto;align-items:center;justify-content:space-between;gap:7px;color:var(--text-secondary);font-size:11px;line-height:1.35}
 .sheet-board-card-field-name{flex:0 0 auto;max-width:44%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sheet-board-card-field :deep(.database-person-chip),.sheet-board-card-field :deep(.database-status-pill){max-width:58%;overflow:hidden;text-overflow:ellipsis;font-size:10px}
-.sheet-board-card-move{position:absolute;right:7px;bottom:6px}
+.sheet-board-card-field :deep(.database-person-chip),.sheet-board-card-field :deep(.database-status-pill),.sheet-board-card-field :deep(.database-link-chips),.sheet-board-card-field :deep(.database-file-chips),.sheet-board-card-field :deep(.database-cell-text){min-width:0;max-width:58%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}
+.sheet-board-card-move{display:flex;flex:0 0 auto;justify-content:flex-end;padding:0 7px 6px}
 .sheet-board-card-move select{max-width:95px;border:1px solid var(--border-default);border-radius:999px;padding:3px 6px;color:var(--text-secondary);background:var(--bg-surface);font-size:10px}
 .sheet-board-card-sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
 </style>

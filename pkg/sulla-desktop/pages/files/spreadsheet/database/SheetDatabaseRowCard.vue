@@ -13,7 +13,7 @@
           <h2>{{ rowTitle }}</h2>
           <div class="database-row-card-summary">
             <span v-for="column in summaryColumns" :key="column.id">
-              <SheetDatabaseCellView :column="column" :value="row?.values[column.id]" @open-row="openRow" />
+              <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row?.values[column.id]" @open-row="openRow" />
             </span>
           </div>
         </div>
@@ -32,7 +32,7 @@
                 @commit="saveCell(column, $event)"
               />
               <button v-else type="button" class="database-row-value-button" @click="editingColumnId = column.id">
-                <SheetDatabaseCellView :column="column" :value="row?.values[column.id]" @open-row="openRow" />
+                <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row?.values[column.id]" @open-row="openRow" />
               </button>
               <small v-if="column.type === 'rollup'">Calculated from linked rows</small>
             </div>
@@ -102,6 +102,7 @@ const controller = computed(() => new SheetDatabaseUiController(props.database, 
 const row = computed(() => { void props.revision; return props.database.getRow(activeSheetId.value, activeRowId.value); });
 const table = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === activeSheetId.value); });
 const columns = computed(() => columnPolicy.visible(table.value?.columns ?? []));
+const displayColumns = computed(() => new Map(columns.value.map(column => [column.id, presenter.displayColumn(props.database, column)] as const)));
 const rowTitle = computed(() => {
   const primary = columns.value.find(column => column.primary) ?? columns.value[0];
   return primary && row.value ? presenter.text(row.value.values[primary.id], primary) || `Row ${row.value.rowIndex + 1}` : 'Row details';

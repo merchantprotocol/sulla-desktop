@@ -58,7 +58,7 @@
                 @commit="saveCell(row.rowId, column, $event)"
               />
               <button v-else type="button" class="database-cell-hit-area" @click="editCell(row.rowId, column.id)">
-                <SheetDatabaseCellView :column="column" :value="row.values[column.id]" @open-row="openRow" />
+                <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row.values[column.id]" @open-row="openRow" />
               </button>
             </td>
             <td class="database-add-cell" />
@@ -101,7 +101,7 @@
           <span>Link each row to</span>
           <select v-model="linkTargetSheetId">
             <option value="">Choose a sheet…</option>
-            <option v-for="target in targetTables" :key="target.sheetId" :value="target.sheetId">{{ sheetName(target.sheetId) }}</option>
+            <option v-for="target in targetSheets" :key="target.id" :value="target.id">{{ target.name }}</option>
           </select>
           <small>The linked sheet’s primary column is shown in each chip.</small>
           <span class="database-check-line"><input v-model="allowMultiple" type="checkbox" /> Allow more than one linked row</span>
@@ -144,6 +144,7 @@ import { computed, ref } from 'vue';
 import SheetDatabaseCellEditor from './SheetDatabaseCellEditor.vue';
 import SheetDatabaseCellView from './SheetDatabaseCellView.vue';
 import SheetDatabaseRowCard from './SheetDatabaseRowCard.vue';
+import { SheetDatabaseCellPresenter } from './SheetDatabaseCellPresenter';
 import { SheetDatabaseUiController } from './SheetDatabaseUiController';
 
 import type {
@@ -198,8 +199,10 @@ const openedRowId = ref('');
 const ui = computed(() => { void props.revision; return new SheetDatabaseUiController(props.database, props.sheetId, props.actor, props.applyOperations); });
 const table = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === props.sheetId); });
 const columns = computed(() => ui.value.columns());
+const presenter = new SheetDatabaseCellPresenter();
+const displayColumns = computed(() => new Map(columns.value.map(column => [column.id, presenter.displayColumn(props.database, column)] as const)));
 const rows = computed(() => ui.value.rows());
-const targetTables = computed(() => props.database.schema().tables.filter(candidate => candidate.sheetId !== props.sheetId));
+const targetSheets = computed(() => props.sheets.filter(sheet => sheet.id !== props.sheetId && !sheet.readOnly && !sheet.name.startsWith('_sulla_')));
 const linkColumns = computed(() => columns.value.filter(column => column.type === 'link'));
 const rollupTargetColumns = computed(() => {
   const link = linkColumns.value.find(column => column.id === rollupLinkColumnId.value);
@@ -259,9 +262,21 @@ function columnOptions(type:SheetDbColumnType):SheetDbColumnOptions {
 }
 function saveDialog():void {
   const options = columnOptions(effectiveType.value);
+  const name = newColumnName.value.trim();
+  const needsTargetTable = effectiveType.value === 'link'
+    && !props.database.schema().tables.some(table => table.sheetId === linkTargetSheetId.value);
+  if (needsTargetTable) {
+    const linkColumn = { name, type:effectiveType.value, options };
+    const linkOperation:SheetDbOperation = configColumn.value
+      ? { op:'update-column', sheetId:props.sheetId, columnId:configColumn.value.id, patch:linkColumn }
+      : { op:'add-column', sheetId:props.sheetId, column:linkColumn };
+    const saved = props.applyOperations([{ op:'make-table', sheetId:linkTargetSheetId.value }, linkOperation]);
+    if (saved) closeDialog();
+    return;
+  }
   const saved = configColumn.value
-    ? ui.value.updateColumn(configColumn.value.id, { name:newColumnName.value.trim(), type:effectiveType.value, options })
-    : Boolean(newColumnName.value.trim()) && ui.value.addColumn({ name:newColumnName.value.trim(), type:effectiveType.value, options });
+    ? ui.value.updateColumn(configColumn.value.id, { name, type:effectiveType.value, options })
+    : Boolean(name) && ui.value.addColumn({ name, type:effectiveType.value, options });
   if (saved) closeDialog();
 }
 function changeColumnType(column:SheetDbColumn, type:SheetDbColumnType):void {
