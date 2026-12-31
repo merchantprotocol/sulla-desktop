@@ -1453,7 +1453,9 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
         'umask 077',
         'printf "%s %s\\n" "$$" "$(cut -d " " -f 22 /proc/$$/stat)" > "$1"',
         'shift',
-        ...(this.options.sessionUser ? ['umask 0002'] : []),
+        // Shared workspace sessions share a GID, so new worktree files must
+        // stay group-readable when appropriate but never group-writable.
+        ...(this.options.sessionUser ? ['umask 0027'] : []),
         'exec "$@"',
       ].join('; '),
       'sulla-provider', pidFile, command.executable, ...command.args,
@@ -2180,7 +2182,7 @@ export async function createAgentContainerLifecycle(
     const providerFilesMount = retainedContainer?.details?.Mounts?.find((mount: any) => mount.Destination === CONTAINER_PROVIDER_FILES_PATH)?.Source;
     const providerFilesTask = phase('providerFiles', () => sharedJoin
       ? ContainerProviderFileTransport.create(sharedJoin.session.roots.providerFilesParent, {
-        containerParent: SHARED_WORKSPACE_PROVIDER_FILES_MOUNT, prefix: sharedJoin.session.providerFilesPrefix,
+        containerParent: SHARED_WORKSPACE_PROVIDER_FILES_MOUNT, prefix: sharedJoin.session.providerFilesPrefix, owner: sharedJoin.identity,
       })
       : providerFilesMount
         ? ContainerProviderFileTransport.reopen(providerFilesMount)
@@ -2446,6 +2448,7 @@ export async function createAgentContainerLifecycle(
       sharedJoin?.session.homeDir ?? '/home/sulla',
       containerSecretMountPath,
       sessionIdentity,
+      sharedJoin?.identity,
     ).catch(() => {
       log.warn('[AgentContainer] Claude login profile install failed; login shells may not find the nested Claude launcher');
     });

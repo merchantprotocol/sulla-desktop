@@ -58,6 +58,16 @@ const INSTALL_SCRIPT = [
 
 const LOCKFILE_HASH = 'cat package.json yarn.lock .yarnrc.yml pnpm-lock.yaml package-lock.json 2>/dev/null | sha256sum | cut -d" " -f1';
 
+/** Remove sibling write access without following a package-store symlink as root. */
+const PACKAGE_STORE_READONLY_GROUP_SCRIPT = [
+  "const fs=require('node:fs'),c=fs.constants;const [root,gidText]=process.argv.slice(1),gid=Number(gidText);",
+  "if(!Number.isSafeInteger(gid)||gid<0||fs.realpathSync(root)!==root)process.exit(73);",
+  "const flags=c.O_RDONLY|c.O_NOFOLLOW|c.O_NONBLOCK,dirFlags=flags|c.O_DIRECTORY;",
+  "function open(path,mode){return fs.openSync(path,mode|c.O_NOFOLLOW|c.O_NONBLOCK);}",
+  "function visit(fd){const s=fs.fstatSync(fd);if(!s.isDirectory()&&!s.isFile())return;fs.fchownSync(fd,s.uid,gid);if(s.isDirectory()){const owner=(s.mode&0o700)|0o700;fs.fchmodSync(fd,owner|0o2050);for(const name of fs.readdirSync('/proc/self/fd/'+fd)){let child;try{child=open('/proc/self/fd/'+fd+'/'+name,dirFlags);}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')continue;if(error.code==='ENOTDIR'){try{child=open('/proc/self/fd/'+fd+'/'+name,flags);}catch(next){if(next.code==='ELOOP'||next.code==='ENOENT')continue;throw next;}}else throw error;}try{const cs=fs.fstatSync(child);if(cs.isDirectory()){fs.closeSync(child);child=undefined;const childDir=open('/proc/self/fd/'+fd+'/'+name,dirFlags);try{visit(childDir);}finally{fs.closeSync(childDir);}}else if(cs.isFile()){const owner=(cs.mode&0o700)|0o600;fs.fchownSync(child,cs.uid,gid);fs.fchmodSync(child,owner|0o040|((owner&0o100)?0o010:0));}}finally{if(child!==undefined)fs.closeSync(child);}}}else{const owner=(s.mode&0o700)|0o600;fs.fchmodSync(fd,owner|0o040|((owner&0o100)?0o010:0));}}",
+  "const fd=open(root,dirFlags);try{visit(fd);}finally{fs.closeSync(fd);}",
+].join('\n');
+
 /**
  * One named Docker volume, mounted read-write into every workspace container,
  * holds the yarn/npm/pnpm caches and Corepack's package-manager downloads.
@@ -78,6 +88,7 @@ export class SharedPackageStore {
   private readonly gate?: WorkspaceResetGate;
   private readonly gitLockWaitSeconds: number;
   private readonly sessionAccessPrepared = new Set<number>();
+  private readonly sessionGroupIds = new Map<string, number>();
 
   constructor(
     private readonly guest: WorkspaceGuestCommands,
@@ -134,15 +145,11 @@ export class SharedPackageStore {
   /** One-time group access for isolated shared-workspace session uids. */
   async prepareSharedSessionAccess(workspace: SharedWorkspace, gid: number): Promise<void> {
     if (!Number.isSafeInteger(gid) || gid < 0) throw new Error('Invalid shared package-store group');
+    this.sessionGroupIds.set(workspace.repo, gid);
     if (this.sessionAccessPrepared.has(gid)) return;
     await this.shell.script(workspace.containerName, 'sulla-ws-store-session-access', [
-      'set -eu',
-      'store="$1"; gid="$2"',
-      '[ -d "$store" ] && [ ! -L "$store" ]',
-      'find "$store" -exec chgrp -h "$gid" {} +',
-      'find "$store" -type d -exec chmod 2770 {} +',
-      'find "$store" -type f -exec chmod g+rw {} +',
-    ].join('\n'), [SHARED_PACKAGE_STORE_MOUNT, String(gid)], { asRoot: true });
+      'set -eu', 'node -e "$1" "$2" "$3"',
+    ].join('\n'), [PACKAGE_STORE_READONLY_GROUP_SCRIPT, SHARED_PACKAGE_STORE_MOUNT, String(gid)], { asRoot: true });
     this.sessionAccessPrepared.add(gid);
   }
 
@@ -243,14 +250,21 @@ export class SharedPackageStore {
    */
   async runShared(workspace: SharedWorkspace, cwd: string, script: string, args: string[] = [], timeoutMs = 30 * 60_000): Promise<string> {
     const layout = SharedWorkspaceLayout.forRepo(workspace.repo);
+    let gid = this.sessionGroupIds.get(workspace.repo);
+    if (gid === undefined) {
+      const observed = Number((await this.shell.script(workspace.containerName, 'sulla-ws-run-group', 'id -g', [])).trim());
+      if (!Number.isSafeInteger(observed) || observed < 0) throw new Error('Could not resolve the shared-workspace command group');
+      gid = observed;
+      this.sessionGroupIds.set(workspace.repo, gid);
+    }
     // Both shared locks are taken inside the container, so they last as long as the test process itself.
     const wait = Math.min(this.runWaitSeconds, Math.max(0, this.shell.deadlineSeconds(timeoutMs) - 1));
     const command = ['sh', '-c',
-      'w="$1"; gate="$2"; lock="$3"; shift 3; flock -s -w "$w" -E 75 "$gate" true || exit $?; exec flock -s -w "$w" -E 75 "$lock" "$@"',
-      'sulla-ws-shared-lock', String(wait), layout.packagesGateLock, layout.packagesLock,
+      'w="$1"; gate="$2"; lock="$3"; gid="$4"; shift 4; exec flock -s -w "$w" -E 75 "$gate" sh -c '\''w="$1"; lock="$2"; gid="$3"; shift 3; exec flock -s -w "$w" -E 75 "$lock" env HOME=/tmp TMPDIR=/tmp GIT_OPTIONAL_LOCKS=0 setpriv --reuid=65534 --regid="$gid" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- "$@"'\'' sulla-ws-inner-lock "$w" "$lock" "$gid" "$@"',
+      'sulla-ws-shared-lock', String(wait), layout.packagesGateLock, layout.packagesLock, String(gid),
       'sh', '-c', script, 'sulla-ws-run', ...args];
     try {
-      return await this.shell.containerRun(workspace.containerName, 'sulla-ws-run', command, { cwd, timeoutMs });
+      return await this.shell.containerRun(workspace.containerName, 'sulla-ws-run', command, { cwd, timeoutMs, asRoot: true });
     } catch (error) {
       throw this.locks.translate(error, layout.packagesLock, wait);
     }

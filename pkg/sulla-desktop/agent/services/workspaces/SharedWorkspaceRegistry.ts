@@ -225,10 +225,15 @@ export class SharedWorkspaceRegistry {
       // install -d does not always re-own an existing dir, so chown/chmod explicitly (an older parent was user-owned 0700).
       '[ ! -L "$secrets" ]; sudo install -d -m 0711 -o 0 -g 0 "$secrets"; sudo chown 0:0 "$secrets"; sudo chmod 0711 "$secrets"',
       'i=0; while [ "$i" -lt "$count" ]; do d="$1"; shift; i=$((i + 1)); [ ! -L "$d" ]; sudo install -d -m 0700 -o "$uid" -g "$gid" "$d"; done',
+      'shared_root="$1"; root="$2"; state="$3"; sessions="$4"; provider_files="$5"; shift 5',
+      'sudo chown "$uid:$gid" "$shared_root" "$root" "$state"; sudo chmod 0710 "$shared_root" "$root" "$state"',
+      'sudo chown 0:0 "$sessions"; sudo chmod 0711 "$sessions"',
+      'sudo chown "$uid:$gid" "$provider_files"; sudo chmod 0711 "$provider_files"',
       // Locks taken inside the container (as the workspace user) and on the guest (as root) are the
       // same files: create them owned by the workspace user so a root-created one never locks it out.
       'for f in "$@"; do [ ! -L "$f" ]; [ -e "$f" ] || sudo install -m 0600 -o "$uid" -g "$gid" /dev/null "$f"; sudo chown "$uid:$gid" "$f"; done',
     ].join('\n'), 'sulla-ws-dirs', String(uid), String(gid), sessions.secretsParent, String(dirs.length), ...dirs,
+    SHARED_WORKSPACES_ROOT, layout.root, layout.stateDir, sessions.sessionsDir, sessions.providerFilesParent,
     layout.ensureLock, layout.gitLock, layout.packagesGateLock, layout.packagesLock]);
   }
 
@@ -280,6 +285,19 @@ export class SharedWorkspaceRegistry {
    * stays free for a worktree.
    */
   private async ensureCheckout(layout: SharedWorkspaceLayout, mirrorPath: string): Promise<void> {
+    // Git checks ownership before discovering a repository. This exact-path
+    // system allowlist is root-owned and readable, but not writable, by sessions.
+    await this.deps.guest.run([
+      'docker', 'exec', '--user', '0:0', layout.containerName, 'sh', '-c', [
+        'set -eu',
+        'mirror="$1"; main="$2"; cfg=/etc/gitconfig',
+        '[ ! -L "$cfg" ]',
+        '[ -e "$cfg" ] || install -m 0644 -o 0 -g 0 /dev/null "$cfg"',
+        'chown 0:0 "$cfg"; chmod 0644 "$cfg"',
+        'for safe in "$mirror" "$main" "$main/.git"; do if ! git config --system --get-all safe.directory 2>/dev/null | grep -Fqx "$safe"; then git config --system --add safe.directory "$safe"; fi; done',
+        'chown 0:0 "$cfg"; chmod 0644 "$cfg"',
+      ].join('\n'), 'sulla-ws-system-gitconfig', mirrorPath, layout.checkoutPath,
+    ]);
     await this.deps.shell.script(layout.containerName, 'sulla-ws-clone', [
       'set -eu',
       'main="$1"; mirror="$2"; remote="$3"; tmp="$1.tmp"',

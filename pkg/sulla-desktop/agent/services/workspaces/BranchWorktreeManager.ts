@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { BranchWriterLeases, StoredLease } from './BranchWriterLeases';
+import { CONTAINER_GIT_CACHE_ROOT } from '../gitCache/GitCachePaths';
 import type { SharedPackageStore } from './SharedPackageStore';
 import { SharedWorkspaceLayout } from './SharedWorkspaceLayout';
 import { KeyedSerialQueue, type WorkspaceResetGate } from './WorkspaceConcurrency';
@@ -180,7 +181,7 @@ export class BranchWorktreeManager {
         'if [ ! -e "$wt" ] && [ ! -L "$wt" ]; then echo missing; exit 0; fi',
         'git -C "$wt" rev-parse --is-inside-work-tree >/dev/null',
         'n=$(git -C "$wt" rev-list --count HEAD --not --remotes=origin)',
-        's=$(git -C "$wt" status --porcelain)',
+        's=$(GIT_OPTIONAL_LOCKS=0 git -C "$wt" status --porcelain)',
         'if [ -n "$s" ]; then d=dirty; else d=clean; fi',
         'echo "$n $d"',
       ].join('\n'), [path], { timeoutMs: this.gitTimeoutMs });
@@ -228,9 +229,10 @@ export class BranchWorktreeManager {
       if (!keep && localState.condition !== 'missing') {
         await this.deps.shell.script(workspace.containerName, 'sulla-ws-detach', [
           'main="$1"; wt="$2"',
-          'git -C "$main" worktree remove --force "$wt" 2>/dev/null || rm -rf -- "$wt"',
+          '[ ! -L "$wt" ] || { echo "Refusing to remove a symlink worktree path" >&2; exit 73; }',
+          'git -C "$main" worktree remove --force "$wt" 2>/dev/null || { [ ! -L "$wt" ] || exit 73; rm -rf -- "$wt"; }',
           'git -C "$main" worktree prune',
-        ].join('\n'), [workspace.checkoutPath, path], this.gitOptions(layout));
+        ].join('\n'), [workspace.checkoutPath, path], { ...this.gitOptions(layout), asRoot: true });
       }
       await this.deps.leases.release(layout, lease.branch, lease.jobId);
       return { jobId: lease.jobId, branch: lease.branch, path, removed: !keep && localState.condition !== 'missing', localState };
@@ -261,6 +263,10 @@ export class BranchWorktreeManager {
   private async addWorktree(layout: SharedWorkspaceLayout, workspace: SharedWorkspace, branch: string,
     options: AttachOptions, cleanLocks: boolean): Promise<{ path: string; originSync?: BranchOriginSync }> {
     const path = layout.worktreePath(branch);
+    await this.registerSafeWorktreePaths(workspace, path);
+    // Admin entries aren't group-writable after isolation, so prune stale metadata as root.
+    await this.deps.shell.script(workspace.containerName, 'sulla-ws-prune-stale',
+      'git -C "$1" worktree prune', [workspace.checkoutPath], { ...this.gitOptions(layout), asRoot: true });
     for (const sparsePath of options.sparse ?? []) {
       if (!/^[A-Za-z0-9._/-]+$/.test(sparsePath) || sparsePath.split('/').includes('..')) throw new Error(`Invalid sparse path: ${ sparsePath }`);
     }
@@ -276,8 +282,9 @@ export class BranchWorktreeManager {
       '  elif git -C "$main" merge-base --is-ancestor "$o" "$l"; then echo ahead',
       '  else echo diverged; fi',
       '}',
+      '[ ! -L "$wt" ] || { echo "Refusing to inspect a symlink worktree path" >&2; exit 73; }',
       'if [ -e "$wt" ]; then',
-      '  if git -C "$wt" rev-parse --is-inside-work-tree >/dev/null 2>&1; then',
+      '  if probe=$(git -C "$wt" rev-parse --is-inside-work-tree 2>&1); then',
       '    head=$(git -C "$wt" symbolic-ref --short -q HEAD || true)',
       '    [ "$head" = "$branch" ] || { echo "Worktree $wt is on ${head:-a detached HEAD}, not $branch" >&2; exit 4; }',
       '    if [ "$clean" = yes ]; then',
@@ -296,11 +303,12 @@ export class BranchWorktreeManager {
       '    r=$(relation); [ "$r" = none ] && r=new; echo "sync=$r"',
       '    exit 0',
       '  fi',
+      '  case "$probe" in *"dubious ownership"*) echo "Refusing to remove existing worktree $wt after Git rejected its ownership: $probe" >&2; exit 73;; esac',
       '  rm -rf -- "$wt"',
       // A crash during `worktree add` leaves its registration locked ("initializing"); unlock so prune drops it.
       '  git -C "$main" worktree unlock "$wt" 2>/dev/null || true',
       'fi',
-      'git -C "$main" worktree prune',
+      'git -C "$main" worktree prune 2>/dev/null || true',
       'mkdir -p "$(dirname "$wt")"',
       'checkout=""; [ "$#" -gt 0 ] && checkout="--no-checkout"',
       'if git -C "$main" show-ref --verify --quiet "refs/heads/$branch"; then',
@@ -334,5 +342,24 @@ export class BranchWorktreeManager {
       timeoutMs: this.gitTimeoutMs,
       lock:      { path: layout.gitLock, mode: 'exclusive' as const, waitSeconds: this.gitLockWaitSeconds },
     };
+  }
+
+  /** Git's system trust list is root-owned; entries are exact because Git 2.39 does not expand mid-path globs. */
+  private async registerSafeWorktreePaths(workspace: SharedWorkspace, worktreePath: string): Promise<void> {
+    const main = workspace.checkoutPath;
+    const layout = SharedWorkspaceLayout.forRepo(workspace.repo);
+    const mirror = `${ CONTAINER_GIT_CACHE_ROOT }/${ layout.owner }/${ layout.name }.git`;
+    await this.deps.shell.script(workspace.containerName, 'sulla-ws-safe-worktree', [
+      'set -eu',
+      'main="$1"; wt="$2"; mirror="$3"; cfg=/etc/gitconfig',
+      '[ ! -L "$cfg" ]',
+      '[ -e "$cfg" ] || install -m 0644 -o 0 -g 0 /dev/null "$cfg"',
+      'chown 0:0 "$cfg"; chmod 0644 "$cfg"',
+      'git_dir=$(git -c safe.directory="$main" -C "$main" rev-parse --git-common-dir)',
+      'case "$git_dir" in /*) ;; *) git_dir="$main/$git_dir" ;; esac',
+      '[ "$git_dir" = "$main/.git" ]',
+      'for safe in "$mirror" "$main" "$main/.git" "$wt" "$git_dir/worktrees/$(basename "$wt")"; do if ! git config --system --get-all safe.directory 2>/dev/null | grep -Fqx "$safe"; then git config --system --add safe.directory "$safe"; fi; done',
+      'chown 0:0 "$cfg"; chmod 0644 "$cfg"',
+    ].join('\n'), [main, worktreePath, mirror], { asRoot: true });
   }
 }

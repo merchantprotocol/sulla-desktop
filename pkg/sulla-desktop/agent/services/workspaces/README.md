@@ -447,16 +447,12 @@ running ones to drain.
 
 ## Known limits
 
-- **Session secrets are not isolated from each other (accepted).** Every
-  session in a workspace container runs as the same uid, so an agent that
-  names another session's dir in `SULLA_AGENT_SESSION_DIR` (and drops its
-  own `SULLA_TOOL_SESSION`) can read that session's lease. Jonathon ruled
-  that all agents are one Sulla, so cross-session reads are an accepted
-  trade-off; real isolation needs a per-session uid. No extra CLI guard was
-  added: `load_sulla_api_token` already refuses a dir whose leases do not
-  match the caller's `SULLA_TOOL_SESSION` (exit 77, "No current lease"), and
-  any guard keyed on `SULLA_TOOL_SESSION` is bypassed by unsetting it, since
-  the walk only recovers it from ancestors that set it.
+- **Session state uses per-session UIDs.** Secret and provider-file
+  directories are owner-only; provider files are owner-readable only. Shared
+  workspace sessions still share the workspace GID for Git's shared object
+  and ref stores, so shared worktree content and package-store access must
+  remain group-readable but not group-writable. Read-only `runShared` commands
+  drop to an unprivileged uid before running branch scripts.
 - `SharedWorkspaceLiveSessions` and the stale recycler only see sessions of
   this app process (one desktop app per VM).
 

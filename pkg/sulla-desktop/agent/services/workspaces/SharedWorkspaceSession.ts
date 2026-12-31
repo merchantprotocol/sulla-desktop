@@ -7,6 +7,7 @@ import * as path from 'node:path';
 
 import { AgentSessionDirectory } from '../AgentSessionDirectory';
 import { GUEST_PROVIDER_FILES_ROOT } from '../GuestRuntimeTransport';
+import { CONTAINER_GIT_CACHE_ROOT } from '../gitCache/GitCachePaths';
 
 import type { SharedWorkspaceLayout } from './SharedWorkspaceLayout';
 import type { GuestIdentityProvider, WorkspaceGuestCommands } from './SharedWorkspaceTypes';
@@ -19,6 +20,38 @@ export const SHARED_WORKSPACE_SECRETS_MOUNT = AgentSessionDirectory.SHARED_ROOT;
 export const SHARED_WORKSPACE_PROVIDER_FILES_MOUNT = '/run/sulla-provider-files-ws';
 /** Virtual per-session pod id prefix. Never `sulla-agent-`: per-agent cleanup paths match that. */
 export const SHARED_WORKSPACE_SESSION_PREFIX = 'sulla-wss-';
+
+/** Apply ownership/modes through opened file descriptors so a session cannot swap a symlink under a root walk. */
+export const SESSION_WORKTREE_PERMISSIONS = [
+  "const fs=require('node:fs'),c=fs.constants;",
+  "const [root,uidText,gidText,access]=process.argv.slice(1),uid=Number(uidText),gid=Number(gidText),privateMode=access==='private';",
+  "if(!Number.isSafeInteger(uid)||!Number.isSafeInteger(gid)||uid<0||gid<0)process.exit(73);",
+  "if(access!=='private'&&access!=='shared')process.exit(73);",
+  "const dirFlags=c.O_RDONLY|c.O_DIRECTORY|c.O_NOFOLLOW;",
+  "function opened(path,flags){return fs.openSync(path,flags|c.O_NOFOLLOW|c.O_NONBLOCK);}",
+  "function visit(fd){",
+  " const stat=fs.fstatSync(fd); if(!stat.isDirectory()&&!stat.isFile())return;",
+  " fs.fchownSync(fd,uid,gid);",
+  " if(stat.isDirectory()){fs.fchmodSync(fd,privateMode?0o700:0o750);for(const name of fs.readdirSync('/proc/self/fd/'+fd)){let child;try{child=opened('/proc/self/fd/'+fd+'/'+name,dirFlags);}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')continue;try{child=opened('/proc/self/fd/'+fd+'/'+name,c.O_RDONLY);}catch(next){if(next.code==='ELOOP'||next.code==='ENOENT')continue;throw next;}}try{const childStat=fs.fstatSync(child);if(childStat.isDirectory())visit(child);else if(childStat.isFile()){const owner=childStat.mode&0o700;fs.fchownSync(child,uid,gid);fs.fchmodSync(child,owner|(privateMode?0:((owner&0o100)?0o050:0o040)));}}finally{fs.closeSync(child);}}",
+  " }else{const owner=stat.mode&0o700;fs.fchmodSync(fd,owner|(privateMode?0:((owner&0o100)?0o050:0o040)));}",
+  "}",
+  "if(fs.realpathSync(root)!==root)process.exit(73);const fd=opened(root,dirFlags);try{visit(fd);}finally{fs.closeSync(fd);}",
+].join('\n');
+
+/** Root-owned shared Git metadata. User-writable worktree content is never followed during permission updates. */
+export const SHARED_GIT_PERMISSIONS = [
+  "const fs=require('node:fs'),c=fs.constants;",
+  "const [mode,root,baseText,sessionText,gidText,worktree]=process.argv.slice(1),base=Number(baseText),session=Number(sessionText),gid=Number(gidText);",
+  "if(!Number.isSafeInteger(base)||!Number.isSafeInteger(session)||!Number.isSafeInteger(gid)||base<0||session<0||gid<0)process.exit(73);",
+  "const nofollow=c.O_RDONLY|c.O_NOFOLLOW|c.O_NONBLOCK,dirFlags=nofollow|c.O_DIRECTORY;",
+  "function open(path,flags){return fs.openSync(path,flags|c.O_NOFOLLOW|c.O_NONBLOCK);}",
+  "function secureTree(path,owner,group,dirMode,fileMode){const fd=open(path,dirFlags);try{const stat=fs.fstatSync(fd);if(!stat.isDirectory())process.exit(73);fs.fchownSync(fd,owner,group);fs.fchmodSync(fd,dirMode);for(const name of fs.readdirSync('/proc/self/fd/'+fd)){let child;try{child=open('/proc/self/fd/'+fd+'/'+name,dirFlags);}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')continue;if(error.code==='ENOTDIR'){try{child=open('/proc/self/fd/'+fd+'/'+name,nofollow);}catch(next){if(next.code==='ELOOP'||next.code==='ENOENT')continue;throw next;}}else throw error;}try{const s=fs.fstatSync(child);if(s.isDirectory()){fs.closeSync(child);child=undefined;secureTree('/proc/self/fd/'+fd+'/'+name,owner,group,dirMode,fileMode);}else if(s.isFile()){fs.fchownSync(child,owner,group);fs.fchmodSync(child,fileMode(s));}}finally{if(child!==undefined)fs.closeSync(child);}}}finally{fs.closeSync(fd);}}",
+  "function secureFile(path,owner,group,mode){let fd;try{fd=open(path,nofollow);}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')return;throw error;}try{const s=fs.fstatSync(fd);if(!s.isFile())process.exit(73);fs.fchownSync(fd,owner,group);fs.fchmodSync(fd,typeof mode==='function'?mode(s):mode);}finally{fs.closeSync(fd);}}",
+  "if(fs.realpathSync(root)!==root)process.exit(73);",
+  "const config=root+'/config',wtDir=root+'/worktrees';",
+  "if(mode==='common'){const top=open(root,dirFlags);try{fs.fchownSync(top,base,gid);fs.fchmodSync(top,0o750);}finally{fs.closeSync(top);}secureFile(config,0,0,0o644);for(const name of ['hooks','info']){const p=root+'/'+name;try{secureTree(p,0,0,0o755,s=>0o644);}catch(error){if(error.code!=='ENOENT')throw error;}}for(const name of ['objects','refs','logs']){const p=root+'/'+name;try{secureTree(p,base,gid,0o2770,s=>0o660);}catch(error){if(error.code!=='ENOENT')throw error;}}secureFile(root+'/packed-refs',base,gid,0o660);const wd=open(wtDir,dirFlags);try{fs.fchownSync(wd,base,gid);fs.fchmodSync(wd,0o2750);for(const name of fs.readdirSync('/proc/self/fd/'+wd)){let child;try{child=open('/proc/self/fd/'+wd+'/'+name,dirFlags);}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')continue;throw error;}try{const st=fs.fstatSync(child);if(st.isDirectory()){fs.closeSync(child);child=undefined;secureTree(wtDir+'/'+name,st.uid,gid,0o2750,s=>{const owner=s.mode&0o700;return owner|((owner&0o100)?0o050:0o040);});}}finally{if(child!==undefined)fs.closeSync(child);}}}finally{fs.closeSync(wd);}for(const name of fs.readdirSync(root)){if(['config','hooks','info','objects','refs','logs','packed-refs','worktrees'].includes(name))continue;const p=root+'/'+name;try{const fd=open(p,dirFlags);try{fs.fchownSync(fd,base,gid);fs.fchmodSync(fd,0o2750);}finally{fs.closeSync(fd);}secureTree(p,base,gid,0o2750,s=>{const owner=s.mode&0o700;return owner|0o040;});}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')continue;try{secureFile(p,base,gid,s=>{const owner=s.mode&0o700;return owner|0o040;});}catch(next){if(next.code!=='ELOOP'&&next.code!=='ENOENT')throw next;}}}const cfg=open(config,nofollow);try{fs.fchownSync(cfg,0,0);fs.fchmodSync(cfg,0o644);}finally{fs.closeSync(cfg);}}",
+  "else if(mode==='session'){const admin=wtDir+'/'+require('node:path').basename(worktree);const adminFd=open(admin,dirFlags);fs.closeSync(adminFd);const gitdir=open(admin+'/gitdir',nofollow);try{if(fs.readFileSync(gitdir,'utf8').trim()!==worktree+'/.git')process.exit(73);}finally{fs.closeSync(gitdir);}secureTree(admin,session,gid,0o2750,s=>{const owner=s.mode&0o700;return owner|((owner&0o100)?0o050:0o040);});}else process.exit(73);",
+].join('\n');
 
 /**
  * The per-workspace parents that hold every session's secrets, provider files
@@ -232,7 +265,7 @@ export class SharedWorkspaceSessionDirectories {
     const script = [
       'set -eu', 'umask 077',
       'base_uid="$1"; gid="$2"; session_id="$3"; sessions="$4"; secrets="$5"; provider_files="$6"',
-      'workspace_root="$7"; state="$8"; worktrees="$9"; worktree="${10}"; container="${11}"',
+      'workspace_root="$7"; state="$8"; worktrees="$9"; worktree="${10}"; container="${11}"; tree_permissions="${12}"; git_permissions="${13}"; mirror="${14}"',
       'case "$session_id" in sulla-wss-[A-Za-z0-9_-]*) ;; *) exit 73 ;; esac',
       '[ ! -L "$workspace_root" ] && [ ! -L "$state" ] && [ ! -L "$worktree" ] && [ ! -L "$sessions" ] && [ ! -L "$secrets" ] && [ ! -L "$provider_files" ] && [ -d "$worktree" ]',
       'session_dir="$sessions/$session_id"; home="$session_dir/home"',
@@ -279,27 +312,21 @@ export class SharedWorkspaceSessionDirectories {
       '[ -n "$session_uid" ] || { echo "No shared-workspace session uid is available" >&2; exit 73; }',
       // Probe the exact Docker exec identity before assigning any lease to it; unsupported user namespaces fail closed.
       'docker exec --user "$session_uid:$gid" "$container" /bin/true',
-      'install -d -m 0700 -o "$session_uid" -g "$gid" "$session_dir" "$home" "$home/.claude" "$home/.codex" "$home/.gemini" "$session_dir/tmp"',
-      'find "$session_dir" -exec chown -h "$session_uid:$gid" {} +',
-      'find "$session_dir" -type d -exec chmod 0700 {} +',
-      // The worktree uid is session-specific; the shared workspace group preserves existing git-manager access.
-      'find "$worktree" -exec chown -h "$session_uid:$gid" {} +',
-      'find "$worktree" -type d -exec chmod 2770 {} +',
-      'find "$worktree" -type f -exec chmod g+rw {} +',
-      // Git metadata is shared by worktrees. Enable group writes once, then Git keeps future metadata group-writable.
-      'permissions_marker="$state/.session-uid-git-permissions-v1"',
-      'if [ ! -e "$permissions_marker" ]; then',
-      '  docker exec --user 0:0 "$container" sh -c '\''set -eu; main="$1"; gid="$2"; base_uid="$3"; lock="$4"; exec 9>"$lock"; flock -x 9; git_dir=$(git -C "$main" rev-parse --git-common-dir); case "$git_dir" in /*) ;; *) git_dir="$main/$git_dir" ;; esac; case "$git_dir" in "$main/.git") ;; *) exit 73 ;; esac; [ -d "$git_dir" ] && [ ! -L "$git_dir" ]; find "$git_dir" -exec chgrp -h "$gid" {} +; find "$git_dir" -type d -exec chmod 2770 {} +; find "$git_dir" -type f -exec chmod g+rw {} +; git config --file "$git_dir/config" core.sharedRepository group; chown "$base_uid:$gid" "$git_dir/config"; chmod 0660 "$git_dir/config"'\'' sulla-wss-git-permissions "$workspace_root/main" "$gid" "$base_uid" "$state/git.lock"',
-      '  install -m 0600 -o 0 -g 0 /dev/null "$permissions_marker"',
-      'fi',
-      // Previously created lease dirs for this holder are upgraded too; unrelated holders remain inaccessible.
-      'for old_secret in "$secrets/$session_id".*; do [ -d "$old_secret" ] || continue; [ ! -L "$old_secret" ]; find "$old_secret" -exec chown -h "$session_uid:$gid" {} +; chmod 0700 "$old_secret"; done',
+      // Only the private session root is created by the guest root. All nested session directories are made by their owner.
+      'install -d -m 0700 -o "$session_uid" -g "$gid" "$session_dir"',
+      'chown -h "$session_uid:$gid" "$session_dir"; chmod 0700 "$session_dir"',
+      'docker exec --user 0:0 "$container" node -e "$tree_permissions" "$session_dir" "$session_uid" "$gid" private',
+      'docker exec --user "$session_uid:$gid" "$container" sh -c '\''set -eu; umask 077; home="$1"; mkdir -p "$home/.claude" "$home/.codex" "$home/.gemini" "$home/../tmp"; chmod 0700 "$home" "$home/.claude" "$home/.codex" "$home/.gemini" "$home/../tmp"'\'' sulla-wss-session-home "$home"',
+      // Keep the shared git config immutable to sessions; only objects/refs/logs and packed-refs retain shared writes.
+      'docker exec --user 0:0 "$container" sh -c '\''set -eu; main="$1"; base_uid="$2"; session_uid="$3"; gid="$4"; wt="$5"; lock="$6"; tree_permissions="$7"; git_permissions="$8"; mirror="$9"; exec 9>"$lock"; flock -x 9; git_dir=$(git -c safe.directory="$main" -C "$main" rev-parse --git-common-dir); case "$git_dir" in /*) ;; *) git_dir="$main/$git_dir" ;; esac; [ "$git_dir" = "$main/.git" ] && [ -d "$git_dir" ] && [ ! -L "$git_dir" ]; [ ! -L /etc/gitconfig ]; [ -e /etc/gitconfig ] || install -m 0644 -o 0 -g 0 /dev/null /etc/gitconfig; chown 0:0 /etc/gitconfig; chmod 0644 /etc/gitconfig; for safe in "$mirror" "$main" "$main/.git" "$wt" "$git_dir/worktrees/$(basename "$wt")"; do if ! git config --system --get-all safe.directory 2>/dev/null | grep -Fqx "$safe"; then git config --system --add safe.directory "$safe"; fi; done; marker="$(dirname "$lock")/.session-uid-git-permissions-v2"; if [ ! -e "$marker" ]; then node -e "$git_permissions" common "$git_dir" "$base_uid" "$session_uid" "$gid" "$wt"; [ -f "$git_dir/config" ] && [ ! -L "$git_dir/config" ]; git config --file "$git_dir/config" core.sharedRepository group; chown 0:0 "$git_dir/config"; chmod 0644 "$git_dir/config"; install -m 0600 -o 0 -g 0 /dev/null "$marker"; fi; node -e "$git_permissions" session "$git_dir" "$base_uid" "$session_uid" "$gid" "$wt"; node -e "$tree_permissions" "$wt" "$session_uid" "$gid" shared'\'' sulla-wss-git-permissions "$workspace_root/main" "$base_uid" "$session_uid" "$gid" "$worktree" "$state/git.lock" "$tree_permissions" "$git_permissions" "$mirror"',
       'printf "%s %s\\n" "$new" "$session_uid"',
     ].join('\n');
     const out = await this.guest.run([
       'sudo', 'sh', '-c', script, 'sulla-wss-dirs', String(base.uid), String(base.gid), session.sessionId,
       session.roots.sessionsDir, session.roots.secretsParent, session.roots.providerFilesParent,
       session.layout.root, session.layout.stateDir, session.layout.worktreesDir, worktree, session.containerName,
+      SESSION_WORKTREE_PERMISSIONS, SHARED_GIT_PERMISSIONS,
+      `${ CONTAINER_GIT_CACHE_ROOT }/${ session.layout.owner }/${ session.layout.name }.git`,
     ], undefined, 5 * 60_000);
     const result = /^(yes|no) ([0-9]+)$/.exec(out.trim().split('\n').pop() ?? '');
     const uid = Number(result?.[2]);

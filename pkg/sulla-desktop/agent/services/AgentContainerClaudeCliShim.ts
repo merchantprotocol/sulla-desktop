@@ -55,7 +55,8 @@ export class AgentContainerClaudeCliShim {
     containerName: string,
     homeDirectory: string,
     secretMountPath: string,
-    identity: GuestRuntimeIdentity,
+    owner: GuestRuntimeIdentity,
+    sessionUser?: GuestRuntimeIdentity,
   ): Promise<void> {
     if (!/^[A-Za-z0-9_.-]+$/.test(containerName) || !homeDirectory.startsWith('/') || /[\0\r\n]/.test(homeDirectory) ||
         !/^\/run\/secrets\/[A-Za-z0-9_.\/-]+$/.test(secretMountPath)) {
@@ -73,13 +74,13 @@ export class AgentContainerClaudeCliShim {
       'else',
       '  { printf "%s\\n" "$block"; printf "%s\\n" \'if [ -r "$HOME/.bash_login" ]; then . "$HOME/.bash_login"; elif [ -r "$HOME/.profile" ]; then . "$HOME/.profile"; fi\'; printf "%s\\n" "$block"; } > "$profile"',
       'fi',
-      'chown "$uid:$gid" "$profile"',
+      ...(sessionUser ? [] : [ 'chown "$uid:$gid" "$profile"' ]),
       'chmod 0600 "$profile"',
     ].join('\n');
     await this.guestCommand([
-      'docker', 'exec', '--user', '0:0', '--env', `HOME=${ homeDirectory }`, containerName,
+      'docker', 'exec', '--user', sessionUser ? `${ sessionUser.uid }:${ sessionUser.gid }` : '0:0', '--env', `HOME=${ homeDirectory }`, containerName,
       'sh', '-c', script, 'sulla-claude-login-profile', homeDirectory, secretMountPath,
-      String(identity.uid), String(identity.gid),
+      String(owner.uid), String(owner.gid),
     ]);
   }
 
