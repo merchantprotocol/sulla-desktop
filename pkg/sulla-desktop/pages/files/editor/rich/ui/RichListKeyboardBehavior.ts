@@ -3,9 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { joinBackward } from 'prosemirror-commands';
 import { liftListItem, sinkListItem, splitListItem } from 'prosemirror-schema-list';
 import type { Node as ProseMirrorNode, NodeType } from 'prosemirror-model';
-import type { Command, EditorState, Transaction } from 'prosemirror-state';
+import { TextSelection, type Command, type EditorState, type Transaction } from 'prosemirror-state';
 import type { EditorView } from 'prosemirror-view';
 
 /** Owns Enter, Backspace, and indentation behavior inside Markdown list items. */
@@ -37,7 +38,31 @@ export class RichListKeyboardBehavior {
   private outdentAtStart(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
     if(!this.canEdit()||!state.selection.empty||state.selection.$from.parentOffset!==0)return false;
     const item=this.currentItem(state),itemType=this.itemType(state);
-    return item&&itemType?liftListItem(itemType)(state,dispatch,view):false;
+    if(item&&itemType)return liftListItem(itemType)(state,dispatch,view);
+    return this.joinPreviousListItem(state,dispatch)||joinBackward(state,dispatch,view);
+  }
+
+  private joinPreviousListItem(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined):boolean{
+    const {$from}=state.selection;
+    if($from.depth!==1||$from.parent.type.name!=='paragraph')return false;
+    const currentPosition=$from.before(1),currentBlock=$from.parent;
+    let previous:ProseMirrorNode|undefined,previousPosition=-1;
+    state.doc.forEach((node,position)=>{
+      if(position<currentPosition){previous=node;previousPosition=position}
+    });
+    if(!previous||previousPosition+previous.nodeSize!==currentPosition||!['bulletList','orderedList'].includes(previous.type.name))return false;
+    const lastItem=previous.lastChild;
+    const lastBlock=lastItem?.lastChild;
+    if(lastItem?.type.name!=='listItem'||!lastBlock?.isTextblock||lastBlock.type!==currentBlock.type)return false;
+
+    const itemPosition=previousPosition+1+previous.content.size-lastItem.nodeSize;
+    const blockPosition=itemPosition+1+lastItem.content.size-lastBlock.nodeSize;
+    const insertPosition=blockPosition+lastBlock.nodeSize-1;
+    const transaction=state.tr.delete(currentPosition,currentPosition+currentBlock.nodeSize);
+    if(currentBlock.content.size)transaction.insert(insertPosition,currentBlock.content);
+    transaction.setSelection(TextSelection.create(transaction.doc,insertPosition+currentBlock.content.size));
+    dispatch?.(transaction.scrollIntoView());
+    return true;
   }
 
   private indent(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{

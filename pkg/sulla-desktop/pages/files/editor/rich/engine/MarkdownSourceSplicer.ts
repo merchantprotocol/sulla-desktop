@@ -48,9 +48,10 @@ export class MarkdownSourceSplicer {
       const blockInsertion = range.from === range.to
         && currentTo > currentFrom
         && !this.isInlineRange(state, currentFrom, currentTo);
-      const mapped = blockInsertion || this.isCodeBlockRange(state, currentFrom, currentTo)
+      let mapped = blockInsertion || this.isCodeBlockRange(state, currentFrom, currentTo)
         ? null
         : sourceMap.sourceRangeForPm(range.from, range.to);
+      if (mapped && this.topLevelStructureChanged(sourceMap, state, mapped.sourceRange, currentFrom)) mapped = null;
 
       if (mapped) {
         const patch = this.inlinePatch(sourceMap, state, range, mapped, currentFrom, currentTo, mapPosition, unmapPosition);
@@ -231,6 +232,28 @@ export class MarkdownSourceSplicer {
     }
   }
 
+  private topLevelStructureChanged(
+    sourceMap: MarkdownSourceMap,
+    state: EditorState,
+    sourceRange: MarkdownSourceRange,
+    currentPosition: number,
+  ): boolean {
+    const sourceBlock = sourceMap.topLevelBlocks().find(entry => this.rangeWithin(sourceRange, entry.sourceRange));
+    if (!sourceBlock) return false;
+
+    let currentBlock: ProseMirrorNode | undefined;
+    state.doc.forEach((node, position) => {
+      if (currentBlock || node.attrs.trailingPlaceholder === true) return;
+      if (currentPosition >= position && currentPosition < position + node.nodeSize) currentBlock = node;
+    });
+    if (!currentBlock) return false;
+
+    const currentRange = currentBlock.attrs.sourceRange as MarkdownSourceRange | null | undefined;
+    return !currentRange
+      || currentRange.from !== sourceBlock.sourceRange.from
+      || currentRange.to !== sourceBlock.sourceRange.to;
+  }
+
   private rangeWithin(range: MarkdownSourceRange, outer: MarkdownSourceRange): boolean {
     return range.from >= outer.from && range.to <= outer.to;
   }
@@ -384,11 +407,12 @@ export class MarkdownSourceSplicer {
     const items: Array<{ text: string; entry?: MarkdownSourceEntry }> = [];
     let itemPos = pos + 1;
     const lazyNumbering = list.type.name === 'orderedList' && this.usesLazyNumbering(sourceMap, list);
+    const markerWidth = list.type.name === 'orderedList' ? this.orderedMarkerWidth(sourceMap, list) : 0;
     list.forEach((item, _offset, index) => {
       const range = item.attrs.sourceRange as MarkdownSourceRange | null | undefined;
       const entry = range ? sourceMap.entriesOfType('listItem').find(candidate => candidate.sourceRange.from === range.from && candidate.sourceRange.to === range.to) : undefined;
       const marker = list.type.name === 'orderedList'
-        ? `${ Number(list.attrs.order ?? 1) + index }${ String(list.attrs.delimiter ?? '.') }`
+        ? `${ String(Number(list.attrs.order ?? 1) + index).padStart(markerWidth, '0') }${ String(list.attrs.delimiter ?? '.') }`
         : String(list.attrs.marker ?? '-');
       if (range && entry && !this.isDirty(entry.pmFrom, entry.pmTo, dirtyRanges)) {
         const original = sourceMap.source.slice(range.from, range.to);
@@ -432,6 +456,17 @@ export class MarkdownSourceSplicer {
       if (match) numbers.push(Number(match[1]));
     });
     return numbers.length > 1 && numbers.every(value => value === numbers[0]);
+  }
+
+  private orderedMarkerWidth(sourceMap: MarkdownSourceMap, list: ProseMirrorNode): number {
+    let width = 0;
+    list.forEach(item => {
+      const range = item.attrs.sourceRange as MarkdownSourceRange | null | undefined;
+      if (!range) return;
+      const marker = /^[ \t]*(\d+)[.)]/.exec(sourceMap.source.slice(range.from, range.to));
+      if (marker) width = Math.max(width, marker[1].length);
+    });
+    return width;
   }
 
   private serializeListItem(
