@@ -35,6 +35,7 @@
 
 import { DesktopRelayClient } from '@pkg/main/cloud/relay/DesktopRelayClient';
 import { DesktopRelayServiceProvider } from '@pkg/main/cloud/relay/DesktopRelayServiceProvider';
+import type { PeerDirectory } from '@pkg/main/macLink/PeerDirectory';
 
 // The implementation lives in main/cloud/relay/: DesktopRelayTransport (socket,
 // backoff, heartbeat, suspend/resume, durable queue), DesktopRelayConversationOutbox
@@ -49,11 +50,36 @@ export { DesktopRelayClient, DesktopRelayServiceProvider };
 // Main-process service-provider binding. Relay state belongs to the client instance, never a module-level object graph.
 export const desktopRelayProvider = new DesktopRelayServiceProvider(new DesktopRelayClient());
 
+type PairingServicesModule = { MacLinkServices?: { current(): { directory: Pick<PeerDirectory, 'get'> } | null } };
+
+/** Late-binds S1's durable directory after its provider is installed at startup. */
+class DesktopRelayPeerDirectoryBinder {
+  bind(client: DesktopRelayClient): void {
+    const services = this.pairingServices();
+    if (services?.directory) client.setPairedPeerDirectory(services.directory);
+  }
+
+  private pairingServices(): { directory: Pick<PeerDirectory, 'get'> } | null {
+    try {
+      // Keep this runtime-only: S1 owns this module and may not be present on
+      // older epic bases. If it is absent, paired routes already fail closed.
+      const modulePath = ['./macLink', 'pairing', 'MacLinkServices'].join('/');
+      const loaded = module.require(modulePath) as PairingServicesModule;
+      return loaded.MacLinkServices?.current() ?? null;
+    } catch {
+      return null;
+    }
+  }
+}
+
 /** Compatibility exports retained for current main-process callers. */
 export function getDesktopRelayClient(): DesktopRelayClient {
-  return desktopRelayProvider.getClient();
+  const client = desktopRelayProvider.getClient();
+  new DesktopRelayPeerDirectoryBinder().bind(client);
+  return client;
 }
 
 export function initDesktopRelayEvents(): void {
+  getDesktopRelayClient();
   desktopRelayProvider.registerEvents();
 }

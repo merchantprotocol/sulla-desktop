@@ -12,6 +12,7 @@ import { ChatCompletionsServer, getChatCompletionsServer } from '@pkg/main/chatC
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
 import { headlessBrowserReaper } from '@pkg/main/HeadlessBrowserReaper';
 import { getSullaFilesWatcher } from '@pkg/main/sullaFilesWatcher';
+import { startRemoteChatMacLinkHost, stopRemoteChatMacLinkHost } from '@pkg/main/cloud/remoteChat/ipc';
 import type { AgentContainerPruneScheduler } from '@pkg/main/agentContainerPrune/AgentContainerPruneScheduler';
 import type { AgentDependencyIdleReclaimScheduler } from '@pkg/main/agentContainerLifecycle/AgentDependencyIdleReclaimScheduler';
 import Logging from '@pkg/utils/logging';
@@ -273,6 +274,28 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
         const { remoteAccessProvider } = await import('@pkg/main/remoteWeb/RemoteAccessServiceProvider');
         await remoteAccessProvider.getCoordinator().shutdown();
       },
+    );
+
+    lifecycle.registerOnce('mac-link-chat-host', ['remote-web'],
+      async() => {
+        try {
+          // S2 owns this provider and may be absent on older epic bases. Its
+          // start is idempotent; this startup edge guarantees the chat handler
+          // is registered even when no renderer ever opens the capsule.
+          const providerPath = ['..', 'macLink', 'link', 'MacLinkServiceProvider'].join('/');
+          const providerModule = module.require(providerPath) as {
+            macLinkServiceProvider?: { startConfigured(): Promise<unknown> };
+          };
+          const link = await providerModule.macLinkServiceProvider?.startConfigured();
+          if (!link) return;
+          startRemoteChatMacLinkHost();
+          console.log('[Background] MacLink chat host initialized');
+        } catch {
+          // Keep legacy Cloud chat available if MacLink is not installed.
+          console.warn('[Background] MacLink chat host unavailable; Cloud chat remains available');
+        }
+      },
+      async() => { stopRemoteChatMacLinkHost() },
     );
   }
 }

@@ -66,7 +66,15 @@ export class DesktopRelayTurnScribe {
     return id;
   }
 
-  acceptUserTurn(conversationId: string, id: string, content: string, scope?: ScopedRelayBinding, delivery?: ScopedRelayRunBinding & { run: string }): ReturnType<DesktopRelayHistoryPorts['acceptUserTurn']> {
-    return this.history.acceptUserTurn({ conversationId, role: 'user', content, id, ts: new Date().toISOString(), ...(scope ? { scope } : {}), ...(delivery ? { delivery } : {}) });
+  acceptUserTurn(
+    conversationId: string,
+    id: string,
+    content: string,
+    scope?: ScopedRelayBinding,
+    delivery?: ScopedRelayRunBinding & { run: string },
+    pairedDispatch?: { hostDeviceId: string; peerDeviceId: string; providerId: string; modelId: string; agentId?: string },
+  ): ReturnType<DesktopRelayHistoryPorts['acceptUserTurn']> {
+    return this.history.acceptUserTurn({ conversationId, role: 'user', content, id, ts: new Date().toISOString(),
+      ...(scope ? { scope } : {}), ...(delivery ? { delivery } : {}), ...(pairedDispatch ? { pairedDispatch } : {}) });
   }
 }
