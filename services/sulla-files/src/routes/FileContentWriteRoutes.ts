@@ -61,6 +61,16 @@ export class FileContentWriteRoutes {
         if(!this.databaseFailures.isConnectionLoss(error)&&baseVersionId!==file.current_version_id){return response.status(409).json({code:'VERSION_CONFLICT',error:'The edited version could not be merged safely.',currentVersionId:file.current_version_id})}
         throw error;
       }
+      if(saved.bytes.equals(currentBytes)){
+        const unchanged=await this.transactions.run('web-editor-noop',async client=>{
+          await lockStoredNamespace(client,file.collection_id,file.path);
+          const current=await this.access.requireFile(request,file.id,'edit',client);
+          if(current.current_version_id!==file.current_version_id||current.path!==file.path||current.collection_id!==file.collection_id)
+            throw new HttpError(409,'Files version changed while checking save; retry');
+          return current;
+        });
+        return response.json({status:'unchanged',fileId:unchanged.id,path:unchanged.path,mime:unchanged.mime,content:currentBytes.toString('utf8'),versionId:unchanged.current_version_id});
+      }
       const actor=this.access.identity(request); const staged=await this.versions.stage(file.collection_id,saved.bytes);
       const result=await this.transactions.run('web-editor-save',async client=>{
       await lockStoredNamespace(client,file.collection_id,file.path);
