@@ -24,6 +24,7 @@ export class OoxmlStylesPart {
   private readonly textCodec = new XmlTextCodec();
   private readonly originalBytes: Uint8Array;
   private readonly originalXml: string;
+  private readonly namespacePrefix: string;
   private fonts: string[];
   private fills: string[];
   private borders: string[];
@@ -35,6 +36,7 @@ export class OoxmlStylesPart {
     this.originalBytes = new Uint8Array(bytes);
     this.originalXml = this.textCodec.decode(bytes);
     if (!this.rootRange()) throw new Error('Styles part is missing its styleSheet root');
+    this.namespacePrefix = this.readNamespacePrefix(this.originalXml, 'styleSheet');
     this.fonts = this.elements('fonts');
     this.fills = this.elements('fills');
     this.borders = this.elements('borders');
@@ -130,14 +132,18 @@ export class OoxmlStylesPart {
 
     if (patch.bold !== undefined || patch.italic !== undefined || patch.underline !== undefined || patch.fontColor !== undefined) {
       const fontId = this.numberAttribute(attrs, 'fontId');
-      const font = this.updateFont(this.fonts[fontId] ?? '<font/>', patch);
+      const font = this.updateFont(this.fonts[fontId] ?? `<${ this.elementName('font') }/>`, patch);
       const nextFontId = this.appendUnique(this.fonts, font);
 
       xf = this.setAttribute(xf, 'fontId', String(nextFontId));
       xf = this.setAttribute(xf, 'applyFont', '1');
     }
     if (patch.fillColor !== undefined) {
-      const fillId = this.appendUnique(this.fills, `<fill><patternFill patternType="solid"><fgColor rgb="${ this.argb(patch.fillColor) }"/><bgColor indexed="64"/></patternFill></fill>`);
+      const fillName = this.elementName('fill');
+      const patternFillName = this.elementName('patternFill');
+      const foregroundName = this.elementName('fgColor');
+      const backgroundName = this.elementName('bgColor');
+      const fillId = this.appendUnique(this.fills, `<${ fillName }><${ patternFillName } patternType="solid"><${ foregroundName } rgb="${ this.argb(patch.fillColor) }"/><${ backgroundName } indexed="64"/></${ patternFillName }></${ fillName }>`);
 
       xf = this.setAttribute(xf, 'fillId', String(fillId));
       xf = this.setAttribute(xf, 'applyFill', '1');
@@ -145,7 +151,7 @@ export class OoxmlStylesPart {
     if (patch.border !== undefined) {
       const currentId = this.numberAttribute(attrs, 'borderId');
       const edgeSet = edges ?? this.borderEdges(patch.border);
-      const border = this.updateBorder(this.borders[currentId] ?? '<border/>', edgeSet);
+      const border = this.updateBorder(this.borders[currentId] ?? `<${ this.elementName('border') }/>`, edgeSet);
       const borderId = this.appendUnique(this.borders, border);
 
       xf = this.setAttribute(xf, 'borderId', String(borderId));
@@ -158,7 +164,7 @@ export class OoxmlStylesPart {
       xf = this.setAttribute(xf, 'applyNumberFormat', '1');
     }
     if (patch.horizontalAlign !== undefined || patch.verticalAlign !== undefined || patch.wrap !== undefined) {
-      const alignment = this.updateAlignment(this.directChild(xf, 'alignment') ?? '<alignment/>', patch);
+      const alignment = this.updateAlignment(this.directChild(xf, 'alignment') ?? `<${ this.elementName('alignment') }/>`, patch);
 
       xf = this.upsertOrderedChild(xf, 'alignment', alignment, ['alignment', 'protection', 'extLst']);
       xf = this.setAttribute(xf, 'applyAlignment', '1');
@@ -185,10 +191,10 @@ export class OoxmlStylesPart {
   private updateFont(source: string, patch: SpreadsheetStylePatch): string {
     let font = source;
 
-    if (patch.bold !== undefined) font = this.upsertFontChild(font, 'b', patch.bold ? '<b/>' : null);
-    if (patch.italic !== undefined) font = this.upsertFontChild(font, 'i', patch.italic ? '<i/>' : null);
-    if (patch.underline !== undefined) font = this.upsertFontChild(font, 'u', patch.underline ? '<u/>' : null);
-    if (patch.fontColor !== undefined) font = this.upsertFontChild(font, 'color', `<color rgb="${ this.argb(patch.fontColor) }"/>`);
+    if (patch.bold !== undefined) font = this.upsertFontChild(font, 'b', patch.bold ? `<${ this.elementName('b') }/>` : null);
+    if (patch.italic !== undefined) font = this.upsertFontChild(font, 'i', patch.italic ? `<${ this.elementName('i') }/>` : null);
+    if (patch.underline !== undefined) font = this.upsertFontChild(font, 'u', patch.underline ? `<${ this.elementName('u') }/>` : null);
+    if (patch.fontColor !== undefined) font = this.upsertFontChild(font, 'color', `<${ this.elementName('color') } rgb="${ this.argb(patch.fontColor) }"/>`);
 
     return font;
   }
@@ -197,7 +203,10 @@ export class OoxmlStylesPart {
     let border = source;
 
     for (const [name, enabled] of [['left', edges.left], ['right', edges.right], ['top', edges.top], ['bottom', edges.bottom]] as const) {
-      border = this.upsertOrderedChild(border, name, enabled ? `<${ name } style="thin"><color auto="1"/></${ name }>` : null,
+      const edgeName = this.elementName(name);
+      const colorName = this.elementName('color');
+
+      border = this.upsertOrderedChild(border, name, enabled ? `<${ edgeName } style="thin"><${ colorName } auto="1"/></${ edgeName }>` : null,
         ['left', 'right', 'top', 'bottom', 'diagonal', 'vertical', 'horizontal']);
     }
 
@@ -221,7 +230,7 @@ export class OoxmlStylesPart {
     for (const [id, known] of this.builtInFormats()) if (known === code) return id;
     const used = this.numFormats.map(xml => Number(this.attributes(xml).numFmtId)).filter(Number.isInteger);
     const id = Math.max(163, ...used) + 1;
-    this.numFormats.push(`<numFmt numFmtId="${ id }" formatCode="${ StreamingXmlTokenizer.escapeAttribute(code) }"/>`);
+    this.numFormats.push(`<${ this.elementName('numFmt') } numFmtId="${ id }" formatCode="${ StreamingXmlTokenizer.escapeAttribute(code) }"/>`);
 
     return id;
   }
@@ -321,6 +330,31 @@ export class OoxmlStylesPart {
     const token = new StreamingXmlTokenizer(xml).next();
 
     return token?.kind === 'start' ? token.attributes : {};
+  }
+
+  private elementName(localName: string): string {
+    return this.namespacePrefix ? `${ this.namespacePrefix }:${ localName }` : localName;
+  }
+
+  private readNamespacePrefix(xml: string, expectedRoot: string): string {
+    const tokenizer = new StreamingXmlTokenizer(xml);
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind !== 'start') continue;
+      if (token.localName !== expectedRoot) throw new Error(`OOXML part root must be ${ expectedRoot }`);
+      const separator = token.name.lastIndexOf(':');
+      const prefix = separator < 0 ? '' : token.name.slice(0, separator);
+      const namespace = token.attributes[prefix ? `xmlns:${ prefix }` : 'xmlns'];
+
+      if (namespace !== 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+        && namespace !== 'http://purl.oclc.org/ooxml/spreadsheetml/main') {
+        throw new Error(`OOXML ${ expectedRoot } root has no supported SpreadsheetML namespace declaration`);
+      }
+      return prefix;
+    }
+
+    throw new Error(`OOXML part is missing its ${ expectedRoot } root`);
   }
 
   private elements(name: string): string[] {
@@ -498,7 +532,8 @@ export class OoxmlStylesPart {
         if (!token.selfClosing) depth++;
       } else if (token.kind === 'end') depth--;
     }
-    const container = `<${ name } count="${ entries.length }">${ added.join('') }</${ name }>`;
+    const containerName = this.elementName(name);
+    const container = `<${ containerName } count="${ entries.length }">${ added.join('') }</${ containerName }>`;
 
     return `${ xml.slice(0, insertion) }${ container }${ xml.slice(insertion) }`;
   }
