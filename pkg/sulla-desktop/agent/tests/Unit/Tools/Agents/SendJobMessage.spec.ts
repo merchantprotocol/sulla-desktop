@@ -23,7 +23,7 @@ vi.mock('../../../../database/models/AgentJobMessagingModel', () => ({ AgentJobM
   messagesForTask: runtime.messagesForTask,
   markMessagesDelivered: runtime.markMessagesDelivered,
 } }));
-vi.mock('../../../../app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: { jobs: { job: vi.fn(async() => runtime.job) }, reviewItems: {} } }));
+vi.mock('../../../../app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: { jobs: { job: vi.fn(async() => runtime.job) }, reviewItems: {}, remoteJobLinks: { findByLocalTask: vi.fn(async() => undefined) } } }));
 vi.mock('../../../../tools/agents/jobRegistry', () => ({ getJob: vi.fn(async() => runtime.job) }));
 vi.mock('../../../../services/GraphRegistry', () => ({ GraphRegistry: { get: vi.fn(() => runtime.graph) } }));
 vi.mock('../../../../services/AgentWaitServices', () => ({ agentWaitProvider: { cancel: runtime.cancel } }));

@@ -14,6 +14,7 @@ import { RemoteJobInbox } from '../../../app/Services/remoteJobs/RemoteJobInbox'
 import { RemoteJobInboxProcessor } from '../../../app/Services/remoteJobs/RemoteJobInboxProcessor';
 import type { RemoteJobInboxRecord } from '../../../app/Repositories/RemoteJobInboxRepository';
 import { RemoteJobMirror } from '../../../app/Services/remoteJobs/RemoteJobMirror';
+import { RemoteJobPayloadCodec } from '../../../app/Services/remoteJobs/RemoteJobPayloadCodec';
 import { RemoteMirrorAbortScope } from '../../../app/Services/remoteJobs/RemoteMirrorAbortScope';
 import { LoopbackMacLink } from '../../../../main/macLink/LoopbackMacLink';
 import type { LinkEnvelope } from '../../../../main/macLink/MacLinkContract';
@@ -45,12 +46,28 @@ class MemoryInbox {
     return [...heads.values()];
   }
 
-  async findResultParts() { return [] }
+  // Same filter and order as the repository: unprocessed parts of one result from one pairing.
+  async findResultParts(peer: string, epoch: string, fingerprint: string, pairedAt: number, remoteJobId: string, taskIndex: number, resultHash?: string) {
+    return this.rows.filter((row: any) => !row.done && row.type === 'job.result' && row.peerDeviceId === peer && row.peerEpoch === epoch &&
+      row.peerKeyFingerprint === fingerprint && row.peerPairedAt === pairedAt && row.body.remoteJobId === remoteJobId &&
+      row.body.taskIndex === taskIndex && (!resultHash || row.body.resultHash === resultHash))
+      .sort((left: any, right: any) => left.body.part.index - right.body.part.index);
+  }
+
   async markProcessed(id: string) { await this.markProcessedMany([id]) }
   async markProcessedMany(ids: readonly string[]) { for (const row of this.rows) if (ids.includes(row.envelopeId)) row.done = true }
   async markFailed() {}
-  async markFailedMany() { return [] }
-  async markDeadLetterProcessed(ids: readonly string[]) { await this.markProcessedMany(ids) }
+  async markFailedMany(ids: readonly string[]) {
+    const failed = this.rows.filter(row => !row.done && ids.includes(row.envelopeId));
+    for (const row of failed) row.attempts++;
+    return failed.filter(row => row.attempts >= 5);
+  }
+
+  dead: string[] = [];
+  async markDeadLetterProcessed(ids: readonly string[]) {
+    this.dead.push(...ids);
+    await this.markProcessedMany(ids);
+  }
 }
 
 /** One parked parent on Mac P with one mirrored child running on Mac E. */
@@ -155,7 +172,7 @@ function world(accepted = true) {
   };
   const sent = (type: string) => atExecutor.filter(envelope => envelope.type === type);
   return {
-    parent, link, links, runtime, delivery, messaging, notifier, stops, startMirror, fromExecutor, sent,
+    parent, inboxStore, link, links, runtime, delivery, messaging, notifier, stops, startMirror, fromExecutor, sent,
     task: () => job.tasks[0], job: () => job,
   };
 }
@@ -178,6 +195,29 @@ describe('parent mirror of a job running on another Mac', () => {
     expect(w.job().status).toBe('completed');
     expect(w.task().status).toBe('completed');
     expect(JSON.stringify(w.job().results)).toContain('42');
+  });
+
+  // Story: A large result from the iMac that arrives piece by piece still reaches the parent, whole and once
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC9 and AC10
+  // Catches: waiting for later parts being counted as failed attempts, so the result is dead-lettered
+  it('completes once from a six-part result that arrives one part at a time', async() => {
+    const w = world();
+    await w.startMirror();
+    const output = { report: 'x'.repeat(1_620_000) };
+    const parts = new RemoteJobPayloadCodec().encode('job.result', { ...result, v: 1, output });
+    expect(parts).toHaveLength(6);
+
+    for (const [index, part] of parts.entries()) {
+      expect(w.delivery.deliver).not.toHaveBeenCalled();
+      await w.fromExecutor('job.result', part.body, part.id ?? `part-${ index }`);
+    }
+
+    expect(w.inboxStore.dead).toEqual([]);
+    expect(w.delivery.deliver).toHaveBeenCalledTimes(1);
+    expect(w.job().status).toBe('completed');
+    expect(w.task().status).toBe('completed');
+    expect((w.task() as any).result.output).toEqual(output);
+    expect(w.inboxStore.rows.every(row => row.done)).toBe(true);
   });
 
   // Story: Check-ins from the iMac reach the parent here, once each
