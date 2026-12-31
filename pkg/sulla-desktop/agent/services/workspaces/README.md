@@ -357,7 +357,8 @@ into its own node_modules.
 
 Inside `<root>`: `main/` (checkout), `main.tmp/` (clone in progress),
 `wt/<slug>/` (writer worktrees), `wt-ro/<slug>/` (reader worktrees),
-`.sulla/` (leases, locks, install marker, git `HOME`, `rescue/`). The root is
+`.sulla/` (leases, locks, install marker, `rescue/`). Git commands use a
+scrubbed nonexistent `HOME`/`XDG_CONFIG_HOME` and `/dev/null` excludes. The root is
 bind-mounted at the **same path** inside the container, because git worktree
 metadata stores absolute paths. Branch slugs are readable plus an 8-char hash,
 so `feature/a` and `feature-a` never collide.
@@ -430,10 +431,14 @@ running ones to drain.
   that takes the lease over (no lease, or a lease of a job the probe reports
   dead; never a job re-acquiring its own lease) an `index.lock`/`HEAD.lock`
   older than a minute is removed, unless a git process is still running in
-  that worktree. A stale registration whose worktree path is absent is
-  unlocked and pruned. An existing partial path with invalid gitfile/admin
-  metadata is preserved and fails closed rather than being wiped; a killed
-  clone leaves only `main.tmp/`, discarded next ensure.
+  that worktree. A newly added worktree stays locked as `sulla-initializing`
+  until checkout/reset, permissions, and config validation all succeed; a
+  validated interrupted initialization is removed and recreated only when
+  the path is root- or checkout-owned. Session-owned or unrecognized paths
+  fail closed and are never wiped. A stale registration whose worktree path
+  is absent is unlocked and pruned. An existing partial path with invalid
+  gitfile/admin metadata is preserved and fails closed rather than being
+  wiped; a killed clone leaves only `main.tmp/`, discarded next ensure.
 - **150 agents joining within 10 s**: one in-flight ensure per repo per
   process, plus `ensure.lock` and re-checks inside it across processes:
   exactly one container, one clone, one install (the install re-checks its
@@ -455,7 +460,9 @@ running ones to drain.
   itself fails the sessions are resumed (`kill -CONT -1`). Every worktree's branch is recorded; local-only work (worktrees
   unpushed, dirty or not inspectable) is saved to
   `.sulla/rescue/<timestamp>/` (a `git bundle` of unpushed commits, a binary
-  patch of uncommitted changes, a tarball of untracked files), and every
+  patch of uncommitted changes, a tarball of untracked files). Git outputs
+  are redirected into a root-owned `0700` staging directory; untracked files
+  are read by `tar` as the worktree owner. Every
   other local branch origin lacks plus every stash entry goes into
   `refs.bundle` (stashes as `refs/sulla-rescue/stash-<n>`); all are
   reported in `rescued` (`kind: worktree | branch | stash`). Then, under
