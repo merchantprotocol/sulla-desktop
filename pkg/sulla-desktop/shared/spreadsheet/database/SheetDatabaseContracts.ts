@@ -48,6 +48,8 @@ export interface SheetDbColumnOptions {
   /** link: target sheet and the paired back-link column on it (two-way, C2) */
   linkTargetSheetId?: string;
   linkPairColumnId?: string;
+  /** True only on the automatically-created inverse column; link data remains on its owner. */
+  linkBacklink?: boolean;
   allowMultiple?: boolean;
   /** rollup: link column on this sheet, column on the target sheet, aggregate */
   rollupLinkColumnId?: string;
@@ -125,6 +127,8 @@ export interface SheetDbSchema {
   links: SheetDbLink[];
   views: SheetDbView[];
   pages: SheetDbPageGrant[];
+  /** Recent add-row idempotency keys, retained in-file so submits survive reopen. */
+  recentRequests?: Array<{ requestId: string; rowId: string }>;
 }
 
 export interface SheetDbActor { kind: 'person' | 'agent'; id: string; name: string }
