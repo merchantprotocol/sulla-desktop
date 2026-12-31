@@ -18,12 +18,16 @@ export interface PairedPeerRecord {
   /** Peer's device public key, pinned at pairing (same encoding deviceKey.getDevicePublicKey returns). */
   publicKey: string;
   keyFingerprint: string;
-  /** Tailscale login both Macs were signed into at pairing. */
-  tailnetLogin: string;
+  /** Tailscale login pinned when pairing used the tailnet path; null for manual LAN pairing. */
+  tailnetLogin: string | null;
+  /** Internal route constraint: null tailnetLogin is valid only for a manually paired LAN peer. */
+  pairingRoute: 'tailnet' | 'lan';
   /** Peer's MagicDNS name, e.g. "imac.tail1234.ts.net", used for the direct route. */
   dnsName: string;
   /** Peer's Tailscale Serve HTTPS port (default 8443). */
   httpsPort: number;
+  /** Authenticated direct endpoints, e.g. https://mac.tailnet.ts.net:8443 or http://mac.local:6125. */
+  addresses: string[];
   pairedAt: number;
   /** v1.1: pairing epoch; seq and dedupe are scoped to it. New on every (re-)pair. */
   epoch: string;
@@ -44,7 +48,7 @@ export interface PeerDirectory {
   /** v1.1: the peer told us (signed unpair or refused handshake) that it revoked us. */
   markRevokedByPeer(deviceId: PeerDeviceId): Promise<void>;
   /** Update mutable fields learnt later (name, dnsName, httpsPort). */
-  update(deviceId: PeerDeviceId, patch: Partial<Pick<PairedPeerRecord, 'name' | 'dnsName' | 'httpsPort'>>): Promise<void>;
+  update(deviceId: PeerDeviceId, patch: Partial<Pick<PairedPeerRecord, 'name' | 'dnsName' | 'httpsPort' | 'addresses'>>): Promise<void>;
 }
 
 /** Proves this Mac's identity to a peer and checks a peer's proof, for every route handshake. */
@@ -54,9 +58,10 @@ export interface PeerAuthenticator {
   /** Sign the peer's nonce with this Mac's device key, purpose MAC_LINK_SIGNATURE_PURPOSE, bound to both device ids, route and epoch. */
   prove(input: { nonce: string; localDeviceId: PeerDeviceId; peerDeviceId: PeerDeviceId; route: LinkRoute; epoch: string }): Promise<string>;
   /**
-   * Accept only a non-revoked paired peer whose signature verifies against its pinned key
-   * v1.1: on the direct route the Tailscale-User-Login header is REQUIRED and must exactly equal the pinned
-   * login, whatever the Remote Access config says. On the Cloud route tailnetLogin is null and the signature alone decides.
+   * Accept only a non-revoked paired peer whose signature verifies against its pinned key.
+   * Serve direct requests require the exact pinned owner login. LAN direct requests may omit a login
+   * only for a LAN-paired peer from a non-loopback, non-Tailscale source; the key signature is mandatory.
+   * Cloud requests carry no login and still require the pinned device-key signature.
    */
-  verify(input: { deviceId: PeerDeviceId; localDeviceId: PeerDeviceId; nonce: string; signature: string; route: LinkRoute; epoch: string; tailnetLogin: string | null }): Promise<PairedPeerRecord | null>;
+  verify(input: { deviceId: PeerDeviceId; localDeviceId: PeerDeviceId; nonce: string; signature: string; route: LinkRoute; epoch: string; tailnetLogin: string | null; transport: 'serve' | 'lan'; sourceAddress: string }): Promise<PairedPeerRecord | null>;
 }
