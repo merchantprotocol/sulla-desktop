@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { SheetValueChangeType } from '@univerjs/preset-sheets-core';
-import { ICommandService } from '@univerjs/core';
+import { EDITOR_ACTIVATED, IContextService, ICommandService } from '@univerjs/core';
 import { SetRowHiddenMutation, SetRowVisibleMutation } from '@univerjs/sheets';
 import type { ISheetValueChangedEventParams } from '@univerjs/sheets/lib/types/facade/f-event';
 import { createUniver, LocaleType } from '@univerjs/presets';
@@ -41,6 +41,7 @@ export class SpreadsheetUniverSession {
   private readonly workbook:UniverWorkbook;
   private readonly adapter:SpreadsheetDocumentUniverAdapter;
   private readonly commandService:ICommandService;
+  private readonly contextService:IContextService;
   private readonly sortFilter = new SpreadsheetSortFilterController();
   private readonly changeSubscription:{ dispose():void };
   private restoring = false;
@@ -63,7 +64,9 @@ export class SpreadsheetUniverSession {
     });
     this.univer = created.univer;
     this.univerAPI = created.univerAPI;
-    this.commandService = this.univer.__getInjector().get(ICommandService);
+    const injector = this.univer.__getInjector();
+    this.commandService = injector.get(ICommandService);
+    this.contextService = injector.get(IContextService);
     this.workbook = this.univerAPI.createWorkbook(this.adapter.workbookData(fileName));
     const firstVisible = document.sheets.find(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_')) ?? document.sheets.find(sheet => !sheet.hidden) ?? document.sheets[0];
 
@@ -82,9 +85,10 @@ export class SpreadsheetUniverSession {
   }
 
   hasUncommittedEdit():boolean {
-    const active = this.container.ownerDocument.activeElement;
-
-    return Boolean(active && this.container.contains(active) && active.matches('input, textarea, [contenteditable="true"]'));
+    // Univer keeps a focused, hidden contenteditable around to capture keyboard input.
+    // Focus therefore does not mean a cell has an in-progress draft; use its own edit
+    // lifecycle flag so an open cell editor is protected without blocking live refreshes.
+    return !this.disposed && this.contextService.getContextValue(EDITOR_ACTIVATED);
   }
 
   captureViewport():SpreadsheetGridViewportSnapshot {

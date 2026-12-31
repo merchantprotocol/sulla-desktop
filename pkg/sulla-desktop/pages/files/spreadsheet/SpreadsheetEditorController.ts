@@ -29,6 +29,7 @@ export interface SpreadsheetEditorSnapshot {
   error:string;
   notice:string;
   remoteUpdate:SpreadsheetRemoteUpdate | null;
+  remoteUpdateResolving:boolean;
   databaseAvailable:boolean;
   databaseRevision:number;
 }
@@ -62,6 +63,7 @@ export class SpreadsheetEditorController {
     error:'',
     notice:'',
     remoteUpdate:null,
+    remoteUpdateResolving:false,
     databaseAvailable:false,
     databaseRevision:0,
   };
@@ -80,7 +82,10 @@ export class SpreadsheetEditorController {
       currentVersionId:() => this.scheduler?.snapshot.versionId ?? '',
       hasUnsavedEdits:() => this.hasUnsavedLocalEdits(),
       reloadLatest:(versionId, discardLocalEdits) => this.reloadLatestFromFiles(versionId, discardLocalEdits),
-      setRemoteUpdate:update => this.publish({ remoteUpdate:update }),
+      // A successful automatic refresh is intentionally silent. Publishing a transient
+      // "refreshed" banner after the save scheduler is replaced makes the conflict UI
+      // bounce back into view while the grid is being recreated.
+      setRemoteUpdate:update => this.publish({ remoteUpdate:update?.refreshed ? null : update }),
       setNotice:notice => this.publish({ notice }),
       fileLocationChanged:(path, collectionId) => {
         this.documentFile.path = path;
@@ -467,7 +472,8 @@ export class SpreadsheetEditorController {
   async keepMine():Promise<void> {
     const remoteVersionId = this.stateValue.remoteUpdate?.versionId;
 
-    if (!remoteVersionId || !this.document || !this.scheduler || this.disposed || this.reloadInProgress) return;
+    if (!remoteVersionId || !this.document || !this.scheduler || this.disposed || this.reloadInProgress || this.stateValue.remoteUpdateResolving) return;
+    this.publish({ remoteUpdateResolving:true });
     try {
       await this.scheduler.flush();
       const local = this.document.save();
@@ -497,10 +503,20 @@ export class SpreadsheetEditorController {
       this.liveRefresh.keepMine();
       this.publish({ error:this.errorMessage(error) });
     }
+    finally {
+      this.publish({ remoteUpdateResolving:false });
+    }
   }
 
   async reloadRemote():Promise<void> {
-    await this.liveRefresh.reloadRemote();
+    if (this.disposed || this.reloadInProgress || this.stateValue.remoteUpdateResolving) return;
+    this.publish({ remoteUpdateResolving:true });
+    try {
+      await this.liveRefresh.reloadRemote();
+    }
+    finally {
+      this.publish({ remoteUpdateResolving:false });
+    }
   }
 
   dismissRemoteUpdate():void {
