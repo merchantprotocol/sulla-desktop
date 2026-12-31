@@ -597,6 +597,11 @@ export interface IpcMainInvokeEvents {
   'open-capture-studio':   () => void;
   'sulla-settings:get':    (key: string) => any;
   'sulla-settings:set':    (key: string, value: any, cast?: string) => any;
+  'slack-routing:list-channels': () => import('@pkg/main/cloud/slack/SlackWorkspaceChannelCatalog').SlackWorkspaceChannel[];
+  'slack-routing:list-users':    () => import('@pkg/main/cloud/slack/SlackWorkspaceChannelCatalog').SlackWorkspaceUser[];
+  'slack-routing:list-agents':   () => import('@pkg/main/cloud/slack/SlackWorkspaceChannelCatalog').SlackEnabledAgent[];
+  'slack-routing:recent-events': () => import('@pkg/agent/channels/types').SlackRoutingEvent[];
+  'slack-routing:status':        () => import('@pkg/main/cloud/slack/SlackWorkspaceRegistrar').SlackWorkspaceRegistrationStatus;
   'vault:read-account':    (data: { integrationId: string; accountId: string }) => import('@pkg/agent/services/vaultCredentialSchema').VaultCredentialReadResult;
 
   // DB-backed System Prompt editor (Language Model Settings)

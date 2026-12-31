@@ -24,8 +24,18 @@ export class SlackWebApiClient {
   }
   update(channel: string, ts: string, text: string, executionContext?: ToolExecutionContext, account?: string) { return this.call('chat.update', { channel, ts, text }, executionContext, account); }
   threadReplies(channel: string, ts: string, limit = 100, executionContext?: ToolExecutionContext, account?: string) { return this.call('conversations.replies', { channel, ts, limit }, executionContext, account); }
+  conversationsList(cursor?: string, executionContext?: ToolExecutionContext, account?: string) {
+    return this.call('conversations.list', {
+      types: 'public_channel,private_channel',
+      exclude_archived: true,
+      limit: 200,
+      ...(cursor ? { cursor } : {}),
+    }, executionContext, account);
+  }
   userInfo(user: string, executionContext?: ToolExecutionContext, account?: string) { return this.call('users.info', { user }, executionContext, account); }
-  usersList(limit = 200, executionContext?: ToolExecutionContext, account?: string) { return this.call('users.list', { limit }, executionContext, account); }
+  usersList(cursor?: string, executionContext?: ToolExecutionContext, account?: string) {
+    return this.call('users.list', { limit: 200, ...(cursor ? { cursor } : {}) }, executionContext, account);
+  }
   lookupUserByEmail(email: string, executionContext?: ToolExecutionContext, account?: string) { return this.call('users.lookupByEmail', { email }, executionContext, account); }
   reactionsRemove(channel: string, timestamp: string, name: string, executionContext?: ToolExecutionContext, account?: string) { return this.call('reactions.remove', { channel, timestamp, name }, executionContext, account); }
   authTest(executionContext?: ToolExecutionContext, account?: string) { return this.call('auth.test', {}, executionContext, account); }

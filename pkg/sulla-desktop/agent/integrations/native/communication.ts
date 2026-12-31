@@ -61,6 +61,10 @@ export const nativeSlackIntegration: Record<string, Integration> = {
 5. Save this token as your "Bot Token" in Sulla`,
         },
         {
+          title:   'Signing Secret',
+          content: 'Slack app > Basic Information > App Credentials > Signing Secret',
+        },
+        {
           title:   'Invite Bot to Channel',
           content: `1. Go to any Slack channel where you want the bot to work
 2. Type: /invite @YourBotName
@@ -131,6 +135,14 @@ export const nativeSlackIntegration: Record<string, Integration> = {
         hint:        '',
         type:        'password',
         required:    true,
+        placeholder: '',
+      },
+      {
+        key:         'signing_secret',
+        title:       'Signing Secret',
+        hint:        'Add your signing secret to receive Slack messages',
+        type:        'password',
+        required:    false,
         placeholder: '',
       },
     ],

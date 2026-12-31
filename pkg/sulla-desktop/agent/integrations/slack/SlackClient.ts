@@ -34,7 +34,7 @@ export class SlackClient {
   async searchUsers(query: string, limit = 10, context?: ToolExecutionContext, account?: string): Promise<any[]> {
     const q = String(query || '').trim().toLowerCase();
     if (!q) return [];
-    const response = await this.api.usersList(200, context, account);
+    const response = await this.api.usersList(undefined, context, account);
     return (response.members ?? []).filter((user: any) => !user?.deleted && !user?.is_bot).filter((user: any) => [user?.name, user?.real_name, user?.profile?.real_name, user?.profile?.display_name, user?.profile?.email].some(value => String(value || '').toLowerCase().includes(q))).slice(0, Math.max(1, limit));
   }
   async getChannelHistory(channel: string, limit = 50, oldest?: string, latest?: string, context?: ToolExecutionContext, account?: string): Promise<any[]> { return (await this.api.call('conversations.history', { channel, limit, oldest, latest, inclusive: true }, context, account)).messages ?? []; }
