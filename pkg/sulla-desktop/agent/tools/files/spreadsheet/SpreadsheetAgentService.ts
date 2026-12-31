@@ -9,6 +9,7 @@ import { SheetDatabaseOpenerRegistry } from './database/SheetDatabaseOpenerRegis
 import { SpreadsheetA1RangeParser } from './SpreadsheetA1RangeParser';
 
 import type { SpreadsheetCell, SpreadsheetDocument, SpreadsheetEdit } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import { SHEET_DB_ACTIVITY_SHEET, SHEET_DB_ROW_ID_HEADER, SHEET_DB_SCHEMA_SHEET } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type {
   SheetDatabaseActor,
   SheetDbActivityEntry,
@@ -305,6 +306,7 @@ export class SpreadsheetAgentService {
     const range = this.ranges.parse(rangeSource);
     this.requireReasonableRange(range);
     const sheet = this.resolveSheet(workbook.document, sheetSelector);
+    this.requireDatabaseInternalsUntouched(workbook.document, sheet, range);
     const rows = this.cellInputs(values);
     const expectedRows = range.end.row - range.start.row + 1;
     const expectedColumns = range.end.col - range.start.col + 1;
@@ -411,6 +413,28 @@ export class SpreadsheetAgentService {
       sheets.find(candidate => candidate.name.toLocaleLowerCase('en-US') === requested.toLocaleLowerCase('en-US'));
     if (!sheet) throw new Error(`No spreadsheet sheet matches "${ requested }".`);
     return sheet;
+  }
+
+  private requireDatabaseInternalsUntouched(
+    document:SpreadsheetDocument,
+    sheet:SpreadsheetDocument['sheets'][number],
+    range:ReturnType<SpreadsheetA1RangeParser['parse']>,
+  ):void {
+    if ([SHEET_DB_SCHEMA_SHEET, SHEET_DB_ACTIVITY_SHEET].includes(sheet.name) || sheet.name.startsWith('_sulla_')) {
+      throw new Error('Direct edits to Sulla database metadata sheets are blocked. Use files_sheetdb_* tools instead.');
+    }
+    const database = this.databaseOpeners.tryOpen(document);
+    if (!database?.isTable(sheet.id)) return;
+    const headerRow = database.schema().tables.find(table => table.sheetId === sheet.id)?.headerRow;
+    if (headerRow === undefined) return;
+
+    for (let column = 0; column < sheet.colCount; column++) {
+      const header = document.readCell(sheet.id, { row:headerRow, col:column }).value;
+      if (header.kind !== 'text' || (header.text !== SHEET_DB_ROW_ID_HEADER && !header.text.startsWith('_sulla_link:'))) continue;
+      if (range.start.col <= column && column <= range.end.col) {
+        throw new Error('Direct edits to Sulla database row-id or link-id companion columns are blocked. Use files_sheetdb_* tools instead.');
+      }
+    }
   }
 
   private readCell(cell:SpreadsheetCell):Record<string, unknown> {
