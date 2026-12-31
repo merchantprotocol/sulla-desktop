@@ -377,6 +377,7 @@ export class SullaTailscale {
     if (!bundle || !(await this.locator.bundledNetd())) throw new TailscaleError('daemon_failed', 'Bundled Tailscale and sulla-netd binaries are not available for this platform');
     let netdState: SullaNetdState | null = null;
     try { netdState = await this.refreshCloudAuth() } catch (error) { this.runtimeError = this.safeError(error) }
+    if (!this.signedIn) return null;
     if (ensureBuiltIn) await this.daemon.start(resetRestartBudget);
     const target: BackendTarget = {
       mode: 'built-in',

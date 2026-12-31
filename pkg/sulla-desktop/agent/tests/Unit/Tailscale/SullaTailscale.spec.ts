@@ -95,7 +95,6 @@ function rig(options: {
   const authUpdates: Rig['authUpdates'] = [];
   let netdRunning = false;
   let listCallCount = 0;
-  const netdState = { controlUrl: 'http://127.0.0.1:43123/', approvalState: 'approved', cloudReachable: true, deviceId: 'device-current', ...options.netdState };
   const netd = {
     stateDirectory: path.join(dataPath, 'tailscale'),
     socketPath: path.join(dataPath, 'tailscale', 'netd.sock'),
@@ -108,8 +107,8 @@ function rig(options: {
       denyDevice: async() => undefined,
       revokeDevice: async() => undefined,
     },
-    start: async() => { netdRunning = true; return { ...netdState } },
-    status: async() => ({ ...netdState }),
+    start: async() => { netdRunning = true; return { controlUrl: 'http://127.0.0.1:43123/', approvalState: 'approved', cloudReachable: true, deviceId: 'device-current', ...options.netdState } },
+    status: async() => ({ controlUrl: 'http://127.0.0.1:43123/', approvalState: 'approved', cloudReachable: true, deviceId: 'device-current', ...options.netdState }),
     stop: async() => { netdRunning = false },
   } as unknown as SullaNetdProcess;
   const cloudSession: SullaCloudSessionPort = {
