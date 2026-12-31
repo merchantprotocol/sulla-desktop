@@ -41,7 +41,7 @@ export class NetworkTrustServiceProvider {
     for (const registration of this.pendingSurfaces.splice(0)) {
       if (!registration.removed) registration.unregister = gate.registerLanLinkSurface(registration.surface);
     }
-    new NetworkTrustIpcController(gate).register();
+    new NetworkTrustIpcController(gate, store).register();
     app.on('before-quit', () => { void gate.stop() });
     void gate.start().catch(error => console.error('[NetworkTrustServiceProvider] Network trust startup failed; LAN remains disabled.', error));
   }
