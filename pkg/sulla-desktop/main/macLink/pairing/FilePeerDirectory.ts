@@ -180,7 +180,7 @@ export class FilePeerDirectory implements PeerDirectory {
       && this.isGrantSources(record.grantSources)
       && record.grants.useThisMac === (record.grantSources.useThisMac.length > 0)
       && record.grants.thisMacCanUse === (record.grantSources.thisMacCanUse.length > 0)
-      && [...record.grantSources.useThisMac, ...record.grantSources.thisMacCanUse].every(source => record.trustSources.includes(source))
+      && [...record.grantSources.useThisMac, ...record.grantSources.thisMacCanUse].every(source => (record.trustSources ?? []).includes(source))
       && typeof record.isOtherAccount === 'boolean'
       && Array.isArray(record.addresses) && (record.addresses.length > 0 || record.trustSource === 'sulla-account')
       && record.addresses.every(address => this.isAddress(address))

@@ -60,8 +60,8 @@ export class MacAccessProtocol {
     return ['mac-access-status-req-v1', deviceId, nonce, hostDeviceId];
   }
 
-  static statusResponse(deviceId: string, nonce: string, state: MacAccessState, hostDeviceId: string): MacAccessTranscript {
-    return ['mac-access-status-resp-v1', deviceId, nonce, state, hostDeviceId];
+  static statusResponse(deviceId: string, nonce: string, state: MacAccessState, hostDeviceId: string, epoch: string): MacAccessTranscript {
+    return ['mac-access-status-resp-v2', deviceId, nonce, state, hostDeviceId, epoch];
   }
 
   private encode(fields: MacAccessTranscript): Buffer {

@@ -21,7 +21,8 @@ import {
   type PeerDeviceId,
 } from '../MacLinkContract';
 import type { PairedPeerRecord, PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
-import { LinkJournal, LINK_EXPIRED_ENVELOPE_TYPE } from './LinkJournal';
+import { MAC_LINK_CHAT_REPLY_CHANNEL, MAC_LINK_JOBS_REPLY_CHANNEL } from '../MacLinkChannelNames';
+import { LinkJournal, LINK_EXPIRED_ENVELOPE_TYPE, LINK_REJECTED_ENVELOPE_TYPE } from './LinkJournal';
 import { SystemLinkClock, type LinkClock } from './LinkClock';
 import type { LinkRoute, LinkRouteFrameEvent, LinkRouteStateEvent, LinkWireFrame } from './LinkRoute';
 import { SecretBodyGuard } from './SecretBodyGuard';
@@ -131,9 +132,9 @@ export class RealMacLink implements MacLink {
     body: TBody,
     options: LinkSendOptions = {},
   ): Promise<LinkSendReceipt> {
-    const pairedPeer = this.assertSendable(to);
+    const pairedPeer = this.assertSendable(to, channel);
     if (options.requireOnline && !this.hasFreshRoute(to)) throw new MacLinkError('offline', `Device ${ to } is offline`);
-    if (type === LINK_EXPIRED_ENVELOPE_TYPE) throw new Error('MacLink envelope type is reserved');
+    if (type === LINK_EXPIRED_ENVELOPE_TYPE || type === LINK_REJECTED_ENVELOPE_TYPE) throw new Error('MacLink envelope type is reserved');
     const encoded = this.bodyGuard.encode(body);
     const id = options.id ?? randomUUID();
     const now = this.clock.now();
@@ -164,7 +165,7 @@ export class RealMacLink implements MacLink {
   }
 
   sendEphemeral<TBody extends LinkStreamPosition>(to: PeerDeviceId, channel: LinkChannel, type: string, body: TBody): boolean {
-    this.assertSendable(to);
+    this.assertSendable(to, channel);
     if (!body || typeof body.streamId !== 'string' || !body.streamId || !Number.isSafeInteger(body.offset) || body.offset < 0) {
       throw new TypeError('MacLink ephemeral body must include a streamId and non-negative integer offset');
     }
@@ -231,14 +232,17 @@ export class RealMacLink implements MacLink {
     await this.journal.close();
   }
 
-  private assertSendable(to: PeerDeviceId): PairedPeerRecord {
+  private assertSendable(to: PeerDeviceId, channel: LinkChannel): PairedPeerRecord {
     if (this.closed) throw new MacLinkError('closed', 'MacLink is closed');
     if (to === this.localId) throw new MacLinkError('self_target', 'Cannot send to this Mac');
     if (this.revoked.has(to) || this.revoking.has(to)) throw new MacLinkError('revoked', `Device ${ to } has been revoked`);
     const peer = this.directory.get(to);
     if (!peer || !this.peersById.has(to)) throw new MacLinkError('not_paired', `Device ${ to } is not paired`);
     if (peer.revokedAt) throw new MacLinkError('revoked', `Device ${ to } has been revoked`);
-    if (!peer.grants.thisMacCanUse) throw new MacLinkError('not_granted', `Device ${ to } has not granted this Mac access`);
+    if (!this.hasChannelGrant(peer, channel, 'outbound')) {
+      const direction = this.isReplyChannel(channel) ? 'has not been granted access to this Mac' : 'has not granted this Mac access';
+      throw new MacLinkError('not_granted', `Device ${ to } ${ direction }`);
+    }
     if (this.peerEpochs.get(to) !== peer.epoch) throw new MacLinkError('offline', `Device ${ to } is reconnecting after pairing changed`);
     return peer;
   }
@@ -459,15 +463,24 @@ export class RealMacLink implements MacLink {
       if (frame.expiresAt !== undefined && frame.expiresAt <= this.clock.now() && envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE) {
         envelope = { ...envelope, type: LINK_EXPIRED_ENVELOPE_TYPE, body: null };
       }
+      const currentPeer = this.directory.get(peerId);
+      if (!currentPeer || currentPeer.revokedAt || currentPeer.epoch !== envelope.epoch) return;
+      const rejected = envelope.type === LINK_REJECTED_ENVELOPE_TYPE ||
+        !this.hasChannelGrant(currentPeer, envelope.channel, 'inbound') || !this.isKnownChannel(envelope.channel);
       const knownIncarnation = this.journal.peerIncarnation(peerId);
       if (knownIncarnation && knownIncarnation !== frame.senderIncarnation) return;
       if (await this.journal.observePeerIncarnation(peerId, frame.senderIncarnation)) {
         this.clearPeerTimers(peerId);
         this.clearPeerInFlight(peerId, true);
       }
-      try { this.bodyGuard.encode(envelope.body) } catch { return }
       let stored: 'stored' | 'duplicate';
-      try { stored = await this.journal.storeIncoming(envelope, frame.senderIncarnation) } catch { return }
+      try {
+        if (rejected) stored = await this.journal.storeRejectedIncoming(envelope, frame.senderIncarnation);
+        else {
+          this.bodyGuard.encode(envelope.body);
+          stored = await this.journal.storeIncoming(envelope, frame.senderIncarnation);
+        }
+      } catch { return }
       if (stored === 'stored' || stored === 'duplicate') {
         const urgent = !!envelope.urgent;
         const cumulative = this.journal.storedAck(peerId, envelope.channel, envelope.epoch, urgent);
@@ -510,7 +523,7 @@ export class RealMacLink implements MacLink {
     }
     if (frame.kind === 'eph') {
       if (frame.frame.from !== peerId || frame.frame.to !== this.localId) return;
-      if ((frame.frame.channel === 'chat' || frame.frame.channel === 'jobs') && !paired.grants.useThisMac) {
+      if (!this.hasChannelGrant(paired, frame.frame.channel, 'inbound')) {
         this.emit({ type: 'not-granted', deviceId: peerId, id: '', channel: frame.frame.channel, error: 'not_granted' });
         return;
       }
@@ -688,7 +701,7 @@ export class RealMacLink implements MacLink {
     const paired = this.directory.get(peerId);
     if (!paired || paired.revokedAt || paired.epoch !== envelope.epoch || this.revoked.has(peerId) || this.revoking.has(peerId)) return;
     const urgent = !!envelope.urgent;
-    if (!paired.grants.thisMacCanUse) {
+    if (!this.hasChannelGrant(paired, envelope.channel, 'outbound')) {
       const result = await this.journal.markOutgoingDeadLetter(peerId, envelope.channel, envelope.epoch, urgent, envelope.seq, 'not_granted');
       if (result?.newlyDeadLettered) this.emit({ type: 'dead-letter', deviceId: peerId, id: result.id, channel: envelope.channel, error: 'not_granted' });
       return;
@@ -819,18 +832,20 @@ export class RealMacLink implements MacLink {
       while (!this.revoked.has(peerId)) {
         if (this.directory.get(peerId)?.epoch !== epoch) return;
         const envelope = this.journal.nextIncoming(peerId, channel, epoch, urgent);
+        if (!envelope) return;
         const handler = this.handlers.get(channel);
-        if (!envelope || (envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE && !handler)) return;
-        const peer = this.directory.get(peerId);
-        if (envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE && (channel === 'chat' || channel === 'jobs') && !peer?.grants.useThisMac) {
-          const reason = 'not_granted';
-          const deadLettered = await this.journal.markDeadLetterIncoming(peerId, channel, epoch, urgent, envelope.seq, envelope.id, reason);
-          if (!deadLettered) return;
-          this.emit({ type: 'not-granted', deviceId: peerId, id: envelope.id, channel, error: 'not_granted' });
-          this.emit({ type: 'dead-letter', deviceId: peerId, id: envelope.id, channel, error: reason });
-          this.sendFrame(peerId, { kind: 'done', id: envelope.id, channel, epoch, urgent, seq: envelope.seq, deadLetter: reason });
+        if (envelope.type === LINK_REJECTED_ENVELOPE_TYPE) {
+          if (!await this.deadLetterIncoming(peerId, envelope, 'not_granted')) return;
           continue;
         }
+        const peer = this.directory.get(peerId);
+        if (!peer || !this.hasChannelGrant(peer, channel, 'inbound') || (!handler && !this.isKnownChannel(channel))) {
+          const deadLettered = await this.deadLetterIncoming(peerId, envelope, 'not_granted');
+          if (!deadLettered) return;
+          continue;
+        }
+        // A known channel whose handler is not registered yet (startup order) waits; handle() drains it later.
+        if (!handler && envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE) return;
         try {
           if (envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE) await handler!(envelope);
         } catch {
@@ -860,6 +875,38 @@ export class RealMacLink implements MacLink {
         this.sendFrame(peerId, { kind: 'done', id: envelope.id, channel, epoch, urgent, seq: envelope.seq });
       }
     } finally { this.draining.delete(key) }
+  }
+
+  private hasChannelGrant(peer: Pick<PairedPeerRecord, 'grants'>, channel: LinkChannel, direction: 'inbound' | 'outbound'): boolean {
+    if (channel === 'control') return true;
+    if (this.isReplyChannel(channel)) {
+      return direction === 'outbound' ? peer.grants.useThisMac : peer.grants.thisMacCanUse;
+    }
+    return direction === 'outbound' ? peer.grants.thisMacCanUse : peer.grants.useThisMac;
+  }
+
+  /** Channels this build understands; anything else from a peer is refused before journaling. */
+  private isKnownChannel(channel: LinkChannel): boolean {
+    return channel === 'control' || channel === 'chat' || channel === 'jobs' || this.isReplyChannel(channel);
+  }
+
+  private isReplyChannel(channel: LinkChannel): boolean {
+    return channel === MAC_LINK_CHAT_REPLY_CHANNEL || channel === MAC_LINK_JOBS_REPLY_CHANNEL;
+  }
+
+  private async deadLetterIncoming(peerId: PeerDeviceId, envelope: LinkEnvelope, reason: string): Promise<boolean> {
+    const urgent = !!envelope.urgent;
+    const deadLettered = await this.journal.markDeadLetterIncoming(
+      peerId, envelope.channel, envelope.epoch, urgent, envelope.seq, envelope.id, reason,
+    );
+    if (!deadLettered) return false;
+    this.emit({ type: 'not-granted', deviceId: peerId, id: envelope.id, channel: envelope.channel, error: 'not_granted' });
+    this.emit({ type: 'dead-letter', deviceId: peerId, id: envelope.id, channel: envelope.channel, error: reason });
+    this.sendFrame(peerId, {
+      kind: 'done', id: envelope.id, channel: envelope.channel, epoch: envelope.epoch,
+      urgent, seq: envelope.seq, deadLetter: reason,
+    });
+    return true;
   }
 
   private async heartbeatTick(): Promise<void> {

@@ -35,6 +35,18 @@ export type MacLinkAccessStatus = {
   message?: string;
 };
 
+export type MacLinkKeyMismatch = {
+  deviceId: string;
+  displayName: string;
+  sourceAddress: string;
+  expectedFingerprint?: string;
+  presentedFingerprint: string;
+};
+
+export type MacLinkAccessRequestResult =
+  | { ok: true; deviceId: string; fingerprint: string }
+  | { ok: false; message?: string };
+
 export type MacLinkDiscovery = {
   tailscale: 'ok' | 'not-installed' | 'not-running' | 'logged-out';
   selfLogin?: string;
@@ -81,8 +93,8 @@ export class MacLinkPeersClient {
     return this.ipc.invoke('mac-link:pending-list') as Promise<MacLinkPendingPeer[]>;
   }
 
-  requestAccess(address: string, displayName?: string): Promise<{ ok: boolean; deviceId?: string; fingerprint?: string; message?: string }> {
-    return this.ipc.invoke('mac-link:access-request', { address, displayName }) as Promise<{ ok: boolean; deviceId?: string; fingerprint?: string; message?: string }>;
+  requestAccess(address: string, displayName?: string): Promise<MacLinkAccessRequestResult> {
+    return this.ipc.invoke('mac-link:access-request', { address, displayName }) as Promise<MacLinkAccessRequestResult>;
   }
 
   acceptPending(deviceId: string): Promise<{ ok: boolean; reason?: string }> {
@@ -121,8 +133,19 @@ export class MacLinkPeersClient {
     return () => { this.ipc.removeListener('mac-link:pending-added', onPending); };
   }
 
-  subscribeKeyMismatch(listener: (event: unknown) => void): () => void {
-    const onMismatch = (_event: unknown, value: unknown): void => listener(value);
+  subscribeKeyMismatch(listener: (event: MacLinkKeyMismatch) => void): () => void {
+    const onMismatch = (_event: unknown, value: unknown): void => {
+      if (!value || typeof value !== 'object') return;
+      const event = value as Partial<MacLinkKeyMismatch>;
+      if (typeof event.deviceId !== 'string' || typeof event.displayName !== 'string' || typeof event.presentedFingerprint !== 'string') return;
+      listener({
+        deviceId: event.deviceId,
+        displayName: event.displayName,
+        sourceAddress: typeof event.sourceAddress === 'string' ? event.sourceAddress : '',
+        ...(typeof event.expectedFingerprint === 'string' ? { expectedFingerprint: event.expectedFingerprint } : {}),
+        presentedFingerprint: event.presentedFingerprint,
+      });
+    };
     this.ipc.on('mac-link:key-mismatch', onMismatch);
     return () => { this.ipc.removeListener('mac-link:key-mismatch', onMismatch); };
   }

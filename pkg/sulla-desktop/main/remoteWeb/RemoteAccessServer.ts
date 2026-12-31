@@ -110,7 +110,7 @@ export class RemoteAccessServer {
   }
 
   async startMacPairingListener(port: number, includeTailnetInterfaces = true, includeLanInterfaces = false): Promise<number> {
-    if (this.macPairingServer && this.macPairingPort !== null &&
+    if (this.macPairingServer && this.macPairingPort === port &&
         this.macPairingIncludesTailnetInterfaces === includeTailnetInterfaces &&
         this.macPairingIncludesLanInterfaces === includeLanInterfaces) return this.macPairingPort;
     if (this.macPairingServer) await this.stopMacPairingListener();
@@ -455,11 +455,12 @@ export class RemoteAccessServer {
     for (const values of Object.values(os.networkInterfaces())) {
       for (const value of values ?? []) {
         if (value.internal) continue;
-        if ((value.family === 'IPv6' || value.family === 6) && value.address.toLowerCase().startsWith('fd7a:115c:a1e0:')) {
+        const family = String(value.family);
+        if ((family === 'IPv6' || family === '6') && value.address.toLowerCase().startsWith('fd7a:115c:a1e0:')) {
           addresses.add(value.address);
           continue;
         }
-        if (value.family !== 'IPv4' && value.family !== 4) continue;
+        if (family !== 'IPv4' && family !== '4') continue;
         const octets = value.address.split('.').map(Number);
         if (octets.length === 4 && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127) addresses.add(value.address);
       }

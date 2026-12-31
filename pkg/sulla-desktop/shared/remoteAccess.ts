@@ -54,6 +54,8 @@ export interface RemoteAccessConfig {
   enabled:               boolean;
   httpsPort:             number;
   localPort:             number;
+  /** Dedicated Mac-to-Mac HTTP listener; optional for compatibility with older callers/config snapshots. */
+  macLinkPort?:          number;
   requireTailscaleLogin: boolean;
   allowedLogins:         string[];
   defaultAgentId:        string;

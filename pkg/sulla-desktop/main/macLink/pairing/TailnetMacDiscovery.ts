@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import net from 'node:net';
-import { DEFAULT_REMOTE_LOCAL_PORT } from '../../remoteWeb/RemoteAccessAuth';
+import { DEFAULT_MAC_LINK_LOCAL_PORT } from '../../remoteWeb/RemoteAccessAuth';
 import type { PeerDirectory, PairedPeerRecord } from '../PeerDirectory';
 import { MacPairingHttpClient } from './MacPairingHttpClient';
 import type { TailnetPeer, TailnetProvider, TailnetProviderStatus, TailnetState } from './TailnetProvider';
@@ -37,6 +37,7 @@ export class TailnetMacDiscovery {
     private readonly provider: TailnetProvider,
     private readonly directory: PeerDirectory,
     private readonly http: MacPairingHttpClient = new MacPairingHttpClient(),
+    private readonly getMacLinkPort: () => number = () => DEFAULT_MAC_LINK_LOCAL_PORT,
   ) {}
 
   async discover(): Promise<TailnetMacDiscoveryResult> {
@@ -72,7 +73,7 @@ export class TailnetMacDiscovery {
       const matched = tailnetAddresses.map(address => pairedByAddress.get(this.normalizeHost(address))).find(Boolean);
       const name = peer.name || tailnetAddresses[0] || peer.dnsName;
       const address = tailnetAddresses[0];
-      const port = address ? this.portForAddress(address, matched) : DEFAULT_REMOTE_LOCAL_PORT;
+      const port = address ? this.portForAddress(address, matched) : this.getMacLinkPort();
       return {
         name,
         dnsName: address ? `${this.urlHost(address)}:${port}` : peer.dnsName || name,
@@ -129,10 +130,10 @@ export class TailnetMacDiscovery {
     for (const candidate of paired?.addresses ?? []) {
       try {
         const url = new URL(candidate);
-        if (this.normalizeHost(url.hostname) === this.normalizeHost(address)) return Number(url.port || DEFAULT_REMOTE_LOCAL_PORT);
+        if (this.normalizeHost(url.hostname) === this.normalizeHost(address)) return Number(url.port || this.getMacLinkPort());
       } catch { /* Ignore malformed persisted addresses; the default listener port is used. */ }
     }
-    return DEFAULT_REMOTE_LOCAL_PORT;
+    return this.getMacLinkPort();
   }
 
   private urlHost(address: string): string {
