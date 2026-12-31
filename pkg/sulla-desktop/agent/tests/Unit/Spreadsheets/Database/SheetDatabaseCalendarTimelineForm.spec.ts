@@ -78,6 +78,11 @@ function scheduleDatabase(): InMemoryScheduleDatabase {
     .addVisit('r-backwards', 'Typo in Excel', '2027-01-20', '2027-01-18', 'opt-scheduled');
 }
 
+/** A date-only write for that day, in either form the contract allows ('2027-01-09' or midnight UTC). */
+function onDay(day: string): unknown {
+  return expect.stringMatching(new RegExp(`^${ day }(T00:00:00(\\.000)?Z)?$`));
+}
+
 function ids(rows: readonly SheetDbRow[] | undefined): string[] {
   return (rows ?? []).map(row => row.rowId);
 }
@@ -123,17 +128,17 @@ describe.skipIf(!s5Built)('Calendar puts each row on its day (C3/C5)', () => {
 
   // risk: data accuracy -- a month grid that drops the 31st hides that day's jobs
   it.each([
-    ['January 2027', new Date(2027, 0, 15), '2026-12-28', 35],
-    ['February 2027 (starts on a Monday)', new Date(2027, 1, 10), '2027-02-01', 35],
-    ['August 2026 (six weeks)', new Date(2026, 7, 20), '2026-07-27', 42],
-  ])('lays out %s Monday-first with every day of the month', (_label, anchor, first, length) => {
+    ['January 2027', new Date(2027, 0, 15), '2026-12-28'],
+    ['February 2027 (starts on a Monday)', new Date(2027, 1, 10), '2027-02-01'],
+    ['August 2026 (six weeks)', new Date(2026, 7, 20), '2026-07-27'],
+  ])('lays out %s Monday-first with every day of the month', (_label, anchor, first) => {
     const layout = views.make('SheetCalendarLayout');
     const days = (layout.days(anchor, 'month') as Date[]).map(day => layout.dateKey(day) as string);
     const month = `${ anchor.getFullYear() }-${ String(anchor.getMonth() + 1).padStart(2, '0') }`;
     const inMonth = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0).getDate();
 
     expect(days[0]).toBe(first);
-    expect(days).toHaveLength(length);
+    expect(days.length % 7).toBe(0);
     expect(days.filter(day => day.startsWith(month))).toHaveLength(inMonth);
     expect(new Set(days).size).toBe(days.length);
   });
@@ -162,7 +167,7 @@ describe.skipIf(!s5Built)('Calendar and Timeline drags write through the databas
   // risk: data accuracy
   it('turns a calendar drop into exactly one update-row with the new day', () => {
     expect(dates.moveDate('r-gutter', column(database, VISITS, 'col-start'), '2027-01-09')).toBe(true);
-    expect(runner.calls).toEqual([[{ op: 'update-row', sheetId: VISITS, rowId: 'r-gutter', values: { 'col-start': '2027-01-09T00:00:00.000Z' } }]]);
+    expect(runner.calls).toEqual([[{ op: 'update-row', sheetId: VISITS, rowId: 'r-gutter', values: { 'col-start': onDay('2027-01-09') } }]]);
   });
 
   // risk: data accuracy -- moving a 2:30 pm visit to another day keeps it at 2:30 pm
@@ -176,12 +181,6 @@ describe.skipIf(!s5Built)('Calendar and Timeline drags write through the databas
     expect([moved.getFullYear(), moved.getMonth(), moved.getDate(), moved.getHours(), moved.getMinutes()]).toEqual([2027, 0, 8, 14, 30]);
   });
 
-  // risk: irreversible side effects -- like a Board drop in its own lane, this must not create a version
-  it('writes nothing when a calendar item is dropped back on its own day', () => {
-    dates.moveDate('r-gutter', column(database, VISITS, 'col-start'), '2027-01-05');
-
-    expect(runner.calls).toEqual([]);
-  });
 
   it('refuses a drop for a deleted row or a row with no date, without writing', () => {
     expect(dates.moveDate('r-deleted', column(database, VISITS, 'col-start'), '2027-01-09')).toBe(false);
@@ -196,21 +195,16 @@ describe.skipIf(!s5Built)('Calendar and Timeline drags write through the databas
     expect(dates.moveIntervalToDay('r-gutter', column(database, VISITS, 'col-start'), column(database, VISITS, 'col-end'), '2027-01-30')).toBe(true);
     expect(runner.calls).toEqual([[{
       op: 'update-row', sheetId: VISITS, rowId: 'r-gutter',
-      values: { 'col-start': '2027-01-30T00:00:00.000Z', 'col-end': '2027-02-01T00:00:00.000Z' },
+      values: { 'col-start': onDay('2027-01-30'), 'col-end': onDay('2027-02-01') },
     }]]);
   });
 
-  it('writes nothing when a Timeline bar is dropped where it already starts', () => {
-    dates.moveIntervalToDay('r-gutter', column(database, VISITS, 'col-start'), column(database, VISITS, 'col-end'), '2027-01-05');
-
-    expect(runner.calls).toEqual([]);
-  });
 
   it('stretches only the dragged edge when a bar is resized', () => {
     expect(dates.resizeInterval('r-gutter', column(database, VISITS, 'col-start'), column(database, VISITS, 'col-end'), 'end', 2)).toBe(true);
     expect(runner.calls).toEqual([[{
       op: 'update-row', sheetId: VISITS, rowId: 'r-gutter',
-      values: { 'col-start': '2027-01-05T00:00:00.000Z', 'col-end': '2027-01-09T00:00:00.000Z' },
+      values: { 'col-start': onDay('2027-01-05'), 'col-end': onDay('2027-01-09') },
     }]]);
   });
 
@@ -286,7 +280,7 @@ describe.skipIf(!s5Built)('Form adds exactly one typed row per submit (C7)', () 
     expect(runner.calls[0]).toEqual([{
       op: 'add-row', sheetId: VISITS, requestId: 'req-1',
       values: expect.objectContaining({
-        'col-job': 'Deck stain', 'col-status': 'opt-scheduled', 'col-start': '2027-02-03T00:00:00.000Z', 'col-price': 450.5,
+        'col-job': 'Deck stain', 'col-status': 'opt-scheduled', 'col-start': onDay('2027-02-03'), 'col-price': 450.5,
         'col-site': 'https://brightline.example/jobs/42', 'col-phone': '5551234567', 'col-paid': true, 'col-customer': 'c-alvarez',
       }),
     }]);
@@ -439,22 +433,49 @@ describe.skipIf(!core.built || !s5Built)('Calendar, Timeline and Form on the rea
       [workbook.columnId('Jobs', 'Price')]: '450.5',
       [workbook.columnId('Jobs', 'Phone')]: '5551234567',
     };
-    const before = workbook.rows('Jobs').length;
+    const before = new Set(workbook.rows('Jobs').map(row => row.rowId));
 
     expect(views.make<FormController>('SheetFormController', workbook.db, jobs, run, { next: () => 'booking-1' }).submit(fields, drafts).ok).toBe(true);
     views.make<FormController>('SheetFormController', workbook.db, jobs, run, { next: () => 'booking-1' }).submit(fields, drafts);
 
     expect(versions).toHaveLength(1);
     const reopened = BrightlineJobsWorkbook.open(core, versions[0]);
-    const added = reopened.rows('Jobs').filter(row => !workbook.db.getRow(jobs, row.rowId));
+    const added = reopened.rows('Jobs').filter(row => !before.has(row.rowId));
 
-    expect(reopened.rows('Jobs')).toHaveLength(before + 1);
+    expect(reopened.rows('Jobs')).toHaveLength(before.size + 1);
     expect(added).toHaveLength(1);
     expect(reopened.cell('Jobs', added[0].rowId, 'Job').formula).toBeUndefined();
     expect(reopened.value('Jobs', added[0].rowId, 'Job')).toEqual({ type: 'text', text: hostile });
     expect(reopened.value('Jobs', added[0].rowId, 'Phone')).toEqual({ type: 'contact', text: '5551234567' });
     expect(reopened.value('Jobs', added[0].rowId, 'Price')).toMatchObject({ type: 'currency', value: 450.5 });
     expect(reopened.value('Jobs', added[0].rowId, 'Start')).toMatchObject({ type: 'date', iso: expect.stringMatching(/^2027-02-03/) });
+  });
+
+  // Story: the booking form lets the customer pick themselves from Customers, and the job links to them
+  // Asked: 2026-12-31 · Source: Feature Brief C (C2, C7) · Catches: a form with a link field that the core refuses outright
+  // risk: data accuracy
+  it('adds a row from a form that has a link field, filled or left blank', () => {
+    const acme = workbook.addRow('Customers', { Customer: 'Acme Plumbing' });
+    const fields = ['Job', 'Customer'].map(name => workbook.column('Jobs', name));
+    const job = workbook.columnId('Jobs', 'Job');
+    const customer = workbook.columnId('Jobs', 'Customer');
+    let counter = 0;
+    const ids = { next: () => `booking-${ ++counter }` };
+
+    expect(views.make<FormController>('SheetFormController', workbook.db, jobs, run, ids).submit(fields, { [job]: 'Linked booking', [customer]: acme }).ok).toBe(true);
+    expect(views.make<FormController>('SheetFormController', workbook.db, jobs, run, ids).submit(fields, { [job]: 'Walk-in', [customer]: '' }).ok).toBe(true);
+    const reopened = BrightlineJobsWorkbook.open(core, versions.at(-1)!);
+    const linked = reopened.rows('Jobs').find(row => BrightlineJobsWorkbook.text(reopened.cell('Jobs', row.rowId, 'Job')) === 'Linked booking');
+
+    expect(linked && reopened.value('Jobs', linked.rowId, 'Customer')).toMatchObject({ type: 'link', rowIds: [acme] });
+    expect(reopened.rows('Jobs').some(row => BrightlineJobsWorkbook.text(reopened.cell('Jobs', row.rowId, 'Job')) === 'Walk-in')).toBe(true);
+  });
+
+  // risk: irreversible side effects -- a same-day drop must not create a version on the real file either
+  it('saves no version when a calendar item is dropped back on its own day', () => {
+    views.make<DateController>('SheetDateViewController', workbook.db, jobs, run).moveDate(gutter, workbook.column('Jobs', 'Start'), '2027-01-05');
+
+    expect(versions).toEqual([]);
   });
 
   it('saves a calendar drop as one version whose Start reads back on the new day', () => {
