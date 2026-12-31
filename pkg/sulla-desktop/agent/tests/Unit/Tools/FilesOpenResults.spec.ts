@@ -162,6 +162,21 @@ describe('files/open clear results', () => {
     expect(call.instance.sendChatMessage).not.toHaveBeenCalled();
   });
 
+  // Story: S6 (D2) an agent-opened Files tab records which agent opened it, so only that agent may close it
+  // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
+  // Catches: placement tab sending no opener, or two sub-agents in one thread sharing one opener identity
+  it('sends the calling agent as openedBy, distinct per job even in a shared thread', async() => {
+    // risk: permissions — the opener id is what lets desktop_tabs/close_tab refuse every other agent.
+    const activeWindow = installFileManagerWindow();
+    await worker({ threadId: 'shared-thread', jobId: 'job-a', taskIndex: 0, desktopChatVisible: true }).invoke({ path: 'Projects/example/file.md', placement: 'tab' });
+    await worker({ threadId: 'shared-thread', jobId: 'job-b', taskIndex: 0, desktopChatVisible: true }).invoke({ path: 'Projects/example/file.md', placement: 'tab' });
+
+    const [first, second] = activeWindow.webContents.send.mock.calls.map((call: any[]) => call[1].openedBy);
+    expect(String(first)).toContain('job-a');
+    expect(String(second)).toContain('job-b');
+    expect(first).not.toBe(second);
+  });
+
   it('catches a same-tick tab acknowledgement and ignores a duplicate without leaking the reply listener', async() => {
     // risk: IPC reliability — the renderer may acknowledge synchronously during dispatch, then emit a delayed selection ack.
     const activeWindow = installFileManagerWindow(true, 'duplicate');
