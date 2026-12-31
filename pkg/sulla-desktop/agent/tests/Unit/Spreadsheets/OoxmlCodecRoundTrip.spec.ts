@@ -45,6 +45,44 @@ function sheetPart(bytes: Buffer, name: string): string {
 }
 
 describe.skipIf(!codecs.built)('OOXML codec', () => {
+  // Story: Jonathon can sort a workbook without losing unsupported Excel features
+  // Asked: 2026-12-30 · Source: Feature Brief B (B5, B9, B10, B14)
+  // Catches: sort rewriting untouched ZIP parts or undo failing to restore workbook bytes
+  it.each(XLSX_FIXTURES)('preserves untouched parts after sorting $file', ({ file }) => {
+    const before = read(file);
+    const document = open(before, file);
+    const target = document.sheets.find(s => !s.readOnly && !s.hidden && s.rowCount > 2)!;
+    if (!target) {
+      expect(codecs.saved(document)).toEqual(before);
+      return;
+    }
+    const edit:Extract<SpreadsheetEdit, { op:'sort-rows' }> = {
+      op:'sort-rows', sheetId:target.id,
+      range:{ start:{ row:1, col:0 }, end:{ row:2, col:target.colCount - 1 } },
+      order:[2, 1],
+    };
+    const blocked = document.apply([edit]);
+    if (blocked.length) {
+      // Unsafe formulas must refuse atomically, never partially sort.
+      expect(codecs.saved(document)).toEqual(before);
+      return;
+    }
+    const after = codecs.saved(document);
+    const originalParts = comparator.parts(before);
+    const afterParts = comparator.parts(after);
+    const stored = zip.rawEntries(before);
+    const written = zip.rawEntries(after);
+    expect([...afterParts.keys()].sort()).toEqual([...originalParts.keys()].filter(name => name !== 'xl/calcChain.xml' || afterParts.has(name)).sort());
+    for (const [name, content] of originalParts) {
+      if (name === 'xl/calcChain.xml' && !afterParts.has(name)) continue;
+      if (content.equals(afterParts.get(name)!)) expect(written.get(name), name).toEqual(stored.get(name));
+      else expect(name).toMatch(/^(xl\/worksheets\/[^/]+\.xml|xl\/workbook\.xml|xl\/_rels\/workbook\.xml.rels|\[Content_Types\]\.xml)$/);
+    }
+    expect(comparator.integrityProblems(after)).toEqual(comparator.integrityProblems(before));
+    expect(document.apply([edit])).toEqual([]);
+    expect(codecs.saved(document)).toEqual(before);
+  });
+
   // Story: Jonathon can open a workbook and save it with no edits so that the file does not change at all
   // Asked: 2026-12-30 · Source: Feature Brief B (B10)
   // Catches: a no-op save that re-packs or re-serialises the workbook
