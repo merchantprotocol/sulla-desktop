@@ -173,7 +173,6 @@ export class FuseContentRoutes {
         return result;
       });
       await completeUploadIntent(this.db,uploadId).catch(()=>undefined);
-      await this.live.adoptVersion(request,target.id,target.current_version_id,result.current_version_id,'filesystem');
       this.metrics?.observeFuseRoute(performance.now() - routeStarted);
       const nextHash=streamed.sourceHash;
       response.setHeader('ETag',`"${result.current_version_id}"`); response.setHeader('X-Sulla-Source-Hash',nextHash);

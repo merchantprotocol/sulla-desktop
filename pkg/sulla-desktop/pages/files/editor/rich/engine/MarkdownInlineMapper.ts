@@ -94,7 +94,7 @@ export class MarkdownInlineMapper {
     return mapped;
   }
 
-  private addTextEntry(value: string, raw: string, sourceFrom: number, sourceTo: number, pmFrom: number, marks: ProseMirrorNode['marks'], sourceMap: MarkdownSourceMap): void {
+  addTextEntry(value: string, raw: string, sourceFrom: number, sourceTo: number, pmFrom: number, marks: ProseMirrorNode['marks'], sourceMap: MarkdownSourceMap): void {
     const markSources: MarkdownMarkSource[] = marks.map((mark) => ({
       type: mark.type.name,
       delimiter: String(mark.attrs.delimiter ?? ''),

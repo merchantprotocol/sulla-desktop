@@ -136,8 +136,8 @@ export class RichDocumentSession {
     this.schema=loaded.doc.type.schema;
     const state=EditorState.create({doc:loaded.doc,plugins:[
       this.engine.dirtyTrackingPlugin(),
-      keymap.of(this.createKeymap()),
-      keymap.of(baseKeymap),
+      keymap(this.createKeymap()),
+      keymap(baseKeymap),
     ]});
     this.view=new EditorView(host,{
       state,

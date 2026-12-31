@@ -6,7 +6,7 @@
 import { createApp, type App } from 'vue';
 import { Fragment, type Node as ProseMirrorNode, type NodeType } from 'prosemirror-model';
 import { TextSelection } from 'prosemirror-state';
-import type { EditorView, NodeView } from 'prosemirror-view';
+import type { EditorView, NodeView, ViewMutationRecord } from 'prosemirror-view';
 import RichTableControls from './RichTableControls.vue';
 
 type TablePosition=()=>number|undefined;
@@ -16,7 +16,7 @@ interface TableChange { position:number; end:number; insert?:ProseMirrorNode }
 /** Editable table NodeView with toolbar actions that change only affected cells/rows. */
 export class RichTableNodeView implements NodeView {
   readonly dom:HTMLElement;
-  readonly contentDOM:HTMLElement;
+  readonly contentDOM:HTMLTableElement;
   private readonly controlsHost:HTMLElement;
   private controlsApp?:App;
   private currentNode:ProseMirrorNode;
@@ -66,7 +66,7 @@ export class RichTableNodeView implements NodeView {
   }
 
   stopEvent(event:Event):boolean{return this.controlsHost.contains(event.target as Node)}
-  ignoreMutation(mutation:MutationRecord):boolean{return this.controlsHost.contains(mutation.target as Node)}
+  ignoreMutation(mutation:ViewMutationRecord):boolean{return mutation.target instanceof Node&&this.controlsHost.contains(mutation.target)}
 
   destroy():void{
     this.dom.removeEventListener('focusin',this.handleFocusIn);
@@ -243,6 +243,7 @@ export class RichTableNodeView implements NodeView {
     const tablePosition=this.tablePosition();
     if(tablePosition===undefined)return;
     const firstRow=this.currentNode.firstChild;
+    if(!firstRow)return;
     const changes:TableChange[]=[];
     let localOffset=0;
     for(let index=0;index<firstRow.childCount;index++){

@@ -25,7 +25,7 @@ export class RichDocumentEngine {
   private readonly parser: MarkdownAstAdapter;
   private readonly splicer: MarkdownSourceSplicer;
   private readonly dirtyKey = new PluginKey<DirtyPluginState>('sullaMarkdownDirtyRanges');
-  private readonly remoteMeta = { name: 'sullaMarkdownRemoteSource' };
+  private readonly remoteMeta = 'sullaMarkdownRemoteSource';
   private source = '';
   private sourceMap: MarkdownSourceMap | null = null;
   private explicitDirty: DirtyRange[] = [];
@@ -137,13 +137,15 @@ export class RichDocumentEngine {
     const before = previous.mapping.invert();
     transaction.mapping.maps.forEach((stepMap, index) => {
       const preceding = transaction.mapping.slice(0, index).invert();
+      let mappedAny = false;
       stepMap.forEach((oldFrom, oldTo) => {
+        mappedAny = true;
         const currentFrom = preceding.map(oldFrom, -1);
         const currentTo = preceding.map(oldTo, 1);
         ranges.push({ from: before.map(currentFrom, -1), to: before.map(currentTo, 1) });
       });
       const step = transaction.steps[index] as { from?: number; to?: number } | undefined;
-      if (stepMap.ranges.length === 0 && typeof step?.from === 'number' && typeof step.to === 'number') {
+      if (!mappedAny && typeof step?.from === 'number' && typeof step.to === 'number') {
         const currentFrom = preceding.map(step.from, -1);
         const currentTo = preceding.map(step.to, 1);
         ranges.push({ from: before.map(currentFrom, -1), to: before.map(currentTo, 1) });

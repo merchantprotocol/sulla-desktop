@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { Node as ProseMirrorNode } from 'prosemirror-model';
-import type { EditorView, NodeView } from 'prosemirror-view';
+import type { EditorView, NodeView, ViewMutationRecord } from 'prosemirror-view';
 
 type NodePosition=()=>number|undefined;
 type DirtyMarker=(from:number,to:number)=>void;
@@ -50,7 +50,7 @@ export class RichTaskItemNodeView implements NodeView {
   setReadOnly(readOnly:boolean):void{this.readOnly=readOnly;this.checkbox.disabled=readOnly}
 
   stopEvent(event:Event):boolean{return this.checkbox.contains(event.target as Node)}
-  ignoreMutation(mutation:MutationRecord):boolean{return this.checkbox.contains(mutation.target as Node)}
+  ignoreMutation(mutation:ViewMutationRecord):boolean{return mutation.target instanceof Node&&this.checkbox.contains(mutation.target)}
 
   destroy():void{
     this.checkbox.removeEventListener('mousedown',this.preventSelectionChange);

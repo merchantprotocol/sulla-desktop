@@ -220,14 +220,14 @@ export class MarkdownAstAdapter {
       value = value.replace(/^(?: {4}|\t)/gm, '');
       const text = value ? this.schema.text(value) : null;
       const content = text ? [text] : [];
-      if (text) this.addTextEntry(value, source.slice(bodyFrom, bodyTo), bodyFrom, bodyTo, pmFrom + 1, [], sourceMap);
+      if (text) this.inlineMapper.addTextEntry(value, source.slice(bodyFrom, bodyTo), bodyFrom, bodyTo, pmFrom + 1, [], sourceMap);
       return this.schema.node('codeBlock', {
         sourceRange: range, fenced: false, fenceChar: '', fenceLength: 0, fenceInfo: '', indent,
       }, content);
     }
     const text = value ? this.schema.text(value) : null;
     const content = text ? [text] : [];
-    if (text) this.addTextEntry(value, source.slice(bodyFrom, bodyTo), bodyFrom, bodyTo, pmFrom + 1, [], sourceMap);
+    if (text) this.inlineMapper.addTextEntry(value, source.slice(bodyFrom, bodyTo), bodyFrom, bodyTo, pmFrom + 1, [], sourceMap);
     return this.schema.node('codeBlock', {
       sourceRange: range, fenced: Boolean(fence), fenceChar: fence?.[1][0] ?? '`',
       fenceLength: fence?.[1].length ?? 3, fenceInfo: fence?.[2].trim() ?? '', indent: '',
