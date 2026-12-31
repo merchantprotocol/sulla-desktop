@@ -23,7 +23,7 @@
  * Pure types only: no Vue, no Node, no I/O.
  */
 
-import type { CellValue } from '../SpreadsheetContracts';
+import type { CellValue, SpreadsheetDocument, SpreadsheetEdit } from '../SpreadsheetContracts';
 
 export const SHEET_DB_SCHEMA_SHEET = '_sulla_db';
 export const SHEET_DB_ACTIVITY_SHEET = '_sulla_activity';
@@ -180,3 +180,40 @@ export type SheetDbOperation =
 export type SheetDbResult =
   | { ok: true; rowId?: string; columnId?: string; activity: SheetDbActivityEntry[] }
   | { ok: false; reason: string };
+
+export interface SheetDbListOptions {
+  viewId?: string;
+  filters?: SheetDbFilter[];
+  /** Restrict returned values to these columns (page grants, C8). */
+  columnIds?: string[];
+  offset?: number;
+  limit?: number;
+}
+
+export interface SheetDbBackLink { sheetId: string; columnId: string; rowIds: string[] }
+
+/**
+ * One opened workbook seen as a database. Implemented in shared/spreadsheet/database by the core
+ * (wave 1). The grid, views, page bridge and agent tools only use this interface.
+ * apply() is all-or-nothing and turns operations into SpreadsheetEdits on the wrapped document;
+ * the caller saves through the existing Epic B gateway, which makes the Files version.
+ */
+export interface SheetDatabase {
+  readonly document: SpreadsheetDocument;
+  schema(): SheetDbSchema;
+  isTable(sheetId: string): boolean;
+  listRows(sheetId: string, options?: SheetDbListOptions): SheetDbRow[];
+  countRows(sheetId: string, options?: SheetDbListOptions): number;
+  getRow(sheetId: string, rowId: string): SheetDbRow | null;
+  backLinks(sheetId: string, rowId: string): SheetDbBackLink[];
+  activity(sheetId: string, rowId?: string, limit?: number): SheetDbActivityEntry[];
+  /** Validate without applying. */
+  check(operations: readonly SheetDbOperation[], actor: SheetDbActor): SheetDbResult[];
+  apply(operations: readonly SheetDbOperation[], actor: SheetDbActor): SheetDbResult[];
+  /** The SpreadsheetEdits the last apply() produced (for the grid to mirror). */
+  lastEdits(): readonly SpreadsheetEdit[];
+}
+
+export interface SheetDatabaseOpener {
+  open(document: SpreadsheetDocument): SheetDatabase;
+}
