@@ -8,6 +8,9 @@ import { ZipFile } from 'yazl';
 import { CSV_FIXTURES, REFUSE_FIXTURES, XLSX_FIXTURES } from './fixtures/manifest';
 import { CsvDialectAssertions } from '../../Support/Spreadsheets/CsvDialectAssertions';
 import { OoxmlPackageComparator } from '../../Support/Spreadsheets/OoxmlPackageComparator';
+import { CodecLocator } from '../../Support/Spreadsheets/CodecLocator';
+import { ZipPackageReader } from '../../Support/Spreadsheets/ZipPackageReader';
+
 import { SeededCsvGenerator } from '../../Support/Spreadsheets/SeededCsvGenerator';
 
 const root = path.join(__dirname, 'fixtures');
@@ -140,4 +143,87 @@ describe('round-trip checkers detect loss', () => {
 
     expect(() => csv.assertSameDialect(latin, Buffer.from(new TextDecoder('windows-1252').decode(latin), 'utf8'))).toThrow('encoding');
   });
+});
+
+// @ts-ignore -- import.meta.glob is provided by Vitest
+const codecs = new CodecLocator(import.meta.glob('../../../../shared/spreadsheet/ooxml/**/!(*.spec|*.d).ts', { eager: true }));
+const rawZip = new ZipPackageReader();
+const mergeRange = { start: { row: 100, col: 20 }, end: { row: 100, col: 21 } };
+const openWorkbook = (bytes: Buffer) => codecs.open('xlsx', bytes, 'merge.xlsx');
+
+// Story: Jonathon can merge and unmerge XLSX cells without losing Excel features
+// Asked: 2026-12-30 · Source: Feature Brief B (B6, B9, B10)
+// Catches: merges lost on reload, unmerge dirtying the original, or unrelated ZIP entries rewritten
+it.each(XLSX_FIXTURES)('persists a merge in $file and restores original bytes on unmerge', ({ file }) => {
+  const before = read('xlsx', file);
+  const document = codecs.open(file.endsWith('.xlsm') ? 'xlsm' : 'xlsx', before, file);
+  const target = document.sheets.find(s => !s.readOnly && !s.hidden)!;
+  const row = target.rowCount + 2;
+  const range = { start: { row, col: 0 }, end: { row, col: 1 } };
+  const originalMerges = document.getMergedRanges!(target.id);
+  expect(document.apply([{ op: 'merge', sheetId: target.id, range }])).toEqual([]);
+  const after = codecs.saved(document);
+  const reopened = codecs.open(file.endsWith('.xlsm') ? 'xlsm' : 'xlsx', after, file);
+  expect(reopened.getMergedRanges!(target.id)).toContainEqual(range);
+  const oldParts = comparator.parts(before);
+  const newParts = comparator.parts(after);
+  expect([...newParts.keys()].sort()).toEqual([...oldParts.keys()].sort());
+  const changed = [...oldParts].filter(([name, bytes]) => !bytes.equals(newParts.get(name)!)).map(([name]) => name);
+  expect(changed).toHaveLength(1);
+  expect(changed[0]).toMatch(/^xl\/worksheets\/[^/]+\.xml$/);
+  expect(comparator.changedElements(before, after, changed[0])).toEqual(['mergeCells']);
+  const oldRaw = rawZip.rawEntries(before);
+  const newRaw = rawZip.rawEntries(after);
+  for (const [name, bytes] of oldParts) {
+    if (name === changed[0]) continue;
+    expect(newParts.get(name), name).toEqual(bytes);
+    expect(newRaw.get(name), name).toEqual(oldRaw.get(name));
+  }
+  expect(document.apply([{ op: 'unmerge', sheetId: target.id, range }])).toEqual([]);
+  expect(document.getMergedRanges!(target.id)).toEqual(originalMerges);
+  expect(codecs.saved(document)).toEqual(before);
+});
+
+// Story: Jonathon cannot accidentally discard cell values by merging or sorting merged cells
+// Asked: 2026-12-30 · Source: Feature Brief B (B5, B6)
+// Catches: destructive merge or sort accepted instead of refusing atomically
+it('refuses populated non-top-left merges and sorting through a merge', () => {
+  const before = read('xlsx', 'edge-cases.generated.xlsx');
+  const document = openWorkbook(before);
+  const sheetId = document.sheets.find(s => !s.readOnly && !s.hidden)!.id;
+  expect(document.apply([{ op: 'set-cell', sheetId, address: mergeRange.end, input: 'keep me' }])).toEqual([]);
+  const populated = codecs.saved(document);
+  expect(document.apply([{ op: 'merge', sheetId, range: mergeRange }]).length).toBeGreaterThan(0);
+  expect(codecs.saved(document)).toEqual(populated);
+  const clean = openWorkbook(before);
+  expect(clean.apply([{ op: 'merge', sheetId, range: mergeRange }])).toEqual([]);
+  const merged = codecs.saved(clean);
+  expect(clean.apply([{ op: 'sort-rows', sheetId,
+    range: { start: mergeRange.start, end: { row: 101, col: 21 } }, order: [101, 100] }]).length).toBeGreaterThan(0);
+  expect(codecs.saved(clean)).toEqual(merged);
+});
+
+// Story: Jonathon can save merges in a workbook containing Excel filters and existing merges
+// Asked: 2026-12-30 · Source: Feature Brief B (B6, B9, B10)
+// Catches: invalid worksheet element order or untouched merges changing original bytes
+it.each([false, true])('writes merges after autoFilter (existing merge: %s) and restores bytes', async(existing) => {
+  const parts = comparator.parts(read('xlsx', 'edge-cases.generated.xlsx'));
+  const part = 'xl/worksheets/sheet1.xml';
+  const original = parts.get(part)!.toString('utf8')
+    .replace(/<mergeCells\b[^>]*>[\s\S]*?<\/mergeCells>/g, '')
+    .replace(/<autoFilter\b[^>]*(?:\/>|>[\s\S]*?<\/autoFilter>)/g, '');
+  parts.set(part, Buffer.from(original.replace('</sheetData>', '</sheetData><autoFilter ref="A1:B11"/>' + (existing ? '<mergeCells count="1"><mergeCell ref="U90:V90"/></mergeCells>' : ''))));
+  const before = await pack(parts);
+  const document = openWorkbook(before);
+  const sheetId = document.sheets[0].id;
+  if (existing) expect(document.getMergedRanges!(sheetId)).toContainEqual({ start: { row: 89, col: 20 }, end: { row: 89, col: 21 } });
+  expect(codecs.saved(document)).toEqual(before);
+  expect(document.apply([{ op: 'merge', sheetId, range: mergeRange }])).toEqual([]);
+  const after = codecs.saved(document);
+  const xml = comparator.parts(after).get(part)!.toString('utf8');
+  expect(xml.indexOf('<autoFilter')).toBeGreaterThan(-1);
+  expect(xml.indexOf('<mergeCells')).toBeGreaterThan(xml.indexOf('<autoFilter'));
+  expect(openWorkbook(after).getMergedRanges!(sheetId)).toContainEqual(mergeRange);
+  expect(document.apply([{ op: 'unmerge', sheetId, range: mergeRange }])).toEqual([]);
+  expect(codecs.saved(document)).toEqual(before);
 });
