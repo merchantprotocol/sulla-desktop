@@ -8,12 +8,15 @@ import { SULLA_FILES_UUID } from '@pkg/main/SullaFilesIpcSupport';
 import { FilesApiError, type SullaFilesClient } from '@pkg/main/sullaFilesClient';
 import type { LinkService, ShareLink } from '@pkg/main/sullaFilesLinkService';
 import { SheetDbPageGrantResolver, type ResolvedSheetDbPageGrant } from '../SheetDbPageGrantResolver';
-import { SheetDbPublishedPageCopyBuilder, type SheetDbPublishedPageInput } from './SheetDbPublishedPageCopyBuilder';
+import { SheetDbPublishedPageCopyBuilder } from './SheetDbPublishedPageCopyBuilder';
 
 import type { SheetDbActor, SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
-export interface SheetDbPublicPageRequest extends SheetDbPublishedPageInput {
+export interface SheetDbPublicPageRequest {
   collectionId:string;
+  /** Main uses these identifiers only to re-resolve the live grant from Files. */
+  pageFileId:string;
+  grantId:string;
 }
 
 export interface SheetDbPublicPageReceipt {
@@ -40,9 +43,16 @@ export class SheetDbPublicPagePublisher {
   ) {}
 
   async publish(input:SheetDbPublicPageRequest):Promise<SheetDbPublicPageReceipt> {
-    const resolved = await this.resolveGrant(input.collectionId, input.grant.pageFileId, input.grant.id);
+    const resolved = await this.resolveGrant(input.collectionId, input.pageFileId, input.grantId);
     const grant = resolved.grant;
-    const bytes = this.copies.build(input);
+    const table = resolved.database.schema().tables.find(candidate => candidate.sheetId === grant.sheetId);
+    if (!table || !resolved.database.isTable(grant.sheetId)) throw new Error('The connected page sheet is no longer a database table.');
+    const bytes = this.copies.build({
+      title:this.titleFor(grant),
+      grant,
+      columns:table.columns,
+      rows:resolved.database.listRows(grant.sheetId, { columnIds:grant.columnIds, filters:grant.filters ?? [] }),
+    });
     const publishedPath = this.pathFor(grant);
     let publishedFileId:string | undefined;
     try {

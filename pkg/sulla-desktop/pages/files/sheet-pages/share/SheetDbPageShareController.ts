@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { SheetDatabase, SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
+import type { SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetDbPublicPageReceipt, SheetDbPublicPageRequest } from './SheetDbPageShareTypes';
 
 export interface SheetDbPagePublicationPort {
@@ -11,25 +11,16 @@ export interface SheetDbPagePublicationPort {
   unpublishSheetDbPage?(input:{ collectionId:string; grant:SheetDbPageGrant }):Promise<void>;
 }
 
-/** Reads only the grant's rows and columns before asking the main process to publish a copy. */
+/** Sends only lookup identifiers; main re-resolves the current grant and builds its own snapshot. */
 export class SheetDbPageShareController {
   constructor(
-    private readonly database:SheetDatabase,
     private readonly files:SheetDbPagePublicationPort,
     private readonly collectionId:string,
-    private readonly title:string,
   ) {}
 
   async publish(grant:SheetDbPageGrant):Promise<SheetDbPublicPageReceipt> {
     if (!this.files.publishSheetDbPage) throw new Error('Public sheet-page sharing is unavailable on this Files source.');
-    const table = this.database.schema().tables.find(candidate => candidate.sheetId === grant.sheetId);
-    if (!table) throw new Error('The connected page sheet is no longer available.');
-    const selected = new Set(grant.columnIds);
-    if (selected.size !== grant.columnIds.length || !grant.columnIds.length || grant.columnIds.some(id => !table.columns.some(column => column.id === id))) {
-      throw new Error('The connected page column grant is invalid.');
-    }
-    const rows = this.database.listRows(grant.sheetId, { columnIds:[...grant.columnIds], filters:grant.filters ?? [] });
-    return this.files.publishSheetDbPage({ collectionId:this.collectionId, title:this.title, grant, columns:table.columns, rows });
+    return this.files.publishSheetDbPage({ collectionId:this.collectionId, pageFileId:grant.pageFileId, grantId:grant.id });
   }
 
   async revoke(grant:SheetDbPageGrant):Promise<void> {
