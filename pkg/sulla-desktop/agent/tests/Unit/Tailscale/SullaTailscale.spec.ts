@@ -48,6 +48,7 @@ interface Rig {
   enabled:      { value: boolean };
   daemonBinary: string;
   authUpdates:  { accessToken: string; deviceId: string }[];
+  listCalls:    () => number;
 }
 
 let root = '';
@@ -57,9 +58,11 @@ function rig(options: {
   enabled?: boolean;
   system?: Record<string, unknown> | null;
   builtIn?: Record<string, unknown>;
+  prefs?: Record<string, unknown>;
   socks5Port?: number;
   userDataPath?: string;
   cloudSession?: Partial<SullaCloudSessionPort>;
+  netdState?: Record<string, unknown>;
   macLinkRegistry?: () => Promise<{ listDevices?: () => Promise<any[]>; revokePeer?: (deviceId: string) => Promise<void> }>;
 } = {}): Rig {
   const resources = path.join(root, 'resources');
@@ -79,6 +82,7 @@ function rig(options: {
       const isBuiltIn = binary.startsWith(resources);
       if (!isBuiltIn && (binary !== SYSTEM_CLI || !options.system)) throw new Error('no system Tailscale');
       if (args.includes('status')) return { stdout: JSON.stringify(isBuiltIn ? builtIn : options.system), stderr: '' };
+      if (isBuiltIn && args.includes('prefs') && options.prefs) return { stdout: JSON.stringify(options.prefs), stderr: '' };
       if (args.includes('up')) return { stdout: '', stderr: 'To authenticate, visit:\n\n\thttps://login.tailscale.com/a/abc123\n' };
       return { stdout: '', stderr: '' };
     },
@@ -90,7 +94,7 @@ function rig(options: {
   const daemonBinary = locator.bundledDaemonPath();
   const authUpdates: Rig['authUpdates'] = [];
   let netdRunning = false;
-  const netdState = { controlUrl: 'http://127.0.0.1:43123/', approvalState: 'approved', cloudReachable: true, deviceId: 'device-current' };
+  let listCallCount = 0;
   const netd = {
     stateDirectory: path.join(dataPath, 'tailscale'),
     socketPath: path.join(dataPath, 'tailscale', 'netd.sock'),
@@ -98,13 +102,13 @@ function rig(options: {
     get isRunning() { return netdRunning },
     control: {
       updateAuth: async(accessToken: string, deviceId: string) => { authUpdates.push({ accessToken, deviceId }) },
-      listDevices: async() => [],
+      listDevices: async() => { listCallCount += 1; return [] },
       approveDevice: async() => undefined,
       denyDevice: async() => undefined,
       revokeDevice: async() => undefined,
     },
-    start: async() => { netdRunning = true; return { ...netdState } },
-    status: async() => ({ ...netdState }),
+    start: async() => { netdRunning = true; return { controlUrl: 'http://127.0.0.1:43123/', approvalState: 'approved', cloudReachable: true, deviceId: 'device-current', ...options.netdState } },
+    status: async() => ({ controlUrl: 'http://127.0.0.1:43123/', approvalState: 'approved', cloudReachable: true, deviceId: 'device-current', ...options.netdState }),
     stop: async() => { netdRunning = false },
   } as unknown as SullaNetdProcess;
   const cloudSession: SullaCloudSessionPort = {
@@ -146,7 +150,7 @@ function rig(options: {
   });
   rigs.push(tailscale);
 
-  return { tailscale, daemon, commands, spawned, processes, signalled, enabled, daemonBinary, authUpdates };
+  return { tailscale, daemon, commands, spawned, processes, signalled, enabled, daemonBinary, authUpdates, listCalls: () => listCallCount };
 }
 
 let rigs: SullaTailscale[] = [];
@@ -471,5 +475,55 @@ describe('container-vault network-token fallback and account-scoped revocation (
     await expect(t.tailscale.revokeDevice('family-device')).resolves.toBeUndefined();
     expect(revokePeer).toHaveBeenCalledWith('family-device');
     expect(t.authUpdates).toEqual([]);
+  });
+
+  it('migrates a legacy tailscaled state file and forces reauth when Running points at a non-Sulla ControlURL (B1)', async() => {
+    const stateDirectory = path.join(userData, 'tailscale');
+    await fs.mkdir(stateDirectory, { recursive: true });
+    await fs.writeFile(path.join(stateDirectory, 'tailscaled.state'), 'legacy-profile');
+
+    const t = rig({
+      builtIn: { BackendState: 'Running', Self: { DNSName: 'legacy.tail1234.ts.net.' } },
+      prefs: { ControlURL: 'https://controlplane.tailscale.com' },
+    });
+    await t.tailscale.start();
+
+    await expect(fs.stat(path.join(stateDirectory, 'tailscaled.state'))).rejects.toThrow();
+    await expect(fs.stat(path.join(stateDirectory, 'tailscaled.state.legacy-backup'))).resolves.toBeDefined();
+    expect(t.commands.some(c => c.includes('logout'))).toBe(true);
+    expect(t.commands.some(c => c.includes('--force-reauth') && c.includes('--login-server=http://127.0.0.1:43123/'))).toBe(true);
+  });
+
+  it('stops the built-in daemon as well as netd when Sulla Cloud signs out (B2)', async() => {
+    let signedIn = true;
+    const t = rig({ cloudSession: { isSignedIn: async() => signedIn } });
+
+    await t.tailscale.start();
+    expect(t.daemon.isRunning).toBe(true);
+
+    signedIn = false;
+    await t.tailscale.status();
+    expect(t.daemon.isRunning).toBe(false);
+  });
+
+  it('skips Cloud list-devices polling on 2.5s monitor ticks until revision or eventSeq changes (B3)', async() => {
+    vi.useFakeTimers();
+    try {
+      const mutableNetdState: Record<string, unknown> = { revision: 1, eventSeq: 1 };
+      const t = rig({ netdState: mutableNetdState });
+
+      await t.tailscale.start();
+      const afterStart = t.listCalls();
+
+      await vi.advanceTimersByTimeAsync(2_600);
+      await vi.advanceTimersByTimeAsync(2_600);
+      expect(t.listCalls()).toBe(afterStart);
+
+      mutableNetdState.eventSeq = 2;
+      await vi.advanceTimersByTimeAsync(2_600);
+      expect(t.listCalls()).toBe(afterStart + 1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

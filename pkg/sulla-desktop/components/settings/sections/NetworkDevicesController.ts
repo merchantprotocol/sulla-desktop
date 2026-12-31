@@ -45,7 +45,7 @@ export class NetworkDevicesController {
   }
 
   get pendingDevices(): SullaNetDevice[] {
-    return this.devices.filter(device => device.approvalState === 'pending' && !device.isOtherAccount);
+    return this.devices.filter(device => device.approvalState === 'pending' && !device.isOtherAccount && !device.isCurrentDevice);
   }
 
   get accountApprovedDevices(): SullaNetDevice[] {

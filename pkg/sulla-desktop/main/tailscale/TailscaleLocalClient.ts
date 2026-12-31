@@ -58,13 +58,25 @@ export class TailscaleLocalClient {
     }
   }
 
+  /** Reads the active backend preferences (used to verify ControlURL on upgrades). */
+  async prefs(timeoutMs = 5_000): Promise<{ ControlURL?: string }> {
+    try {
+      const { stdout } = await this.run(['debug', 'prefs'], timeoutMs);
+      const parsed = JSON.parse(stdout) as { ControlURL?: unknown };
+      return typeof parsed?.ControlURL === 'string' ? { ControlURL: parsed.ControlURL } : {};
+    } catch {
+      return {};
+    }
+  }
+
   /** Requests login for this Mac and captures the browser URL from output or status. */
-  async up(hostName: string, controlURL?: string): Promise<{ authUrl: string | null; output: string }> {
+  async up(hostName: string, controlURL?: string, options: { forceReauth?: boolean } = {}): Promise<{ authUrl: string | null; output: string }> {
     let output = '';
     let failure: unknown;
     try {
       const args = ['up', `--hostname=${ hostName }`];
       if (controlURL) args.push(`--login-server=${ controlURL }`);
+      if (options.forceReauth) args.push('--force-reauth');
       const result = await this.run(args, 10_000);
       output = `${ result.stdout }\n${ result.stderr }`;
     } catch (error) {

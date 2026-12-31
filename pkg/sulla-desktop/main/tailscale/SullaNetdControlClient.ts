@@ -16,6 +16,7 @@ export interface SullaNetdState {
   approvalState?: string;
   cloudReachable?: boolean;
   revision?: number;
+  eventSeq?: number;
   peerCount?: number;
   updatedAt?: string;
 }

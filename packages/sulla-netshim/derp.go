@@ -188,6 +188,7 @@ func (b *derpBridge) OnSnapshot(snapshot mapSnapshot) {
 		return
 	}
 	b.latest = cloneMapSnapshot(snapshot)
+	localKeyChanged := b.localKey != snapshot.Self.NodePubKey
 	b.localKey = snapshot.Self.NodePubKey
 	approved := make(map[key.NodePublic]struct{})
 	if snapshot.ApprovalState == ApprovalApproved {
@@ -198,7 +199,7 @@ func (b *derpBridge) OnSnapshot(snapshot mapSnapshot) {
 		}
 	}
 	for peer, forwarder := range b.peers {
-		if _, ok := approved[peer]; !ok || b.sender == nil {
+		if _, ok := approved[peer]; !ok || b.sender == nil || localKeyChanged {
 			b.server.RemovePacketForwarder(peer, forwarder)
 			delete(b.peers, peer)
 		}

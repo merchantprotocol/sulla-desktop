@@ -63,6 +63,7 @@ type StateSnapshot struct {
 	ApprovalState  string    `json:"approvalState"`
 	CloudReachable bool      `json:"cloudReachable"`
 	Revision       int64     `json:"revision"`
+	EventSeq       int64     `json:"eventSeq"`
 	PeerCount      int       `json:"peerCount"`
 	UpdatedAt      time.Time `json:"updatedAt"`
 }
@@ -109,6 +110,7 @@ type cloudStreamMessage struct {
 
 type mapSnapshot struct {
 	Revision       int64
+	EventSeq       int64
 	Self           cloudDevice
 	Peers          []cloudDevice
 	ApprovalState  string

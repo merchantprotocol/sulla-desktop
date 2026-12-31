@@ -4,6 +4,8 @@ package netshim
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log"
 	"net"
@@ -105,7 +107,7 @@ func (s *Shim) UpdateAuth(token, deviceID string, proof DeviceSessionProof) erro
 	if token == "" || deviceID == "" || proof == nil {
 		return errors.New("Cloud auth requires an access token, device ID, and DeviceSessionProof callback")
 	}
-	resetApproval, err := s.repo.bindDeviceID(deviceID)
+	resetApproval, err := s.repo.bindIdentity(jwtSubject(token), deviceID)
 	if err != nil {
 		return err
 	}
@@ -120,6 +122,7 @@ func (s *Shim) UpdateAuth(token, deviceID string, proof DeviceSessionProof) erro
 		network.CertDomain = ""
 		network.UserLogin = ""
 		network.Revision = 0
+		network.EventSeq++
 		network.CloudReachable = false
 		network.UpdatedAt = time.Now()
 		s.store.replace(network)
@@ -167,7 +170,25 @@ func (s *Shim) State() StateSnapshot {
 	if approval == "" {
 		approval = ApprovalWaiting
 	}
-	return StateSnapshot{ControlURL: s.controlURL, DERPURL: s.derp.url, DeviceID: deviceID, NodeID: network.Self.NodeID, NodeLabel: network.Self.NodeLabel, AccountLabel: network.AccountLabel, AssignedIP4: network.Self.IP4, ApprovalState: approval, CloudReachable: network.CloudReachable, Revision: network.Revision, PeerCount: len(network.Peers), UpdatedAt: network.UpdatedAt}
+	return StateSnapshot{ControlURL: s.controlURL, DERPURL: s.derp.url, DeviceID: deviceID, NodeID: network.Self.NodeID, NodeLabel: network.Self.NodeLabel, AccountLabel: network.AccountLabel, AssignedIP4: network.Self.IP4, ApprovalState: approval, CloudReachable: network.CloudReachable, Revision: network.Revision, EventSeq: network.EventSeq, PeerCount: len(network.Peers), UpdatedAt: network.UpdatedAt}
+}
+
+func jwtSubject(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Sub string `json:"sub"`
+	}
+	if json.Unmarshal(payload, &claims) != nil {
+		return ""
+	}
+	return strings.TrimSpace(claims.Sub)
 }
 
 // Stop closes relay, Cloud, control, and DERP listeners. It is safe to call

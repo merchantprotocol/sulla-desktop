@@ -3,6 +3,7 @@
 package netshim
 
 import (
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -116,5 +117,73 @@ func TestStartAllowsEmptyInitialAccessToken(t *testing.T) {
 	}
 	if err := shim.Stop(); err != nil {
 		t.Fatalf("Stop after empty-token Start failed: %v", err)
+	}
+}
+
+func fakeNetJWT(accountID string) string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"NET_V1"}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"` + accountID + `"}`))
+	return header + "." + payload + ".sig"
+}
+
+func TestUpdateAuthSameDeviceSwitchAccountClearsApprovalCacheAndRevision(t *testing.T) {
+	shim, err := Start(Config{StateDir: t.TempDir(), CloudURL: "https://127.0.0.1:9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = shim.Stop() })
+
+	if err := shim.UpdateAuth(fakeNetJWT("acct-alpha"), "shared-mac-device", testDeviceProof); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := mapSnapshot{
+		Revision: 9,
+		Self: cloudDevice{
+			DeviceID: "shared-mac-device", NodeID: 21, NodePubKey: key.NewNode().Public(),
+			MachinePubKey: key.NewMachine().Public(), IP4: "100.64.0.21", ApprovalState: ApprovalApproved,
+		},
+		Peers:          []cloudDevice{{DeviceID: "peer-alpha", NodeID: 22, NodePubKey: key.NewNode().Public(), MachinePubKey: key.NewMachine().Public(), IP4: "100.64.0.22", ApprovalState: ApprovalApproved}},
+		ApprovalState:  ApprovalApproved,
+		AccountLabel:   "alpha",
+		CloudReachable: true,
+		UpdatedAt:      time.Now(),
+	}
+	shim.store.replace(snapshot)
+	if err := shim.repo.setApprovalState(ApprovalApproved); err != nil {
+		t.Fatal(err)
+	}
+	if err := shim.cloud.cache.save(snapshot, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same per-install deviceId, new Cloud account subject: must wipe A's cache, approval, and revision.
+	if err := shim.UpdateAuth(fakeNetJWT("acct-beta"), "shared-mac-device", testDeviceProof); err != nil {
+		t.Fatal(err)
+	}
+	state := shim.State()
+	if state.ApprovalState != ApprovalWaiting || state.Revision != 0 || state.PeerCount != 0 || state.AccountLabel != "" {
+		t.Fatalf("post-account-switch state = %#v, want waiting/rev0/no peers", state)
+	}
+	if _, err := os.Stat(shim.cloud.cache.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old account netmap cache survived account switch: %v", err)
+	}
+}
+
+func TestStreamApprovalEventsAdvanceEventSeq(t *testing.T) {
+	shim, err := Start(Config{StateDir: t.TempDir(), CloudURL: "https://127.0.0.1:9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = shim.Stop() })
+
+	before := shim.State().EventSeq
+	if err := shim.cloud.applyStreamMessage(cloudStreamMessage{Type: "approval-request", Revision: 0}); err != nil {
+		t.Fatalf("approval-request stream error: %v", err)
+	}
+	if err := shim.cloud.applyStreamMessage(cloudStreamMessage{Type: "approval-resolved", Revision: 0}); err != nil {
+		t.Fatalf("approval-resolved stream error: %v", err)
+	}
+	if after := shim.State().EventSeq; after < before+2 {
+		t.Fatalf("EventSeq = %d, want >= %d", after, before+2)
 	}
 }

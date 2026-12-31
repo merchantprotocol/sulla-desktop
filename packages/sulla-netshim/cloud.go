@@ -486,6 +486,7 @@ func (c *cloudClient) applyStreamMessage(message cloudStreamMessage) error {
 	}
 	next := current
 	next.Revision = max(current.Revision, message.Revision)
+	next.EventSeq = current.EventSeq + 1
 	next.CloudReachable = true
 	next.UpdatedAt = time.Now()
 	switch message.Type {
@@ -528,7 +529,8 @@ func (c *cloudClient) applyStreamMessage(message cloudStreamMessage) error {
 		if message.ApprovalState != ApprovalApproved {
 			next.Peers = nil
 		}
-	case "approval-request":
+	case "approval-request", "approval-resolved":
+		c.store.replace(next)
 		return nil
 	default:
 		return fmt.Errorf("unknown Cloud stream message type %q", message.Type)
