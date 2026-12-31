@@ -760,12 +760,26 @@ export class OoxmlWorksheetPart {
 
       return this.replaceSpan(xml, existing.start, existing.end, replacement);
     }
-    const sheetData = this.childElementsOf(xml, 'worksheet', 'sheetData')[0];
-
-    if (!sheetData) throw new Error('Worksheet is missing its sheetData element');
+    if (!this.childElementsOf(xml, 'worksheet', 'sheetData')[0]) throw new Error('Worksheet is missing its sheetData element');
     const added = `<${ mergeCellsName } count="${ ranges.length }">${ cells }</${ mergeCellsName }>`;
+    const insertAt = this.mergeCellsInsertOffset(xml);
 
-    return `${ xml.slice(0, sheetData.end) }${ added }${ xml.slice(sheetData.end) }`;
+    return `${ xml.slice(0, insertAt) }${ added }${ xml.slice(insertAt) }`;
+  }
+
+  /** CT_Worksheet sequence: mergeCells follows these siblings and must precede everything after them. */
+  private static readonly ELEMENTS_BEFORE_MERGE_CELLS = [
+    'sheetData', 'sheetCalcPr', 'sheetProtection', 'protectedRanges', 'scenarios',
+    'autoFilter', 'sortState', 'dataConsolidate', 'customSheetViews',
+  ];
+
+  private mergeCellsInsertOffset(xml:string):number {
+    let offset = 0;
+
+    for (const name of OoxmlWorksheetPart.ELEMENTS_BEFORE_MERGE_CELLS) {
+      for (const element of this.childElementsOf(xml, 'worksheet', name)) offset = Math.max(offset, element.end);
+    }
+    return offset;
   }
 
   private validMergeRange(range:CellRange):boolean {
