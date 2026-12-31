@@ -202,6 +202,7 @@ export async function writeGuestFileAtomic(target: string, data: string | Buffer
   if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) throw new Error('Invalid guest file mode');
   if (owner && ![owner.uid, owner.gid].every(value => Number.isSafeInteger(value) && value >= 0)) throw new Error('Invalid guest file ownership');
   await runGuest([
+    ...(owner ? ['sudo'] : []),
     'sh', '-c',
     [
       'set -eu',
@@ -258,10 +259,11 @@ export async function chownGuestPaths(targets: string[], identity: GuestRuntimeI
   ]);
 }
 
-export async function removeGuestPathAtomic(target: string): Promise<void> {
+export async function removeGuestPathAtomic(target: string, options: { asRoot?: boolean } = {}): Promise<void> {
   const boundedTarget = assertGuestPath(target);
   if (boundedTarget === GUEST_RUNTIME_ROOT) throw new Error('Refusing to remove the guest runtime root');
   await runGuest([
+    ...(options.asRoot ? ['sudo'] : []),
     'sh', '-c',
     [
       'set -eu',

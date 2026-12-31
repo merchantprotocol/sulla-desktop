@@ -145,6 +145,7 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
     const safeName = request.suggestedName.replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 120) || 'provider-file';
     const { storageTarget, providerTarget } = this.targetsFor(`${ crypto.randomUUID() }-${ safeName }`);
     await writeGuestFileAtomic(storageTarget, request.data, mode, this.owner);
+    const asRoot = Boolean(this.owner);
     let disposed = false;
 
     return {
@@ -152,7 +153,7 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
       dispose() {
         if (disposed) return;
         disposed = true;
-        removeGuestPathAtomic(storageTarget).catch(() => { /* already removed */ });
+        removeGuestPathAtomic(storageTarget, { asRoot }).catch(() => { /* already removed */ });
       },
     };
   }
@@ -160,6 +161,6 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.contentFiles.clear();
-    await removeGuestPathAtomic(this.storageRoot);
+    await removeGuestPathAtomic(this.storageRoot, { asRoot: Boolean(this.owner) });
   }
 }

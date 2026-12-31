@@ -116,7 +116,6 @@ export class AntigravityDirectAuthService {
     }
     const containerGeminiDir = session ? `${ session.homeDirectory }/.gemini` : ANTIGRAVITY_CONTAINER_GEMINI_DIR;
     const settingsPayload = JSON.stringify({ permissions: { deny: [`read_file(${ containerGeminiDir })`] } });
-    const sessionExec = session ? '--user "$session_user" --env "HOME=$container_home"' : '';
     const script = [
       'set -eu',
       'src="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"',
@@ -125,12 +124,26 @@ export class AntigravityDirectAuthService {
       '  exit 41',
       'fi',
       'container="$1"; settings_json="$2"; container_home="$3"; session_user="$4"; gemini_dir="$5"',
+      'run_container() {',
+      '  mode="$1"; shift',
+      '  if [ -n "$session_user" ]; then',
+      '    if [ "$mode" = interactive ]; then',
+      '      docker exec --interactive --user "$session_user" --env "HOME=$container_home" "$container" "$@"',
+      '    else',
+      '      docker exec --user "$session_user" --env "HOME=$container_home" "$container" "$@"',
+      '    fi',
+      '  elif [ "$mode" = interactive ]; then',
+      '    docker exec --interactive "$container" "$@"',
+      '  else',
+      '    docker exec "$container" "$@"',
+      '  fi',
+      '}',
       // Ensure settings.json has the read_file(.gemini) deny boundary without clobbering existing keys.
-      `docker exec --interactive ${ sessionExec } "$container" /bin/sh -c 'set -eu; umask 077; dir="$1/antigravity-cli"; mkdir -p "$dir"; s="$dir/settings.json"; if [ ! -s "$s" ]; then printf "%s\\n" "$2" > "$s.tmp.$$"; chmod 0600 "$s.tmp.$$"; mv "$s.tmp.$$" "$s"; fi' sulla-agy-settings "$gemini_dir" "$settings_json"`,
+      `run_container interactive /bin/sh -c 'set -eu; umask 077; dir="$1/antigravity-cli"; mkdir -p "$dir"; s="$dir/settings.json"; if [ ! -s "$s" ]; then printf "%s\\n" "$2" > "$s.tmp.$$"; chmod 0600 "$s.tmp.$$"; mv "$s.tmp.$$" "$s"; fi' sulla-agy-settings "$gemini_dir" "$settings_json"`,
       // Copy the token when absent, empty, or left behind by the retired local proxy bridge so
       // upgrades from older Sulla builds migrate seamlessly while active native refreshes stay intact.
-      `if docker exec ${ sessionExec } "$container" /bin/sh -c '[ -s "$1" ] && ! grep -q "sulla-brokered" "$1" 2>/dev/null' sulla-agy-token "$gemini_dir/${ TOKEN_SUBPATH }"; then exit 0; fi`,
-      `docker exec --interactive ${ sessionExec } "$container" /bin/sh -c 'set -eu; umask 077; dir="$1/antigravity-cli"; mkdir -p "$dir"; tmp="$dir/.antigravity-oauth-token.$$.tmp"; token="$dir/antigravity-oauth-token"; trap "rm -f \\"$tmp\\"" EXIT; cat > "$tmp"; chmod 0600 "$tmp"; mv "$tmp" "$token"; trap - EXIT' sulla-agy-copy "$gemini_dir" < "$src"`,
+      `if run_container plain /bin/sh -c '[ -s "$1" ] && ! grep -q "sulla-brokered" "$1" 2>/dev/null' sulla-agy-token "$gemini_dir/${ TOKEN_SUBPATH }"; then exit 0; fi`,
+      `run_container interactive /bin/sh -c 'set -eu; umask 077; dir="$1/antigravity-cli"; mkdir -p "$dir"; tmp="$dir/.antigravity-oauth-token.$$.tmp"; token="$dir/antigravity-oauth-token"; trap "rm -f \\"$tmp\\"" EXIT; cat > "$tmp"; chmod 0600 "$tmp"; mv "$tmp" "$token"; trap - EXIT' sulla-agy-copy "$gemini_dir" < "$src"`,
     ].join('\n');
     await this.execGuest(script, [containerName, settingsPayload, session?.homeDirectory ?? '/home/sulla', session?.user ?? '', containerGeminiDir]);
   }
