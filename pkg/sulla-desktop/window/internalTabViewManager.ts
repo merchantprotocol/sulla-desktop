@@ -45,6 +45,7 @@ interface InternalTabView {
   activity?: ChatTabActivitySnapshot;
   activityForwarded: boolean;
   descriptor?: unknown;
+  agentFilesSurface?: boolean;
 }
 
 export interface InternalTabViewManagerOptions {
@@ -125,7 +126,7 @@ export class InternalTabViewManager {
       contextIsolation: false,
       webviewTag: true,
       webSecurity: false,
-      backgroundThrottling: !this.isReleasableChatTab(tab) && !(tab.descriptor && typeof tab.descriptor === 'object'
+      backgroundThrottling: !tab.agentFilesSurface && !this.isReleasableChatTab(tab) && !(tab.descriptor && typeof tab.descriptor === 'object'
         && (tab.descriptor as { mode?: unknown }).mode === 'capture-studio'),
     } });
     view.setBackgroundColor(this.isReleasableChatTab(tab) ? CHAT_VIEW_NATIVE_BACKGROUND : STARTUP_BACKGROUND);
@@ -188,6 +189,54 @@ export class InternalTabViewManager {
     void view.webContents.loadURL(url);
 
     return view;
+  }
+
+  /** Mount a non-tab-strip Paper renderer for agent QA, parked beyond the owner window. */
+  createAgentFilesSurface(
+    owner: Electron.BrowserWindow,
+    tabId: string,
+    windowKey: string,
+    descriptor: unknown,
+    viewport: { width: number; height: number },
+  ): Electron.WebContents {
+    if (this.shuttingDown || owner.isDestroyed()) throw new Error('Main Sulla Desktop window is not available');
+    if (!tabId || tabId.length > 128 || this.tabs.has(tabId)) throw new Error('Files surface id is invalid or already in use');
+    if (!windowKey || !Number.isInteger(viewport.width) || viewport.width < 320 || viewport.width > 3840
+      || !Number.isInteger(viewport.height) || viewport.height < 320 || viewport.height > 2160) {
+      throw new Error('Files surface window key or viewport is invalid');
+    }
+
+    const tab: InternalTabView = {
+      id: tabId,
+      owner,
+      windowKey,
+      bounds: { x: -(viewport.width + 100), y: 0, width: viewport.width, height: viewport.height },
+      visible: true,
+      attached: false,
+      loadFinished: false,
+      repaintedForAttachment: false,
+      crashed: false,
+      transferring: false,
+      releasing: false,
+      turnActive: false,
+      microphoneActive: false,
+      draftDirty: false,
+      activityForwarded: false,
+      descriptor,
+      agentFilesSurface: true,
+    };
+    this.tabs.set(tabId, tab);
+    this.trackOwner(owner);
+    try {
+      const view = this.createView(tabId, tab);
+      // This view is compositor-visible to Chromium but entirely off the owner
+      // window's content area. It is intentionally absent from the tab strip.
+      this.attach(tab);
+      return view.webContents;
+    } catch (error) {
+      this.destroy(owner, tabId);
+      throw error;
+    }
   }
 
   activate(owner: Electron.BrowserWindow, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown, shellStart = Date.now()): void {
