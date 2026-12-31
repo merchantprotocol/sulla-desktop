@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import crypto from 'node:crypto';
+import net from 'node:net';
 import os from 'node:os';
 
 import type { RemoteAccessAuth } from '../../remoteWeb/RemoteAccessAuth';
@@ -38,7 +39,7 @@ interface LocalIdentity {
 }
 
 interface PairRequest {
-  code: string;
+  codeProof: string;
   deviceId: string;
   name: string;
   platform: 'darwin' | 'win32' | 'linux';
@@ -48,6 +49,7 @@ interface PairRequest {
   addresses: string[];
   transport: 'tailnet' | 'lan';
   nonce: string;
+  signature: string;
 }
 
 interface PairResponse {
@@ -100,18 +102,25 @@ export class MacPairingService {
   }
 
   async join(address: string, code: string): Promise<PairJoinResult> {
-    const found = await this.discovery.discover();
+    const addressHint = this.parseAddress(address);
+    if (!addressHint) return this.failure('error', 'Enter a Mac hostname or IP address, with an optional port.');
+    let found: TailnetMacDiscoveryResult = { tailscale: 'not-running', selfAddresses: [], macs: [] };
+    if (addressHint.usesTailnetNetwork) {
+      try { found = await this.discovery.discover() }
+      catch (error) {
+        found.message = this.errorText(error, 'Tailscale discovery is unavailable.');
+      }
+    }
     const target = found.macs.find(mac => this.sameDns(mac.dnsName, address) || mac.addresses.some(value => this.sameDns(value, address)));
-    const parsedAddress = this.parseAddress(address, target?.dnsName);
-    if (!parsedAddress) return this.failure('error', 'Enter a Mac hostname or IP address, with an optional port.');
+    const parsedAddress = this.parseAddress(address, target?.dnsName) ?? addressHint;
     if (parsedAddress.usesTailnetNetwork && found.tailscale !== 'ok') {
       return this.failure(found.tailscale === 'not-installed' ? 'tailscale-missing' : 'unreachable', found.message ?? 'Tailscale is not ready for this tailnet address.');
     }
     if (target?.paired || this.directory.list().some(peer => peer.addresses.some(value => this.sameAddress(value, parsedAddress.url.origin)))) {
       return this.failure('already-paired', 'That Mac is already paired. Revoke it first to pair again.');
     }
-    const normalizedCode = code.trim().replace(/[-\s]/g, '').toUpperCase();
-    if (!/^[0-9A-HJKMNP-TV-Z]{8}$/.test(normalizedCode)) return this.failure('bad-code', 'Enter the eight-character code shown on the other Mac.');
+    const normalizedCode = this.auth.normalizeMacPairingCode(code);
+    if (!normalizedCode) return this.failure('bad-code', 'Enter the eight-character code shown on the other Mac.');
 
     let localPort: number;
     try { localPort = await this.coordinator.ensureMacLinkListener() }
@@ -120,8 +129,10 @@ export class MacPairingService {
     const nonce = this.authenticator.createChallenge();
     const selfDnsName = found.selfDnsName || `${this.hostName()}.local`;
     const addresses = this.localAddresses(localPort, selfDnsName, this.auth.getConfig().httpsPort, found.selfAddresses);
+    const codeProof = await this.auth.createMacPairingCodeProof(normalizedCode, nonce, localDeviceId);
+    if (!codeProof) return this.failure('bad-code', 'Enter the eight-character code shown on the other Mac.');
     const request: PairRequest = {
-      code: normalizedCode,
+      codeProof,
       deviceId: localDeviceId,
       name: this.cleanName(this.hostName()),
       platform: this.currentPlatform(),
@@ -131,7 +142,9 @@ export class MacPairingService {
       addresses,
       transport: parsedAddress.transport,
       nonce,
+      signature: '',
     };
+    request.signature = await this.authenticator.signPairingRequest(request);
     const endpoint = new URL('/api/remote/v1/mac-pair', parsedAddress.url.origin).toString();
 
     let result: { status: number; body: unknown };
@@ -190,6 +203,9 @@ export class MacPairingService {
     if (!callerLogin && (value.transport === 'tailnet' || this.isTailscaleServeSource(sourceAddress))) {
       return this.incomingFailure('different-login', 'Tailscale did not provide the Tailscale-User-Login header. This can happen with tagged nodes; try the Mac’s .local or LAN address instead.');
     }
+    if (!this.authenticator.verifyPairingRequest(value)) {
+      return this.incomingFailure('error', 'The requesting Mac could not prove possession of its device key.');
+    }
     const pairedLogin = callerLogin && ownerLogin ? ownerLogin : null;
     const localDeviceId = await this.identity.deviceId();
     if (value.deviceId === localDeviceId) return this.incomingFailure('error', 'A Mac cannot pair with itself.');
@@ -200,7 +216,7 @@ export class MacPairingService {
         : 'That device ID is pinned to a different key. Revoke it locally before pairing a replacement device.';
       return this.incomingFailure('already-paired', message);
     }
-    const consumed = await auth.consumeMacPairingCode(value.code, sourceKey);
+    const consumed = await auth.consumeMacPairingCodeProof(value.codeProof, value.nonce, value.deviceId, sourceKey);
     if (consumed === 'expired') return this.incomingFailure('expired', 'The pairing code expired or was already used. Start a new code on this Mac.');
     if (consumed === 'locked') return this.incomingFailure('locked', 'Too many incorrect codes from this source. Try again after the 15-minute lockout.');
     if (consumed === 'bad-code') return this.incomingFailure('bad-code', 'The pairing code is incorrect.');
@@ -252,10 +268,12 @@ export class MacPairingService {
   async acceptUnpair(request: unknown, headers: Record<string, string | string[] | undefined>): Promise<boolean> {
     if (!request || typeof request !== 'object') return false;
     const value = request as Record<string, unknown>;
+    if (typeof value.deviceId !== 'string') return false;
+    const peer = this.directory.get(value.deviceId);
+    if (!peer || peer.revokedAt !== undefined) return false;
     const callerLogin = this.auth.getTailscaleLoginHeader(headers);
-    const ownerLogin = this.auth.getOwnerTailscaleLogin();
-    if (callerLogin && (!ownerLogin || !this.authenticator.sameLogin(callerLogin, ownerLogin))) return false;
-    if (typeof value.deviceId !== 'string' || typeof value.nonce !== 'string' || typeof value.signature !== 'string'
+    if (peer.tailnetLogin !== null && (!callerLogin || !this.authenticator.sameLogin(callerLogin, peer.tailnetLogin))) return false;
+    if (typeof value.nonce !== 'string' || typeof value.signature !== 'string'
       || typeof value.epoch !== 'string' || typeof value.issuedAt !== 'number') return false;
     const localDeviceId = await this.identity.deviceId();
     const verified = await this.authenticator.verifyUnpair({
@@ -347,17 +365,18 @@ export class MacPairingService {
     if (!value || typeof value !== 'object') return null;
     const row = value as Record<string, unknown>;
     const addresses = this.readAddresses(row.addresses);
-    const code = typeof row.code === 'string' ? row.code.trim().replace(/[-\s]/g, '').toUpperCase() : '';
-    if (typeof row.code !== 'string' || row.code.length > 32 || typeof row.deviceId !== 'string' || !row.deviceId.trim()
+    if (typeof row.codeProof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(row.codeProof)
+      || typeof row.deviceId !== 'string' || !row.deviceId.trim()
       || typeof row.publicKey !== 'string' || Buffer.from(row.publicKey, 'base64').length !== 32 || Buffer.from(row.publicKey, 'base64').toString('base64') !== row.publicKey
       || typeof row.dnsName !== 'string' || !row.dnsName.trim()
       || !Number.isInteger(row.httpsPort) || Number(row.httpsPort) < 1 || Number(row.httpsPort) > 65535
       || typeof row.nonce !== 'string' || !/^[A-Za-z0-9_-]{32,64}$/.test(row.nonce)
       || !addresses
       || (row.transport !== 'tailnet' && row.transport !== 'lan')
+      || typeof row.signature !== 'string' || !row.signature
       || (row.platform !== 'darwin' && row.platform !== 'win32' && row.platform !== 'linux')) return null;
     return {
-      code,
+      codeProof: row.codeProof,
       deviceId: row.deviceId,
       name: typeof row.name === 'string' ? this.cleanName(row.name) : 'Sulla Desktop',
       platform: row.platform,
@@ -367,6 +386,7 @@ export class MacPairingService {
       addresses,
       transport: row.transport,
       nonce: row.nonce,
+      signature: row.signature,
     };
   }
 
@@ -403,24 +423,50 @@ export class MacPairingService {
 
   private parseAddress(value: string, discoveredDnsName?: string): ParsedPeerAddress | null {
     const raw = value.trim();
-    if (!raw || raw.length > 255) return null;
-    let url: URL;
-    try {
-      if (/^https?:\/\//i.test(raw)) url = new URL(raw);
-      else {
-        const probe = new URL(`http://${raw}`);
-        const host = probe.hostname.toLowerCase().replace(/\.$/, '');
-        const tailnet = host.endsWith('.ts.net') || (discoveredDnsName ? this.sameDns(host, discoveredDnsName) : false);
-        const scheme = tailnet ? 'https:' : 'http:';
-        const port = probe.port || String(tailnet ? DEFAULT_REMOTE_HTTPS_PORT : DEFAULT_REMOTE_LOCAL_PORT);
-        url = new URL(`${scheme}//${probe.hostname}:${port}`);
+    if (!raw || raw.length > 255 || /[\\/?#@]/.test(raw)) return null;
+
+    let host = '';
+    let portText: string | null = null;
+    if (raw.startsWith('[')) {
+      const closingBracket = raw.indexOf(']');
+      if (closingBracket <= 1) return null;
+      host = raw.slice(1, closingBracket);
+      const suffix = raw.slice(closingBracket + 1);
+      if (suffix) {
+        if (!suffix.startsWith(':') || suffix.length === 1) return null;
+        portText = suffix.slice(1);
       }
-    } catch { return null }
-    if (!url.port) url.port = url.protocol === 'https:' ? String(DEFAULT_REMOTE_HTTPS_PORT) : String(DEFAULT_REMOTE_LOCAL_PORT);
-    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.hostname || url.username || url.password
-      || (url.pathname !== '' && url.pathname !== '/') || url.search || url.hash) return null;
-    const host = url.hostname.toLowerCase().replace(/\.$/, '');
-    const tailnetServe = url.protocol === 'https:' && (host.endsWith('.ts.net') || (discoveredDnsName ? this.sameDns(host, discoveredDnsName) : false));
+      if (net.isIP(host) !== 6) return null;
+    } else if (net.isIP(raw) === 6) {
+      host = raw;
+    } else {
+      const colon = raw.lastIndexOf(':');
+      if (colon >= 0) {
+        if (raw.indexOf(':') !== colon) return null;
+        host = raw.slice(0, colon);
+        portText = raw.slice(colon + 1);
+      } else {
+        host = raw;
+      }
+    }
+
+    host = host.trim().toLowerCase().replace(/\.$/, '');
+    if (!host) return null;
+    const family = net.isIP(host);
+    if (family === 0) {
+      if (host.length > 253 || host.split('.').some(label => label.length > 63
+        || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label))) return null;
+    }
+    const tailnetServe = host.endsWith('.ts.net') || (discoveredDnsName ? this.sameDns(host, discoveredDnsName) : false);
+    if (portText !== null && !/^\d{1,5}$/.test(portText)) return null;
+    const port = portText === null
+      ? (tailnetServe ? DEFAULT_REMOTE_HTTPS_PORT : DEFAULT_REMOTE_LOCAL_PORT)
+      : Number(portText);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const urlHost = family === 6 ? `[${host}]` : host;
+    let url: URL;
+    try { url = new URL(`${tailnetServe ? 'https' : 'http'}://${urlHost}:${port}`) }
+    catch { return null }
     return { url, host, transport: tailnetServe ? 'tailnet' : 'lan', usesTailnetNetwork: tailnetServe || this.isTailscaleIp(host) };
   }
 

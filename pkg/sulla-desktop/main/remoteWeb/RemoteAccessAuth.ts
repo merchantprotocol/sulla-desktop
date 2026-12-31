@@ -209,43 +209,41 @@ export class RemoteAccessAuth {
     await this.persist();
   }
 
-  /** Checks and consumes a Mac code; five mismatches lock this source for fifteen minutes. */
-  async consumeMacPairingCode(code: string, sourceKey = 'unknown'): Promise<'accepted' | 'bad-code' | 'expired' | 'locked'> {
-    const now = this.now().getTime();
-    const source = sourceKey.trim().slice(0, 200) || 'unknown';
-    for (const [key, entry] of this.macPairingFailures) {
-      const expired = entry.lockedUntil > 0 ? entry.lockedUntil <= now : now - entry.updatedAt > PAIRING_TOKEN_TTL_MS;
-      if (expired) this.macPairingFailures.delete(key);
-    }
-    let prior = this.macPairingFailures.get(source);
-    if (prior && prior.lockedUntil > now) return 'locked';
-    if (prior && prior.lockedUntil <= now) {
-      this.macPairingFailures.delete(source);
-      prior = undefined;
-    }
+  /** Normalize the displayed Crockford code, accepting its common ambiguous glyphs. */
+  normalizeMacPairingCode(value: string): string | null {
+    const input = value.trim().toUpperCase();
+    if (!/^(?:[0-9A-Z]{8}|[0-9A-Z]{4}-[0-9A-Z]{4})$/.test(input)) return null;
+    const code = input.replace('-', '').replace(/O/g, '0').replace(/[IL]/g, '1');
+    return /^[0-9A-HJKMNP-TV-Z]{8}$/.test(code) ? code : null;
+  }
 
+  /** Derive a request-bound proof so the short code never crosses the LAN in cleartext. */
+  async createMacPairingCodeProof(code: string, nonce: string, deviceId: string): Promise<string | null> {
+    const normalized = this.normalizeMacPairingCode(code);
+    if (!normalized || !nonce || !deviceId) return null;
+    return this.macPairingCodeProof(normalized, nonce, deviceId);
+  }
+
+  /** Checks and consumes a Mac code; five misses invalidate the code and source lockout is preserved. */
+  async consumeMacPairingCode(code: string, sourceKey = 'unknown'): Promise<'accepted' | 'bad-code' | 'expired' | 'locked'> {
     const active = this.getActivePairing();
     if (this.state.pairingKind !== 'mac-link' || !active) return 'expired';
-    const candidate = code.trim().replace(/[-\s]/g, '').toUpperCase();
+    const normalized = this.normalizeMacPairingCode(code);
     const candidateBytes = Buffer.alloc(8);
-    Buffer.from(candidate, 'ascii').copy(candidateBytes, 0, 0, 8);
+    Buffer.from(normalized ?? '', 'ascii').copy(candidateBytes, 0, 0, 8);
     const matches = crypto.timingSafeEqual(candidateBytes, Buffer.from(active.token, 'ascii'));
-    const validFormat = /^[0-9A-HJKMNP-TV-Z]{8}$/.test(candidate);
-    if (!validFormat || !matches) {
-      const count = (prior?.count ?? 0) + 1;
-      if (count >= 5) {
-        this.macPairingFailures.set(source, { count, lockedUntil: now + MAC_PAIRING_LOCKOUT_MS, updatedAt: now });
-        await this.persist();
-        return 'locked';
-      }
-      this.macPairingFailures.set(source, { count, lockedUntil: 0, updatedAt: now });
-      await this.persist();
-      return 'bad-code';
-    }
-    this.macPairingFailures.delete(source);
-    this.clearPairingToken();
-    await this.persist();
-    return 'accepted';
+    return this.consumeMacPairingAttempt(sourceKey, normalized !== null && matches);
+  }
+
+  /** Verify and consume the nonce/device-bound code proof received over a pairing route. */
+  async consumeMacPairingCodeProof(proof: string, nonce: string, deviceId: string, sourceKey = 'unknown'): Promise<'accepted' | 'bad-code' | 'expired' | 'locked'> {
+    const active = this.getActivePairing();
+    if (this.state.pairingKind !== 'mac-link' || !active) return 'expired';
+    const validFormat = /^[A-Za-z0-9_-]{43}$/.test(proof);
+    const candidate = validFormat ? proof : '0'.repeat(43);
+    const expected = await this.macPairingCodeProof(active.token, nonce, deviceId);
+    const matches = this.timingSafeEquals(candidate, expected);
+    return this.consumeMacPairingAttempt(sourceKey, validFormat && matches);
   }
 
   getTailscaleLoginHeader(headers: Record<string, string | string[] | undefined>): string | null {
@@ -504,6 +502,54 @@ export class RemoteAccessAuth {
     this.state.pairingIssuedAt = null;
     this.state.pairingKind = 'remote';
     this.state.pairingAttempts = 0;
+  }
+
+  private async consumeMacPairingAttempt(sourceKey: string, matches: boolean): Promise<'accepted' | 'bad-code' | 'expired' | 'locked'> {
+    const now = this.now().getTime();
+    const source = sourceKey.trim().slice(0, 200) || 'unknown';
+    for (const [key, entry] of this.macPairingFailures) {
+      const expired = entry.lockedUntil > 0 ? entry.lockedUntil <= now : now - entry.updatedAt > PAIRING_TOKEN_TTL_MS;
+      if (expired) this.macPairingFailures.delete(key);
+    }
+    let prior = this.macPairingFailures.get(source);
+    if (prior && prior.lockedUntil > now) return 'locked';
+    if (prior && prior.lockedUntil <= now) {
+      this.macPairingFailures.delete(source);
+      prior = undefined;
+    }
+
+    const active = this.getActivePairing();
+    if (this.state.pairingKind !== 'mac-link' || !active) return 'expired';
+    if (!matches) {
+      const sourceAttempts = (prior?.count ?? 0) + 1;
+      const totalAttempts = (this.state.pairingAttempts ?? 0) + 1;
+      const sourceLocked = sourceAttempts >= 5;
+      this.state.pairingAttempts = totalAttempts;
+      this.macPairingFailures.set(source, {
+        count: sourceAttempts,
+        lockedUntil: sourceLocked ? now + MAC_PAIRING_LOCKOUT_MS : 0,
+        updatedAt: now,
+      });
+      if (totalAttempts >= 5) this.clearPairingToken();
+      await this.persist();
+      if (sourceLocked) return 'locked';
+      return totalAttempts >= 5 ? 'expired' : 'bad-code';
+    }
+
+    this.macPairingFailures.delete(source);
+    this.clearPairingToken();
+    await this.persist();
+    return 'accepted';
+  }
+
+  private macPairingCodeProof(code: string, nonce: string, deviceId: string): Promise<string> {
+    const context = ['mac-link-pair-code-v1', nonce, deviceId].join('\n');
+    return new Promise((resolve, reject) => {
+      crypto.pbkdf2(code, context, 120_000, 32, 'sha256', (error, derived) => {
+        if (error) reject(error);
+        else resolve(derived.toString('base64url'));
+      });
+    });
   }
 
   private stripPort(host: string): string {
