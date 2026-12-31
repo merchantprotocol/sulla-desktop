@@ -28,10 +28,10 @@
  */
 
 import crypto from 'crypto';
-import type { PoolClient } from 'pg';
 
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import type { ScopedRelayBinding, ScopedRelayRunBinding } from '@pkg/main/cloud/relay/DesktopRelayPorts';
+import { MacLinkRelayDispatchWriter } from '@pkg/main/macLink/chat/Repositories/MacLinkRelayDispatchWriter';
 import { getActiveContractorId, getCurrentUserId } from '@pkg/main/sullaCloudAuth';
 
 import { enqueueSyncOp } from './syncQueue';
@@ -91,28 +91,6 @@ interface MirrorInput {
 }
 
 type PairedDispatch = NonNullable<MirrorInput['pairedDispatch']>;
-
-/** Writes the paired turn's restart-safe dispatch item in the acceptance transaction. */
-class MacLinkRelayDispatchWriter {
-  async enqueue(client: Pick<PoolClient, 'query'>, input: MirrorInput & { id: string }, dispatch: PairedDispatch): Promise<void> {
-    const owner = `mac-link-host:${ dispatch.hostDeviceId }`;
-    const enqueuedAtMs = Date.now();
-    const metadata = {
-      source: 'mobile-relay', inputSource: 'keyboard', conversationId: input.conversationId,
-      providerId: dispatch.providerId, modelId: dispatch.modelId,
-      ...(dispatch.agentId ? { agentId: dispatch.agentId } : {}),
-      macLinkPeerId: dispatch.peerDeviceId, macLinkHostDeviceId: dispatch.hostDeviceId,
-      inputProducerId: `relay:${ input.conversationId }:${ input.id }`,
-      humanSend: { sendId: input.id, route: 'idle', path: 'queued', enqueuedAtMs },
-    };
-    await client.query(`
-      INSERT INTO pending_chat_turns (channel_id, thread_id, send_id, trigger_type, message,
-        override_agent_id, input_source, metadata, claim_owner)
-      VALUES ('mobile-relay', $1, $2, 'sulla-desktop', $3, $4, 'keyboard', $5::jsonb, $6)
-      ON CONFLICT (channel_id, thread_id, send_id) DO NOTHING
-    `, [input.conversationId, input.id, input.content, dispatch.agentId ?? null, JSON.stringify(metadata), owner]);
-  }
-}
 
 // Mobile user turns relayed into a desktop thread, waiting for the logger
 // mirror to write them. The phone already saved each turn under its own id;

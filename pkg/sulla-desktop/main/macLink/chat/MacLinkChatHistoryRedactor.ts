@@ -8,7 +8,7 @@ import type { MacLinkChatEgressGuard } from './MacLinkChatEgressGuard';
 type Frame = Record<string, unknown>;
 type HistoryPage = { messages: Frame[]; removedMessageIds?: string[]; nextCursor: string; hasMore: boolean };
 
-const TOOL_CARD_KINDS = new Set(['tool_question', 'tool_approval', 'citation', 'file_patch', 'proactive', 'workflow_document', 'sub_agent_activity', 'html', 'tool']);
+const TOOL_CARD_KINDS: readonly string[] = ['tool_question', 'tool_approval', 'citation', 'file_patch', 'proactive', 'workflow_document', 'sub_agent_activity', 'html', 'tool'];
 const ID = /^[A-Za-z0-9_.:%-]{1,200}$/;
 
 /** Converts local tool-card history to a small safe v1 transcript envelope before egress guards run. */
@@ -58,7 +58,7 @@ export class MacLinkChatHistoryRedactor {
           || !['completed', 'failed', 'stopped'].includes(String(card.outcome))) return undefined;
       return JSON.stringify({ sullaCard: { version: 1, kind: 'run_outcome', runId: card.runId, outcome: card.outcome } });
     }
-    if (!TOOL_CARD_KINDS.has(card.kind)) return undefined;
+    if (!TOOL_CARD_KINDS.includes(card.kind)) return undefined;
     const toolCard = this.isRecord(card.toolCard) ? card.toolCard : undefined;
     const title = this.firstText(card.title, card.headline, toolCard?.toolName, card.kind.replace(/_/g, ' ')).slice(0, 256);
     const summary = this.firstText(card.summary, card.content, card.body, card.description,
