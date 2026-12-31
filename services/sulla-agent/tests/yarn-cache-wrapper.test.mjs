@@ -172,6 +172,7 @@ test('sweeps an orphaned call cache whose wrapper died on the next Yarn call', (
   try {
     plantCallCache(setup.cacheFolder, 'orphan', deadPid());
     plantCallCache(setup.cacheFolder, 'nopid1');
+    plantCallCache(setup.cacheFolder, 'reusedpid', `${ process.pid } 1`);
     const staleStaging = path.join(setup.cacheFolder, '.new.stale1');
     mkdirSync(staleStaging);
     const old = new Date(Date.now() - 5 * 60_000);
@@ -192,7 +193,9 @@ test('never sweeps the call cache of a Yarn call that is still running', async()
     const freshStaging = path.join(setup.cacheFolder, '.new.fresh1');
     mkdirSync(freshStaging);
     const long = runWrapperAsync({ ...setup.env, SULLA_TEST_RUN_ID: 'long', SULLA_TEST_SLEEP: '1' });
-    await new Promise(resolve => setTimeout(resolve, 200));
+    for (let waited = 0; !existsSync(setup.logFile) && waited < 5000; waited += 25) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
     const running = leftovers(setup.cacheFolder).filter(name => name.startsWith('call.') && name !== 'call.living');
     assert.equal(running.length, 1);
     const short = await runWrapperAsync({ ...setup.env, SULLA_TEST_ARGS_FILE: '' });

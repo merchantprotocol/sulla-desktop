@@ -28,23 +28,31 @@ case "$cache_folder" in
 esac
 [ -d "$cache_folder" ] || exit 0
 
+# The PID file holds "<pid> <start time>". A recorded start time that no longer
+# matches /proc means the PID was reused by an unrelated process.
 owner_alive() {
   case "$1" in ''|*[!0-9]*) return 1 ;; esac
-  # /proc works across users; kill -0 covers systems without /proc.
-  [ -d "/proc/$1" ] || kill -0 "$1" 2>/dev/null
+  if [ -r "/proc/$1/stat" ]; then
+    [ -z "$2" ] && return 0
+    [ "$(awk '{ sub(/.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null)" = "$2" ]
+    return
+  fi
+  # kill -0 covers systems without /proc.
+  kill -0 "$1" 2>/dev/null
 }
 
 for dir in "$cache_folder"/call.*; do
   [ -d "$dir" ] && [ ! -L "$dir" ] || continue
   if [ "$mode" = dead ]; then
-    pid=$(cat -- "$dir/.sulla-yarn-pid" 2>/dev/null || true)
-    owner_alive "$pid" && continue
+    pid= start=
+    [ ! -r "$dir/.sulla-yarn-pid" ] || read -r pid start < "$dir/.sulla-yarn-pid" || true
+    owner_alive "$pid" "$start" && continue
   fi
   rm -rf -- "$dir"
 done
 
 # A `.new.*` directory only exists for the moment between mktemp and rename;
-# one older than a minute belongs to a wrapper that was killed in between.
+# one a minute or two old (find rounds -mmin) belongs to a wrapper that was killed in between.
 if [ "$mode" = all ]; then
   find "$cache_folder" -mindepth 1 -maxdepth 1 -type d -name '.new.*' -exec rm -rf -- {} +
 else

@@ -28,7 +28,8 @@ esac
 # Each call gets its own cache directory under the base folder and removes it
 # on return. Calls never share a cache, so no lock is needed and a long-running
 # command (yarn dev, a watcher) never blocks another yarn command.
-# The directory is built as `.new.*`, stamped with this wrapper's PID and only
+# The directory is built as `.new.*`, stamped with this wrapper's PID and
+# process start time (so a reused PID is not mistaken for this call) and only
 # then renamed to `call.*`, so the sweep never sees an unowned call cache.
 staging=
 call_cache=
@@ -36,7 +37,8 @@ cleanup() { for dir in "$staging" "$call_cache"; do [ -z "$dir" ] || rm -rf -- "
 trap cleanup EXIT
 mkdir -p -- "$cache_folder"
 staging=$(mktemp -d -- "$cache_folder/.new.XXXXXX")
-printf '%s\n' "$$" > "$staging/.sulla-yarn-pid"
+start_time=$(awk '{ sub(/.*\) /, ""); print $20 }' "/proc/$$/stat" 2>/dev/null || true)
+printf '%s %s\n' "$$" "$start_time" > "$staging/.sulla-yarn-pid"
 call_cache="$cache_folder/call.${staging##*/.new.}"
 mv -- "$staging" "$call_cache"
 staging=
