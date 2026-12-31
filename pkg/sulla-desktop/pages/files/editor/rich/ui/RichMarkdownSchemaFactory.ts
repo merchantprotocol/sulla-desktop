@@ -30,8 +30,8 @@ export class RichMarkdownSchemaFactory {
       case'horizontalRule':return['hr'];
       case'table':return['table',0];
       case'tableRow':return['tr',0];
-      case'tableHeader':return['th',0];
-      case'tableCell':return['td',0];
+      case'tableHeader':return['th',node.attrs.align?{style:`text-align:${String(node.attrs.align)}`}:{},0];
+      case'tableCell':return['td',node.attrs.align?{style:`text-align:${String(node.attrs.align)}`}:{},0];
       case'hardBreak':return['br'];
       case'image':return['img',{src:this.linkTargets.normalize(String(node.attrs.src??''))??'',alt:String(node.attrs.alt??''),...(node.attrs.title?{title:String(node.attrs.title)}:{})}];
       case'htmlBlock':return['div',{class:'rich-opaque-chip','contenteditable':'false'},'HTML block'];

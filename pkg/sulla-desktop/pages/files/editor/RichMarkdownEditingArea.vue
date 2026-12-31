@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <div class="rich-markdown-editor" @contextmenu.stop @keydown.esc.stop="closePopups" @pointerdown.capture="handlePointerDown">
+  <div class="rich-markdown-editor" @contextmenu.stop @keydown.esc.stop="closePopups" @pointerdown.capture="handlePointerDown" @select.stop>
     <RichEditorToolbar
       :disabled="readOnly"
       :source-mode="sourceMode"
@@ -294,4 +294,5 @@ defineExpose({addProperty,revealProperties});
 .rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td:first-child){border-top-left-radius:9px}
 .rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td:last-child){border-top-right-radius:9px}
 @media(max-width:900px){.rich-editor-canvas{padding:0 0 18px}.rich-prose-host :deep(.rich-table-wrap){margin-right:-12px;margin-left:-12px;padding-right:12px;padding-left:12px}}
+@media(max-width:640px){.rich-prose-host :deep(.rich-table-wrap){margin-right:-20px;margin-left:-20px;padding-right:20px;padding-left:20px}}
 </style>

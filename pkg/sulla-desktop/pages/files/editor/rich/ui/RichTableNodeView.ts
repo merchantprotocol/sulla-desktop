@@ -215,6 +215,8 @@ export class RichTableNodeView implements NodeView {
     this.focusedColumn=active.column;
     const maxColumns=this.maxColumnCount(this.currentNode);
     const insertAt=Math.min(maxColumns,direction==='left'?this.focusedColumn:this.focusedColumn+1);
+    const nextAlign=this.currentAlignments();
+    nextAlign.splice(insertAt,0,null);
     const changes:TableChange[]=[];
     this.currentNode.forEach((row,rowOffset,rowIndex)=>{
       if(row.childCount===0)return;
@@ -228,7 +230,7 @@ export class RichTableNodeView implements NodeView {
       changes.push({position,end:position,insert:cell});
       if(rowIndex===this.focusedRow)this.focusedColumn=insertAt;
     });
-    this.applyChanges(changes);
+    this.applyChanges(changes,nextAlign);
     this.focusCell(this.focusedColumn);
   }
 
@@ -240,6 +242,8 @@ export class RichTableNodeView implements NodeView {
     this.focusedRow=active.row;
     this.focusedColumn=active.column;
     const columnIndex=Math.min(this.focusedColumn,this.maxColumnCount(this.currentNode)-1);
+    const nextAlign=this.currentAlignments();
+    if(columnIndex<nextAlign.length)nextAlign.splice(columnIndex,1);
     const changes:TableChange[]=[];
     this.currentNode.forEach((row,rowOffset)=>{
       if(columnIndex>=row.childCount)return;
@@ -248,9 +252,19 @@ export class RichTableNodeView implements NodeView {
       const cell=row.child(columnIndex),position=tablePosition+2+rowOffset+localOffset;
       changes.push({position,end:position+cell.nodeSize});
     });
-    this.applyChanges(changes);
+    this.applyChanges(changes,nextAlign);
     this.focusedColumn=Math.min(columnIndex,this.maxColumnCount(this.currentNode)-1);
     this.focusCell(this.focusedColumn);
+  }
+
+  private currentAlignments():Array<string|null>{
+    const columns=this.maxColumnCount(this.currentNode);
+    const tableAlign=Array.isArray(this.currentNode.attrs.align)?(this.currentNode.attrs.align as Array<string|null>):[];
+    const firstRow=this.currentNode.firstChild;
+    return Array.from({length:columns},(_,index)=>{
+      const cellAlign=firstRow&&index<firstRow.childCount?(firstRow.child(index).attrs.align as string|null|undefined):undefined;
+      return tableAlign[index]??cellAlign??null;
+    });
   }
 
   private toggleHeader():void{
@@ -300,13 +314,17 @@ export class RichTableNodeView implements NodeView {
     this.view.dispatch(this.view.state.tr.delete(position,position+this.currentNode.nodeSize));
   }
 
-  private applyChanges(changes:readonly TableChange[]):void{
-    if(!changes.length)return;
+  private applyChanges(changes:readonly TableChange[],updatedAlign?:Array<string|null>):void{
+    if(!changes.length&&updatedAlign===undefined)return;
     const sorted=[...changes].sort((left,right)=>right.position-left.position);
     const transaction=this.view.state.tr;
     for(const change of sorted){
       if(change.insert)transaction.replaceWith(change.position,change.end,change.insert);
       else transaction.delete(change.position,change.end);
+    }
+    const preTablePos=this.tablePosition();
+    if(updatedAlign!==undefined&&preTablePos!==undefined&&'align'in this.currentNode.attrs){
+      transaction.setNodeAttribute(preTablePos,'align',updatedAlign);
     }
     this.view.dispatch(transaction);
     const tablePos=this.tablePosition();

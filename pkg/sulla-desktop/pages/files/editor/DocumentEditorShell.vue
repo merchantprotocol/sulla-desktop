@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <div class="document-editor-shell" @keydown.esc="closeMenus" @keydown.meta.s.prevent="saveNow" @keydown.ctrl.s.prevent="saveNow" @contextmenu.prevent="openEditorContextMenu">
+  <div class="document-editor-shell" @keydown.esc="closeMenus" @keydown.meta.s.prevent="saveNow" @keydown.ctrl.s.prevent="saveNow" @contextmenu.prevent="openEditorContextMenu" @select.stop>
     <header v-if="!loading && (editorType.id!=='html' || loadError)" class="editor-bar">
       <button class="back" type="button" @click="emit('back')"><span v-html="icons.arrowLeft" /> Files</button>
       <div class="bar-spacer" />
@@ -776,5 +776,6 @@ watch(()=>props.item.id,()=>{cancelTitle();closeMenus();renameError.value='';sha
 .html-sheet{position:absolute;inset:0;display:flex;flex-direction:column;min-height:0;margin:0;padding:0;overflow:hidden}.document-editor-shell:has(.html-sheet){position:relative;height:100%;overflow:hidden}
 .page-edge{position:absolute;top:24px;bottom:24px;width:14px;z-index:3;cursor:col-resize;touch-action:none}.page-edge.left{left:-7px}.page-edge.right{right:-7px}.page-edge::after{content:"";position:absolute;top:0;bottom:0;left:6px;width:2px;border-radius:2px;background:var(--editor-accent);opacity:0;transition:opacity .15s}.page-edge:hover::after,.page-edge.dragging::after{opacity:.55}
 @media(max-width:900px){.paper-sheet{margin:10px 16px 80px;padding:46px 54px 72px}.presence{display:none}.editor-bar{padding:9px 12px}.file-switcher{max-width:35vw}}
+@media(max-width:640px){.editor-bar{padding:8px 10px;gap:6px}.paper-sheet{margin:8px 0 60px;padding:28px 20px 60px;border-radius:0;box-shadow:none;background:var(--editor-paper)}.paper-sheet>h1{font-size:30px}}
 .editor-context-menu{position:fixed;z-index:1000;min-width:170px;padding:5px;border:1px solid var(--editor-line);border-radius:9px;background:var(--editor-card);box-shadow:0 12px 32px color-mix(in srgb,var(--editor-text) 16%,transparent)}.editor-context-menu button{display:block;width:100%;padding:7px 9px;border:0;border-radius:5px;background:transparent;color:var(--editor-text);text-align:left;font:inherit;cursor:pointer}.editor-context-menu button:hover{background:var(--editor-accent-soft)}.editor-context-menu hr{border:0;border-top:1px solid var(--editor-line);margin:4px}.bookmark-notice{position:fixed;z-index:1001;right:24px;bottom:24px;display:flex;gap:12px;align-items:center;padding:10px 14px;border:1px solid var(--editor-line);border-radius:9px;background:var(--editor-card);box-shadow:0 8px 24px color-mix(in srgb,var(--editor-text) 14%,transparent);font-size:13px}.bookmark-notice button{border:0;background:transparent;color:var(--editor-accent);font:inherit;font-weight:600;cursor:pointer}
 </style>

@@ -59,7 +59,7 @@ describe('RichDocumentSession', () => {
     vi.spyOn(view,'coordsAtPos').mockReturnValue({left:20,right:20,top:30,bottom:40} as DOMRect);
     vi.spyOn(view.dom,'getBoundingClientRect').mockReturnValue({left:5,right:5,top:10,bottom:10} as DOMRect);
     let handled=false;
-    view.someProp('handleTextInput',handler=>{handled=handler(view,1,1,'/');return handled});
+    view.someProp('handleTextInput',handler=>{handled=Boolean(handler(view,1,1,'/',()=>view.state.tr));return handled});
 
     expect(handled).toBe(true);
     expect(harness.callbacks.openedMenus).toEqual([{left:15,top:38}]);
@@ -78,7 +78,7 @@ describe('RichDocumentSession', () => {
     vi.spyOn(view.dom,'getBoundingClientRect').mockReturnValue({left:5,right:5,top:10,bottom:10} as DOMRect);
     const event=new KeyboardEvent('keydown',{key:'k',ctrlKey:true,bubbles:true});
     let handled=false;
-    view.someProp('handleKeyDown',handler=>{handled=handler(view,event);return handled});
+    view.someProp('handleKeyDown',handler=>{handled=Boolean(handler(view,event));return handled});
 
     expect(handled).toBe(true);
     expect(harness.callbacks.links).toEqual([{mode:'create',href:'',label:'hello',left:15,top:38}]);
@@ -95,7 +95,7 @@ describe('RichDocumentSession', () => {
     const preventDefault=vi.fn();
     const event={clipboardData:{getData},preventDefault} as unknown as ClipboardEvent;
     let handled=false;
-    view.someProp('handlePaste',handler=>{handled=handler(view,event);return handled});
+    view.someProp('handlePaste',handler=>{handled=Boolean(handler(view,event,view.state.doc.slice(0,0),false));return handled});
 
     expect(handled).toBe(true);
     expect(preventDefault).toHaveBeenCalledOnce();

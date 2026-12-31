@@ -5,12 +5,13 @@
 // @vitest-environment jsdom
 
 import { mount } from '@vue/test-utils';
-import { EditorState } from 'prosemirror-state';
+import { EditorState, TextSelection } from 'prosemirror-state';
 import { EditorView } from 'prosemirror-view';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { FilesItem } from '../../../types';
 import { MarkdownSchema } from '../engine/MarkdownSchema';
+import { RichDocumentEngine } from '../engine/RichDocumentEngine';
 import { RichMarkdownSchemaFactory } from './RichMarkdownSchemaFactory';
 import RichBlockMenu from './RichBlockMenu.vue';
 import { RichFileLinkCandidateFactory } from './RichFileLinkCandidateFactory';
@@ -95,6 +96,29 @@ describe('Files-first link candidates', () => {
     expect(wrapper.emitted('apply')?.[0]).toEqual([{ href: '../Plan.md', label: '' }]);
     wrapper.unmount();
   });
+
+  // risk: UI navigation crash — clicking Edit calls input.select() whose native select event must not bubble outside the popover.
+  it('switches from preview to edit without bubbling native input select events', async() => {
+    const parent = document.createElement('div');
+    document.body.append(parent);
+    const parentSelectListener = vi.fn();
+    parent.addEventListener('select', parentSelectListener);
+    const host = document.createElement('div');
+    parent.append(host);
+
+    const wrapper = mount(RichLinkPopover, {
+      attachTo: host,
+      props: { open: true, mode: 'preview', href: 'https://praxeic.com', linkTitle: 'Praxeic' },
+    });
+
+    await wrapper.get('button:nth-of-type(2)').trigger('click');
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(wrapper.find('input[aria-label="Link to a file or paste a web address"]').exists()).toBe(true);
+    expect(parentSelectListener).not.toHaveBeenCalled();
+    wrapper.unmount();
+    parent.remove();
+  });
 });
 
 describe('RichPastePolicy', () => {
@@ -144,5 +168,43 @@ describe('Rich NodeViews', () => {
     nodeView.dom.querySelector<HTMLButtonElement>('button')?.click();
     expect(onEditSource).toHaveBeenCalledWith({ from: 5, to: 30 });
     nodeView.destroy();
+  });
+
+  // risk: data accuracy — inserting or deleting a column must shift GFM column alignments alongside columns.
+  it('preserves right-alignment on existing columns when inserting a column right of an earlier cell', () => {
+    const schema = new RichMarkdownSchemaFactory().create();
+    const engine = new RichDocumentEngine(schema);
+    const initial = ['| Item | Qty |', '| --- | ---: |', '| Apple | 3 |'].join('\n');
+    const loaded = engine.load(initial, 'markdown');
+    let serialized = initial;
+    let tableView!: RichTableNodeView;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const view = new EditorView(host, {
+      state: EditorState.create({ doc: loaded.doc, plugins: [engine.dirtyTrackingPlugin()] }),
+      nodeViews: {
+        table: (node, editorView, getPosition) => {
+          tableView = new RichTableNodeView(node, editorView, getPosition as () => number | undefined, false, (from, to) => {
+            engine.markDirty(from, to);
+          });
+          return tableView;
+        },
+      },
+      dispatchTransaction(transaction) {
+        const nextState = view.state.apply(transaction);
+        view.updateState(nextState);
+        if (transaction.docChanged) serialized = engine.serialize(nextState);
+      },
+    });
+
+    const secondRowFirstCellPos = 1 + loaded.doc.firstChild!.firstChild!.nodeSize + 2;
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, secondRowFirstCellPos)));
+    view.dom.querySelector<HTMLButtonElement>('[aria-label="Insert column right"]')?.click();
+
+    expect(view.state.doc.firstChild?.attrs.align).toEqual([null, null, 'right']);
+    expect(serialized).toBe(['| Item |  | Qty |', '| --- | --- | ---: |', '| Apple |  | 3 |'].join('\n'));
+    tableView.destroy();
+    view.destroy();
+    host.remove();
   });
 });

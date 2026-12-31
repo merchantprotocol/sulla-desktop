@@ -402,11 +402,11 @@ export class MarkdownSourceSplicer {
       : '';
     const delimiterParts = this.tableDelimiterParts(delimiterGap, eol);
     const columnCount = table.firstChild?.childCount ?? 1;
-    const delimiterColumns = delimiterParts.delimiter ? this.countTableColumns(delimiterParts.delimiter) : 0;
+    const align = table.attrs.align as Array<string | null> | undefined;
     const delimiter = this.prefixLines(
-      delimiterParts.delimiter && delimiterColumns === columnCount
+      delimiterParts.delimiter && this.delimiterMatchesAlign(delimiterParts.delimiter, columnCount, align)
         ? delimiterParts.delimiter
-        : this.defaultTableDelimiter(columnCount, table.attrs.align as Array<string | null> | undefined),
+        : this.defaultTableDelimiter(columnCount, align),
       prefix,
       eol,
     );
@@ -486,10 +486,21 @@ export class MarkdownSourceSplicer {
     return `| ${ cells.join(' | ') } |`;
   }
 
-  private countTableColumns(delimiterLine: string): number {
+  private delimiterMatchesAlign(delimiterLine: string, columnCount: number, align: Array<string | null> = []): boolean {
     const trimmed = delimiterLine.trim().replace(/^\|/, '').replace(/\|$/, '');
-    if (!trimmed) return 0;
-    return trimmed.split('|').length;
+    if (!trimmed) return false;
+    const segments = trimmed.split('|').map(segment => segment.trim());
+    if (segments.length !== columnCount) return false;
+    return segments.every((segment, index) => {
+      const parsed = segment.startsWith(':') && segment.endsWith(':')
+        ? 'center'
+        : segment.startsWith(':')
+          ? 'left'
+          : segment.endsWith(':')
+            ? 'right'
+            : null;
+      return parsed === (align[index] ?? null);
+    });
   }
 
   private tableDelimiterParts(gap: string, fallback: string): { before: string; delimiter: string; after: string } {
