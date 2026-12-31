@@ -48,6 +48,7 @@ export class SpreadsheetEditorController {
   private rollbackFailed = false;
   private lastSavedEditCount = 0;
   private pendingDatabaseOperations:SheetDbOperation[] = [];
+  private readonly pendingNonDatabaseSaveGenerations = new Set<number>();
   private databaseReplayAttempts = 0;
   private disposed = false;
   private stateValue:SpreadsheetEditorSnapshot = {
@@ -114,6 +115,8 @@ export class SpreadsheetEditorController {
       this.unsavedSaveFailure = false;
       this.rollbackFailed = false;
       this.lastSavedEditCount = 0;
+      this.pendingDatabaseOperations = [];
+      this.pendingNonDatabaseSaveGenerations.clear();
       this.scheduler = this.saveSchedulerFactory.create(this.gateway, fileRef, file.version, (conflict, description) => this.replayDatabaseConflict(conflict, description));
       this.saveSubscription = this.scheduler.subscribe(save => this.onSaveSnapshot(save));
       const firstSheet = this.document.sheets.find(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_')) ?? this.document.sheets.find(sheet => !sheet.hidden) ?? this.document.sheets[0];
@@ -272,6 +275,7 @@ export class SpreadsheetEditorController {
   ):Promise<SpreadsheetFileSaveResult | undefined> {
     const scheduler = this.scheduler;
     if (!this.pendingDatabaseOperations.length || !scheduler) return { conflict };
+    if ([...this.pendingNonDatabaseSaveGenerations].some(generation => generation > (scheduler.snapshot.savedGeneration ?? 0))) return { conflict };
     if (this.databaseReplayAttempts >= 3) {
       this.databaseReplayAttempts = 0;
       this.publish({ error:'The workbook kept changing while the typed edit was being replayed. Your edit remains unsaved; review the latest version and try again.' });
@@ -469,7 +473,7 @@ export class SpreadsheetEditorController {
       if (!local.ok) throw new Error('Your edits could not be packaged for saving.');
       // A save on the stale base surfaces the conflict; the rebase then writes these bytes on the newer version.
       if (this.scheduler.snapshot.status !== 'conflict') {
-        this.scheduler.schedule(local.bytes, 'Kept local spreadsheet edits');
+        this.scheduleNonDatabaseSave(this.scheduler, local.bytes, 'Kept local spreadsheet edits');
         await this.scheduler.flush();
       }
       const result = this.scheduler.snapshot.status === 'conflict'
@@ -550,7 +554,7 @@ export class SpreadsheetEditorController {
       const label = edits.some(edit => edit.op === 'add-chart') ? 'Inserted spreadsheet chart'
         : edits.some(edit => this.isStructureEdit(edit)) ? 'Changed spreadsheet structure' : 'Edited spreadsheet cells';
 
-      this.scheduler.schedule(saved.bytes, label);
+      this.scheduleNonDatabaseSave(this.scheduler, saved.bytes, label);
       this.unsavedSaveFailure = false;
       this.rollbackFailed = false;
       this.lastSavedEditCount += appliedEditCount;
@@ -564,6 +568,10 @@ export class SpreadsheetEditorController {
 
   private onSaveSnapshot(save:SpreadsheetSaveSnapshot):void {
     this.liveRefresh.onSaveSnapshot(save);
+    const savedGeneration = save.savedGeneration ?? 0;
+    for (const generation of this.pendingNonDatabaseSaveGenerations) {
+      if (generation <= savedGeneration) this.pendingNonDatabaseSaveGenerations.delete(generation);
+    }
     if (save.status === 'saved') {
       this.pendingDatabaseOperations = [];
       this.databaseReplayAttempts = 0;
@@ -603,6 +611,10 @@ export class SpreadsheetEditorController {
     }
 
     return false;
+  }
+
+  private scheduleNonDatabaseSave(scheduler:SpreadsheetSaveScheduler, bytes:Uint8Array, description:string):void {
+    this.pendingNonDatabaseSaveGenerations.add(scheduler.schedule(bytes, description));
   }
 
   private markSaveFailure(message:string, rollbackFailed = false):false {
@@ -722,6 +734,8 @@ export class SpreadsheetEditorController {
       }
 
       replaced = true;
+      this.pendingDatabaseOperations = [];
+      this.pendingNonDatabaseSaveGenerations.clear();
       this.saveSubscription?.();
       this.saveSubscription = undefined;
       previousScheduler.dispose();
@@ -766,7 +780,7 @@ export class SpreadsheetEditorController {
         this.grid = undefined;
         if (previousHadLocalEdits) {
           const recovered = previousDocument.save();
-          if (recovered.ok && !recovered.unchanged) this.scheduler.schedule(recovered.bytes, 'Preserved local edits after refresh failure');
+          if (recovered.ok && !recovered.unchanged) this.scheduleNonDatabaseSave(this.scheduler, recovered.bytes, 'Preserved local edits after refresh failure');
         }
         const previousActive = this.usableSheetId(previousActiveSheetId, previousActiveIndex);
         this.publish({ fileName:previousFileName, sheets:previousDocument.sheets, charts:this.chartViews(), activeSheetId:previousActive, databaseAvailable:Boolean(previousDatabase), databaseRevision:this.stateValue.databaseRevision + 1 });
