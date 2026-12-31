@@ -61,11 +61,14 @@ function identity() {
   };
 }
 
-const tailnetDial = vi.fn(async() => ({}));
-const at = (id: string) => ({ addresses: [`http://${ id }.tail1.ts.net:6125`] });
+const tailnetSocket = { destroy: () => undefined };
+const tailnetDial = vi.fn(async() => tailnetSocket);
+const IP = { imac: '100.64.0.1', mac: '100.64.0.2' } as const;
+const at = (id: 'imac' | 'mac') => ({ addresses: [`http://${ IP[id] }:6125`] });
 /** Sulla's built-in Tailscale, up. */
 const builtInTailscale = {
-  status:   async() => ({ mode: 'built-in', state: 'ok' }),
+  status:   async() => ({ mode: 'built-in', state: 'ok', selfLogin: OWNER }),
+  agentFor: async() => undefined,
   dial:     tailnetDial,
   /** What this Mac's Tailscale knows about the node at an address; empty means it cannot tell. */
   peers:    async() => net.peers,
@@ -105,8 +108,8 @@ class Ends {
     server.readyState = 1;
     client.tamper = options.relay ?? client.tamper;
     server.tamper = options.backRelay ?? server.tamper;
-    // Tailscale Serve keeps the dialled Host and adds the login of the node that called.
-    const headers: Record<string, string> = { host: 'mac.tail1.ts.net:8443', ...(options.login === '' ? {} : { 'tailscale-user-login': options.login ?? OWNER }) };
+    // The embedded node forwards raw TCP to loopback, so any login header was typed by the caller.
+    const headers: Record<string, string> = { host: `${ IP.mac }:6125`, ...(options.login ? { 'tailscale-user-login': options.login } : {}) };
     let upgrade: any;
     new RemoteAccessMacLinkEndpointHost({ setMacLinkUpgradeHandler: next => { upgrade = next } })
       .mount('/api/remote/v1/link', this.acceptor);
@@ -139,20 +142,27 @@ describe('Mac-to-Mac direct route', () => {
     expect(ends.frames).toContainEqual(expect.objectContaining({ peerId: 'imac', frame: { kind: 'ping', id: 'p1', sentAt: 1 } }));
   });
 
-  // Story 2: A device without the owner's Tailscale login, or a revoked Mac, never gets a link session
+  // Story 2: A tailnet node that is tagged or belongs to another owner never gets a link session
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC12
-  // Catches: the accepting Mac trusting a tagged node, another login, a typed-in header or a revoked Mac
+  // Catches: the accepting Mac trusting the pinned key from a node Tailscale says is not the owner's
   it.each([
-    ['a tagged node', { from: '100.64.0.66', login: '' }, ''],
-    ['a node on another Tailscale login', { from: '100.64.0.66', login: '' }, 'stranger@example.com'],
-    ['a stranger node that types the owner login into the header itself', { from: '100.64.0.66' }, 'stranger@example.com'],
-    ['another login reported by Tailscale Serve', { login: 'stranger@example.com' }, null],
-  ])('refuses %s', async(_label, options, nodeLogin) => {
-    if (nodeLogin !== null) net.peers = [{ addresses: ['100.64.0.66'], userLogin: nodeLogin }];
-    await ends.connect(options);
+    ['a tagged node', { userLogin: '', ownerStatus: 'tagged' }],
+    ['a node on another Tailscale login', { userLogin: 'stranger@example.com', ownerStatus: 'confirmed' }],
+  ])('refuses %s, even when it types the owner login into the header', async(_label, node) => {
+    net.peers = [{ addresses: [IP.imac], ...node }];
+    await ends.connect({ from: IP.imac, login: OWNER });
 
     expect(ends.connected.mac).toBeUndefined();
     expect(ends.dialer.send('mac', { kind: 'ping', id: 'p1', sentAt: 1 })).toBe(false);
+  });
+
+  // Story 4: The forwarded connection has no trustworthy login, so a header can neither block nor admit anyone
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC4 and the network-agnostic route change (#4887)
+  // Catches: the accepting Mac believing a Tailscale-User-Login header on the loopback forward
+  it('ignores a login header arriving through the forward', async() => {
+    await ends.connect({ login: 'stranger@example.com' });
+
+    expect(ends.connected).toEqual({ imac: true, mac: true });
   });
 
   it('refuses a revoked Mac', async() => {
@@ -174,16 +184,16 @@ describe('Mac-to-Mac direct route', () => {
       ends.directories.mac = new MemoryPeerDirectory([peerRecord('imac', { publicKey: identity().publicKey, ...at('imac') })]);
       (ends as any).acceptor = ends.route('mac');
     }
-    await ends.connect({ from: '100.64.0.66', login: '' });
+    await ends.connect();
 
     expect(!!ends.connected.mac).toBe(pinned);
   });
 
-  // Story 2: The login header is believed only when Tailscale Serve (loopback) added it
+  // Story 2: A Mac paired over Tailscale is not accepted from the plain network, whatever header it sends
   // Asked: 2026-12-30 · Source: Feature Brief trust requirement, AC12
   // Catches: a LAN device spoofing the owner's login header
-  it('refuses a login header arriving from a LAN address', async() => {
-    await ends.connect({ from: '192.168.1.66' });
+  it('refuses a tailnet-paired Mac arriving from a LAN address', async() => {
+    await ends.connect({ from: '192.168.1.66', login: OWNER });
 
     expect(ends.connected.mac).toBeUndefined();
   });
@@ -205,12 +215,14 @@ describe('Mac-to-Mac direct route', () => {
 
   // Story 4: The direct route goes over Sulla's built-in Tailscale, and never over the plain network when it is off
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief change (Tailscale inside Sulla), SULLA-TAILSCALE-CONTRACT dial
-  // Catches: dialling the peer outside the Tailscale dialer
-  it('dials through the built-in Tailscale and does not dial when it is off', async() => {
+  // Catches: dialling the peer outside the Tailscale dialer, or dialling at all while it is off
+  it('dials plain WebSocket over the Tailscale dialer and does not dial when it is off', async() => {
     await ends.dialer.open(ends.directories.imac.get('mac')!);
     await ends.clock.advance(10);
-    net.dialled.at(-1)!.options.agent.createConnection({}, () => undefined);
-    expect(tailnetDial).toHaveBeenCalledWith('mac.tail1.ts.net', 6125, expect.anything());
+    const socket = net.dialled.at(-1)!;
+    expect(socket.url).toBe(`ws://${ IP.mac }:6125/api/remote/v1/link`);
+    expect(tailnetDial).toHaveBeenCalledWith(IP.mac, 6125, expect.anything());
+    expect(socket.options.agent.createConnection({})).toBe(tailnetSocket);
     ends.dialer.shutdown();
 
     net.dialled.length = 0;
@@ -219,5 +231,15 @@ describe('Mac-to-Mac direct route', () => {
     await ends.clock.advance(10_000);
     expect(net.dialled).toEqual([]);
     off.shutdown();
+  });
+
+  // Story 4: The direct route does not depend on MagicDNS names or Tailscale HTTPS certificates
+  // Asked: 2026-12-30 · Source: network-agnostic direct route change (#4887)
+  // Catches: a ts.net or https address being dialled again
+  it('never dials a ts.net or https address', async() => {
+    await ends.dialer.open(peerRecord('mac', { addresses: ['https://mac.tail1.ts.net:8443', 'http://mac.tail1.ts.net:6125', `https://${ IP.mac }:6125`] }));
+    await ends.clock.advance(10_000);
+
+    expect(net.dialled).toEqual([]);
   });
 });

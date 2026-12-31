@@ -41,16 +41,27 @@ describe('Mac-to-Mac link listeners', () => {
   it('hands a link upgrade on the dedicated Mac listener to the link', async() => {
     const handler = vi.fn((_request: unknown, socket: { end(text: string): void }) => socket.end('HTTP/1.1 418 Handled\r\nConnection: close\r\n\r\n'));
     server = createServer();
-    // Bind loopback instead of whatever LAN interfaces the runner has.
-    (server as any).selectLanHosts = () => ['127.0.0.1'];
+    // No LAN interfaces: only the loopback address that the Tailscale forward targets.
+    (server as any).selectLanHosts = () => [];
     server.setMacLinkUpgradeHandler(handler as any);
-    const port = await server.startMacPairingListener(0);
+    // The listener checks the Host port against the port it was asked for, so ask for a real one.
+    const free = await new Promise<number>(resolve => {
+      const probe = http.createServer().listen(0, '127.0.0.1', () => {
+        const { port } = probe.address() as { port: number };
+        probe.close(() => resolve(port));
+      });
+    });
+    const port = await server.startMacPairingListener(free);
 
-    const status = await upgradeStatus(port, MAC_LINK_SOCKET_PATH, '127.0.0.1');
+    // A forwarded connection keeps the tailnet address the other Mac dialled as its Host.
+    const status = await upgradeStatus(port, MAC_LINK_SOCKET_PATH, `100.64.0.2:${ port }`);
+    const advertised = server.getMacPairingAddresses();
     await server.stopMacPairingListener();
 
     expect(status).toBe(418);
     expect(handler).toHaveBeenCalledTimes(1);
+    // Loopback is never told to the other Mac as a way in.
+    expect(advertised).toEqual([]);
   });
 
   // Story 2: Only the dedicated Mac listener can open a link; the phone web app's listener never does

@@ -88,7 +88,11 @@ describe('Mac-to-Mac startup wiring', () => {
     fs.writeFileSync(path.join(app.userData, 'mac-link-peers.json'), JSON.stringify({
       version: 1, peers: [peerRecord('imac', { addresses: ['http://imac.local:6125'] } as any)],
     }), { mode: 0o600 });
-  });
+    // Loading the startup module graph cold takes longer than one test's time limit.
+    await import('@pkg/main/cloud/remoteChat/ipc');
+    await import('@pkg/main/macLink/pairing/MacPairingServiceProvider');
+    await import('@pkg/main/startup/ApplicationServiceRegistrations');
+  }, 120_000);
   afterAll(() => fs.rmSync(app.userData, { recursive: true, force: true }));
 
   // Story 5: Existing Cloud remote chat keeps working after Mac to Mac is added, even before any link exists
@@ -101,6 +105,22 @@ describe('Mac-to-Mac startup wiring', () => {
     await expect(invoke('remote-chat:connect')).resolves.toMatchObject({ accountId: 'account-a' });
     await expect(invoke('remote-chat:send', { type: 'chat', targetDeviceId: 'cloud-host', conversationId: 'c' })).resolves.toBe(true);
     expect(app.cloud.sent).toHaveLength(1);
+  });
+
+  // Story 5: Features listening on the link are moved to the real link when startup installs it
+  // Asked: 2026-12-30 · Source: Coding Manager brief for Epic A (MacLinkRegistry.onInstall rebind hook)
+  // Catches: a consumer that registered early staying bound to the loopback stub
+  it('tells early and late consumers about the installed link', () => {
+    const link = new LoopbackMacLink('mac');
+    const early: unknown[] = [];
+    const late: unknown[] = [];
+    const stop = MacLinkRegistry.onInstall(installed => early.push(installed));
+    MacLinkRegistry.install(link);
+    MacLinkRegistry.onInstall(installed => late.push(installed))();
+
+    expect(early.at(-1)).toBe(link);
+    expect(late).toEqual([link]);
+    stop();
   });
 
   // Story 5: Once the app has started, the paired iMac can chat with this Mac without anyone opening the composer

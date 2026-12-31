@@ -16,7 +16,8 @@ import { MacPairingService } from '@pkg/main/macLink/pairing/MacPairingService';
 import { RemoteAccessAuth } from '@pkg/main/remoteWeb/RemoteAccessAuth';
 
 const OWNER = 'owner@example.com';
-const IMAC = 'imac.tail1.ts.net';
+const IP: Record<string, string> = { mac: '100.64.0.1', imac: '100.64.0.2' };
+const IMAC = IP.imac;
 type Headers = Record<string, string>;
 
 class Mac {
@@ -33,6 +34,10 @@ class Mac {
   private state: any = null;
   /** Whether this Mac's dedicated link listener is up. */
   listening = false;
+  /** The embedded node's TCP forwards: tailnet port to loopback port. */
+  readonly forwards = new Map<number, number>();
+  /** What this Mac's Tailscale reports about other nodes. */
+  peers: any[] = [];
 
   constructor(readonly deviceId: string) {
     const keys = crypto.generateKeyPairSync('ed25519');
@@ -44,12 +49,18 @@ class Mac {
     });
     this.service = new MacPairingService(
       this.directory, this.authenticator,
-      { discover: async() => ({ tailscale: 'ok', selfLogin: OWNER, selfDnsName: `${ deviceId }.tail1.ts.net`, selfAddresses: [], macs: [] }) } as any,
-      { status: async() => ({ state: 'ok', selfLogin: OWNER, selfDnsName: `${ deviceId }.tail1.ts.net`, selfAddresses: [] }), peers: async() => [], agentFor: () => undefined } as any,
+      { discover: async() => ({ tailscale: 'ok', selfLogin: OWNER, selfAddresses: [IP[deviceId]], macs: [] }) } as any,
+      {
+        status:              async() => ({ mode: 'built-in', state: 'ok', selfLogin: OWNER, selfDnsName: `${ deviceId }.tail1.ts.net`, selfAddresses: [IP[deviceId]] }),
+        peers:               async() => this.peers,
+        dial:                async() => ({ destroy: () => undefined }),
+        agentFor:            async() => undefined,
+        configureTcpForward: async(port: number, target: number | null) => { target === null ? this.forwards.delete(port) : this.forwards.set(port, target) },
+      } as any,
       { request: (endpoint: string, _method: string, body: any) => this.send(endpoint, body) } as any,
       {
         ensureMacLinkListener: async() => { this.listening = true; return 6125 },
-        getMacLinkListenerAddresses: () => [`http://${ deviceId }.tail1.ts.net:6125`],
+        getMacLinkListenerAddresses: () => ['http://192.168.1.10:6125'],
         stopMacLinkListener:   async() => { this.listening = false },
         cancelPairing:         async() => undefined,
       } as any,
@@ -66,7 +77,7 @@ class Mac {
   openDirectory(): FilePeerDirectory { return new FilePeerDirectory(new PrivateFile(() => this.dir, 'paired-macs.json')) }
 
   /** Delivers a request to this Mac as its pairing route would. */
-  receive(body: unknown, headers: Headers = { 'tailscale-user-login': OWNER }, from = '127.0.0.1') {
+  receive(body: unknown, headers: Headers = {}, from = '127.0.0.1') {
     return this.service.acceptIncomingPair(body, headers, `${ headers['tailscale-user-login'] ?? 'no-login' }:${ from }`, from);
   }
 
@@ -80,7 +91,7 @@ class Mac {
     if (this.intercept) return this.intercept(endpoint, body);
     const remote = this.remote!;
     if (endpoint.endsWith('/mac-unpair')) {
-      const ok = await remote.service.acceptUnpair(body, { 'tailscale-user-login': OWNER }, '127.0.0.1');
+      const ok = await remote.service.acceptUnpair(body, {}, '127.0.0.1');
       return { status: ok ? 200 : 403, body: { ok } };
     }
     const result = await remote.receive(body);
@@ -227,16 +238,17 @@ describe('Mac-to-Mac pairing', () => {
     await expect(mac.service.join(IMAC, late.code)).resolves.toMatchObject({ ok: true });
   });
 
-  // Story 2: Devices on another Tailscale login, and tagged nodes with no login, cannot pair
+  // Story 2: Devices on another Tailscale login, and tagged nodes, cannot pair
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC12
   // Catches: a stranger's or tagged device being pinned with a correct code
   it.each([
-    ['another Tailscale login', { 'tailscale-user-login': 'stranger@example.com' } as Headers],
-    ['a tagged node (no login header)', {} as Headers],
-  ])('refuses %s even with a valid request', async(_label, headers) => {
+    ['another Tailscale login', { userLogin: 'stranger@example.com', ownerStatus: 'confirmed' }],
+    ['a tagged node', { ownerStatus: 'tagged' }],
+  ])('refuses %s even with a valid request', async(_label, node) => {
     const { code } = await imac.service.startCode();
+    imac.peers = [{ addresses: ['100.64.0.9'], ...node }];
     mac.intercept = async(_endpoint, body) => {
-      const result = await imac.receive(body, headers);
+      const result = await imac.receive(body, { 'tailscale-user-login': OWNER }, '100.64.0.9');
       return { status: 403, body: result };
     };
 
@@ -244,7 +256,7 @@ describe('Mac-to-Mac pairing', () => {
     expect(imac.directory.list()).toEqual([]);
   });
 
-  // Story 2: The Tailscale login header is believed only when Tailscale Serve (loopback) added it
+  // Story 2: A login header never admits a device from the plain network
   // Asked: 2026-12-30 · Source: Feature Brief trust requirement, AC12
   // Catches: a LAN device typing the owner's login into the header and being treated as the owner
   it('does not trust a login header sent from a LAN address', async() => {
@@ -256,6 +268,43 @@ describe('Mac-to-Mac pairing', () => {
 
     await expect(mac.service.join(IMAC, code)).resolves.toMatchObject({ ok: false });
     expect(imac.directory.list()).toEqual([]);
+  });
+
+  // Story 4: Paired Macs are told only each other's plain tailnet IP address
+  // Asked: 2026-12-30 · Source: network-agnostic direct route change (#4887)
+  // Catches: a ts.net or https endpoint (needs MagicDNS and certificates) being stored for the peer
+  it('stores only http tailnet IP addresses for a Mac paired over Tailscale', async() => {
+    const { code } = await imac.service.startCode();
+    await mac.service.join(IMAC, code);
+
+    expect(mac.directory.get('imac')!.addresses).toEqual([`http://${ IP.imac }:6125`]);
+    expect(imac.directory.get('mac')!.addresses).toEqual([`http://${ IP.mac }:6125`]);
+  });
+
+  // Story 4: The tailnet can reach the Mac listener only while a code is active or a Mac is paired
+  // Asked: 2026-12-30 · Source: network-agnostic direct route change (#4887)
+  // Catches: the port left open on the tailnet after a cancelled or expired code or a revocation
+  it('opens the Tailscale forward for a code or a pairing and removes it afterwards', async() => {
+    await imac.service.startCode();
+    expect([...imac.forwards]).toEqual([[6125, 6125]]);
+    await imac.service.cancelCode();
+    expect(imac.forwards.size).toBe(0);
+
+    await imac.service.startCode();
+    imac.now.value += 60 * 60_000;
+    await imac.service.stopPairingListenerIfInactive();
+    expect(imac.forwards.size).toBe(0);
+
+    const { code } = await imac.service.startCode();
+    await mac.service.join(IMAC, code);
+    imac.now.value += 60 * 60_000;
+    await imac.service.stopPairingListenerIfInactive();
+    expect(imac.forwards.size).toBe(1);
+    expect(mac.forwards.size).toBe(1);
+
+    await mac.service.revoke('imac');
+    expect(mac.forwards.size).toBe(0);
+    await vi.waitFor(() => expect(imac.forwards.size).toBe(0));
   });
 
   // Story 2: Revoking the other Mac removes it here at once and on the other Mac at next contact, across restarts
@@ -271,9 +320,9 @@ describe('Mac-to-Mac pairing', () => {
     await vi.waitFor(() => expect(imac.openDirectory().list()).toEqual([]));
   });
 
-  // Story 2: Only a paired Mac with the right key, login and a fresh challenge can open the link
+  // Story 2: Only a paired Mac with the right key and a fresh challenge can open the link
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC12
-  // Catches: unpaired, wrong-key, wrong-login, replayed or revoked handshakes being accepted
+  // Catches: unpaired, wrong-key, replayed or revoked handshakes being accepted
   it('verifies link handshakes only for the paired, non-revoked key with a fresh challenge', async() => {
     const { code } = await imac.service.startCode();
     await mac.service.join(IMAC, code);
@@ -281,14 +330,12 @@ describe('Mac-to-Mac pairing', () => {
     const epoch = imac.directory.get('mac')!.epoch;
     const attempt = async(patch: Record<string, unknown> = {}, signer = mac, nonce = imac.authenticator.createChallenge()) => {
       const signature = await signer.authenticator.prove({ nonce, localDeviceId: 'mac', peerDeviceId: 'imac', route: 'direct', epoch });
-      return imac.authenticator.verify({ deviceId: 'mac', localDeviceId: 'imac', nonce, signature, route: 'direct', epoch, tailnetLogin: OWNER, transport: 'serve', sourceAddress: '127.0.0.1', ...patch });
+      return imac.authenticator.verify({ deviceId: 'mac', localDeviceId: 'imac', nonce, signature, route: 'direct', epoch, tailnetLogin: null, transport: 'serve', sourceAddress: '127.0.0.1', ...patch });
     };
 
     await expect(attempt()).resolves.toMatchObject({ deviceId: 'mac' });
     await expect(attempt({ deviceId: 'unpaired' })).resolves.toBeNull();
     await expect(attempt({}, stranger)).resolves.toBeNull();
-    await expect(attempt({ tailnetLogin: 'stranger@example.com' })).resolves.toBeNull();
-    await expect(attempt({ tailnetLogin: null })).resolves.toBeNull();
     const reused = imac.authenticator.createChallenge();
     await attempt({}, mac, reused);
     await expect(attempt({}, mac, reused)).resolves.toBeNull();

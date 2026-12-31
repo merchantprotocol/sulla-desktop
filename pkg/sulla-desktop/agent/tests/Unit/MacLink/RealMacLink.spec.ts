@@ -209,6 +209,22 @@ describe('Mac-to-Mac real link', () => {
     expect(pair.got).toEqual(['after']);
   });
 
+  // Story 3: Retrying an expired message with the same id delivers it once
+  // Asked: 2026-12-30 · Source: Feature Brief (stable ids across retries, TTL expiry)
+  // Catches: the retry being swallowed as a duplicate of the expired one, so the message is lost
+  it('delivers a same-id retry of an expired message exactly once', async() => {
+    await pair.send('cmd', { ttlMs: 1_000 });
+    await pair.clock.advance(3_000);
+    MemoryRoute.up(...pair.direct);
+    await until(() => pair.events.some(event => event.type === 'expired'));
+
+    await pair.send('cmd');
+    await until(() => pair.got.includes('cmd'));
+    await settle();
+
+    expect(pair.got).toEqual(['cmd']);
+  });
+
   // Story 3: A command the iMac never stored still expires after one failed attempt
   // Asked: 2026-12-30 · Source: Feature Brief (TTL/requireOnline expire after an attempt)
   // Catches: a Stop or chat command running minutes later because it was tried once
