@@ -101,7 +101,7 @@ export interface FilesDataSource {
   restoreCloudCollection?(collectionId:string, name:string):Promise<void>;
   /** Restores every Cloud collection this Desktop doesn't have, under its original folder name. */
   restoreAllCloudCollections?():Promise<{ restored:string[]; failed:Array<{ collectionId:string; error:string }> }>;
-  createFile?(path:string): Promise<void>;
+  createFile?(path:string, bytes?:Uint8Array): Promise<void>;
   deleteFolder?(path:string): Promise<void>;
   onCapabilitiesChanged?(listener:() => void):() => void;
   onFilesChanged?(listener:(change:{ collectionId:string; seq:string; paths:string[] }) => void):() => void;

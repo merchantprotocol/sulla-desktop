@@ -65,7 +65,9 @@ export abstract class DesktopFilesIpcCommands {
   listCloudCollections():Promise<{ collectionId:string; bytes:number; updatedAt:string }[]> { return this.ipc.invoke('files-ui:cloud-collections') }
   async restoreCloudCollection(collectionId:string, name:string):Promise<void> { await this.ipc.invoke('files-ui:restore-cloud-collection', { collectionId, name }) }
   restoreAllCloudCollections():Promise<{ restored:string[]; failed:Array<{ collectionId:string; error:string }> }> { return this.ipc.invoke('files-ui:restore-all-cloud-collections') }
-  createFile(path:string):Promise<void> { return this.ipc.invoke('sulla-files:create-empty-file', { collectionId: this.collectionId, path }) }
+  createFile(path:string, bytes?:Uint8Array):Promise<void> {
+    return this.ipc.invoke('sulla-files:create-empty-file', { collectionId: this.collectionId, path, ...(bytes === undefined ? {} : { bytes }) });
+  }
   deleteFolder(path:string):Promise<void> { return this.ipc.invoke('files-ui:delete-folder', { collectionId: this.collectionId, path }) }
   keepConflictCopies(file:FilesItem):Promise<void> {
     if (!file.conflictSourceFileId || !file.conflictSourceVersionId) throw new Error('This conflict cannot be acknowledged safely. Refresh Files and try again.');
