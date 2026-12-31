@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // @vitest-environment jsdom
 import { mount } from '@vue/test-utils';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { InMemorySheetDatabase, JOBS, LANES } from '../../../Support/Spreadsheets/Database/InMemorySheetDatabase';
 import { SheetViewsLocator } from '../../../Support/Spreadsheets/Database/SheetViewsLocator';
@@ -13,6 +13,13 @@ const views = new SheetViewsLocator(import.meta.glob('../../../../../pages/files
 
 const PERSON: SheetDbActor = { kind: 'person', id: 'jonathon', name: 'Jonathon' };
 const INTERNAL = /_sulla_/i;
+
+/** jsdom has no ResizeObserver (Electron does); the lanes only use it to re-measure their scroll window. */
+class InertResizeObserver {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
 
 /** Plays the editor's applyDatabaseOperations: applies to the database and records each call. */
 class RecordingRunner {
@@ -217,6 +224,9 @@ describe.skipIf(!views.built)('Saved views keep their own filters and sorts (C5)
 });
 
 describe.skipIf(!views.built)('Internal _sulla_ columns never reach the user (C3/C9)', () => {
+  beforeAll(() => { vi.stubGlobal('ResizeObserver', InertResizeObserver); });
+  afterAll(() => { vi.unstubAllGlobals(); });
+
   // Story: the hidden row-id and link companion columns never show in Grid, Board, filters or row cards
   // Asked: 2026-12-31 · Source: Feature Brief C (C9) · Catches: internal bookkeeping leaking into views where people can edit or filter it
   // risk: data accuracy -- editing a row id or link shadow column would mislink rows
