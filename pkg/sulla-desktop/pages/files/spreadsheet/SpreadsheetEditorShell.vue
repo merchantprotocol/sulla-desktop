@@ -136,6 +136,7 @@
         :controller="controller"
         :grid-width="gridWidth"
         :scroll-left="headerScrollLeft"
+        :header-top="gridHeaderTop"
         @sort="sortFromFilter"
         @apply="applyFilterSelection"
         @clear="clearFilterSelection"
@@ -214,6 +215,7 @@ const chartType = ref<SpreadsheetChartType>('bar');
 const chartTitle = ref('');
 const headerScrollLeft = ref(0);
 const gridWidth = ref(0);
+const gridHeaderTop = ref(0);
 const toastMessage = ref('');
 const chartTypes = [
   { value:'bar', label:'Bar' },
@@ -256,9 +258,9 @@ onMounted(() => {
   unregisterCloseGuard = registerBrowserTabCloseGuard(props.tabId, () => controller.saveNow());
   if (gridRoot.value) {
     gridWidth.value = gridRoot.value.clientWidth;
-    resizeObserver = new ResizeObserver(() => { gridWidth.value = gridRoot.value?.clientWidth ?? 0; });
+    resizeObserver = new ResizeObserver(() => { measureGridFrame(); });
     resizeObserver.observe(gridRoot.value);
-    void controller.open(gridRoot.value);
+    void controller.open(gridRoot.value).then(() => { measureGridFrame(); });
   }
 });
 
@@ -269,6 +271,23 @@ onBeforeUnmount(() => {
   unregisterCloseGuard?.();
   void controller.flushAndDispose();
 });
+
+let observedGridHeader:HTMLElement | null = null;
+
+// The Univer formula bar sits above the sheet's column headers, so the filter arrows start below it.
+function measureGridFrame():void {
+  const root = gridRoot.value;
+
+  gridWidth.value = root?.clientWidth ?? 0;
+  const header = root?.querySelector<HTMLElement>('header.univer-w-screen') ?? null;
+
+  if (header !== observedGridHeader) {
+    if (observedGridHeader) resizeObserver?.unobserve(observedGridHeader);
+    if (header) resizeObserver?.observe(header);
+    observedGridHeader = header;
+  }
+  gridHeaderTop.value = header && root ? Math.max(0, header.getBoundingClientRect().bottom - root.getBoundingClientRect().top) : 0;
+}
 
 watch(() => state.value.activeSheetId, () => {
   headerScrollLeft.value = 0;
