@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { DecisionAskerJobId } from '../../shared/DecisionAskerJobId';
 import { DecisionAnswerRepository, type DecisionQueryClient } from './DecisionAnswerRepository';
 import { DecisionExpiryRepository, type DecisionExpiryScope } from './DecisionExpiryRepository';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
@@ -207,10 +208,14 @@ export class PendingDecisionRepository {
             WHERE task.thread_id=inbox.receiver_thread_id
               AND (job.status NOT IN ('running','parked','completed') OR task.task_status NOT IN ('running','parked','completed')))
           AND NOT EXISTS (SELECT 1 FROM human_decisions decision
-            WHERE ('decision-answer:' || decision.id)=inbox.message_id AND NULLIF(decision.record#>>'{payload,askerJobId}','') IS NOT NULL
+            WHERE ('decision-answer:' || decision.id)=inbox.message_id
+              AND COALESCE(NULLIF(decision.record#>>'{payload,askerJobId}',''), NULLIF(decision.record#>>'{requestedBy,jobId}','')) IS NOT NULL
+              AND COALESCE(NULLIF(decision.record#>>'{payload,askerJobId}',''), NULLIF(decision.record#>>'{requestedBy,jobId}','')) NOT LIKE '${ DecisionAskerJobId.TOP_LEVEL_CHAT_JOB_ID_PREFIX}%'
               AND NOT EXISTS (SELECT 1 FROM agent_job_tasks task JOIN agent_jobs job ON job.job_id=task.job_id
-                WHERE task.thread_id=inbox.receiver_thread_id AND task.job_id=decision.record#>>'{payload,askerJobId}'
-                  AND (NULLIF(decision.record#>>'{payload,askerTaskIndex}','') IS NULL OR task.task_index::text=decision.record#>>'{payload,askerTaskIndex}')
+                WHERE task.thread_id=inbox.receiver_thread_id
+                  AND task.job_id=COALESCE(NULLIF(decision.record#>>'{payload,askerJobId}',''), NULLIF(decision.record#>>'{requestedBy,jobId}',''))
+                  AND (COALESCE(NULLIF(decision.record#>>'{payload,askerTaskIndex}',''), decision.record#>>'{requestedBy,taskIndex}') IS NULL
+                    OR task.task_index::text=COALESCE(NULLIF(decision.record#>>'{payload,askerTaskIndex}',''), decision.record#>>'{requestedBy,taskIndex}'))
                   AND ((job.status IN ('running','parked') AND task.task_status IN ('running','parked'))
                     OR (job.status IN ('running','parked','completed') AND task.task_status='completed'))))
         )) RETURNING message_id

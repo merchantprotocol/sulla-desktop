@@ -192,17 +192,17 @@ export class RemoteAccessRoutes {
       res.setHeader('Cache-Control', 'no-store');
       if (!this.allowMacPairRequest(req)) { res.status(429).json({ ok: false, reason: 'error', message: 'Too many pairing requests. Wait one minute and retry.' }); return; }
       const services = MacLinkServices.current();
-      if (!services) { res.status(503).json({ ok: false, reason: 'error', message: 'Mac pairing is not initialized on this Mac.' }); return; }
+      if (!services) { res.status(503).json({ ok: false, reason: 'error', message: 'Device pairing is not initialized on this device.' }); return; }
       res.once('finish', () => { void services.pairing.stopPairingListenerIfInactive() });
       const nonce = services.pairing.createPairingChallenge();
-      if (!nonce) { res.status(410).json({ ok: false, reason: 'expired', message: 'This Mac is not accepting a pairing code right now.' }); return; }
+      if (!nonce) { res.status(410).json({ ok: false, reason: 'expired', message: 'This device is not accepting a pairing code right now.' }); return; }
       res.json({ ok: true, nonce });
     });
 
     app.post('/api/remote/v1/mac-pair', async(req: Request, res: Response) => {
       if (!this.allowMacPairRequest(req)) { res.status(429).json({ ok: false, reason: 'error', message: 'Too many pairing attempts. Wait one minute and retry.' }); return; }
       const services = MacLinkServices.current();
-      if (!services) { res.status(503).json({ ok: false, reason: 'error', message: 'Mac pairing is not initialized on this Mac.' }); return; }
+      if (!services) { res.status(503).json({ ok: false, reason: 'error', message: 'Device pairing is not initialized on this device.' }); return; }
       res.once('finish', () => { void services.pairing.stopPairingListenerIfInactive() });
       try {
         const result = await services.pairing.acceptIncomingPair(req.body, this.trustedMacPairingHeaders(req), this.macPairingSource(req), req.socket.remoteAddress ?? 'unknown-address');
@@ -213,14 +213,14 @@ export class RemoteAccessRoutes {
         }
         res.json({ ok: true, ...result.peer });
       } catch (error) {
-        res.status(500).json({ ok: false, reason: 'error', message: error instanceof Error ? error.message : 'Mac pairing failed.' });
+        res.status(500).json({ ok: false, reason: 'error', message: error instanceof Error ? error.message : 'Device pairing failed.' });
       }
     });
 
     app.post('/api/remote/v1/mac-unpair', async(req: Request, res: Response) => {
       if (!this.allowMacPairRequest(req)) { res.status(429).json({ ok: false, error: 'Too many requests' }); return; }
       const services = MacLinkServices.current();
-      if (!services) { res.status(503).json({ ok: false, error: 'Mac pairing is not initialized on this Mac.' }); return; }
+      if (!services) { res.status(503).json({ ok: false, error: 'Device pairing is not initialized on this device.' }); return; }
       res.once('finish', () => { void services.pairing.stopPairingListenerIfInactive() });
       try {
         const accepted = await services.pairing.acceptUnpair(req.body, this.trustedMacPairingHeaders(req), req.socket.remoteAddress ?? 'unknown-address');
@@ -232,31 +232,31 @@ export class RemoteAccessRoutes {
 
     app.get('/api/remote/v1/mac-access/challenge', async(req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
-      if (!this.allowMacAccessRequest(req, 10)) { res.status(429).json({ ok: false, message: 'Too many Mac access challenges. Wait and retry.' }); return; }
+      if (!this.allowMacAccessRequest(req, 10)) { res.status(429).json({ ok: false, message: 'Too many device access challenges. Wait and retry.' }); return; }
       const access = MacLinkServices.current()?.access;
-      if (!access) { res.status(503).json({ ok: false, message: 'Mac access is not initialized on this Mac.' }); return; }
+      if (!access) { res.status(503).json({ ok: false, message: 'Device access is not initialized on this device.' }); return; }
       const challenge = await access.challenge(req.socket.remoteAddress ?? 'unknown-address');
-      if (!challenge) { res.status(429).json({ ok: false, message: 'Mac access is unavailable from this network address.' }); return; }
+      if (!challenge) { res.status(429).json({ ok: false, message: 'Device access is unavailable from this network address.' }); return; }
       res.json({ ok: true, ...challenge });
     });
 
     app.post('/api/remote/v1/mac-access/request', async(req: Request, res: Response) => {
-      if (!this.allowMacAccessRequest(req, 10)) { res.status(429).json({ ok: false, reason: 'rate-limited', message: 'Too many Mac access requests. Wait and retry.' }); return; }
+      if (!this.allowMacAccessRequest(req, 10)) { res.status(429).json({ ok: false, reason: 'rate-limited', message: 'Too many device access requests. Wait and retry.' }); return; }
       const access = MacLinkServices.current()?.access;
-      if (!access) { res.status(503).json({ ok: false, reason: 'error', message: 'Mac access is not initialized on this Mac.' }); return; }
+      if (!access) { res.status(503).json({ ok: false, reason: 'error', message: 'Device access is not initialized on this device.' }); return; }
       try {
         const result = await access.acceptRequest(req.body, req.socket.remoteAddress ?? 'unknown-address');
         const status = result.ok ? 200 : result.reason === 'rate-limited' ? 429 : result.reason === 'key-mismatch' ? 409 : result.reason === 'rejected' ? 403 : 400;
         res.status(status).json(result);
       } catch (error) {
-        res.status(500).json({ ok: false, reason: 'error', message: error instanceof Error ? error.message : 'Mac access request failed.' });
+        res.status(500).json({ ok: false, reason: 'error', message: error instanceof Error ? error.message : 'Device access request failed.' });
       }
     });
 
     app.post('/api/remote/v1/mac-access/status', async(req: Request, res: Response) => {
-      if (!this.allowMacAccessRequest(req, 25)) { res.status(429).json({ ok: false, message: 'Too many Mac access status checks.' }); return; }
+      if (!this.allowMacAccessRequest(req, 25)) { res.status(429).json({ ok: false, message: 'Too many device access status checks.' }); return; }
       const access = MacLinkServices.current()?.access;
-      if (!access) { res.status(503).json({ ok: false, message: 'Mac access is not initialized on this Mac.' }); return; }
+      if (!access) { res.status(503).json({ ok: false, message: 'Device access is not initialized on this device.' }); return; }
       try {
         const result = await access.status(req.body, req.socket.remoteAddress ?? 'unknown-address');
         res.status(result.ok ? 200 : 403).json(result);

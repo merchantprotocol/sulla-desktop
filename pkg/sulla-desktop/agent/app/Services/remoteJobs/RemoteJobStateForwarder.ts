@@ -55,7 +55,7 @@ export class RemoteJobStateForwarder {
             v: 1,
             requestId: link.requestId,
             code: 'not_granted',
-            message: (stateReason || 'This Mac withdrew its grant for the remote job.').slice(0, 400),
+            message: (stateReason || 'This device withdrew its grant for the remote job.').slice(0, 400),
           }, { id: stateId });
         } else {
           await this.sender.sendReply(link.peerDeviceId, 'job.state', {
@@ -95,7 +95,7 @@ export class RemoteJobStateForwarder {
         v: 1,
         requestId: link.requestId,
         code: 'not_granted',
-        message: (stateReason || job.stopReason || 'This Mac withdrew its grant for the remote job.').slice(0, 400),
+        message: (stateReason || job.stopReason || 'This device withdrew its grant for the remote job.').slice(0, 400),
       }, {
         id: this.ids.create(`${ job.jobId }:${ taskIndex }:sync-grant-revoked:${ at }`),
       });

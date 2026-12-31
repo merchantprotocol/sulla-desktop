@@ -446,12 +446,12 @@ export class SpawnAgentWorker extends BaseTool {
     const remoteTargets = new Map<SpawnTask, RemoteDeviceSummary>();
     for (const task of tasks) {
       if (task.targetDevice === undefined) continue;
-      if (typeof task.targetDevice !== 'string') return { successBoolean: false, responseString: 'targetDevice must be a paired Mac deviceId or exact name from agents/list_paired_macs.' };
+      if (typeof task.targetDevice !== 'string') return { successBoolean: false, responseString: 'targetDevice must be a paired deviceId or exact name from agents/list_paired_devices.' };
       const resolution = this.remoteDevices.resolve(task.targetDevice);
       if (!resolution.ok) return { successBoolean: false, responseString: resolution.error };
       if (resolution.device.self) { delete task.targetDevice; continue; }
-      if (task.visibility !== undefined && task.visibility !== 'hidden') return { successBoolean: false, responseString: 'Remote targetDevice tasks must use visibility:"hidden"; paired Macs do not open local tabs.' };
-      if (task.workspacePath !== undefined && !this.workspaceSeedRequest.omitted(task.workspacePath)) return { successBoolean: false, responseString: 'Remote targetDevice tasks cannot set workspacePath; the executor Mac owns its workspace.' };
+      if (task.visibility !== undefined && task.visibility !== 'hidden') return { successBoolean: false, responseString: 'Remote targetDevice tasks must use visibility:"hidden"; paired devices do not open local tabs.' };
+      if (task.workspacePath !== undefined && !this.workspaceSeedRequest.omitted(task.workspacePath)) return { successBoolean: false, responseString: 'Remote targetDevice tasks cannot set workspacePath; the executor device owns its workspace.' };
       const unsupported = Object.entries({
         effort: task.effort,
         sandboxed: task.sandboxed,
@@ -789,7 +789,7 @@ export class SpawnAgentWorker extends BaseTool {
         const failedRemote = remoteJobs.filter(remote => remote.error).length;
         return this.withTaskVisibility(this.response({
           mode: 'remote', remoteJobs, taskCount: remoteJobs.length, agents: { running },
-          message: failedRemote ? `${failedRemote} remote sub-agent task(s) failed to queue; see remoteJobs for details.` : `${remoteJobs.length} remote sub-agent task(s) queued on paired Macs.`,
+          message: failedRemote ? `${failedRemote} remote sub-agent task(s) failed to queue; see remoteJobs for details.` : `${remoteJobs.length} remote sub-agent task(s) queued on paired devices.`,
         }, remoteSuccess), decisions, tasks);
       }
       return this.withTaskVisibility(this.response({

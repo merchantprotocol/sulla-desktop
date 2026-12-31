@@ -184,11 +184,11 @@ export async function sendJobMessage(input: {
         // post-restart steer cannot race RemoteJobMirror rehydration.
         await agentJobProvider.startRemoteJobs();
         const mirror = agentJobProvider.remoteJobMirror;
-        if (!mirror) throw new Error('paired Mac job transport is not initialized');
+        if (!mirror) throw new Error('paired device job transport is not initialized');
         await mirror.sendMessage(jobId, target.taskIndex, record, job?.parentAgentId ?? job?.parentChannel ?? 'orchestrator');
-        outcomes.push({ taskIndex: target.taskIndex, disposition: 'running_next_step', queued: true, reason: 'durably queued for the paired Mac executor' });
+        outcomes.push({ taskIndex: target.taskIndex, disposition: 'running_next_step', queued: true, reason: 'durably queued for the paired device executor' });
       } catch (error) {
-        const reason = (error as Error).message || 'the paired Mac route rejected the message';
+        const reason = (error as Error).message || 'the paired device route rejected the message';
         outcomes.push({ taskIndex: target.taskIndex, disposition: 'could_not_wake', queued: true, reason });
         routingNotes.push(`Task ${ target.taskIndex } remains queued locally; remote delivery failed: ${ reason }.`);
       }

@@ -94,7 +94,7 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
 
   private requireOutboundGrant(peerDeviceId: string): void {
     if (this.link().peer(peerDeviceId)?.grants.thisMacCanUse !== true) {
-      throw new Error(`This Mac has not been granted permission to use paired device ${ peerDeviceId } for remote jobs.`);
+      throw new Error(`This device has not been granted permission to use paired device ${ peerDeviceId } for remote jobs.`);
     }
   }
 

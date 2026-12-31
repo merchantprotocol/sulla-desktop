@@ -235,7 +235,7 @@ export class RealMacLink implements MacLink {
 
   private assertSendable(to: PeerDeviceId, channel: LinkChannel, terminalNotice = false, type?: string): PairedPeerRecord {
     if (this.closed) throw new MacLinkError('closed', 'MacLink is closed');
-    if (to === this.localId) throw new MacLinkError('self_target', 'Cannot send to this Mac');
+    if (to === this.localId) throw new MacLinkError('self_target', 'Cannot send to this device');
     if (this.revoked.has(to) || this.revoking.has(to)) throw new MacLinkError('revoked', `Device ${ to } has been revoked`);
     const peer = this.directory.get(to);
     if (!peer || !this.peersById.has(to)) throw new MacLinkError('not_paired', `Device ${ to } is not paired`);
@@ -244,7 +244,7 @@ export class RealMacLink implements MacLink {
       throw new TypeError('Terminal notices are restricted to reply-channel notices');
     }
     if (!terminalNotice && !this.hasChannelGrant(peer, channel, 'outbound')) {
-      const direction = this.isReplyChannel(channel) ? 'has not been granted access to this Mac' : 'has not granted this Mac access';
+      const direction = this.isReplyChannel(channel) ? 'has not been granted access to this device' : 'has not granted this device access';
       throw new MacLinkError('not_granted', `Device ${ to } ${ direction }`);
     }
     if (this.peerEpochs.get(to) !== peer.epoch) throw new MacLinkError('offline', `Device ${ to } is reconnecting after pairing changed`);
