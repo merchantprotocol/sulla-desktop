@@ -7,9 +7,17 @@ import { StartCancellationPolicy } from './AgentContainerStartupRetry';
 
 /** A failed CLI self-check; the workspace may still run, but its tools are unavailable. */
 export class AgentCliSelfCheckError extends Error {
-  constructor(readonly cliError: string) {
-    super(`The sulla CLI does not work in this agent's container: ${ cliError }`);
+  readonly cliError: string;
+
+  constructor(cliError: string) {
+    const cappedCliError = AgentCliSelfCheckError.capText(cliError);
+    super(AgentCliSelfCheckError.capText(`The sulla CLI does not work in this agent's container: ${ cappedCliError }`));
+    this.cliError = cappedCliError;
     this.name = 'AgentCliSelfCheckError';
+  }
+
+  static capText(text: string): string {
+    return text.length > 500 ? `${ text.slice(0, 497) }...` : text;
   }
 
   /** The self-check failure in `error`, also when a failed cleanup wrapped it in an AggregateError. */
@@ -48,15 +56,39 @@ export class AgentContainerCliSelfCheck {
 
   constructor(
     private readonly exec: AgentContainerExec,
-    private readonly wait: (delayMs: number) => Promise<void> = delayMs => new Promise(resolve => setTimeout(resolve, delayMs)),
+    wait?: (delayMs: number) => Promise<void>,
     private readonly cancellation = new StartCancellationPolicy(),
-  ) {}
+  ) {
+    this.wait = wait ?? ((delayMs, signal) => this.waitWithSignal(delayMs, signal));
+  }
+
+  private readonly wait: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+
+  private waitWithSignal(delayMs: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(this.cancellation.cancellationError(signal.reason));
+        return;
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, delayMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        reject(this.cancellation.cancellationError(signal?.reason));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+    });
+  }
 
   /** `dockerExecArgs` is what follows `docker exec` for this agent (AgentContainerExecArgs). `secrets` never reach the error text. */
   async run(dockerExecArgs: readonly string[], secrets: readonly string[] = [], signal?: AbortSignal): Promise<void> {
     let failure = '';
     for (const delayMs of AgentContainerCliSelfCheck.RETRY_DELAYS_MS) {
-      if (delayMs) await this.wait(delayMs);
+      if (delayMs) await this.wait(delayMs, signal);
       if (signal?.aborted) throw this.cancellation.cancellationError(signal.reason);
       try {
         const { stdout } = await this.exec(['docker', 'exec', ...dockerExecArgs, ...AgentContainerCliSelfCheck.COMMAND], undefined, signal);
@@ -93,12 +125,14 @@ export class AgentContainerCliSelfCheck {
 
   private redact(text: string, secrets: readonly string[]): string {
     const known = secrets.filter(Boolean).reduce((out, secret) => out.replaceAll(secret, '[redacted]'), text);
-    return AgentContainerCliSelfCheck.SECRETS.reduce((out, [pattern, replacement]) => out.replace(pattern, replacement), known);
+    return AgentCliSelfCheckError.capText(
+      AgentContainerCliSelfCheck.SECRETS.reduce((out, [pattern, replacement]) => out.replace(pattern, replacement), known),
+    );
   }
 }
 
 export interface BackgroundAgentContainerCliSelfCheckInput {
-  dockerExecArgs: readonly string[];
+  dockerExecArgs: readonly string[] | (() => readonly string[]);
   secrets?: readonly string[];
   signal?: AbortSignal;
   threadId?: string;
@@ -146,7 +180,10 @@ export class BackgroundAgentContainerCliSelfCheck {
 
   private async runAndReport(input: BackgroundAgentContainerCliSelfCheckInput): Promise<void> {
     try {
-      await this.selfCheck.run(input.dockerExecArgs, input.secrets ?? [], input.signal);
+      const dockerExecArgs = typeof input.dockerExecArgs === 'function'
+        ? input.dockerExecArgs()
+        : input.dockerExecArgs;
+      await this.selfCheck.run(dockerExecArgs, input.secrets ?? [], input.signal);
     } catch (error) {
       if (this.cancellation.isCancellation(error, input.signal)) return;
       const cliError = error instanceof AgentCliSelfCheckError

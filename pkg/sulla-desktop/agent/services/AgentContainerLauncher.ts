@@ -2454,19 +2454,23 @@ export async function createAgentContainerLifecycle(
     }
     firstRunTrace('chat', 'agent container started', { provider: run.provider, ...phaseMs, totalMs: Date.now() - launchStartedAt });
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
-    new BackgroundAgentContainerCliSelfCheck(
-      new AgentContainerCliSelfCheck(preparation.guestExec),
-      new StalledWorkBlockerReporter(),
-      message => log.warn(message),
-    ).start({
-      dockerExecArgs: new AgentContainerExecArgs().dockerExecArgs(binding),
-      secrets: [toolSession!.id],
-      signal: lifecycleAbort.signal,
-      threadId: metadata.threadId,
-      containerName,
-      jobId: run.jobId,
-      taskIndex: run.taskIndex,
-    });
+    try {
+      new BackgroundAgentContainerCliSelfCheck(
+        new AgentContainerCliSelfCheck(preparation.guestExec),
+        new StalledWorkBlockerReporter(),
+        message => log.warn(message),
+      ).start({
+        dockerExecArgs: () => new AgentContainerExecArgs().dockerExecArgs(binding),
+        secrets: [toolSession!.id],
+        signal: lifecycleAbort.signal,
+        threadId: metadata.threadId,
+        containerName,
+        jobId: run.jobId,
+        taskIndex: run.taskIndex,
+      });
+    } catch {
+      log.warn(`[AgentContainer] ${ containerName } could not start background CLI self-check`);
+    }
     const abortGraph = (reason: string) => {
       log.warn(`[AgentContainer] ${ containerName } failed: ${ reason }`);
       const graphAbort = run.state.metadata.options?.abort as { abort?: () => void } | undefined;
