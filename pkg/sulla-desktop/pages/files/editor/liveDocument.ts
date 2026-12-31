@@ -135,6 +135,11 @@ export class LiveDocument {
       const event=this.pendingRemoteEdits[index];
       if(!A.hasHeads(this.bridge.doc,event.headsAfter)){index+=1;continue;}
       try{
+        const patches=A.diff(this.bridge.doc,event.headsBefore,event.headsAfter);
+        if(!patches.some(patch=>patch.path[0]==='text')){
+          this.pendingRemoteEdits.splice(index,1);
+          continue;
+        }
         const before=A.view(this.bridge.doc,event.headsBefore).text;
         const after=A.view(this.bridge.doc,event.headsAfter).text;
         this.remoteEdit({writer:event.writer,before,after});

@@ -58,7 +58,7 @@
         <p v-else-if="overLiveLimit" class="source-warning" role="status">This file is over the 8 MiB live-editing limit. It’s open as read-only source to keep it responsive.</p>
         <section v-if="remoteEdit" class="remote-edit-banner" role="status">
           <div class="remote-edit-copy"><b>{{ remoteEdit.writer.kind==='agent'?'Sulla updated this file':`${remoteEdit.writer.name} updated this file` }}</b><span> while you had it open. Your unsaved edits stay in the document.</span></div>
-          <div class="remote-edit-actions"><button type="button" @click="remoteEditShown=!remoteEditShown">{{ remoteEditShown?'Hide changes':'Show changes' }}</button><button type="button" class="primary" @click="keepMine">Keep mine</button><button type="button" @click="useRemoteVersion">Use Sulla’s version</button></div>
+          <div class="remote-edit-actions"><button type="button" @click="remoteEditShown=!remoteEditShown">{{ remoteEditShown?'Hide changes':'Show changes' }}</button><button type="button" class="primary" @click="keepMine">Keep mine</button><button type="button" @click="useRemoteVersion">Use Sulla's version</button></div>
           <pre v-if="remoteEditShown&&remoteDiff" class="remote-edit-diff"><del v-if="remoteDiff.removed">− {{ remoteDiff.removed }}</del><ins v-if="remoteDiff.inserted">+ {{ remoteDiff.inserted }}</ins></pre>
         </section>
         <p v-if="remoteEditDraft!==null" class="source-warning" role="status">Your edits were preserved separately because they overlap the remote change. <button type="button" @click="restoreRemoteDraft">Restore my edits</button></p>

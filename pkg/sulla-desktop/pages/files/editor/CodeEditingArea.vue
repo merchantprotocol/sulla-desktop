@@ -24,12 +24,15 @@ import { CodeDocumentValidator, type CodeDocumentIssue } from './CodeDocumentVal
 import { CodeLanguageExtensionFactory } from './CodeLanguageExtensionFactory';
 import { LogSyntaxLanguage } from './LogSyntaxLanguage';
 import { createEditor, textPatch, type EditorCollaboration, type EditorSnapshotDebounce } from './codeMirror';
+import { DocumentLineEndings } from './DocumentLineEndings';
 
 const props = defineProps<{ modelValue:string; readOnly:boolean; live?:EditorCollaboration|null; filePath:string }>();
 const emit = defineEmits<{ 'update:modelValue':[value:string] }>();
 const host = ref<HTMLElement>();
 const validationIssue = shallowRef<CodeDocumentIssue | null>(null);
 const readOnlyCompartment = new Compartment();
+const lineSeparatorCompartment = new Compartment();
+const lineEndings = new DocumentLineEndings();
 let view:EditorView | undefined;
 let applying = false;
 let flushSnapshot:(() => string | undefined) | undefined;
@@ -85,7 +88,7 @@ function build():void {
     extensions,
     props.live,
     readOnlyCompartment,
-    undefined,
+    lineSeparatorCompartment,
     snapshotDebounce,
   );
 }
@@ -121,11 +124,24 @@ async function flushPendingSnapshot():Promise<void> {
 onMounted(build);
 watch(() => props.live, build);
 watch(() => props.filePath, build);
-watch(() => props.readOnly, readOnly => {
-  view?.dispatch({ effects: readOnlyCompartment.reconfigure([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]) });
-});
-watch(() => props.modelValue, value => {
-  if (!view || view.state.doc.toString() === value) return;
+watch(() => [props.modelValue, props.readOnly] as const, ([value, readOnly]) => {
+  if (!view) return;
+  const info = lineEndings.inspect(value);
+  if (info.mixed) {
+    view.dispatch({ effects: [
+      readOnlyCompartment.reconfigure([EditorState.readOnly.of(true), EditorView.editable.of(false)]),
+      lineSeparatorCompartment.reconfigure([]),
+    ] });
+    return;
+  }
+  const separator = info.hasLineBreak ? EditorState.lineSeparator.of(props.live ? '\n' : info.separator) : [];
+  view.dispatch({ effects: [
+    readOnlyCompartment.reconfigure([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
+    lineSeparatorCompartment.reconfigure(separator),
+  ] });
+  // The live Y.Text is LF-normalized and already drives the view; never patch it
+  // from the shell's disk-EOL snapshot while the collaboration binding is active.
+  if (props.live || view.state.doc.toString() === value) return;
   applying = true;
   view.dispatch({ changes: textPatch(view.state.doc.toString(), value) });
   applying = false;
