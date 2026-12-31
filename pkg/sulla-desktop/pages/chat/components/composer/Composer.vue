@@ -89,6 +89,15 @@
       </div>
       <div class="composer-card">
         <div class="composer-top">
+          <MacLinkStatusBanner
+            v-if="macLinkBannerState && activeMacLinkDevice"
+            :state="macLinkBannerState"
+            :device-name="activeMacLinkDevice.name"
+            :last-seen="lastSeenLabel(activeMacLinkDevice.lastSeenAt)"
+            :messages="activeMacLinkDevice.catchUpMessages"
+            :tool-cards="activeMacLinkDevice.catchUpToolCards"
+            @retry="remoteChat.refresh(true)"
+          />
           <div v-if="remoteChat.bound.value" class="remote-chat-status" role="status">
             <strong>{{ remoteChat.bound.value.name }}</strong> ·
             <span class="remote-chat-dot" :class="{ live: remoteChat.status.value.startsWith('Connected') }" aria-hidden="true" />
@@ -241,6 +250,7 @@ import ComposerSend       from './ComposerSend.vue';
 import ComposerVoicePanel from './ComposerVoicePanel.vue';
 import { ComposerGlow }    from './ComposerGlow';
 import EnvironmentPicker from './EnvironmentPicker.vue';
+import MacLinkStatusBanner from './MacLinkStatusBanner.vue';
 import FilesAttachMenu, { type FilesReference } from './FilesAttachMenu.vue';
 import HeartbeatControl   from './HeartbeatControl.vue';
 import QueueStrip         from './QueueStrip.vue';
@@ -267,6 +277,8 @@ import { AttachmentService } from '../../services/AttachmentService';
 import { VoiceSessionAdapter } from '../../services/VoiceSessionAdapter';
 import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
 import { RemoteChatSession, type RemoteChatTransport, type RemoteDevice, type RemoteModel } from '../../services/RemoteChatSession';
+import type { MacLinkRoute } from '../../services/MacLinkPeersClient';
+import { RemoteChatDisplayStateKey } from '../../services/RemoteChatDisplayState';
 import { PENDING_THREAD_RESTORE } from '../../services/ThreadDbRestore';
 import { useBrowserTabs } from '@pkg/composables/useBrowserTabs';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
@@ -274,6 +286,7 @@ import type { SuggestedUseCase, SuggestedUseCaseType, UseCaseSuggestionResponse 
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { usePrimaryColor } from '@pkg/composables/usePrimaryColor';
 const controller = useChatController();
+const remoteDisplayState = inject(RemoteChatDisplayStateKey, null);
 // Injected by ChatPage when nested inside a browser tab — lets us open the
 // browser directly when the user types a bare URL instead of a chat message.
 const navigateUrl = inject<((url: string) => void) | undefined>('chat:navigate-url', undefined);
@@ -299,6 +312,7 @@ const statusCheckIns = computed(() => threadActivity?.checkIns.value ?? []);
 const remoteTransport: RemoteChatTransport = {
   connect: () => ipcRenderer.invoke('remote-chat:connect'),
   send: frame => ipcRenderer.invoke('remote-chat:send', frame),
+  pairedDevices: () => ipcRenderer.invoke('mac-link:peers').catch(() => []),
   listen: receive => {
     const listener = (_event: unknown, frame: Record<string, unknown>) => receive(frame);
     ipcRenderer.on('remote-chat:frame', listener);
@@ -414,6 +428,53 @@ const glowSubscriptions = [
 const modelKey = (model: RemoteModel) => JSON.stringify([model.providerId, model.modelId]);
 const remoteModelKey = computed(() => remoteChat.model.value ? modelKey(remoteChat.model.value) : '');
 const remoteDevices = remoteChat.pickerDevices;
+type MacLinkUiDevice = RemoteDevice & {
+  online: boolean;
+  route?: MacLinkRoute;
+  lastSeenAt?: string | number;
+  rttMs?: number;
+  source?: 'mac-link' | 'cloud';
+  linkState?: 'reconnecting' | 'catching-up' | 'caught-up' | 'asleep';
+  catchUpMessages?: number;
+  catchUpToolCards?: number;
+};
+const activeMacLinkDevice = computed(() => {
+  const deviceId = remoteChat.bound.value?.deviceId ?? remoteChat.selected.value?.id;
+  return remoteDevices.value.find(device => device.id === deviceId) as MacLinkUiDevice | undefined;
+});
+const selectedMacOffline = computed(() => {
+  const device = activeMacLinkDevice.value;
+  return Boolean(device && (!device.online || device.route === 'offline'));
+});
+const remoteDisplayDevice = computed(() => {
+  const device = activeMacLinkDevice.value;
+  if (!remoteChat.bound.value || !device || (device.source !== 'mac-link' && device.route === undefined)) return null;
+  const route: MacLinkRoute | 'reconnecting' = device.linkState === 'reconnecting'
+    ? 'reconnecting'
+    : device.route ?? (device.online ? 'cloud' : 'offline');
+  return { name: device.name, route, rttMs: device.rttMs };
+});
+watch(remoteDisplayDevice, device => {
+  remoteDisplayState?.update(device);
+}, { immediate: true, flush: 'sync' });
+const macLinkBannerState = computed<MacLinkUiDevice['linkState'] | 'fallback' | 'offline' | undefined>(() => {
+  const device = activeMacLinkDevice.value;
+  if (!device || (device.source === undefined && device.route === undefined)) return undefined;
+  if (device.linkState) return device.linkState;
+  if (device.route === 'cloud' || (!device.route && device.source === 'cloud')) return 'fallback';
+  if (!device.online || device.route === 'offline') return 'offline';
+  return undefined;
+});
+function lastSeenLabel(value?: string | number): string | undefined {
+  if (value === undefined) return undefined;
+  const timestamp = typeof value === 'number' ? value : Date.parse(value);
+  if (!Number.isFinite(timestamp)) return undefined;
+  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (seconds < 60) return 'just now';
+  const units: [number, Intl.RelativeTimeFormatUnit][] = [[86_400, 'day'], [3_600, 'hour'], [60, 'minute']];
+  const [divisor, unit] = units.find(([size]) => seconds >= size) ?? [60, 'minute'];
+  return new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }).format(-Math.floor(seconds / divisor), unit);
+}
 const showEnvironmentPicker = computed(() => remoteDevices.value.length > 0 || remoteChat.remote.value);
 const remoteSelected = computed<RemoteDevice | undefined>(() => {
   const id = remoteChat.bound.value?.deviceId ?? remoteChat.selected.value?.id;
@@ -495,13 +556,14 @@ const filesImportError = ref('');
 
 // ─── Placeholder ────────────────────────────────────────────────────
 const placeholder = computed(() => {
+  if (remoteChat.remote.value) return `Message Sulla on ${ remoteSelected.value?.name ?? 'this Mac' }…`;
   return statusRunActive.value
     ? 'send while Sulla is working — queued'
     : 'Ask Sulla anything…';
 });
 
 const canSendDraft = computed(() => !filesImporting.value && (remoteChat.remote.value
-  ? !!draft.value.trim() && !controller.staged.value.length && !useCases.intent.value && !replyTo.value && remoteChat.canSend()
+  ? !selectedMacOffline.value && !!draft.value.trim() && !controller.staged.value.length && !useCases.intent.value && !replyTo.value && remoteChat.canSend()
   : (draft.value.trim().length > 0 || controller.staged.value.length > 0 || !!useCases.intent.value)));
 // Unsent composer state lives only in this renderer. Hidden-tab release reads this
 // bit (via the data-sulla-draft-dirty attribute) so it never closes a tab with typed
@@ -664,6 +726,8 @@ function onSend(text: string): void {
   // An import is not an attachment until Files returns a durable identity.
   // Holding send here prevents a draft from racing ahead without the file.
   if (filesImporting.value) return;
+  // Offline Mac drafts stay local; only an explicit send after reconnection may deliver them.
+  if (selectedMacOffline.value) return;
   const trimmed = text.trim();
   if (remoteChat.remote.value) {
     if (controller.staged.value.length || useCases.intent.value || replyTo.value) {
@@ -871,6 +935,7 @@ watch(() => tabActive?.value, resumeRemote);
 onBeforeUnmount(() => {
   glowSubscriptions.forEach(unsubscribe => unsubscribe());
   glow.dispose();
+  remoteDisplayState?.update(null);
   remoteChat.dispose();
   controller.openRemoteDiscovery = undefined;
   clearInterval(remoteRefreshTimer);

@@ -13,6 +13,7 @@ export type CachedRemoteDevice = { id: string; name: string; keyTag: string };
  */
 export class RemoteDeviceInventoryCache {
   private static readonly KEY_PREFIX = 'sulla.remoteChat.attestedDevices.v1';
+  private static readonly MAC_LINK_KEY = 'sulla.remoteChat.pairedMacIds.v1';
   private static readonly MAX_ENTRIES = 24;
 
   constructor(private readonly storage: Storage | null = RemoteDeviceInventoryCache.defaultStorage()) {}
@@ -64,6 +65,23 @@ export class RemoteDeviceInventoryCache {
     } catch {
       // Ignore storage access errors.
     }
+  }
+
+  /** Remember the route class for known paired ids so a revoked peer never falls back to Cloud after restart. */
+  readMacLinkPeerIds(): string[] {
+    if (!this.storage) return [];
+    try {
+      const parsed: unknown = JSON.parse(this.storage.getItem(RemoteDeviceInventoryCache.MAC_LINK_KEY) ?? '[]');
+      return Array.isArray(parsed) ? [...new Set(parsed.filter((id): id is string => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(id)))].slice(0, 24) : [];
+    } catch { return [] }
+  }
+
+  writeMacLinkPeerIds(ids: Iterable<string>): void {
+    if (!this.storage) return;
+    try {
+      const safe = [...new Set([...ids].filter(id => /^[A-Za-z0-9_.:-]{1,200}$/.test(id)))].slice(-24);
+      this.storage.setItem(RemoteDeviceInventoryCache.MAC_LINK_KEY, JSON.stringify(safe));
+    } catch { /* Pair IPC remains authoritative if local storage is unavailable. */ }
   }
 
   private keyFor(scope: RemoteDeviceScope): string {
