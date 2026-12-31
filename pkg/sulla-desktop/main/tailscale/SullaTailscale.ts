@@ -182,18 +182,13 @@ export class SullaTailscale {
     }
   }
 
-  /** Logs out the selected backend, disables it, and erases Sulla-owned node state. */
+  /** Logs out only the built-in node, disables Sulla's use, and erases Sulla-owned node state. */
   async logout(): Promise<void> {
-    let target: BackendTarget | null = null;
     let failure: unknown;
     try {
-      if (await this.enabledStore.getEnabled()) target = await this.resolveTarget(false);
-      else {
-        const forceBuiltIn = await this.enabledStore.getForceBuiltIn?.() ?? false;
-        const system = forceBuiltIn ? null : await this.systemDetector.findSignedIn();
-        if (system) target = this.systemTarget(system);
-      }
-      if (target) await target.client.logout();
+      const enabled = await this.enabledStore.getEnabled();
+      const target = enabled ? await this.resolveTarget(false) : null;
+      if (target?.mode === 'built-in') await target.client.logout();
     } catch (error) {
       failure = error;
     }
@@ -202,8 +197,7 @@ export class SullaTailscale {
     this.activeRoute = null;
     this.activeCli = null;
     try {
-      if (target?.mode === 'built-in' || !target) await this.daemon.clearState();
-      else await this.daemon.stop();
+      await this.daemon.clearState();
     } catch (error) { failure ??= error }
     try { await this.daemon.clearLogs() } catch (error) { failure ??= error }
     this.publishStatus(this.stoppedStatus(false, 'off'));

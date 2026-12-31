@@ -75,7 +75,8 @@ export type RemoteChatEvent =
   | RemoteChatErrorEvent
   | { type: 'chat.status'; threadId: string; statusReport: string }
   | { type: 'decision.pending'; decision: RemotePendingDecision }
-  | { type: 'decision.resolved'; id: string; conversationId: string };
+  | { type: 'decision.resolved'; id: string; conversationId: string }
+  | { type: 'decision.deferred'; id: string; conversationId: string };
 
 const MAX_LIVE_MESSAGES_PER_THREAD = 120;
 
@@ -322,7 +323,10 @@ export class RemoteChatBridge {
   }): Promise<{ accepted: boolean; reason?: string }> {
     const result = await this.decisions.resolve(input);
     if (result.accepted) {
-      this.emit({ type: 'decision.resolved', id: input.id, conversationId: input.conversationId });
+      const event = { id: input.id, conversationId: input.conversationId };
+      this.emit(input.action === 'deferred'
+        ? { type: 'decision.deferred', ...event }
+        : { type: 'decision.resolved', ...event });
     }
     return result;
   }
@@ -487,7 +491,7 @@ export class RemoteChatBridge {
         this.emit({ type: 'chat.done', ...run, threadId, content: value });
       } else {
         this.pushLiveMessage(threadId, {
-          id:        run.messageId,
+          id:        `rlive_error_${ run.runId }`,
           role:      'system',
           kind:      'error',
           content:   value,
