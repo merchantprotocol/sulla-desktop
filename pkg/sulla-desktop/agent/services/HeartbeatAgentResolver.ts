@@ -41,7 +41,7 @@ export interface HeartbeatAgentResolverDependencies {
   resolveAgent: (agentId: string) => Promise<RoutableAgent | null>;
   findAgent: (agentId: string) => Promise<{ enabled: boolean; status: string } | null>;
   loadAgentConfig: (agentId: string) => Promise<LoadedAgentConfig>;
-  /** The legacy Heartbeat provider/model pin, used only when Defaults has no exact pin. */
+  /** The legacy Heartbeat provider/model pin, used only when no Heartbeat default was saved. */
   legacyHeartbeatPin?: () => Promise<AgentModelChoice | undefined>;
   resolveWorkerRoute?: (agentId: string) => Promise<WorkerModelRoute | undefined>;
   providerConnectionState?: (providerId: string) => Promise<HeartbeatProviderConnectionState>;
@@ -62,11 +62,11 @@ export class HeartbeatAgentResolver {
     private readonly transientPreflightRetryDelayMs = 3_000,
   ) {}
 
-  async resolve(heartbeatAgentId: string, choice: ModelDefaultChoice): Promise<HeartbeatAgentResolution> {
+  async resolve(heartbeatAgentId: string, choice: ModelDefaultChoice, allowLegacyHeartbeatPin = false): Promise<HeartbeatAgentResolution> {
     const startedAt = new Date().toISOString();
     const assignedAgentId = choice.kind === 'agent' ? choice.agentId : heartbeatAgentId;
     let humanPinnedModelChoice = this.humanPinnedModelChoice(choice);
-    if (!humanPinnedModelChoice) humanPinnedModelChoice = await this.dependencies.legacyHeartbeatPin?.();
+    if (!humanPinnedModelChoice && allowLegacyHeartbeatPin) humanPinnedModelChoice = await this.dependencies.legacyHeartbeatPin?.();
     const defaultModelChoice = humanPinnedModelChoice ?? (choice.kind === 'model'
       ? choice.choice
       : choice.modelChoice ?? { mode: 'list' as const });

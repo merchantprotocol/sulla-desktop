@@ -14,7 +14,7 @@ import { HeartbeatRunAuditModel } from '../database/models/HeartbeatRunAuditMode
 import { agentDefinitionService } from '../services/AgentDefinitionService';
 import { resolveRoutableAgent, SULLA_ROUTE_AGENT_ID, DEFAULT_ROUTE_GRAPH_AGENT_ID, type RoutableAgent } from '../services/ChatAgentRouting';
 import { isKnownProvider, modelRouter } from './modelRouter';
-import { isAgentModelChoice } from './threadModelChoice';
+import { isAgentModelChoice, providerForModelId } from './threadModelChoice';
 import { HeartbeatModelOwnershipPolicy } from './HeartbeatModelOwnershipPolicy';
 import { captureWorkerRoute } from './workerModelBindings';
 import { MODEL_DEFAULT_KEYS, sameModelDefault, type DefaultAgentOption, type LegacyHeartbeatDefaultChoice, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
@@ -57,6 +57,11 @@ export function legacyHeartbeatDefault(provider: unknown, model: unknown): Model
   const p = typeof provider === 'string' ? provider.trim() : '';
   const m = typeof model === 'string' ? model.trim() : '';
   if (!p || p === 'default' || !isKnownProvider(p)) return null;
+  const inferredProvider = providerForModelId(m);
+  if (inferredProvider && inferredProvider !== p) {
+    console.warn(`[modelDefaults] Ignoring legacy Heartbeat model pin: model provider ${ inferredProvider } differs from saved provider ${ p }.`);
+    return null;
+  }
   if (!m || m === 'default' || m === p) return { kind: 'model', choice: { ...LEGACY_TIERS.fast } };
   if (LEGACY_TIERS[m]) return { kind: 'model', choice: { ...LEGACY_TIERS[m] } };
   return { kind: 'model', choice: { mode: 'pin', provider: p, model: m } };
