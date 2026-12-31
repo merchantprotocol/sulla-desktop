@@ -47,11 +47,15 @@ export type FilesCallerContext = Partial<Pick<ToolExecutionContext, 'sub' | 'org
 /** Typed HTTP error returned by Sulla Files so callers can distinguish 404/423/503 from unexpected failures. */
 export class FilesHttpError extends Error {
   readonly status: number;
+  readonly code?: string;
+  readonly currentVersionId?: string | null;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string, currentVersionId?: string | null) {
     super(message);
     this.name = 'FilesHttpError';
     this.status = status;
+    this.code = code;
+    this.currentVersionId = currentVersionId;
   }
 }
 
@@ -157,7 +161,7 @@ export class FilesContainerClient {
     const token = issueCapabilityToken({ org_id, group_ids, agent_id, job_id, thread_id, device_id, sub, scopes: ['files/*'], expiresInSeconds: 300 }, sullaFilesCapabilityKey(servicePassword));
     const headers = new Headers(init.headers);
     headers.set('authorization', `Bearer ${ token }`);
-    if (init.body) headers.set('content-type', 'application/json');
+    if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
 
     const response = await this.requestOrThrow(request, target, {
       ...init,
@@ -167,16 +171,25 @@ export class FilesContainerClient {
     });
     if (response.status === 401) this.invalidatePrincipal();
     if (!response.ok) {
-      let body: { error?: unknown } = {};
+      let body: { error?: unknown; code?: unknown; currentVersionId?: unknown; current_version_id?: unknown } = {};
       try {
-        body = await response.json().catch(() => ({})) as { error?: unknown };
+        const payload:unknown = await response.json().catch(() => undefined);
+        if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+          body = payload as typeof body;
+        }
       } finally {
         if (!response.bodyUsed) await response.body?.cancel().catch(() => undefined);
       }
       const errorMessage = body && typeof body === 'object' && typeof body.error === 'string' && body.error
         ? body.error
         : `Sulla Files returned ${ response.status }`;
-      throw new FilesHttpError(response.status, errorMessage);
+      const currentVersion = body.currentVersionId !== undefined ? body.currentVersionId : body.current_version_id;
+      throw new FilesHttpError(
+        response.status,
+        errorMessage,
+        typeof body.code === 'string' ? body.code : undefined,
+        currentVersion === null || typeof currentVersion === 'string' ? currentVersion : undefined,
+      );
     }
     return response;
   }

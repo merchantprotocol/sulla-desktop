@@ -1,0 +1,840 @@
+<!--
+  Sulla Desktop · https://sulladesktop.com
+  Copyright (c) 2026 Praxeic Inc.
+  SPDX-License-Identifier: GPL-2.0-or-later
+  "Sulla" is a trademark. See TRADEMARK.md.
+-->
+<template>
+  <main class="spreadsheet-editor-shell">
+    <header class="spreadsheet-editor-toolbar">
+      <div class="spreadsheet-editor-title">
+        <strong>{{ state.fileName || fallbackName }}</strong>
+        <span role="status" aria-live="polite" class="spreadsheet-save-status">{{ state.save.label }}</span>
+      </div>
+      <button type="button" class="spreadsheet-save-button" :disabled="state.loading" @click="saveNow">
+        Save
+      </button>
+    </header>
+
+    <div class="spreadsheet-format-toolbar" role="toolbar" aria-label="Cell formatting and sheet layout">
+      <button type="button" @click="applyStyle({ bold: true })">Bold</button>
+      <button type="button" @click="applyStyle({ bold: false })">Clear bold</button>
+      <button type="button" @click="applyStyle({ italic: true })">Italic</button>
+      <button type="button" @click="applyStyle({ italic: false })">Clear italic</button>
+      <button type="button" @click="applyStyle({ underline: true })">Underline</button>
+      <button type="button" @click="applyStyle({ underline: false })">Clear underline</button>
+      <label>Text <input v-model="fontColor" aria-label="Text color" type="color" @change="applyStyle({ fontColor })" /></label>
+      <label>Fill <input v-model="fillColor" aria-label="Fill color" type="color" @change="applyStyle({ fillColor })" /></label>
+      <label>Border
+        <select v-model="borderMode" aria-label="Border">
+          <option value="all">All</option><option value="outer">Outside</option><option value="bottom">Bottom</option><option value="none">None</option>
+        </select>
+      </label>
+      <button type="button" @click="applyStyle({ border: borderMode })">Apply border</button>
+      <label>Format
+        <select v-model="numberFormat" aria-label="Number format" @change="applyStyle({ numberFormat })">
+          <option value="$#,##0.00">Currency</option><option value="yyyy-mm-dd">Date</option><option value="0%">Percent</option>
+        </select>
+      </label>
+      <label>Horizontal
+        <select v-model="horizontalAlign" aria-label="Horizontal alignment" @change="applyStyle({ horizontalAlign })">
+          <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
+        </select>
+      </label>
+      <label>Vertical
+        <select v-model="verticalAlign" aria-label="Vertical alignment" @change="applyStyle({ verticalAlign })">
+          <option value="top">Top</option><option value="middle">Middle</option><option value="bottom">Bottom</option>
+        </select>
+      </label>
+      <button type="button" @click="applyStyle({ wrap: true })">Wrap</button>
+      <button type="button" @click="applyStyle({ wrap: false })">Unwrap</button>
+      <span class="spreadsheet-merge-actions" :title="mergeTooltip">
+        <button
+          type="button"
+          :disabled="state.loading || !supportsMerges || !activeSheet || activeSheetReadOnly"
+          @click="controller.mergeSelection()"
+        >Merge</button>
+        <button
+          type="button"
+          :disabled="state.loading || !supportsMerges || !activeSheet || activeSheetReadOnly"
+          @click="controller.unmergeSelection()"
+        >Unmerge</button>
+      </span>
+      <label>Column px <input v-model.number="columnWidth" aria-label="Column width in pixels" type="number" min="6" max="1790" /></label>
+      <button type="button" @click="applyColumnWidth">Set width</button>
+      <label>Freeze rows <input v-model.number="freezeRows" aria-label="Frozen row count" type="number" min="0" max="1048575" /></label>
+      <label>Freeze cols <input v-model.number="freezeCols" aria-label="Frozen column count" type="number" min="0" max="16383" /></label>
+      <button type="button" @click="applyFreeze">Set freeze</button>
+      <button type="button" @click="controller.applyFreeze(0, 0)">Unfreeze</button>
+      <button type="button" class="spreadsheet-chart-action" :aria-pressed="chartPanelOpen" @click="toggleChartPanel">Chart</button>
+    </div>
+
+    <SpreadsheetSortFilterToolbar
+      :state="state.sortFilter"
+      :disabled="state.loading || !activeSheet || activeSheetReadOnly"
+      @sort="runSort"
+      @toggle-filter="toggleFilter"
+      @refresh="controller.refreshSortFilter()"
+    />
+
+    <div class="spreadsheet-structure-toolbar" role="toolbar" aria-label="Insert or remove spreadsheet rows and columns">
+      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.insertRows()">Insert row above</button>
+      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.deleteRows()">Delete selected row(s)</button>
+      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.insertColumns()">Insert column left</button>
+      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.deleteColumns()">Delete selected column(s)</button>
+    </div>
+
+    <p v-if="state.notice" role="status" class="spreadsheet-notice">
+      {{ state.notice }}
+    </p>
+    <section v-if="state.remoteUpdate" class="spreadsheet-remote-update" role="status">
+      <div class="spreadsheet-remote-update-copy">
+        <b>Sulla updated this file</b>
+        <span v-if="state.remoteUpdate.hasLocalEdits"> while you had it open. Your unsaved edits are still here.</span>
+        <span v-else-if="state.remoteUpdate.refreshed"> while you had it open. The grid now shows the latest workbook.</span>
+        <span v-else> while you had it open. The latest version could not be loaded; the current grid is unchanged.</span>
+      </div>
+      <div class="spreadsheet-remote-update-actions">
+        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" @click="keepMine">Keep mine</button>
+        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" class="primary" @click="reloadRemote">Use Sulla’s version</button>
+        <button v-else-if="!state.remoteUpdate.refreshed" type="button" class="primary" @click="reloadRemote">Retry refresh</button>
+        <button v-else type="button" @click="controller.dismissRemoteUpdate()">Dismiss</button>
+      </div>
+    </section>
+    <p v-if="state.error" role="alert" class="spreadsheet-error">
+      {{ state.error }}
+    </p>
+
+    <nav v-if="visibleSheets.length > 1 || supportsSheetStructure" aria-label="Workbook sheets" class="spreadsheet-sheet-picker">
+      <div class="spreadsheet-sheet-tabs">
+        <button
+          v-for="sheet in visibleSheets"
+          :key="sheet.id"
+          type="button"
+          :aria-pressed="state.activeSheetId === sheet.id"
+          :class="{ active: state.activeSheetId === sheet.id }"
+          @click="activateSheet(sheet.id)"
+        >
+          {{ sheet.name }}
+        </button>
+      </div>
+      <div v-if="supportsSheetStructure" class="spreadsheet-sheet-actions" role="toolbar" aria-label="Workbook sheet actions">
+        <button type="button" :disabled="state.loading || !state.activeSheetId" @click="controller.addSheet()">Add sheet</button>
+        <button type="button" :disabled="state.loading || !activeSheet" @click="renameActiveSheet">Rename</button>
+        <button type="button" :disabled="state.loading || !activeSheet || state.sheets.length <= 1" @click="deleteActiveSheet">Delete</button>
+        <button type="button" :disabled="state.loading || !activeSheet || activeVisibleSheetIndex <= 0" @click="moveActiveSheet(-1)">Move left</button>
+        <button type="button" :disabled="state.loading || !activeSheet || activeVisibleSheetIndex >= visibleSheets.length - 1" @click="moveActiveSheet(1)">Move right</button>
+      </div>
+    </nav>
+
+    <div class="spreadsheet-grid-frame" @wheel.capture="onGridWheel">
+      <div ref="gridRoot" class="spreadsheet-grid" />
+      <SpreadsheetFilterHeaderOverlay
+        :key="state.activeSheetId"
+        :enabled="state.sortFilter.enabled"
+        :columns="state.sortFilter.columns"
+        :controller="controller"
+        :grid-width="gridWidth"
+        :scroll-left="headerScrollLeft"
+        :header-top="gridHeaderTop"
+        @sort="sortFromFilter"
+        @apply="applyFilterSelection"
+        @clear="clearFilterSelection"
+      />
+      <div v-if="toastMessage" class="spreadsheet-sort-toast" role="status" aria-live="polite">{{ toastMessage }}</div>
+      <SpreadsheetChartOverlay :charts="state.charts" :active-sheet-id="state.activeSheetId" />
+      <section v-if="chartPanelOpen" class="spreadsheet-chart-panel" aria-label="Create a chart">
+        <header class="spreadsheet-chart-panel-header">
+          <h2>Chart</h2>
+          <button type="button" aria-label="Close chart panel" @click="chartPanelOpen = false">×</button>
+        </header>
+        <div class="spreadsheet-chart-panel-body">
+          <div class="spreadsheet-chart-field">
+            <span class="spreadsheet-chart-field-label">Type</span>
+            <div class="spreadsheet-chart-types" role="group" aria-label="Chart type">
+              <button
+                v-for="item in chartTypes"
+                :key="item.value"
+                type="button"
+                :class="{ active: chartType === item.value }"
+                :aria-pressed="chartType === item.value"
+                @click="chartType = item.value"
+              >
+                {{ item.label }}
+              </button>
+            </div>
+          </div>
+          <label class="spreadsheet-chart-field">
+            <span class="spreadsheet-chart-field-label">Title</span>
+            <input v-model="chartTitle" type="text" maxlength="255" placeholder="Chart title" />
+          </label>
+          <p class="spreadsheet-chart-hint">Select a table with a header row, category labels, and values. The chart stays linked to those cells.</p>
+          <button type="button" class="spreadsheet-chart-insert" @click="insertChart">Insert chart</button>
+        </div>
+      </section>
+      <div v-if="state.loading" class="spreadsheet-loading" role="status">Opening spreadsheet…</div>
+    </div>
+  </main>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+
+import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetCodec';
+import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
+import { registerBrowserTabCloseGuard } from '@pkg/composables/useBrowserTabs';
+import { SpreadsheetEditorController } from './SpreadsheetEditorController';
+import { SpreadsheetCodecRegistry } from './SpreadsheetCodecRegistry';
+import { DesktopSpreadsheetFileIoPort } from './io/DesktopSpreadsheetFileIoPort';
+import { SpreadsheetFileGateway } from './io/SpreadsheetFileGateway';
+import { SpreadsheetSaveSchedulerFactory } from './io/SpreadsheetSaveSchedulerFactory';
+import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFactory';
+import SpreadsheetChartOverlay from './SpreadsheetChartOverlay.vue';
+import SpreadsheetFilterHeaderOverlay from './SpreadsheetFilterHeaderOverlay.vue';
+import SpreadsheetSortFilterToolbar from './SpreadsheetSortFilterToolbar.vue';
+
+import type { SpreadsheetEditorSnapshot } from './SpreadsheetEditorController';
+import type { SpreadsheetSortDirection } from './SpreadsheetSortFilterController';
+import type { BrowserTab } from '@pkg/composables/useBrowserTabs';
+import type { SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
+
+const props = defineProps<{ tabId:string; documentFile:NonNullable<BrowserTab['documentFile']> }>();
+const gridRoot = ref<HTMLElement | null>(null);
+const fontColor = ref('#000000');
+const fillColor = ref('#fff2cc');
+const borderMode = ref<'none' | 'all' | 'outer' | 'bottom'>('all');
+const numberFormat = ref('$#,##0.00');
+const horizontalAlign = ref<'left' | 'center' | 'right'>('left');
+const verticalAlign = ref<'top' | 'middle' | 'bottom'>('middle');
+const columnWidth = ref(120);
+const freezeRows = ref(1);
+const freezeCols = ref(0);
+const chartPanelOpen = ref(false);
+const chartType = ref<SpreadsheetChartType>('bar');
+const chartTitle = ref('');
+const headerScrollLeft = ref(0);
+const gridWidth = ref(0);
+const gridHeaderTop = ref(0);
+const toastMessage = ref('');
+const chartTypes = [
+  { value:'bar', label:'Bar' },
+  { value:'line', label:'Line' },
+  { value:'pie', label:'Pie' },
+] as const;
+const state = ref<SpreadsheetEditorSnapshot>({
+  loading:true,
+  fileName:'',
+  sheets:[],
+  charts:[],
+  activeSheetId:'',
+  save:{ status:'saved', label:'Saved', versionId:'' },
+  sortFilter:{ enabled:false, active:false, visibleRows:0, totalRows:0, selectedColumn:0, selectedColumnLabel:'Column A', selectedColumnNumeric:false, columns:[] },
+  error:'',
+  notice:'',
+  remoteUpdate:null,
+});
+let unregisterCloseGuard:(() => void) | undefined;
+let resizeObserver:ResizeObserver | undefined;
+let toastTimer:number | undefined;
+const controller = new SpreadsheetEditorController(
+  props.documentFile,
+  new SpreadsheetFileGateway(new DesktopSpreadsheetFileIoPort()),
+  new SpreadsheetCodecRegistry([new CsvSpreadsheetCodec(), new OoxmlSpreadsheetCodec()]),
+  new SpreadsheetUniverSessionFactory(),
+  new SpreadsheetSaveSchedulerFactory(),
+  snapshot => { state.value = snapshot; },
+);
+const visibleSheets = computed(() => state.value.sheets.filter(sheet => !sheet.hidden));
+const activeSheet = computed(() => state.value.sheets.find(sheet => sheet.id === state.value.activeSheetId));
+const activeVisibleSheetIndex = computed(() => visibleSheets.value.findIndex(sheet => sheet.id === state.value.activeSheetId));
+const activeSheetReadOnly = computed(() => activeSheet.value?.readOnly ?? false);
+const supportsSheetStructure = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFile.path));
+const supportsMerges = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFile.path));
+const mergeTooltip = computed(() => supportsMerges.value ? 'Merge or unmerge selected cells' : 'Merging needs an Excel file');
+const fallbackName = computed(() => props.documentFile.path.split('/').at(-1) || 'Spreadsheet');
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown, true);
+  unregisterCloseGuard = registerBrowserTabCloseGuard(props.tabId, () => controller.saveNow());
+  if (gridRoot.value) {
+    gridWidth.value = gridRoot.value.clientWidth;
+    resizeObserver = new ResizeObserver(() => { measureGridFrame(); });
+    resizeObserver.observe(gridRoot.value);
+    void controller.open(gridRoot.value).then(() => { measureGridFrame(); });
+  }
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown, true);
+  resizeObserver?.disconnect();
+  if (toastTimer !== undefined) window.clearTimeout(toastTimer);
+  unregisterCloseGuard?.();
+  void controller.flushAndDispose();
+});
+
+let observedGridCanvas:HTMLElement | null = null;
+let gridMeasureRetries = 0;
+
+// The sheet canvas (column headers + cells) is the largest canvas Univer renders; the formula bar has its own,
+// smaller canvas above it. Filter arrows sit on the sheet canvas's top edge, which is the column-header row.
+function findSheetCanvas(root:HTMLElement):HTMLElement | null {
+  let best:HTMLElement | null = null;
+  let bestArea = 0;
+
+  for (const canvas of Array.from(root.querySelectorAll<HTMLElement>('canvas'))) {
+    const rect = canvas.getBoundingClientRect();
+    const area = rect.width * rect.height;
+
+    if (area > bestArea) {
+      best = canvas;
+      bestArea = area;
+    }
+  }
+
+  return best;
+}
+
+function measureGridFrame():void {
+  const root = gridRoot.value;
+
+  gridWidth.value = root?.clientWidth ?? 0;
+  const canvas = root ? findSheetCanvas(root) : null;
+
+  if (canvas !== observedGridCanvas) {
+    if (observedGridCanvas) resizeObserver?.unobserve(observedGridCanvas);
+    if (canvas) resizeObserver?.observe(canvas);
+    observedGridCanvas = canvas;
+  }
+  if (!canvas && root && gridMeasureRetries < 20) {
+    gridMeasureRetries += 1;
+    window.requestAnimationFrame(() => { measureGridFrame(); });
+  }
+  gridHeaderTop.value = canvas && root ? Math.max(0, canvas.getBoundingClientRect().top - root.getBoundingClientRect().top) : 0;
+}
+
+watch(() => state.value.activeSheetId, () => {
+  headerScrollLeft.value = 0;
+});
+
+function activateSheet(sheetId:string):void {
+  controller.activateSheet(sheetId);
+}
+
+function renameActiveSheet():void {
+  const sheet = activeSheet.value;
+
+  if (!sheet) return;
+  const name = window.prompt('Rename sheet', sheet.name);
+
+  if (name !== null) controller.renameSheet(sheet.id, name);
+}
+
+function deleteActiveSheet():void {
+  const sheet = activeSheet.value;
+
+  if (!sheet || !window.confirm(`Delete the sheet “${ sheet.name }”? This cannot be undone.`)) return;
+  controller.deleteSheet(sheet.id);
+}
+
+function moveActiveSheet(direction:-1 | 1):void {
+  const sheet = activeSheet.value;
+  const neighbor = visibleSheets.value[activeVisibleSheetIndex.value + direction];
+
+  if (!sheet || !neighbor) return;
+  const targetIndex = state.value.sheets.findIndex(candidate => candidate.id === neighbor.id);
+
+  if (targetIndex >= 0) controller.moveSheet(sheet.id, targetIndex);
+}
+
+function saveNow():void {
+  void controller.saveNow();
+}
+
+function keepMine():void {
+  if (!window.confirm('Save your version over Sulla’s update? Sulla’s version stays in this file’s history.')) return;
+  void controller.keepMine();
+}
+
+function reloadRemote():void {
+  if (state.value.remoteUpdate?.hasLocalEdits && !window.confirm('Use Sulla’s version and discard your unsaved spreadsheet edits?')) return;
+  void controller.reloadRemote();
+}
+
+function applyStyle(style:SpreadsheetStylePatch):void {
+  controller.applyStyle(style);
+}
+
+function applyColumnWidth():void {
+  controller.applyColumnWidth(columnWidth.value);
+}
+
+function applyFreeze():void {
+  controller.applyFreeze(freezeRows.value, freezeCols.value);
+}
+
+function toggleChartPanel():void {
+  chartPanelOpen.value = !chartPanelOpen.value;
+}
+
+function insertChart():void {
+  if (controller.createChart(chartType.value, chartTitle.value)) chartPanelOpen.value = false;
+}
+
+function onKeydown(event:KeyboardEvent):void {
+  if (!(event.metaKey || event.ctrlKey)) {
+    return;
+  }
+  const key = event.key.toLocaleLowerCase('en-US');
+
+  if (key === 's') {
+    event.preventDefault();
+    event.stopPropagation();
+    saveNow();
+    return;
+  }
+  if (key === 'z') {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.shiftKey) controller.redo();
+    else controller.undo();
+    return;
+  }
+  if (key === 'y' && event.ctrlKey) {
+    event.preventDefault();
+    event.stopPropagation();
+    controller.redo();
+  }
+}
+
+function toggleFilter():void {
+  controller.toggleFilter(!state.value.sortFilter.enabled);
+}
+
+function applyFilterSelection(column:number, values:string[]):void {
+  controller.applyFilter(column, values);
+}
+
+function clearFilterSelection(column:number):void {
+  controller.clearFilter(column);
+}
+
+function sortFromFilter(column:number, direction:SpreadsheetSortDirection):void {
+  runSort(direction, column);
+}
+
+function runSort(direction:SpreadsheetSortDirection, column?:number):void {
+  const name = column === undefined ? state.value.sortFilter.selectedColumnLabel
+    : state.value.sortFilter.columns.find(item => item.index === column)?.label ?? `Column ${ column + 1 }`;
+
+  if (!controller.sortColumn(direction, column)) {
+    if (state.value.error.toLocaleLowerCase('en-US').includes('merged')) showToast(state.value.error);
+    return;
+  }
+  showToast(`Sorted by ${ name }. Undo with ⌘Z.`);
+}
+
+function showToast(message:string):void {
+  toastMessage.value = message;
+  if (toastTimer !== undefined) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => { toastMessage.value = ''; }, 2600);
+}
+
+function onGridWheel(event:WheelEvent):void {
+  const horizontalDelta = event.shiftKey && event.deltaX === 0 ? event.deltaY : event.deltaX;
+
+  if (!horizontalDelta) return;
+  const totalWidth = state.value.sortFilter.columns.reduce((sum, column) => sum + column.width, 0);
+  const maxOffset = Math.max(0, totalWidth - Math.max(0, gridWidth.value - 46));
+
+  headerScrollLeft.value = Math.min(maxOffset, Math.max(0, headerScrollLeft.value + horizontalDelta));
+}
+</script>
+
+<style scoped>
+.spreadsheet-editor-shell {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+}
+
+.spreadsheet-editor-toolbar {
+  display: flex;
+  min-height: 46px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--border-default);
+  padding: 6px 14px;
+}
+
+.spreadsheet-editor-title {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+}
+
+.spreadsheet-editor-title strong {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spreadsheet-save-status,
+.spreadsheet-notice {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.spreadsheet-save-button,
+.spreadsheet-sheet-picker button,
+.spreadsheet-structure-toolbar button,
+.spreadsheet-format-toolbar button,
+.spreadsheet-format-toolbar select,
+.spreadsheet-format-toolbar input[type="number"] {
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  padding: 5px 10px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  font-size: 12px;
+}
+
+.spreadsheet-format-toolbar {
+  position: relative;
+  z-index: 20;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border-default);
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+
+.spreadsheet-grid :deep(header.univer-w-screen) {
+  position: relative;
+  z-index: 20;
+}
+
+.spreadsheet-format-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.spreadsheet-format-toolbar input[type="color"] {
+  width: 26px;
+  height: 25px;
+  padding: 1px;
+}
+
+.spreadsheet-format-toolbar input[type="number"] {
+  width: 70px;
+}
+
+.spreadsheet-merge-actions {
+  position: relative;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.spreadsheet-sort-toast {
+  position: absolute;
+  z-index: 9;
+  right: 12px;
+  bottom: 12px;
+  max-width: calc(100% - 24px);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 9px 12px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-md, 0 6px 20px rgb(15 23 42 / 14%));
+  font-size: 12px;
+}
+
+.spreadsheet-save-button:disabled {
+  cursor: wait;
+  opacity: .6;
+}
+
+.spreadsheet-sheet-picker {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border-default);
+  padding: 5px 12px;
+}
+
+.spreadsheet-sheet-tabs,
+.spreadsheet-sheet-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.spreadsheet-structure-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border-default);
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+
+.spreadsheet-structure-toolbar button:disabled,
+.spreadsheet-sheet-picker button:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
+
+.spreadsheet-sheet-picker button.active {
+  border-color: var(--border-focus);
+  background: var(--bg-surface-hover);
+}
+
+.spreadsheet-notice,
+.spreadsheet-error {
+  flex: 0 0 auto;
+  margin: 8px 12px 0;
+  border-radius: 6px;
+  padding: 7px 10px;
+}
+
+.spreadsheet-notice {
+  background: var(--bg-surface-hover);
+}
+
+.spreadsheet-remote-update {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 12px 0;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 9px 11px;
+  background: var(--bg-surface-hover);
+  font-size: 12px;
+}
+
+.spreadsheet-remote-update-copy {
+  flex: 1 1 260px;
+}
+
+.spreadsheet-remote-update-copy span {
+  color: var(--text-secondary);
+}
+
+.spreadsheet-remote-update-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.spreadsheet-remote-update-actions button {
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  padding: 5px 9px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  font-size: 12px;
+}
+
+.spreadsheet-remote-update-actions button.primary {
+  border-color: var(--accent-primary);
+  background: var(--accent-primary);
+  color: var(--text-on-accent, white);
+  font-weight: 600;
+}
+
+.spreadsheet-remote-update-actions button:disabled {
+  cursor: default;
+  opacity: .65;
+}
+
+.spreadsheet-error {
+  color: var(--status-error);
+  background: var(--bg-error);
+  font-size: 12px;
+}
+
+.spreadsheet-grid-frame {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.spreadsheet-chart-action[aria-pressed="true"] {
+  border-color: var(--border-focus);
+  background: var(--bg-surface-hover);
+}
+
+.spreadsheet-chart-panel {
+  position: absolute;
+  z-index: 7;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  width: 312px;
+  max-width: calc(100% - 16px);
+  flex-direction: column;
+  overflow: hidden;
+  border-left: 1px solid var(--border-default);
+  color: var(--text-primary);
+  background: var(--bg-page);
+  box-shadow: var(--shadow-md, 0 10px 28px rgb(15 23 42 / 14%));
+}
+
+.spreadsheet-chart-panel-header {
+  display: flex;
+  height: 48px;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border-default);
+  padding: 0 12px 0 16px;
+}
+
+.spreadsheet-chart-panel-header h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.spreadsheet-chart-panel-header button,
+.spreadsheet-chart-types button,
+.spreadsheet-chart-field input,
+.spreadsheet-chart-insert {
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  font-size: 12px;
+}
+
+.spreadsheet-chart-panel-header button {
+  width: 30px;
+  height: 30px;
+  font-size: 20px;
+}
+
+.spreadsheet-chart-panel-body {
+  overflow: auto;
+  padding: 14px 16px 20px;
+}
+
+.spreadsheet-chart-field {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.spreadsheet-chart-field-label {
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.spreadsheet-chart-types {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  padding: 3px;
+  background: var(--bg-surface-hover);
+}
+
+.spreadsheet-chart-types button {
+  padding: 8px 4px;
+  color: var(--text-secondary);
+  background: transparent;
+}
+
+.spreadsheet-chart-types button.active {
+  color: var(--text-primary);
+  background: var(--bg-page);
+  box-shadow: 0 1px 2px rgb(15 23 42 / 12%);
+}
+
+.spreadsheet-chart-field input {
+  height: 34px;
+  padding: 0 10px;
+  outline: none;
+}
+
+.spreadsheet-chart-field input:focus {
+  border-color: var(--border-focus);
+}
+
+.spreadsheet-chart-hint {
+  margin: 0 0 16px;
+  border-radius: 10px;
+  padding: 10px 12px;
+  color: var(--text-secondary);
+  background: var(--bg-surface-hover);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.spreadsheet-chart-insert {
+  width: 100%;
+  padding: 9px 12px;
+  border-color: var(--accent-primary);
+  color: var(--text-on-accent, #fff);
+  background: var(--accent-primary);
+  font-weight: 600;
+}
+
+.spreadsheet-grid {
+  width: 100%;
+  height: 100%;
+  min-height: 280px;
+}
+
+.spreadsheet-loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  font-size: 13px;
+}
+
+@media (max-width: 560px) {
+  .spreadsheet-chart-panel {
+    top: auto;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    width: auto;
+    max-height: 62%;
+    border-top: 1px solid var(--border-default);
+    border-left: 0;
+    border-radius: 18px 18px 0 0;
+  }
+}
+</style>

@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { documentEditorTypeIdForPath, type DocumentEditorTypeId } from './editor/editorTypes';
+import { SpreadsheetFileType } from './SpreadsheetFileType';
 
 export type FilesOpenMode = 'edit' | 'view';
 export type FilesOpenDestination = 'document-editor' | 'file-manager';
@@ -23,6 +24,7 @@ export class FilesOpenDestinationRouter {
     const documentType = this.documentTypeForPath(path);
 
     if (documentType === 'html') return { destination: 'document-editor', mode: 'edit' };
+    if (SpreadsheetFileType.formatForPath(path) && mode !== 'view') return { destination: 'document-editor', mode: 'edit' };
     if (documentType && mode !== 'view') return { destination: 'document-editor', mode: 'edit' };
     return { destination: 'file-manager', mode };
   }

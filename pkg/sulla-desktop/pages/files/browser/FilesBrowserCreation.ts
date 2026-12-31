@@ -5,12 +5,17 @@
 
 import { nextTick, ref } from 'vue';
 
+import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetCodec';
+import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
+
 import { supportsDocumentEditor } from '../editor/editorTypes';
+import { SpreadsheetFileType } from '../SpreadsheetFileType';
+import { SpreadsheetCodecRegistry } from '../spreadsheet/SpreadsheetCodecRegistry';
 import { FilesDropTargets } from './FilesDropTargets';
 import { FilesNameRules } from './FilesNameRules';
 
 import type { FilesBrowserController } from './FilesBrowserController';
-import type { FilesMenuPoint, FilesNamePrompt } from './FilesBrowserTypes';
+import type { FilesMenuPoint, FilesNamePromptState } from './FilesBrowserTypes';
 
 /** The New menu, the name dialog and creating folders and files in the open (or a given) folder. */
 export class FilesBrowserCreation {
@@ -19,18 +24,22 @@ export class FilesBrowserCreation {
     { label: 'Markdown file', name: 'Untitled.md' },
     { label: 'Text file', name: 'Untitled.txt' },
     { label: 'Spreadsheet (CSV)', name: 'Untitled.csv' },
+    { label: 'Spreadsheet (CSV/Excel)…', name: 'Untitled spreadsheet' },
     { label: 'Other file…', name: 'untitled' },
   ];
 
   /** Electron has no window.prompt (it returns null at once), so names are asked for in this dialog. */
-  readonly namePrompt = ref<FilesNamePrompt | null>(null);
+  readonly namePrompt = ref<FilesNamePromptState | null>(null);
   readonly nameDialog = ref<HTMLDialogElement | null>(null);
   readonly nameInput = ref<HTMLInputElement | null>(null);
   readonly newMenu = ref<FilesMenuPoint | null>(null);
   readonly newMenuButton = ref<HTMLButtonElement | null>(null);
   readonly newActionMenu = ref<HTMLElement | null>(null);
 
-  constructor(private readonly browser:FilesBrowserController) {}
+  constructor(
+    private readonly browser:FilesBrowserController,
+    private readonly spreadsheetCodecs = new SpreadsheetCodecRegistry([new CsvSpreadsheetCodec(), new OoxmlSpreadsheetCodec()]),
+  ) {}
 
   readonly askName = async(title:string, label:string, confirm:string, value = '', allowEmpty = false):Promise<string | null> => {
     this.namePrompt.value?.resolve(null);
@@ -67,14 +76,39 @@ export class FilesBrowserCreation {
 
     if (this.browser.location.readOnlyArea.value) return;
     if (state.busy.value || state.loading.value || state.section.value !== 'files' || !state.props.dataSource.createFile) return;
+    if (suggested === 'Untitled spreadsheet') { await this.newSpreadsheet(folder); return }
     const name = await this.askName('New file', `Inside ${ folder || 'My Files' }`, 'Create', suggested); if (!name) return;
 
     if (!FilesNameRules.isSingleSegment(name)) { state.operationError.value = FilesNameRules.FILE_INVALID; return }
     const path = FilesDropTargets.joinPath(folder, name);
-    const created = await this.browser.refresher.runMutation(() => state.props.dataSource.createFile!(path));
+    const created = await this.browser.refresher.runMutation(() => this.createFile(path));
     // Like Google Drive: a new document opens straight into the editor.
-    const file = created && supportsDocumentEditor(path) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
+    const file = created && (supportsDocumentEditor(path) || SpreadsheetFileType.formatForPath(path)) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
 
+    if (file) state.emit('open-editor', file, state.snapshot.value?.collection.id);
+  };
+
+  readonly newSpreadsheet = async(folder = this.browser.state.currentPath.value):Promise<void> => {
+    const state = this.browser.state;
+    const source = state.props.dataSource;
+    if (this.browser.location.readOnlyArea.value || state.busy.value || state.loading.value || state.section.value !== 'files' || !source.createFile) return;
+
+    let settle:(value:string | null) => void = () => undefined;
+    const answer = new Promise<string | null>(resolve => { settle = resolve });
+    const prompt:FilesNamePromptState = { title:'New spreadsheet', label:'Name', confirm:'Create', value:'Untitled spreadsheet', allowEmpty:false, spreadsheet:true, format:'xlsx', resolve:settle };
+    this.namePrompt.value?.resolve(null);
+    this.namePrompt.value = prompt;
+    await nextTick();
+    this.nameDialog.value?.showModal();
+    const input = this.nameInput.value;
+    if (input) { input.focus(); input.setSelectionRange(0, input.value.length) }
+
+    const name = await answer;
+    if (!name) return;
+    if (!FilesNameRules.isSingleSegment(name)) { state.operationError.value = FilesNameRules.FILE_INVALID; return }
+    const path = FilesDropTargets.joinPath(folder, `${name}.${prompt.format}`);
+    const created = await this.browser.refresher.runMutation(() => this.createFile(path));
+    const file = created && SpreadsheetFileType.formatForPath(path) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
     if (file) state.emit('open-editor', file, state.snapshot.value?.collection.id);
   };
 
@@ -92,4 +126,13 @@ export class FilesBrowserCreation {
   readonly upload = async():Promise<void> => { const state = this.browser.state; if (!state.props.dataSource.capabilities.upload || state.section.value !== 'files') return; const destination = state.currentPath.value; await this.browser.refresher.runMutation(async() => { await state.props.dataSource.chooseUpload(destination) }) };
 
   readonly chooseNativeSource = async():Promise<void> => { const source = this.browser.state.props.dataSource; if (source.chooseNativeSource) await this.browser.refresher.runMutation(async() => { await source.chooseNativeSource!() }) };
+
+  private createFile(path:string):Promise<void> {
+    const source = this.browser.state.props.dataSource;
+    if (!source.createFile) throw new Error('Files cannot create files in this location.');
+    const format = SpreadsheetFileType.formatForPath(path);
+    const bytes = format === 'csv' || format === 'xlsx' ? this.spreadsheetCodecs.createNewFile(path) : undefined;
+
+    return source.createFile(path, bytes);
+  }
 }
