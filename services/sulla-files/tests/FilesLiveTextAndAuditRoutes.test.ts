@@ -252,8 +252,12 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
       headers:{'content-type':'text/plain','if-match':`"${ opened.body.versionId }"`,'x-sulla-source-hash':createHash('sha256').update(original).digest('hex')},
     });
     expect(write.status).toBe(200);
-    const next=await sync(fileId,peer,synced.doc,synced.state);
+    const second=await fixture.request(`${ url }/live`,'POST',{body:{}});
+    expect(second.status).toBe(200);
+    expect(second.body.lineage).toBe(opened.body.lineage);
+    const next=await sync(fileId,second.body.peerId,Automerge.init<TextDocument>(),Automerge.initSyncState());
     expect(next.doc.text).toBe('updated by sulla via fuse');
+    expect((await fixture.request(`${ url }/live/${ second.body.peerId }`,'DELETE')).status).toBe(204);
     expect((await fixture.request(`${ url }/live/${ peer }`,'DELETE')).status).toBe(204);
   });
 
