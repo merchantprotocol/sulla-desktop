@@ -54,8 +54,14 @@ export class MacPairingServiceProvider {
     const identity = { deviceId: async() => (await desktopDeviceIdentity().deviceId()).value };
     const lanBonjourRuntime = new SystemLanBonjourRuntime();
     const lanPowerMonitor: LanBonjourPowerMonitor = {
-      on: (event, listener) => { powerMonitor.on(event, listener) },
-      removeListener: (event, listener) => { powerMonitor.removeListener(event, listener) },
+      on: (event, listener) => {
+        if (event === 'suspend') powerMonitor.on('suspend', listener);
+        else powerMonitor.on('resume', listener);
+      },
+      removeListener: (event, listener) => {
+        if (event === 'suspend') powerMonitor.removeListener('suspend', listener);
+        else powerMonitor.removeListener('resume', listener);
+      },
     };
     const lanBonjourAdvertiser = new LanBonjourAdvertiser(identity, () => authenticator.publicKey(), lanBonjourRuntime, lanPowerMonitor);
     const lanBonjourPeerProvider = new LanBonjourPeerProvider(
