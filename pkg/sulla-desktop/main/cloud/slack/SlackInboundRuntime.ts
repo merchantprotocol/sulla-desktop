@@ -97,7 +97,6 @@ export class SlackInboundRuntime {
     private readonly integrations: IntegrationService = getIntegrationService(),
   ) {
     const bindings = new PostgresConversationBindingRepository();
-    const integrations = this.integrations;
     const issuer = new SlackSystemContextIssuer();
     const api = new SlackWebApiClient(new BrokerSlackApiTransport(), new SlackAccountResolver(integrations));
     const routingSettings = new SlackRoutingSettingsService();
