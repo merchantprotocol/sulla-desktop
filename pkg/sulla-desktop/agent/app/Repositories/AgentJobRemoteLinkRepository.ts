@@ -31,7 +31,7 @@ export class AgentJobRemoteLinkRepository {
   constructor(private readonly client: LinkClient = postgresClient) {}
 
   async create(input: AgentJobRemoteLinkInput): Promise<AgentJobRemoteLink> {
-    const result = await this.client.query<LinkRow>(`
+    const rows = await this.client.query<LinkRow>(`
       INSERT INTO agent_job_remote_links (
         local_job_id, local_task_index, role, peer_device_id, peer_device_name, remote_job_id,
         remote_task_index, request_id, parent_thread_id, link_state
@@ -42,22 +42,22 @@ export class AgentJobRemoteLinkRepository {
       RETURNING *
     `, [input.localJobId, input.localTaskIndex, input.role, input.peerDeviceId, input.peerDeviceName,
       input.remoteJobId ?? null, input.remoteTaskIndex ?? null, input.requestId, input.parentThreadId, input.linkState ?? 'down']);
-    return this.toRecord(result.rows[0]);
+    return this.toRecord(rows[0]);
   }
 
   async findByLocalTask(localJobId: string, localTaskIndex: number): Promise<AgentJobRemoteLink | undefined> {
-    const result = await this.client.query<LinkRow>('SELECT * FROM agent_job_remote_links WHERE local_job_id = $1 AND local_task_index = $2', [localJobId, localTaskIndex]);
-    return result.rows[0] ? this.toRecord(result.rows[0]) : undefined;
+    const rows = await this.client.query<LinkRow>('SELECT * FROM agent_job_remote_links WHERE local_job_id = $1 AND local_task_index = $2', [localJobId, localTaskIndex]);
+    return rows[0] ? this.toRecord(rows[0]) : undefined;
   }
 
   async findByRequest(peerDeviceId: string, requestId: string): Promise<AgentJobRemoteLink | undefined> {
-    const result = await this.client.query<LinkRow>('SELECT * FROM agent_job_remote_links WHERE peer_device_id = $1 AND request_id = $2', [peerDeviceId, requestId]);
-    return result.rows[0] ? this.toRecord(result.rows[0]) : undefined;
+    const rows = await this.client.query<LinkRow>('SELECT * FROM agent_job_remote_links WHERE peer_device_id = $1 AND request_id = $2', [peerDeviceId, requestId]);
+    return rows[0] ? this.toRecord(rows[0]) : undefined;
   }
 
   async findByRemoteJob(peerDeviceId: string, remoteJobId: string): Promise<AgentJobRemoteLink | undefined> {
-    const result = await this.client.query<LinkRow>('SELECT * FROM agent_job_remote_links WHERE peer_device_id = $1 AND remote_job_id = $2 ORDER BY created_at LIMIT 1', [peerDeviceId, remoteJobId]);
-    return result.rows[0] ? this.toRecord(result.rows[0]) : undefined;
+    const rows = await this.client.query<LinkRow>('SELECT * FROM agent_job_remote_links WHERE peer_device_id = $1 AND remote_job_id = $2 ORDER BY created_at LIMIT 1', [peerDeviceId, remoteJobId]);
+    return rows[0] ? this.toRecord(rows[0]) : undefined;
   }
 
   async setAccepted(localJobId: string, localTaskIndex: number, remoteJobId: string, remoteTaskIndex: number): Promise<void> {
@@ -81,24 +81,24 @@ export class AgentJobRemoteLinkRepository {
   }
 
   async listForPeer(peerDeviceId: string): Promise<AgentJobRemoteLink[]> {
-    const result = await this.client.query<LinkRow>('SELECT * FROM agent_job_remote_links WHERE peer_device_id = $1 ORDER BY created_at, local_job_id, local_task_index', [peerDeviceId]);
-    return result.rows.map(row => this.toRecord(row));
+    const rows = await this.client.query<LinkRow>('SELECT * FROM agent_job_remote_links WHERE peer_device_id = $1 ORDER BY created_at, local_job_id, local_task_index', [peerDeviceId]);
+    return rows.map(row => this.toRecord(row));
   }
 
   async listForJobs(jobIds: readonly string[]): Promise<AgentJobRemoteLink[]> {
     if (!jobIds.length) return [];
-    const result = await this.client.query<LinkRow>('SELECT * FROM agent_job_remote_links WHERE local_job_id = ANY($1::text[]) ORDER BY local_job_id, local_task_index', [[...jobIds]]);
-    return result.rows.map(row => this.toRecord(row));
+    const rows = await this.client.query<LinkRow>('SELECT * FROM agent_job_remote_links WHERE local_job_id = ANY($1::text[]) ORDER BY local_job_id, local_task_index', [[...jobIds]]);
+    return rows.map(row => this.toRecord(row));
   }
 
   async findUnacceptedMirrors(): Promise<AgentJobRemoteLink[]> {
-    const result = await this.client.query<LinkRow>(`SELECT * FROM agent_job_remote_links WHERE role = 'mirror' AND remote_job_id IS NULL ORDER BY created_at`);
-    return result.rows.map(row => this.toRecord(row));
+    const rows = await this.client.query<LinkRow>(`SELECT * FROM agent_job_remote_links WHERE role = 'mirror' AND remote_job_id IS NULL ORDER BY created_at`);
+    return rows.map(row => this.toRecord(row));
   }
 
   async listMirrors(): Promise<AgentJobRemoteLink[]> {
-    const result = await this.client.query<LinkRow>(`SELECT * FROM agent_job_remote_links WHERE role = 'mirror' ORDER BY created_at`);
-    return result.rows.map(row => this.toRecord(row));
+    const rows = await this.client.query<LinkRow>(`SELECT * FROM agent_job_remote_links WHERE role = 'mirror' ORDER BY created_at`);
+    return rows.map(row => this.toRecord(row));
   }
 
   private toRecord(row: LinkRow): AgentJobRemoteLink {
