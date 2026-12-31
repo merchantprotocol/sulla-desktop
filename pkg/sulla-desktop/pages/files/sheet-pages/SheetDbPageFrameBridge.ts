@@ -14,6 +14,7 @@ interface PageChangedEvent { bridgeToken:string; subscriptionId:string; rows:unk
 export class SheetDbPageFrameBridge {
   private frame?:HTMLIFrameElement;
   private bridgeToken = '';
+  private openGeneration = 0;
   private disposed = false;
   private readonly onChanged = (_event:Electron.IpcRendererEvent, message:PageChangedEvent):void => {
     if (!this.disposed && message?.bridgeToken === this.bridgeToken) {
@@ -52,17 +53,20 @@ export class SheetDbPageFrameBridge {
   private async open(event:MessageEvent, message:PageMessage):Promise<void> {
     const requestId = this.safeId(message.requestId);
     if (!requestId) return;
+    this.closeCurrent();
+    const generation = this.openGeneration;
     try {
       const previewToken = this.previewToken();
       if (!previewToken) throw new Error('This page has no active Files preview capability.');
       const result = await this.ipc.invoke('sheetdb:page:open', { previewToken }) as PageOpenResult;
-      if (this.disposed || event.source !== this.frame?.contentWindow || typeof result?.bridgeToken !== 'string') {
+      if (this.disposed || generation !== this.openGeneration || event.source !== this.frame?.contentWindow || typeof result?.bridgeToken !== 'string') {
         if (typeof result?.bridgeToken === 'string') void this.ipc.invoke('sheetdb:page:close', { bridgeToken:result.bridgeToken });
         return;
       }
       this.bridgeToken = result.bridgeToken;
       this.post(event, { type:'sulla-sheet:ready', requestId, bridgeToken:this.bridgeToken });
     } catch (error) {
+      if (generation !== this.openGeneration || event.source !== this.frame?.contentWindow) return;
       this.post(event, { type:'sulla-sheet:ready', requestId, error:this.errorMessage(error) });
     }
   }
@@ -70,15 +74,19 @@ export class SheetDbPageFrameBridge {
   private async request(event:MessageEvent, message:PageMessage):Promise<void> {
     const requestId = this.safeId(message.requestId);
     if (!requestId) return;
+    const generation = this.openGeneration;
+    const bridgeToken = this.bridgeToken;
     try {
-      if (!this.bridgeToken || message.bridgeToken !== this.bridgeToken) throw new Error('Stale sheet bridge token. Reload the page.');
+      if (!bridgeToken || message.bridgeToken !== bridgeToken) throw new Error('Stale sheet bridge token. Reload the page.');
       const result = await this.ipc.invoke('sheetdb:page:request', {
-        bridgeToken:this.bridgeToken,
+        bridgeToken,
         operation:message.operation,
         payload:message.payload,
       });
+      if (this.disposed || generation !== this.openGeneration || event.source !== this.frame?.contentWindow) return;
       this.post(event, { type:'sulla-sheet:response', requestId, ok:true, result });
     } catch (error) {
+      if (generation !== this.openGeneration || event.source !== this.frame?.contentWindow) return;
       this.post(event, { type:'sulla-sheet:response', requestId, ok:false, error:this.errorMessage(error) });
     }
   }
@@ -97,6 +105,7 @@ export class SheetDbPageFrameBridge {
   }
 
   private closeCurrent():void {
+    this.openGeneration += 1;
     const token = this.bridgeToken;
     this.bridgeToken = '';
     if (token) void this.ipc.invoke('sheetdb:page:close', { bridgeToken:token }).catch(() => undefined);

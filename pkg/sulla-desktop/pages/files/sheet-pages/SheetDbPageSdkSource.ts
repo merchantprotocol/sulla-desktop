@@ -13,8 +13,9 @@ export class SheetDbPageSdkSource {
   let serial = 0;
   let resolveReady;
   let rejectReady;
-  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
   const nextId = () => (globalThis.crypto && typeof crypto.randomUUID === 'function') ? crypto.randomUUID() : 'sheet-' + Date.now() + '-' + (++serial);
+  const helloRequestId = nextId();
+  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
   const reply = (requestId, ok, value) => {
     const call = pending.get(requestId);
     if (!call) return;
@@ -26,7 +27,7 @@ export class SheetDbPageSdkSource {
     if (event.source !== parent || !event.data || typeof event.data !== 'object') return;
     const message = event.data;
     if (message.type === 'sulla-sheet:ready') {
-      if (typeof message.requestId !== 'string') return;
+      if (message.requestId !== helloRequestId) return;
       if (message.error || typeof message.bridgeToken !== 'string') {
         rejectReady(new Error(message.error || 'Sheet bridge unavailable'));
         return;
@@ -79,7 +80,82 @@ export class SheetDbPageSdkSource {
     updateRow: (rowId, values) => call('updateRow', { rowId, values }),
   };
   Object.defineProperty(window, 'sullaSheet', { value: Object.freeze(sdk), configurable: false, writable: false });
-  parent.postMessage({ type: 'sulla-sheet:hello', requestId: nextId() }, '*');
+  const display = value => {
+    if (!value || value.type === 'empty') return '';
+    if (value.type === 'text' || value.type === 'url' || value.type === 'contact' || value.type === 'person') return value.text || '';
+    if (value.type === 'status') return value.label || '';
+    if (value.type === 'number' || value.type === 'currency') return String(value.value);
+    if (value.type === 'date') return value.iso || '';
+    if (value.type === 'checkbox') return value.checked ? '✓' : '';
+    if (value.type === 'link') return (value.labels || []).join(', ');
+    if (value.type === 'files') return (value.paths || []).join(', ');
+    if (value.type === 'rollup') return value.value == null ? '' : String(value.value);
+    return '';
+  };
+  const table = document.querySelector('main[data-sulla-sheet-id] table');
+  if (table) {
+    const body = table.querySelector('tbody');
+    const headers = Array.from(table.querySelectorAll('thead th'));
+    if (body) {
+      const render = rows => {
+        body.replaceChildren();
+        if (!rows.length) {
+          const empty = document.createElement('tr');
+          const cell = document.createElement('td');
+          cell.colSpan = Math.max(1, headers.length);
+          cell.textContent = 'No records yet.';
+          empty.appendChild(cell);
+          body.appendChild(empty);
+          return;
+        }
+        const columnIds = Object.keys(rows[0].values || {});
+        for (const row of rows) {
+          const tr = document.createElement('tr');
+          for (const columnId of columnIds) {
+            const td = document.createElement('td');
+            td.textContent = display(row.values[columnId]);
+            tr.appendChild(td);
+          }
+          body.appendChild(tr);
+        }
+      };
+      sdk.subscribe(render);
+    }
+  }
+  const form = document.querySelector('main[data-sulla-sheet-id] form');
+  if (form) {
+    let submitting = false;
+    const status = document.createElement('p');
+    status.setAttribute('role', 'status');
+    form.appendChild(status);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (submitting) return;
+      submitting = true;
+      const submitButton = form.querySelector('button[type="submit"]');
+      if (submitButton) submitButton.disabled = true;
+      const values = {};
+      for (const input of Array.from(form.querySelectorAll('[data-column-id]'))) {
+        const columnId = input.getAttribute('data-column-id');
+        if (!columnId) continue;
+        if (input.type === 'checkbox') values[columnId] = input.checked;
+        else if (input.type === 'number') values[columnId] = input.value === '' ? '' : Number(input.value);
+        else values[columnId] = input.value;
+      }
+      status.textContent = 'Submitting…';
+      try {
+        await sdk.addRow(values);
+        form.reset();
+        status.textContent = 'Submitted.';
+      } catch (error) {
+        status.textContent = error instanceof Error ? error.message : 'The row could not be saved.';
+      } finally {
+        submitting = false;
+        if (submitButton) submitButton.disabled = false;
+      }
+    });
+  }
+  parent.postMessage({ type: 'sulla-sheet:hello', requestId: helloRequestId }, '*');
 })();`;
   }
 }

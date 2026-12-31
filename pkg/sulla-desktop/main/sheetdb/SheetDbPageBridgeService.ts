@@ -162,8 +162,17 @@ export class SheetDbPageBridgeService {
       filters:options.filters,
       limit:SheetDbPageBridgeService.MAX_ROWS,
     });
-    this.enforceRowPayloads(result);
-    return result;
+    // The database projects in schema order. Keep the bridge's public row shape in
+    // the page's requested order so generated table cells stay under their headers.
+    // Project again here as defense in depth: only these keys may leave the bridge.
+    const rows = result.map(row => ({
+      ...row,
+      values:Object.fromEntries(options.columnIds
+        .filter(columnId => Object.hasOwn(row.values, columnId))
+        .map(columnId => [columnId, row.values[columnId]])),
+    }));
+    this.enforceRowPayloads(rows);
+    return rows;
   }
 
   private row(resolved:ResolvedSheetDbPageGrant, input:Record<string, unknown>):SheetDbRow | null {
