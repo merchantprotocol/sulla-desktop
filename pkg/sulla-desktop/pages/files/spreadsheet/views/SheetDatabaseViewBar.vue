@@ -17,10 +17,7 @@
         @click="emit('select', view.id)"
       >{{ viewIcon(view.kind) }} {{ view.name }}</button>
       <div class="sheet-view-create-wrap">
-        <button type="button" class="sheet-view-add" :aria-expanded="createMenuOpen" @click="createMenuOpen = !createMenuOpen">＋ View</button>
-        <div v-if="createMenuOpen" class="sheet-view-menu" role="group" aria-label="Create a view">
-          <button v-for="kind in viewKinds" :key="kind" type="button" @click="createView(kind)">{{ viewIcon(kind) }} {{ titleFor(kind) }}</button>
-        </div>
+        <button ref="createButton" type="button" class="sheet-view-add" :aria-expanded="createMenuOpen" @click="toggleCreateMenu">＋ View</button>
       </div>
     </nav>
     <div class="sheet-view-actions" role="toolbar" aria-label="View options">
@@ -83,12 +80,25 @@
         <footer><button type="button" @click="editorOpen = false">Cancel</button><button type="button" class="sheet-view-primary" @click="saveEditor">Save view</button></footer>
       </section>
     </div>
+    <Teleport to="body">
+      <div v-if="createMenuOpen" ref="createMenu" class="sheet-view-menu" :style="createMenuPosition" role="group" aria-label="Create a view">
+        <button v-for="kind in viewKinds" :key="kind" type="button" @click="createView(kind)">{{ viewIcon(kind) }} {{ titleFor(kind) }}</button>
+      </div>
+    </Teleport>
+    <SheetDatabaseNameDialog
+      :open="nameDialogOpen"
+      :title="nameDialogTitle"
+      :initial-name="nameDialogInitialName"
+      @cancel="closeNameDialog"
+      @confirm="saveNamedView"
+    />
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 
+import SheetDatabaseNameDialog from '../database/SheetDatabaseNameDialog.vue';
 import { SheetViewController } from './SheetViewController';
 import { SheetViewColumnPolicy } from './SheetViewColumnPolicy';
 
@@ -105,7 +115,15 @@ const props = defineProps<{
 const emit = defineEmits<{ select:[viewId:string] }>();
 const viewKinds:readonly SheetDbViewKind[] = ['grid', 'board', 'calendar', 'timeline', 'form'];
 const createMenuOpen = ref(false);
+const createButton = ref<HTMLButtonElement | null>(null);
+const createMenu = ref<HTMLElement | null>(null);
+const createMenuPosition = ref({ left:'0px', top:'0px' });
 const editorOpen = ref(false);
+const nameDialogOpen = ref(false);
+const nameDialogTitle = ref('');
+const nameDialogInitialName = ref('');
+const pendingCreateKind = ref<SheetDbViewKind | null>(null);
+const pendingRenameViewId = ref('');
 const editingViewId = ref('');
 const draftFilters = ref<SheetDbFilter[]>([]);
 const draftSort = ref<NonNullable<SheetDbView['sort']>>([]);
@@ -121,19 +139,81 @@ const columns = computed(() => {
   return columnPolicy.visible(columns);
 });
 
+onMounted(() => {
+  window.addEventListener('resize', repositionCreateMenu);
+  window.addEventListener('scroll', repositionCreateMenu, true);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', repositionCreateMenu);
+  window.removeEventListener('scroll', repositionCreateMenu, true);
+});
+
+function toggleCreateMenu():void {
+  createMenuOpen.value = !createMenuOpen.value;
+  if (createMenuOpen.value) void nextTick(positionCreateMenu);
+}
+
+function repositionCreateMenu():void {
+  if (createMenuOpen.value) positionCreateMenu();
+}
+
+function positionCreateMenu():void {
+  const button = createButton.value;
+  const menu = createMenu.value;
+  if (!button || !menu) return;
+
+  const anchor = button.getBoundingClientRect();
+  const bounds = menu.getBoundingClientRect();
+  const edge = 8;
+  const gap = 4;
+  const left = Math.max(edge, Math.min(anchor.left, window.innerWidth - bounds.width - edge));
+  const below = window.innerHeight - anchor.bottom - gap - edge;
+  const above = anchor.top - gap - edge;
+  const top = below >= bounds.height || above < bounds.height
+    ? anchor.bottom + gap
+    : anchor.top - bounds.height - gap;
+  createMenuPosition.value = {
+    left:`${left}px`,
+    top:`${Math.max(edge, Math.min(top, window.innerHeight - bounds.height - edge))}px`,
+  };
+}
+
 function createView(kind:SheetDbViewKind):void {
   createMenuOpen.value = false;
-  const view = controller.value.create(kind);
-  const name = window.prompt(`Name this ${titleFor(kind)} view`, view.name);
-  if (name === null || !name.trim()) return;
-  if (controller.value.save({ ...view, name:name.trim() })) emit('select', view.id);
+  pendingCreateKind.value = kind;
+  pendingRenameViewId.value = '';
+  nameDialogTitle.value = `Create ${titleFor(kind)} view`;
+  nameDialogInitialName.value = titleFor(kind);
+  nameDialogOpen.value = true;
 }
 
 function renameView():void {
   const view = selectedView.value;
   if (!view) return;
-  const name = window.prompt('Rename view', view.name);
-  if (name !== null && controller.value.rename(view, name)) emit('select', view.id);
+  pendingCreateKind.value = null;
+  pendingRenameViewId.value = view.id;
+  nameDialogTitle.value = 'Rename view';
+  nameDialogInitialName.value = view.name;
+  nameDialogOpen.value = true;
+}
+
+function saveNamedView(name:string):void {
+  const kind = pendingCreateKind.value;
+  if (kind) {
+    const view = controller.value.create(kind, name);
+    if (controller.value.save(view)) emit('select', view.id);
+  }
+  else {
+    const view = views.value.find(candidate => candidate.id === pendingRenameViewId.value);
+    if (view && controller.value.rename(view, name)) emit('select', view.id);
+  }
+  closeNameDialog();
+}
+
+function closeNameDialog():void {
+  nameDialogOpen.value = false;
+  pendingCreateKind.value = null;
+  pendingRenameViewId.value = '';
 }
 
 function deleteView():void {
@@ -236,7 +316,7 @@ function titleFor(kind:SheetDbViewKind):string {
 .sheet-view-actions .sheet-view-danger{color:var(--status-error)}
 .sheet-view-create-wrap{position:relative}
 .sheet-view-tabs .sheet-view-add{color:var(--accent-primary)}
-.sheet-view-menu{position:absolute;z-index:60;top:calc(100% + 4px);left:0;display:flex;min-width:154px;flex-direction:column;border:1px solid var(--border-default);border-radius:8px;padding:4px;background:var(--bg-surface);box-shadow:var(--shadow-md,0 6px 20px rgb(15 23 42 / 14%))}
+.sheet-view-menu{position:fixed;z-index:1000;top:0;left:0;box-sizing:border-box;display:flex;width:min(154px,calc(100vw - 16px));max-height:calc(100vh - 16px);flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:8px;padding:4px;background:var(--bg-surface);box-shadow:var(--shadow-md,0 6px 20px rgb(15 23 42 / 14%))}
 .sheet-view-menu button{text-align:left}
 .sheet-view-dialog-backdrop{position:fixed;z-index:1000;inset:0;display:grid;place-items:center;padding:16px;background:rgb(15 23 42 / 34%)}
 .sheet-view-dialog{display:flex;width:min(620px,100%);max-height:min(88vh,760px);flex-direction:column;overflow:hidden;border:1px solid var(--border-default);border-radius:12px;background:var(--bg-surface);box-shadow:var(--shadow-lg,0 18px 48px rgb(15 23 42 / 22%))}

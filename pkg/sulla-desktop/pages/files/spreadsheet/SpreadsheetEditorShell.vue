@@ -237,6 +237,13 @@
       </div>
       <div v-if="state.loading" class="spreadsheet-loading" role="status">Opening spreadsheet…</div>
     </div>
+    <SheetDatabaseNameDialog
+      :open="sheetNameDialogOpen"
+      title="Rename sheet"
+      :initial-name="sheetNameDialogInitialName"
+      @cancel="cancelRenameSheet"
+      @confirm="confirmRenameSheet"
+    />
   </main>
 </template>
 
@@ -253,6 +260,7 @@ import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvide
 import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
 import { WorkbookSheetDatabaseOpener } from '@pkg/shared/spreadsheet/database/WorkbookSheetDatabaseOpener';
 import SheetDatabaseGridPanel from './database/SheetDatabaseGridPanel.vue';
+import SheetDatabaseNameDialog from './database/SheetDatabaseNameDialog.vue';
 import SheetDatabaseViewBar from './views/SheetDatabaseViewBar.vue';
 import SheetDatabaseRowCard from './database/SheetDatabaseRowCard.vue';
 import SheetBoardView from './views/SheetBoardView.vue';
@@ -363,6 +371,9 @@ const databaseForGridView = computed(() => {
 });
 const openDatabaseSheetId = ref('');
 const openDatabaseRowId = ref('');
+const sheetNameDialogOpen = ref(false);
+const sheetNameDialogInitialName = ref('');
+const sheetNameDialogTargetId = ref('');
 const visibleSheets = computed(() => state.value.sheets.filter(sheet => !sheet.hidden && !/^_sulla_/i.test(sheet.name.trim())));
 const activeSheet = computed(() => state.value.sheets.find(sheet => sheet.id === state.value.activeSheetId));
 const activeVisibleSheetIndex = computed(() => visibleSheets.value.findIndex(sheet => sheet.id === state.value.activeSheetId));
@@ -490,9 +501,21 @@ function renameActiveSheet():void {
   const sheet = activeSheet.value;
 
   if (!sheet) return;
-  const name = window.prompt('Rename sheet', sheet.name);
+  sheetNameDialogTargetId.value = sheet.id;
+  sheetNameDialogInitialName.value = sheet.name;
+  sheetNameDialogOpen.value = true;
+}
 
-  if (name !== null) controller.renameSheet(sheet.id, name);
+function confirmRenameSheet(name:string):void {
+  const sheetId = sheetNameDialogTargetId.value;
+  sheetNameDialogOpen.value = false;
+  sheetNameDialogTargetId.value = '';
+  if (sheetId) controller.renameSheet(sheetId, name);
+}
+
+function cancelRenameSheet():void {
+  sheetNameDialogOpen.value = false;
+  sheetNameDialogTargetId.value = '';
 }
 
 function deleteActiveSheet():void {
