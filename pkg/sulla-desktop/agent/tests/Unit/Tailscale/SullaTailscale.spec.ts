@@ -229,6 +229,76 @@ describe('off, sign-out and quit leave nothing running (C4)', () => {
   });
 });
 
+describe('built-in daemon lifecycle and sign-out safety (C1, C3, C4)', () => {
+  // Story: The Tailscale that ships inside Sulla is found in the installed app
+  // Asked: 2026-12-30 · Source: Epic C brief C1; final review F1
+  // Catches: looking anywhere but the packaged resources layout, so the built-in node never starts
+  it('locates the bundled binaries in the packaged app layout', async() => {
+    const resourcesPath = '/Applications/Sulla Desktop.app/Contents/Resources';
+    const directory = path.join(resourcesPath, 'resources', 'darwin', 'tailscale');
+    const shipped = [path.join(directory, 'tailscale'), path.join(directory, 'tailscaled')];
+    const locator = new TailscaleBinaryLocator({
+      platform: 'darwin', arch: 'arm64', resourcesPath, appPath: '/nonexistent', pathExists: async candidate => shipped.includes(candidate),
+    });
+
+    await expect(locator.bundled()).resolves.toEqual({ cli: shipped[0], daemon: shipped[1] });
+    expect(locator.bundledDaemonPath()).toBe(shipped[1]);
+  });
+
+  // Story: Only one private daemon ever exists
+  // Asked: 2026-12-30 · Source: Epic C brief C4; final review F2
+  // Catches: two concurrent start() calls spawning two tailscaled processes
+  it('spawns once for two concurrent daemon starts', async() => {
+    const t = rig();
+
+    await Promise.all([t.daemon.start(), t.daemon.start()]);
+
+    expect(t.spawned).toHaveLength(1);
+  });
+
+  // Story: Turning Tailscale off while it is still starting leaves nothing listening
+  // Asked: 2026-12-30 · Source: Epic C brief C4; final review F2
+  // Catches: a start() in flight spawning (or keeping) a daemon after stop()
+  it('leaves nothing running when stopped during start', async() => {
+    const t = rig();
+    const starting = t.daemon.start().catch(() => undefined);
+
+    await t.daemon.stop();
+    await starting;
+
+    expect(t.spawned.filter(s => s.child.alive)).toHaveLength(0);
+    expect(t.daemon.isRunning).toBe(false);
+  });
+
+  // Story: Signing out of Sulla's Tailscale never signs Jonathon out of his own Tailscale app
+  // Asked: 2026-12-30 · Source: Epic C brief C3; final review F3
+  // Catches: logout() running the system CLI logout, whether Sulla is on or off
+  it.each([true, false])('never logs out the system Tailscale app (enabled: %s)', async(enabled) => {
+    const t = rig({ enabled, system: { BackendState: 'Running' } });
+
+    await t.tailscale.logout();
+
+    expect(t.commands.filter(command => command[0] === SYSTEM_CLI && command.includes('logout'))).toEqual([]);
+    expect(t.enabled.value).toBe(false);
+  });
+
+  // Story: A crash that leaves a broken pid file does not stop Tailscale from starting again
+  // Asked: 2026-12-30 · Source: Epic C brief C4; final review fix list
+  // Catches: a truncated or garbled pid file permanently blocking the built-in daemon
+  it.each(['', '{"pid":12', '{"pid":-1}'])('treats a malformed pid file as stale: %j', async(content) => {
+    const stateDirectory = path.join(userData, 'tailscale');
+
+    await fs.mkdir(stateDirectory, { recursive: true });
+    await fs.writeFile(path.join(stateDirectory, 'tailscaled.pid'), content);
+    const t = rig();
+
+    await t.tailscale.setEnabled(true);
+
+    expect(t.spawned.map(s => s.child.alive)).toEqual([true]);
+    expect(t.signalled).toEqual([]);
+  });
+});
+
 describe('private daemon logging and environment (C7)', () => {
   // Story: Tailscale logs stay on the Mac and the daemon does not inherit Sulla's secrets
   // Asked: 2026-12-30 · Source: Epic C brief C7
