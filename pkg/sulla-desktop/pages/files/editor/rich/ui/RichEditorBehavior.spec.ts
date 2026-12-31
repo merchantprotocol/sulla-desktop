@@ -79,6 +79,22 @@ describe('Files-first link candidates', () => {
     expect(wrapper.emitted('apply')?.[0]).toEqual([{ href: '../Plan.md', label: '' }]);
     wrapper.unmount();
   });
+
+  // risk: navigation accuracy — typing a filter term and pressing ArrowDown/Enter must apply the highlighted candidate instead of literal query text.
+  it('selects and applies matching Files candidates via keyboard arrows and Enter', async() => {
+    const first = { kind: 'file' as const, title: 'Notes.md', path: 'Projects/Notes.md', href: '../Notes.md' };
+    const second = { kind: 'file' as const, title: 'Plan.md', path: 'Projects/Plan.md', href: '../Plan.md' };
+    const wrapper = mount(RichLinkPopover, { props: { open: true, candidates: [first, second] } });
+    const input = wrapper.get('input[aria-label="Link to a file or paste a web address"]');
+
+    await input.setValue('e');
+    await input.trigger('keydown', { key: 'ArrowDown' });
+    await input.trigger('keydown', { key: 'ArrowDown' });
+    await input.trigger('keydown', { key: 'Enter' });
+
+    expect(wrapper.emitted('apply')?.[0]).toEqual([{ href: '../Plan.md', label: '' }]);
+    wrapper.unmount();
+  });
 });
 
 describe('RichPastePolicy', () => {

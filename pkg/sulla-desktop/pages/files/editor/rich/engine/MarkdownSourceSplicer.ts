@@ -401,8 +401,12 @@ export class MarkdownSourceSplicer {
       ? sourceMap.source.slice(originalHeader.sourceRange.to, firstBody?.sourceRange.from ?? tableRange?.to ?? originalHeader.sourceRange.to)
       : '';
     const delimiterParts = this.tableDelimiterParts(delimiterGap, eol);
+    const columnCount = table.firstChild?.childCount ?? 1;
+    const delimiterColumns = delimiterParts.delimiter ? this.countTableColumns(delimiterParts.delimiter) : 0;
     const delimiter = this.prefixLines(
-      delimiterParts.delimiter || this.defaultTableDelimiter(table.firstChild?.childCount ?? 1, table.attrs.align as Array<string | null> | undefined),
+      delimiterParts.delimiter && delimiterColumns === columnCount
+        ? delimiterParts.delimiter
+        : this.defaultTableDelimiter(columnCount, table.attrs.align as Array<string | null> | undefined),
       prefix,
       eol,
     );
@@ -480,6 +484,12 @@ export class MarkdownSourceSplicer {
       return alignment === 'left' ? ':---' : alignment === 'right' ? '---:' : alignment === 'center' ? ':---:' : '---';
     });
     return `| ${ cells.join(' | ') } |`;
+  }
+
+  private countTableColumns(delimiterLine: string): number {
+    const trimmed = delimiterLine.trim().replace(/^\|/, '').replace(/\|$/, '');
+    if (!trimmed) return 0;
+    return trimmed.split('|').length;
   }
 
   private tableDelimiterParts(gap: string, fallback: string): { before: string; delimiter: string; after: string } {

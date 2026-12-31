@@ -157,4 +157,76 @@ describe('RichDocumentSession', () => {
     expect(states.at(-1)).toEqual({selectionBox:null,selectedText:''});
     harness.destroy();
   });
+
+  // risk: data loss — deleting table rows/columns at the caret cell must update the delimiter row without corrupting following blocks.
+  it('deletes the active table row and column while preserving delimiter alignment and following quote/code blocks', () => {
+    const originalGetClientRects=Range.prototype.getClientRects;
+    const originalGetBounding=Range.prototype.getBoundingClientRect;
+    Range.prototype.getClientRects=(()=>[] as unknown as DOMRectList);
+    Range.prototype.getBoundingClientRect=(()=>({left:0,top:0,right:0,bottom:0,width:0,height:0,x:0,y:0,toJSON:()=>({})}) as DOMRect);
+    const source=[
+      '| A | B | C |',
+      '| --- | --- | --- |',
+      '| 1 | 2 | 3 |',
+      '| 4 | 5 | 6 |',
+      '',
+      '> Keep quote intact',
+      '',
+      '```ts',
+      'const preserved = true;',
+      '```',
+      '',
+    ].join('\n');
+    const harness=new RichSessionHarness(source);
+    try{
+    harness.mount();
+    const view=harness.session.editorView!;
+
+    // Place caret inside row 2 ("4 | 5 | 6"), column 1 ("5").
+    let targetPos=0;
+    view.state.doc.descendants((node,pos)=>{if(node.isText&&node.text==='5')targetPos=pos});
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc,targetPos)));
+    harness.host.querySelector<HTMLButtonElement>('[aria-label="Delete row"]')?.click();
+    expect(harness.session.currentSource).not.toContain('| 4 |');
+    expect(harness.session.currentSource).toContain('| 1 | 2 | 3 |');
+    expect(harness.session.currentSource).toContain('> Keep quote intact\n\n```ts\nconst preserved = true;\n```');
+
+    // Place caret inside column 1 ("2") and delete column 1 ("B" / "2").
+    view.state.doc.descendants((node,pos)=>{if(node.isText&&node.text==='2')targetPos=pos});
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc,targetPos)));
+    harness.host.querySelector<HTMLButtonElement>('[aria-label="Delete column"]')?.click();
+    expect(harness.session.currentSource).toBe([
+      '| A | C |',
+      '| --- | --- |',
+      '| 1 | 3 |',
+      '',
+      '> Keep quote intact',
+      '',
+      '```ts',
+      'const preserved = true;',
+      '```',
+      '',
+    ].join('\n'));
+    }finally{
+      harness.destroy();
+      Range.prototype.getClientRects=originalGetClientRects;
+      Range.prototype.getBoundingClientRect=originalGetBounding;
+    }
+  });
+
+  // risk: cursor accuracy — Tab in a table cell must land before the first character of the next cell.
+  it('places the caret before the first character when pressing Tab between table cells', () => {
+    const harness=new RichSessionHarness('| Alpha | Beta |\n| --- | --- |\n| one | two |\n');
+    harness.mount();
+    const view=harness.session.editorView!;
+    let alphaPos=0;
+    view.state.doc.descendants((node,pos)=>{if(node.isText&&node.text==='Alpha')alphaPos=pos});
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc,alphaPos)));
+    view.someProp('handleKeyDown',handler=>handler(view,new KeyboardEvent('keydown',{key:'Tab',bubbles:true,cancelable:true})));
+
+    const selection=view.state.selection.$from;
+    expect(selection.parent.textContent).toBe('Beta');
+    expect(selection.parentOffset).toBe(0);
+    harness.destroy();
+  });
 });

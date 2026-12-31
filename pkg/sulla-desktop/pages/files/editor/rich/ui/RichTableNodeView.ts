@@ -156,11 +156,30 @@ export class RichTableNodeView implements NodeView {
     return template.type.createAndFill(template.attrs,Fragment.fromArray(cells),template.marks);
   }
 
+  private activeCellIndices():{row:number;column:number}{
+    const maxCols=Math.max(0,this.maxColumnCount(this.currentNode)-1);
+    const fallback={row:Math.min(this.focusedRow,Math.max(0,this.currentNode.childCount-1)),column:Math.min(this.focusedColumn,maxCols)};
+    const tablePos=this.tablePosition();
+    if(tablePos===undefined)return fallback;
+    const { $from }=this.view.state.selection;
+    for(let depth=$from.depth;depth>0;depth--){
+      if($from.before(depth)===tablePos&&$from.node(depth).type===this.currentNode.type){
+        const row=$from.index(depth);
+        const column=depth+1<=$from.depth?$from.index(depth+1):fallback.column;
+        return{row,column};
+      }
+    }
+    return fallback;
+  }
+
   private insertRow(direction:'above'|'below'):void{
     if(this.readOnly||this.currentNode.childCount===0)return;
     const tablePosition=this.tablePosition();
     if(tablePosition===undefined)return;
-    const rowIndex=Math.min(this.focusedRow,this.currentNode.childCount-1);
+    const active=this.activeCellIndices();
+    const rowIndex=Math.min(active.row,this.currentNode.childCount-1);
+    this.focusedRow=rowIndex;
+    this.focusedColumn=active.column;
     const currentRow=this.currentNode.child(rowIndex);
     const template=rowIndex===0&&direction==='below'&&this.currentNode.childCount>1?this.currentNode.child(1):currentRow;
     const row=this.createRow(template);
@@ -176,18 +195,24 @@ export class RichTableNodeView implements NodeView {
     if(this.readOnly||this.currentNode.childCount<=1)return;
     const tablePosition=this.tablePosition();
     if(tablePosition===undefined)return;
-    const rowIndex=Math.min(this.focusedRow,this.currentNode.childCount-1);
+    const active=this.activeCellIndices();
+    const rowIndex=Math.min(active.row,this.currentNode.childCount-1);
+    this.focusedRow=rowIndex;
+    this.focusedColumn=active.column;
     const row=this.currentNode.child(rowIndex),position=this.rowPosition(tablePosition,rowIndex);
     if(position===undefined)return;
     this.applyChanges([{position,end:position+row.nodeSize}]);
-    this.focusedRow=Math.min(rowIndex,this.currentNode.childCount-2);
-    this.focusCell(Math.min(this.focusedColumn,this.currentNode.child(0).childCount-1));
+    this.focusedRow=Math.min(rowIndex,this.currentNode.childCount-1);
+    this.focusCell(Math.min(this.focusedColumn,this.currentNode.child(this.focusedRow).childCount-1));
   }
 
   private insertColumn(direction:'left'|'right'):void{
     if(this.readOnly||this.currentNode.childCount===0)return;
     const tablePosition=this.tablePosition();
     if(tablePosition===undefined)return;
+    const active=this.activeCellIndices();
+    this.focusedRow=active.row;
+    this.focusedColumn=active.column;
     const maxColumns=this.maxColumnCount(this.currentNode);
     const insertAt=Math.min(maxColumns,direction==='left'?this.focusedColumn:this.focusedColumn+1);
     const changes:TableChange[]=[];
@@ -211,6 +236,9 @@ export class RichTableNodeView implements NodeView {
     if(this.readOnly||this.maxColumnCount(this.currentNode)<=1)return;
     const tablePosition=this.tablePosition();
     if(tablePosition===undefined)return;
+    const active=this.activeCellIndices();
+    this.focusedRow=active.row;
+    this.focusedColumn=active.column;
     const columnIndex=Math.min(this.focusedColumn,this.maxColumnCount(this.currentNode)-1);
     const changes:TableChange[]=[];
     this.currentNode.forEach((row,rowOffset)=>{
@@ -277,11 +305,12 @@ export class RichTableNodeView implements NodeView {
     const sorted=[...changes].sort((left,right)=>right.position-left.position);
     const transaction=this.view.state.tr;
     for(const change of sorted){
-      this.markDirty(change.position,Math.max(change.position,change.end));
       if(change.insert)transaction.replaceWith(change.position,change.end,change.insert);
       else transaction.delete(change.position,change.end);
     }
     this.view.dispatch(transaction);
+    const tablePos=this.tablePosition();
+    if(tablePos!==undefined)this.markDirty(tablePos+1,tablePos+Math.max(1,this.currentNode.nodeSize-1));
     this.view.focus();
   }
 
@@ -291,7 +320,9 @@ export class RichTableNodeView implements NodeView {
     const rowIndex=Math.min(this.focusedRow,this.currentNode.childCount-1);
     const cellPosition=this.cellPosition(position,rowIndex,columnIndex);
     if(cellPosition===undefined)return;
-    const selection=TextSelection.near(this.view.state.doc.resolve(Math.min(cellPosition+2,this.view.state.doc.content.size)));
+    const cellNode=this.currentNode.child(rowIndex)?.child(columnIndex);
+    const innerOffset=cellNode?.firstChild?.isTextblock?2:1;
+    const selection=TextSelection.near(this.view.state.doc.resolve(Math.min(cellPosition+innerOffset,this.view.state.doc.content.size)));
     this.view.dispatch(this.view.state.tr.setSelection(selection).scrollIntoView());
     this.view.focus();
   }

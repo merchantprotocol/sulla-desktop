@@ -16,13 +16,13 @@
     <template v-else>
       <label class="rich-link-field">
         <svg class="rich-link-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1.1 1.1"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1.1-1.1"/></svg>
-        <input ref="hrefInput" :value="model.query" aria-label="Link to a file or paste a web address" placeholder="Search Files or paste a web address" autocomplete="off" spellcheck="false" @input="setQuery(($event.target as HTMLInputElement).value)" @keydown.enter.prevent="apply" />
+        <input ref="hrefInput" :value="model.query" aria-label="Link to a file or paste a web address" placeholder="Search Files or paste a web address" autocomplete="off" spellcheck="false" @input="setQuery(($event.target as HTMLInputElement).value)" @keydown.down.prevent="moveCandidate(1)" @keydown.up.prevent="moveCandidate(-1)" @keydown.enter.prevent="submitEnter" />
         <kbd>↵</kbd>
       </label>
       <label v-if="showLabel" class="rich-link-label"><span>Text</span><input :value="labelValue" aria-label="Link text" @input="updateLabel(($event.target as HTMLInputElement).value)" @keydown.enter.prevent="apply" /></label>
       <div v-if="model.fileCandidates.length" class="rich-link-group">
         <h3>Files</h3>
-        <button v-for="candidate in model.fileCandidates" :key="candidate.href" type="button" :class="{selected:candidate.href===model.href}" @mousedown.prevent @click="choose(candidate)">
+        <button v-for="candidate in model.fileCandidates" :key="candidate.href" type="button" :class="{selected:candidate.href===model.activeHref}" @mousedown.prevent @click="choose(candidate)">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5zM14 3v5h5"/></svg><span><b>{{ candidate.title }}</b><small>{{ candidate.path || candidate.href }}</small></span>
         </button>
       </div>
@@ -59,6 +59,8 @@ watch(()=>props.linkTitle,value=>{labelValue.value=value});
 watch(()=>[props.href,props.open] as const,async([href,open])=>{model.setQuery(href);if(open&&props.mode!=='preview'){await nextTick();hrefInput.value?.focus({preventScroll:true});hrefInput.value?.select()}});
 function setQuery(value:string){model.setQuery(value)}
 function choose(candidate:RichLinkCandidate){model.choose(candidate)}
+function moveCandidate(delta:-1|1){model.moveSelection(delta)}
+function submitEnter(){const resolved=linkTargets.normalize(model.resolveSubmitHref());if(resolved)emit('apply',{href:resolved,label:labelValue.value})}
 function startEditing(){mode.value='edit';model.setQuery(props.href);void nextTick(()=>{hrefInput.value?.focus({preventScroll:true});hrefInput.value?.select()})}
 function updateLabel(value:string){labelValue.value=value;emit('update-label',value)}
 function openTarget(){if(normalizedHref.value)emit('open',normalizedHref.value)}

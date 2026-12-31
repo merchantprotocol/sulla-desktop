@@ -480,7 +480,7 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
     // Once loaded, DocumentLoadingState unmounts and .editor-bar appears above the paper sheet.
     expect(wrapper.findComponent(DocumentLoadingState).exists()).toBe(false);
     expect(wrapper.find('header.editor-bar').exists()).toBe(true);
-    expect(wrapper.findComponent({ name: 'MarkdownEditingArea' }).exists()).toBe(true);
+    expect(wrapper.findComponent({ name: 'RichMarkdownEditingArea' }).exists()).toBe(true);
   });
 
   // Story: Non-HTML documents (Markdown/text) still load eagerly, connect live sync, and save cleanly via Cmd+S
@@ -514,7 +514,7 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
     expect(dataSource.openHtmlPreview).not.toHaveBeenCalled();
 
     // Emitting an edit + Cmd+S saves via HTTP.
-    const mdArea = wrapper.findComponent({ name: 'MarkdownEditingArea' });
+    const mdArea = wrapper.findComponent({ name: 'RichMarkdownEditingArea' });
     expect(mdArea.exists()).toBe(true);
     mdArea.vm.$emit('update:modelValue', '# Plan\n\nUpdated');
     await nextTick();

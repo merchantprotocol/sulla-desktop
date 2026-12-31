@@ -567,7 +567,8 @@ export class RichDocumentSession {
     if(nextIndex<0)return false;
     if(nextIndex>=cells.length){if(direction<0)return false;return this.appendTableRow(table,tableStart)}
     const next=cells[nextIndex];
-    const selectionPosition=Math.min(next.position+2,state.doc.content.size);
+    const innerOffset=next.node.firstChild?.isTextblock?2:1;
+    const selectionPosition=Math.min(next.position+innerOffset,state.doc.content.size);
     view.dispatch(state.tr.setSelection(TextSelection.near(state.doc.resolve(selectionPosition))).scrollIntoView());
     view.focus();
     return true;
