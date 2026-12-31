@@ -23,7 +23,7 @@ export const MarkdownSchema = new Schema({
     paragraph: {
       content: 'inline*',
       group: 'block',
-      attrs: { sourceRange, prefix: { default: '' }, trailing: { default: '' } },
+      attrs: { sourceRange, prefix: { default: '' }, trailing: { default: '' }, trailingPlaceholder: { default: false } },
     },
     heading: {
       content: 'inline*',

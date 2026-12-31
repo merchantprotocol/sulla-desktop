@@ -179,7 +179,9 @@ export class MarkdownSourceSplicer {
     const anchor = next?.sourceRange.from ?? previous?.sourceRange.to ?? 0;
     const eol = this.eolAt(sourceMap.source, anchor, sourceMap.eol);
     const rendered = inserted.map(({ node, pos }) => this.serializeBlock(sourceMap, state, node, pos, (position) => position, unmapPosition, dirtyRanges, undefined, eol)).join(eol);
-    const text = next ? `${ rendered }${ eol }` : previous ? `${ eol }${ rendered }` : rendered;
+    const prefix = previous?.nodeType === 'table' && !next ? `${ eol }${ eol }` : previous ? eol : '';
+    const suffix = next?.nodeType === 'table' ? `${ eol }${ eol }` : next ? eol : '';
+    const text = `${ prefix }${ rendered }${ suffix }`;
     return { from: anchor, to: anchor, text, pmFrom: currentFrom, pmTo: currentTo, structural: true };
   }
 
@@ -615,7 +617,10 @@ export class MarkdownSourceSplicer {
 
   private positionedTopLevelNodes(state: EditorState): PositionedNode[] {
     const nodes: PositionedNode[] = [];
-    state.doc.forEach((node, pos) => nodes.push({ node, pos }));
+    state.doc.forEach((node, pos) => {
+      if (node.type.name === 'paragraph' && node.attrs.trailingPlaceholder === true && node.content.size === 0) return;
+      nodes.push({ node, pos });
+    });
     return nodes;
   }
 
