@@ -8,6 +8,7 @@ import { BrowserWindow, ipcMain, type IpcMainInvokeEvent, type WebContents } fro
 import { MacLinkRegistry } from '../MacLinkRegistry';
 import type { PeerDirectory } from '../PeerDirectory';
 import type { MacPairingService } from './MacPairingService';
+import type { MacAccessEvent, MacAccessService } from './MacAccessService';
 
 /** Secure renderer IPC for tailnet discovery, pairing, peer management and status pushes. */
 export class MacPairingIpcController {
@@ -16,12 +17,17 @@ export class MacPairingIpcController {
   private unsubscribeLink: (() => void) | null = null;
   private registered = false;
 
-  constructor(private readonly directory: PeerDirectory, private readonly pairing: MacPairingService) {}
+  constructor(
+    private readonly directory: PeerDirectory,
+    private readonly pairing: MacPairingService,
+    private readonly access?: MacAccessService,
+  ) {}
 
   register(): void {
     if (this.registered) return;
     this.registered = true;
     this.directory.onChange(() => this.broadcastChanged());
+    this.access?.on(event => this.broadcastAccessEvent(event));
     this.monitorLink();
 
     ipcMain.handle('mac-link:discover', async(event) => {
@@ -54,6 +60,31 @@ export class MacPairingIpcController {
       this.requireTrusted(event);
       this.monitorLink();
       return this.pairing.peers();
+    });
+    ipcMain.handle('mac-link:pending-list', (event) => {
+      this.requireTrusted(event);
+      return this.access?.pendingPeers() ?? [];
+    });
+    ipcMain.handle('mac-link:pending-accept', async(event, input: unknown) => {
+      this.requireTrusted(event);
+      const deviceId = input && typeof input === 'object' ? (input as Record<string, unknown>).deviceId : undefined;
+      return typeof deviceId === 'string' && this.access ? this.access.accept(deviceId) : { ok: false };
+    });
+    ipcMain.handle('mac-link:pending-reject', async(event, input: unknown) => {
+      this.requireTrusted(event);
+      const deviceId = input && typeof input === 'object' ? (input as Record<string, unknown>).deviceId : undefined;
+      return typeof deviceId === 'string' && this.access ? this.access.reject(deviceId) : { ok: false };
+    });
+    ipcMain.handle('mac-link:own-fingerprint', (event) => {
+      this.requireTrusted(event);
+      return this.access?.ownFingerprint() ?? null;
+    });
+    ipcMain.handle('mac-link:access-request', async(event, input: unknown) => {
+      this.requireTrusted(event);
+      const value = input && typeof input === 'object' ? input as Record<string, unknown> : {};
+      return this.access && typeof value.address === 'string'
+        ? this.access.requestAccess(value.address, typeof value.displayName === 'string' ? value.displayName : undefined)
+        : { ok: false, message: 'Select a Mac on the local network.' };
     });
     ipcMain.handle('mac-link:revoke', async(event, input: unknown) => {
       this.requireTrusted(event);
@@ -100,6 +131,21 @@ export class MacPairingIpcController {
         continue;
       }
       window.send('mac-link:changed', peers);
+    }
+  }
+
+  private broadcastAccessEvent(event: MacAccessEvent): void {
+    const channel = event.type === 'pending-added'
+      ? 'mac-link:pending-added'
+      : event.type === 'key-mismatch'
+        ? 'mac-link:key-mismatch'
+        : 'mac-link:access-status';
+    for (const window of [...this.windows]) {
+      if (window.isDestroyed() || !/^(file:|app:)/.test(window.getURL())) {
+        this.windows.delete(window);
+        continue;
+      }
+      window.send(channel, event.type === 'pending-added' ? event.peer : event);
     }
   }
 }

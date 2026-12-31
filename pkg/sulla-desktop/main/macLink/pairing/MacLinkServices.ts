@@ -6,6 +6,7 @@
 import type { PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
 import type { MacLinkEndpointHost } from '../link/LinkRoute';
 import type { MacPairingService } from './MacPairingService';
+import type { MacAccessService } from './MacAccessService';
 import type { TailnetProvider, TailnetProviderRegistry } from './TailnetProvider';
 import type { LanBonjourAdvertiser } from './LanBonjourAdvertiser';
 import type { LanBonjourPeerProvider } from './LanBonjourPeerProvider';
@@ -21,6 +22,7 @@ export class MacLinkServices {
     readonly tailnetProvider: TailnetProvider,
     readonly tailnetProviderRegistry?: TailnetProviderRegistry,
     readonly macLinkEndpointHost?: MacLinkEndpointHost,
+    readonly access?: MacAccessService,
     readonly lanBonjourAdvertiser?: LanBonjourAdvertiser,
     readonly lanBonjourPeerProvider?: LanBonjourPeerProvider,
   ) {}

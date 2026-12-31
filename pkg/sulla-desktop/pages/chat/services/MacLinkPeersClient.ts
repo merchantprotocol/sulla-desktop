@@ -10,10 +10,29 @@ export type MacLinkPeer = {
   name: string;
   platform: string;
   pairedAt: string | number;
+  trustSource: 'lan-accepted' | 'sulla-account' | 'code';
+  grants: Readonly<{ useThisMac: boolean; thisMacCanUse: boolean }>;
+  isOtherAccount: boolean;
   online: boolean;
   route: MacLinkRoute;
   lastSeenAt: string | number;
   rttMs?: number;
+};
+
+export type MacLinkPendingPeer = {
+  deviceId: string;
+  displayName: string;
+  keyFingerprint: string;
+  sourceAddress: string;
+  firstSeen: string | number;
+  grants: Readonly<{ useThisMac: false; thisMacCanUse: false }>;
+};
+
+export type MacLinkAccessStatus = {
+  type: 'access-status';
+  deviceId: string;
+  state: 'pending' | 'accepted' | 'rejected' | 'expired' | 'error';
+  message?: string;
 };
 
 export type MacLinkDiscovery = {
@@ -58,6 +77,26 @@ export class MacLinkPeersClient {
     return this.ipc.invoke('mac-link:peers') as Promise<MacLinkPeer[]>;
   }
 
+  pendingPeers(): Promise<MacLinkPendingPeer[]> {
+    return this.ipc.invoke('mac-link:pending-list') as Promise<MacLinkPendingPeer[]>;
+  }
+
+  requestAccess(address: string, displayName?: string): Promise<{ ok: boolean; deviceId?: string; fingerprint?: string; message?: string }> {
+    return this.ipc.invoke('mac-link:access-request', { address, displayName }) as Promise<{ ok: boolean; deviceId?: string; fingerprint?: string; message?: string }>;
+  }
+
+  acceptPending(deviceId: string): Promise<{ ok: boolean; reason?: string }> {
+    return this.ipc.invoke('mac-link:pending-accept', { deviceId }) as Promise<{ ok: boolean; reason?: string }>;
+  }
+
+  rejectPending(deviceId: string): Promise<{ ok: boolean }> {
+    return this.ipc.invoke('mac-link:pending-reject', { deviceId }) as Promise<{ ok: boolean }>;
+  }
+
+  ownFingerprint(): Promise<string | null> {
+    return this.ipc.invoke('mac-link:own-fingerprint') as Promise<string | null>;
+  }
+
   revoke(deviceId: string): Promise<void> {
     return this.ipc.invoke('mac-link:revoke', { deviceId }) as Promise<void>;
   }
@@ -72,5 +111,27 @@ export class MacLinkPeersClient {
     };
     this.ipc.on('mac-link:changed', onChanged);
     return () => { this.ipc.removeListener('mac-link:changed', onChanged); };
+  }
+
+  subscribePending(listener: (peer: MacLinkPendingPeer) => void): () => void {
+    const onPending = (_event: unknown, peer: unknown): void => {
+      if (peer && typeof peer === 'object') listener(peer as MacLinkPendingPeer);
+    };
+    this.ipc.on('mac-link:pending-added', onPending);
+    return () => { this.ipc.removeListener('mac-link:pending-added', onPending); };
+  }
+
+  subscribeKeyMismatch(listener: (event: unknown) => void): () => void {
+    const onMismatch = (_event: unknown, value: unknown): void => listener(value);
+    this.ipc.on('mac-link:key-mismatch', onMismatch);
+    return () => { this.ipc.removeListener('mac-link:key-mismatch', onMismatch); };
+  }
+
+  subscribeAccessStatus(listener: (event: MacLinkAccessStatus) => void): () => void {
+    const onStatus = (_event: unknown, value: unknown): void => {
+      if (value && typeof value === 'object' && (value as Record<string, unknown>).type === 'access-status') listener(value as MacLinkAccessStatus);
+    };
+    this.ipc.on('mac-link:access-status', onStatus);
+    return () => { this.ipc.removeListener('mac-link:access-status', onStatus); };
   }
 }

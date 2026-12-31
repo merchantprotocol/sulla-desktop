@@ -12,6 +12,10 @@ import { MAC_LINK_SIGNATURE_PURPOSE } from '../MacLinkContract';
 import { remoteAccessProvider } from '../../remoteWeb/RemoteAccessServiceProvider';
 import { SullaTailscale } from '../../tailscale/SullaTailscale';
 import { FilePeerDirectory } from './FilePeerDirectory';
+import { PendingPeerRequests } from './PendingPeerRequests';
+import { MacAccessProtocol } from './MacAccessProtocol';
+import { MacAccessService } from './MacAccessService';
+import { NullAccountDeviceApprovals } from './AccountDeviceApprovals';
 import { DeviceKeyPeerAuthenticator } from './DeviceKeyPeerAuthenticator';
 import { MacLinkServices } from './MacLinkServices';
 import { MacPairingIpcController } from './MacPairingIpcController';
@@ -67,6 +71,18 @@ export class MacPairingServiceProvider {
     const lanBonjourPeerProvider = new LanBonjourPeerProvider(
       () => identity.deviceId(), directory, lanBonjourRuntime, process.platform, console, lanPowerMonitor,
     );
+    const access = new MacAccessService(
+      directory,
+      new PendingPeerRequests(new PrivateFile(() => app.getPath('userData'), 'mac-link-pending.json')),
+      new MacAccessProtocol({
+        publicKey: () => getDevicePublicKey(),
+        signBytes: message => desktopDeviceIdentity().signBytes(message),
+      }),
+      identity,
+      http,
+      remoteAccessProvider.getAuth(),
+      new NullAccountDeviceApprovals(),
+    );
     const pairing = new MacPairingService(
       directory,
       authenticator,
@@ -82,6 +98,7 @@ export class MacPairingServiceProvider {
       lanBonjourAdvertiser,
       lanBonjourPeerProvider,
     );
+    pairing.setPendingAccessRequestsProvider(() => access.hasPendingStatusRequests());
 
     const endpointHost = new RemoteAccessMacLinkEndpointHost(remoteAccessProvider.getCoordinator());
     this.networkTrust.registerLanLinkSurface(pairing);
@@ -92,6 +109,7 @@ export class MacPairingServiceProvider {
       tailnetProvider,
       tailnetRegistry,
       endpointHost,
+      access,
       lanBonjourAdvertiser,
       lanBonjourPeerProvider,
     ));
@@ -103,7 +121,8 @@ export class MacPairingServiceProvider {
     });
     SullaTailscale.instance().onBeforeDaemonStop(() => pairing.stopTailnetForwarding());
     void pairing.initialize().catch(error => console.error('[MacPairingService] Could not restore the restricted LAN listener.', error));
-    new MacPairingIpcController(directory, pairing).register();
+    void access.initialize().catch(error => console.error('[MacAccessService] Could not initialize access state.', error));
+    new MacPairingIpcController(directory, pairing, access).register();
   }
 }
 

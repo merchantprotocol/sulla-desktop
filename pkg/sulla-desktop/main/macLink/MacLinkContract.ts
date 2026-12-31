@@ -31,6 +31,12 @@ export interface LinkPeer {
   platform: 'darwin' | 'win32' | 'linux';
   /** Fingerprint of the peer's device public key pinned at pairing. */
   keyFingerprint: string;
+  /** Trust provenance recorded by this Mac. */
+  readonly trustSource: 'lan-accepted' | 'sulla-account' | 'code';
+  /** Permissions from this Mac's point of view; copied read-only to callers. */
+  readonly grants: Readonly<{ useThisMac: boolean; thisMacCanUse: boolean }>;
+  /** True until this peer is confirmed to belong to this Sulla account. */
+  readonly isOtherAccount: boolean;
   /** Tailscale login that owned the peer at pairing; a different login is refused. */
   tailnetLogin: string;
   pairedAt: number;
@@ -130,11 +136,12 @@ export type MacLinkEvent =
   | { type: 'consumed'; deviceId: PeerDeviceId; id: string; channel: LinkChannel; seq: number }
   | { type: 'expired'; deviceId: PeerDeviceId; id: string; channel: LinkChannel }
   /** v1.1: a handler threw on every bounded retry (5, backoff); the envelope was set aside so the channel keeps moving. */
-  | { type: 'dead-letter'; deviceId: PeerDeviceId; id: string; channel: LinkChannel; error: string };
+  | { type: 'dead-letter'; deviceId: PeerDeviceId; id: string; channel: LinkChannel; error: string }
+  | { type: 'not-granted'; deviceId: PeerDeviceId; id: string; channel: LinkChannel; error: 'not_granted' };
 
 export class MacLinkError extends Error {
   constructor(
-    readonly code: 'not_paired' | 'revoked' | 'body_too_large' | 'secret_detected' | 'self_target' | 'closed' | 'offline',
+    readonly code: 'not_paired' | 'revoked' | 'not_granted' | 'body_too_large' | 'secret_detected' | 'self_target' | 'closed' | 'offline',
     message: string,
   ) {
     super(message);

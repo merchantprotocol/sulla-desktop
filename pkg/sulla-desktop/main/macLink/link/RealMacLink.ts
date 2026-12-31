@@ -238,6 +238,7 @@ export class RealMacLink implements MacLink {
     const peer = this.directory.get(to);
     if (!peer || !this.peersById.has(to)) throw new MacLinkError('not_paired', `Device ${ to } is not paired`);
     if (peer.revokedAt) throw new MacLinkError('revoked', `Device ${ to } has been revoked`);
+    if (!peer.grants.thisMacCanUse) throw new MacLinkError('not_granted', `Device ${ to } has not granted this Mac access`);
     if (this.peerEpochs.get(to) !== peer.epoch) throw new MacLinkError('offline', `Device ${ to } is reconnecting after pairing changed`);
     return peer;
   }
@@ -271,6 +272,15 @@ export class RealMacLink implements MacLink {
 
   private async onDirectoryChanged(records: PairedPeerRecord[]): Promise<void> {
     if (this.closed) return;
+    for (const record of records) {
+      if (!record.revokedAt) continue;
+      const previous = this.peersById.get(record.deviceId);
+      if (!previous || (previous.grants.useThisMac === record.grants.useThisMac &&
+          previous.grants.thisMacCanUse === record.grants.thisMacCanUse)) continue;
+      const updated = this.toLinkPeer(record, previous);
+      this.peersById.set(record.deviceId, updated);
+      this.emit({ type: 'peer-updated', peer: { ...updated } });
+    }
     const active = new Set(records.filter(peer => !peer.revokedAt).map(peer => peer.deviceId));
     for (const deviceId of [...this.peersById.keys()]) {
       if (active.has(deviceId)) continue;
@@ -500,6 +510,10 @@ export class RealMacLink implements MacLink {
     }
     if (frame.kind === 'eph') {
       if (frame.frame.from !== peerId || frame.frame.to !== this.localId) return;
+      if ((frame.frame.channel === 'chat' || frame.frame.channel === 'jobs') && !paired.grants.useThisMac) {
+        this.emit({ type: 'not-granted', deviceId: peerId, id: '', channel: frame.frame.channel, error: 'not_granted' });
+        return;
+      }
       const body = frame.frame.body as LinkStreamPosition;
       if (!body || typeof body.streamId !== 'string' || !body.streamId || !Number.isSafeInteger(body.offset) || body.offset < 0) return;
       try { this.bodyGuard.encode(frame.frame.body) } catch { return }
@@ -674,6 +688,11 @@ export class RealMacLink implements MacLink {
     const paired = this.directory.get(peerId);
     if (!paired || paired.revokedAt || paired.epoch !== envelope.epoch || this.revoked.has(peerId) || this.revoking.has(peerId)) return;
     const urgent = !!envelope.urgent;
+    if (!paired.grants.thisMacCanUse) {
+      const result = await this.journal.markOutgoingDeadLetter(peerId, envelope.channel, envelope.epoch, urgent, envelope.seq, 'not_granted');
+      if (result?.newlyDeadLettered) this.emit({ type: 'dead-letter', deviceId: peerId, id: result.id, channel: envelope.channel, error: 'not_granted' });
+      return;
+    }
     const expiry = this.journal.expiresAt(peerId, envelope.epoch, envelope.id, envelope.seq);
     if (expiry !== null && expiry <= this.clock.now()) {
       const expired = await this.journal.expire(peerId, envelope.channel, envelope.epoch, urgent, envelope.seq, envelope.id);
@@ -802,6 +821,16 @@ export class RealMacLink implements MacLink {
         const envelope = this.journal.nextIncoming(peerId, channel, epoch, urgent);
         const handler = this.handlers.get(channel);
         if (!envelope || (envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE && !handler)) return;
+        const peer = this.directory.get(peerId);
+        if (envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE && (channel === 'chat' || channel === 'jobs') && !peer?.grants.useThisMac) {
+          const reason = 'not_granted';
+          const deadLettered = await this.journal.markDeadLetterIncoming(peerId, channel, epoch, urgent, envelope.seq, envelope.id, reason);
+          if (!deadLettered) return;
+          this.emit({ type: 'not-granted', deviceId: peerId, id: envelope.id, channel, error: 'not_granted' });
+          this.emit({ type: 'dead-letter', deviceId: peerId, id: envelope.id, channel, error: reason });
+          this.sendFrame(peerId, { kind: 'done', id: envelope.id, channel, epoch, urgent, seq: envelope.seq, deadLetter: reason });
+          continue;
+        }
         try {
           if (envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE) await handler!(envelope);
         } catch {
@@ -940,6 +969,9 @@ export class RealMacLink implements MacLink {
       name: record.name,
       platform: record.platform,
       keyFingerprint: record.keyFingerprint,
+      trustSource: record.trustSource,
+      grants: { ...record.grants },
+      isOtherAccount: record.isOtherAccount,
       tailnetLogin: record.tailnetLogin ?? '',
       pairedAt: record.pairedAt,
       online,

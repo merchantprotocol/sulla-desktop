@@ -20,6 +20,7 @@ import type { TailnetProvider } from './TailnetProvider';
 import type { TailnetProviderStatus } from './TailnetProvider';
 import { MacLinkTailnetForward } from './MacLinkTailnetForward';
 import { TailnetSocketAgent } from '../link/TailnetSocketAgent';
+import { PeerKeyFingerprint } from './PeerKeyFingerprint';
 import type { ILanLinkSurface } from '../network/NetworkTrustGate';
 import type { LanBonjourAdvertiser } from './LanBonjourAdvertiser';
 import type { LanBonjourPeerProvider } from './LanBonjourPeerProvider';
@@ -29,6 +30,9 @@ export interface PeerView {
   name: string;
   platform: 'darwin' | 'win32' | 'linux';
   pairedAt: number;
+  trustSource: PairedPeerRecord['trustSource'];
+  grants: PairedPeerRecord['grants'];
+  isOtherAccount: boolean;
   online: boolean;
   route: LinkRoute;
   lastSeenAt: number;
@@ -102,6 +106,8 @@ export class MacPairingService implements ILanLinkSurface {
     tailnetForward?: MacLinkTailnetForward,
     private readonly lanBonjourAdvertiser?: LanBonjourAdvertiser,
     private readonly lanBonjourPeerProvider?: LanBonjourPeerProvider,
+    private readonly fingerprints: PeerKeyFingerprint = new PeerKeyFingerprint(),
+    private hasPendingAccessRequests: () => boolean = () => false,
   ) {
     this.tailnetForward = tailnetForward ?? new MacLinkTailnetForward(tailnet);
   }
@@ -110,6 +116,8 @@ export class MacPairingService implements ILanLinkSurface {
     await this.auth.initialize();
     await this.reconcileMacLinkListener();
   }
+
+  setPendingAccessRequestsProvider(provider: () => boolean): void { this.hasPendingAccessRequests = provider }
 
   async discover(): Promise<TailnetMacDiscoveryResult> {
     const discovered = await this.discovery.discover();
@@ -144,11 +152,7 @@ export class MacPairingService implements ILanLinkSurface {
 
   async stop(): Promise<void> {
     this.networkTrusted = false;
-    this.macLinkListenerPort = undefined;
     this.syncLanDiscovery(false);
-    // Close the previously trusted LAN binds before resolving tailnet state.
-    // The reconciliation below can reopen only loopback/tailnet listeners.
-    await this.coordinator.stopMacLinkListener();
     await this.reconcileMacLinkListener();
   }
 
@@ -194,12 +198,12 @@ export class MacPairingService implements ILanLinkSurface {
 
   private async reconcileMacLinkListener(): Promise<void> {
     const hasActivePairing = this.auth.hasActiveMacPairing();
-    const hasPairedPeer = this.directory.list().some(peer => peer.revokedAt === undefined);
+    const hasPairedPeer = this.directory.list().some(peer => peer.revokedAt === undefined) || this.hasPendingAccessRequests();
     if (!hasActivePairing && this.pairingListenerExpiry) {
       clearTimeout(this.pairingListenerExpiry);
       this.pairingListenerExpiry = null;
     }
-    if (hasActivePairing || hasPairedPeer) {
+    if (hasActivePairing || hasPairedPeer || this.networkTrusted) {
       await this.ensureMacLinkListener();
       return;
     }
@@ -551,6 +555,9 @@ export class MacPairingService implements ILanLinkSurface {
       name: record.name,
       platform: record.platform,
       pairedAt: record.pairedAt,
+      trustSource: record.trustSource,
+      grants: { ...record.grants },
+      isOtherAccount: record.isOtherAccount,
       online: live?.online ?? false,
       route: live?.route ?? 'offline',
       lastSeenAt: live?.lastSeenAt ?? 0,
@@ -559,20 +566,24 @@ export class MacPairingService implements ILanLinkSurface {
   }
 
   private record(peer: PairRequest | PairResponse, tailnetLogin: string | null, epoch?: string, addresses?: string[], pairingRoute: 'tailnet' | 'lan' = 'lan'): PairedPeerRecord {
-    const key = Buffer.from(peer.publicKey, 'base64');
     return {
       deviceId: peer.deviceId,
       name: this.cleanName(peer.name),
       platform: peer.platform,
       publicKey: peer.publicKey,
-      keyFingerprint: crypto.createHash('sha256').update(key).digest('hex'),
+      keyFingerprint: this.fingerprints.compute(peer.publicKey),
       tailnetLogin: tailnetLogin?.trim().toLowerCase() ?? null,
       pairingRoute,
       dnsName: peer.dnsName.trim().toLowerCase().replace(/\.$/, ''),
+      trustSource: 'code',
+      grants: { useThisMac: true, thisMacCanUse: true },
+      grantSources: { useThisMac: ['code'], thisMacCanUse: ['code'] },
+      isOtherAccount: false,
       httpsPort: peer.httpsPort,
       addresses: this.normalizeAddresses(addresses ?? peer.addresses),
       pairedAt: Date.now(),
       epoch: 'epoch' in peer ? peer.epoch : (epoch ?? crypto.randomUUID()),
+      trustSources: ['code'],
     };
   }
 
