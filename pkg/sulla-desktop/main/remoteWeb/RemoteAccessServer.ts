@@ -315,7 +315,14 @@ export class RemoteAccessServer {
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const pathname = (req.url ?? '').split('?')[0];
     if (pathname === '/api/remote/v1/link') {
-      if (!this.isLoopbackAddress(req.socket.remoteAddress ?? '')) delete req.headers['tailscale-user-login'];
+      const tailnetLogin = this.header(req.headers['tailscale-user-login']);
+      if (Object.prototype.hasOwnProperty.call(req.headers, 'origin') ||
+          Object.prototype.hasOwnProperty.call(req.headers, 'cookie') ||
+          !this.isAllowedMacLinkHost(req.headers.host, tailnetLogin)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       const handler = this.macLinkUpgradeHandler;
       if (!handler) {
         socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
@@ -382,6 +389,24 @@ export class RemoteAccessServer {
     });
   }
 
+  private isAllowedMacLinkHost(header: string | undefined, tailnetLogin: string | null): boolean {
+    const port = this.macPairingPort ?? this.listeningPort;
+    if (port !== null && this.isAllowedLanHost(header, port)) return true;
+    if (!header || !tailnetLogin) return false;
+    try {
+      const parsed = new URL(`http://${header}`);
+      const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+      return !parsed.username && !parsed.password && parsed.pathname === '/' && !parsed.search && !parsed.hash &&
+        host.endsWith('.ts.net');
+    } catch { return false }
+  }
+
+  private header(value: string | string[] | undefined): string | null {
+    const first = Array.isArray(value) ? value[0] : value;
+    const normalized = typeof first === 'string' ? first.trim() : '';
+    return normalized || null;
+  }
+
   private selectLanHosts(): string[] {
     const addresses = new Set<string>();
     for (const values of Object.values(os.networkInterfaces())) {
@@ -402,11 +427,6 @@ export class RemoteAccessServer {
     });
   }
 
-  private isLoopbackAddress(address: string): boolean {
-    const normalized = address.trim().toLowerCase().replace(/^::ffff:/, '');
-    return normalized === '::1' || normalized === '127.0.0.1' || normalized.startsWith('127.');
-  }
-
   private isAllowedLanHost(header: string | undefined, port: number): boolean {
     if (!header || header.includes('@') || /[\s/\\]/.test(header)) return false;
     let host: string;
@@ -418,6 +438,7 @@ export class RemoteAccessServer {
       if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) return false;
     } catch { return false }
     if (hostPort !== null && hostPort !== port) return false;
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
     const localName = os.hostname().trim().toLowerCase().replace(/\.$/, '');
     if (host === localName || host === `${localName}.local`) return true;
     return this.selectLanHosts().includes(host);

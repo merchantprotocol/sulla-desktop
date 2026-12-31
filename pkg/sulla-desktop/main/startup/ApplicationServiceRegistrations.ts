@@ -13,6 +13,7 @@ import { getMCPServerHost } from '@pkg/main/MCPServerHost';
 import { headlessBrowserReaper } from '@pkg/main/HeadlessBrowserReaper';
 import { getSullaFilesWatcher } from '@pkg/main/sullaFilesWatcher';
 import { startRemoteChatMacLinkHost, stopRemoteChatMacLinkHost } from '@pkg/main/cloud/remoteChat/ipc';
+import { macLinkServiceProvider } from '@pkg/main/macLink/link/MacLinkServiceProvider';
 import type { AgentContainerPruneScheduler } from '@pkg/main/agentContainerPrune/AgentContainerPruneScheduler';
 import type { AgentDependencyIdleReclaimScheduler } from '@pkg/main/agentContainerLifecycle/AgentDependencyIdleReclaimScheduler';
 import Logging from '@pkg/utils/logging';
@@ -279,19 +280,15 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
     lifecycle.registerOnce('mac-link-chat-host', ['remote-web'],
       async() => {
         try {
-          // S2 owns this provider and may be absent on older epic bases. Its
-          // start is idempotent; this startup edge guarantees the chat handler
-          // is registered even when no renderer ever opens the capsule.
-          const providerPath = ['..', 'macLink', 'link', 'MacLinkServiceProvider'].join('/');
-          const providerModule = module.require(providerPath) as {
-            macLinkServiceProvider?: { configureFromInstalledServices(): Promise<unknown> };
-          };
-          const link = await providerModule.macLinkServiceProvider?.configureFromInstalledServices();
+          // Static import is required by the packaged main-process webpack bundle.
+          // This edge guarantees the chat handler is registered before renderer IPC.
+          const link = await macLinkServiceProvider.configureFromInstalledServices();
           if (!link) return;
           startRemoteChatMacLinkHost();
           console.log('[Background] MacLink chat host initialized');
-        } catch {
+        } catch (error) {
           // Keep legacy Cloud chat available if MacLink is not installed.
+          console.error('[Background] MacLink chat host initialization failed; Cloud chat remains available', error);
           console.warn('[Background] MacLink chat host unavailable; Cloud chat remains available');
         }
       },

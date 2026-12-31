@@ -92,7 +92,8 @@ export class RealMacLink implements MacLink {
     bodyGuard: SecretBodyGuard = new SecretBodyGuard(),
   ) {
     if (!authenticator || typeof authenticator.createChallenge !== 'function' ||
-        typeof authenticator.prove !== 'function' || typeof authenticator.verify !== 'function') {
+        typeof authenticator.prove !== 'function' || typeof authenticator.verify !== 'function' ||
+        typeof authenticator.proveTranscript !== 'function' || typeof authenticator.verifyTranscript !== 'function') {
       throw new TypeError('MacLink requires a PeerAuthenticator');
     }
     this.clock = clock;

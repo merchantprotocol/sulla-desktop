@@ -8,15 +8,12 @@ import path from 'node:path';
 
 import { NetworkResumeMonitor, type NetworkResumePowerSource, type NetworkStatusSource } from '../../cloud/networkResumeMonitor';
 import { desktopDeviceIdentity } from '../../cloud/device/DesktopDeviceIdentity';
-import { signDeviceMessageExact } from '../../cloud/deviceKey';
 import { MacLinkRegistry } from '../MacLinkRegistry';
-import { MAC_LINK_SIGNATURE_PURPOSE } from '../MacLinkContract';
 import type { PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
 import { MacLinkServices } from '../pairing/MacLinkServices';
 import { DirectLinkRoute, type LinkReconnectSignals } from './DirectLinkRoute';
 import { CloudRelayLinkRouteAdapter } from './CloudRelayLinkRouteAdapter';
 import { LinkJournal } from './LinkJournal';
-import { LinkTranscriptProofService } from './LinkTranscriptProofService';
 import { MacLinkStatsIpcController, type MacLinkIpcMain } from './MacLinkStatsIpcController';
 import { RealMacLink } from './RealMacLink';
 import { MAC_LINK_SOCKET_PATH, type LinkRoute, type MacLinkEndpointHost } from './LinkRoute';
@@ -121,14 +118,13 @@ export class MacLinkServiceProvider {
   async configureFromInstalledServices(): Promise<RealMacLink | undefined> {
     const services = MacLinkServices.current();
     if (!services) return undefined;
-    const endpointHost = (services as MacLinkServices & { macLinkEndpointHost?: MacLinkEndpointHost }).macLinkEndpointHost;
     await this.configure({
       peerDirectory: services.directory,
       peerAuthenticator: services.authenticator,
       localDevice: { deviceId: async() => (await desktopDeviceIdentity().deviceId()).value },
       userDataPath: app.getPath('userData'),
       tailnetProviders: services.tailnetProviderRegistry,
-      endpointHost,
+      endpointHost: services.macLinkEndpointHost,
     });
     return this.startConfigured();
   }
@@ -154,9 +150,9 @@ export class MacLinkServiceProvider {
     const clock = new SystemLinkClock();
     const journal = new LinkJournal(path.join(dependencies.userDataPath, 'mac-link', 'link.journal'));
     await journal.initialize();
-    const proofProvider = new LinkTranscriptProofService(dependencies.peerDirectory, {
-      sign: parts => signDeviceMessageExact(MAC_LINK_SIGNATURE_PURPOSE, [...parts]),
-    });
+    // Pairing owns the pinned-key authenticator; direct and Cloud use the same
+    // route-independent transcript verification path from that service.
+    const proofProvider = dependencies.peerAuthenticator;
     const reconnectSignals = dependencies.reconnectSignals ?? new ElectronLinkReconnectSignals();
     const direct = new DirectLinkRoute(
       dependencies.peerDirectory,
