@@ -15,7 +15,7 @@
 </template>
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { Compartment, EditorState } from '@codemirror/state';
+import { Compartment, EditorSelection, EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { textPatch, createEditor, type EditorCollaboration } from './codeMirror';
 import { DocumentLineEndings } from './DocumentLineEndings';
@@ -74,6 +74,13 @@ onMounted(build);
 watch(() => [props.live, props.sourceOnly] as const, build, { flush: 'post' });
 watch(() => [props.modelValue, props.readOnly] as const, ([value, readOnly]) => syncSource(value, readOnly));
 onBeforeUnmount(() => view?.destroy());
+function selectRange(from:number, to:number):void {
+  if (!view) return;
+  const length = view.state.doc.length;
+  view.dispatch({ selection: EditorSelection.range(Math.max(0, Math.min(from, length)), Math.max(0, Math.min(to, length))) });
+  view.focus();
+}
+defineExpose({ selectRange });
 </script>
 <style scoped>
 .editing-area-shell{min-height:420px}

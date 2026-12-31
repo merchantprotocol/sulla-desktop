@@ -1,0 +1,57 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { Schema, type DOMOutputSpec, type MarkSpec, type Node as ProseMirrorNode, type NodeSpec } from 'prosemirror-model';
+import { MarkdownSchema } from '../engine/MarkdownSchema';
+
+/** Adds view-only DOM serializers without changing the engine-owned schema contract. */
+export class RichMarkdownSchemaFactory {
+  constructor(private readonly engineSchema:Schema=MarkdownSchema){}
+
+  create():Schema{
+    const nodes:Record<string,NodeSpec>={},marks:Record<string,MarkSpec>={};
+    this.engineSchema.spec.nodes.forEach((name,spec)=>{nodes[name]={...spec,toDOM:spec.toDOM??(node=>this.nodeSpec(name,node))}});
+    this.engineSchema.spec.marks.forEach((name,spec)=>{marks[name]={...spec,toDOM:spec.toDOM??(mark=>this.markSpec(name,mark.attrs))}});
+    return new Schema({nodes,marks});
+  }
+
+  private nodeSpec(name:string,node:ProseMirrorNode):DOMOutputSpec{
+    switch(name){
+      case'paragraph':return['p',0];
+      case'heading':return[`h${Math.min(6,Math.max(1,Number(node.attrs.level)||1))}`,0];
+      case'blockquote':return['blockquote',0];
+      case'bulletList':return['ul',0];
+      case'orderedList':return['ol',node.attrs.order&&node.attrs.order!==1?{start:node.attrs.order}:{},0];
+      case'listItem':return['li',0];
+      case'codeBlock':return['pre',['code',0]];
+      case'horizontalRule':return['hr'];
+      case'table':return['table',0];
+      case'tableRow':return['tr',0];
+      case'tableHeader':return['th',0];
+      case'tableCell':return['td',0];
+      case'hardBreak':return['br'];
+      case'image':return['img',{src:String(node.attrs.src??''),alt:String(node.attrs.alt??''),...(node.attrs.title?{title:String(node.attrs.title)}:{})}];
+      case'htmlBlock':return['div',{class:'rich-opaque-chip','contenteditable':'false'},'HTML block'];
+      case'htmlInline':return['span',{class:'rich-opaque-chip','contenteditable':'false'},'Inline HTML'];
+      case'footnoteRef':return['span',{class:'rich-opaque-chip','contenteditable':'false'},'Footnote reference'];
+      case'footnoteDef':return['div',{class:'rich-opaque-chip','contenteditable':'false'},'Footnote definition'];
+      case'frontMatter':return['div',{class:'rich-opaque-chip','contenteditable':'false'},'Document properties'];
+      case'mathInline':return['span',{class:'rich-opaque-chip','contenteditable':'false'},'Inline math'];
+      case'mathBlock':return['div',{class:'rich-opaque-chip','contenteditable':'false'},'Math block'];
+      case'refLink':return['span',{class:'rich-opaque-chip','contenteditable':'false'},'Reference link'];
+      case'rawUnknown':return['span',{class:'rich-opaque-chip','contenteditable':'false'},'Unsupported syntax'];
+      default:return[node.isInline?'span':'div',0];
+    }
+  }
+
+  private markSpec(name:string,attrs:Record<string,unknown>):DOMOutputSpec{
+    if(name==='strong')return['strong',0];
+    if(name==='em')return['em',0];
+    if(name==='strike')return['s',0];
+    if(name==='code')return['code',0];
+    if(name==='link')return['a',{href:String(attrs.href??''),...(attrs.title?{title:String(attrs.title)}:{})},0];
+    return['span',0];
+  }
+}
