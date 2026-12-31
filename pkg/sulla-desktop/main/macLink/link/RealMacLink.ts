@@ -839,7 +839,7 @@ export class RealMacLink implements MacLink {
           continue;
         }
         const peer = this.directory.get(peerId);
-        if (!peer || !this.hasChannelGrant(peer, channel, 'inbound') || (!handler && !this.isKnownChannel(channel))) {
+        if (!peer || !this.hasChannelGrant(peer, channel, 'inbound') || (!handler && !this.waitsForHandler(channel))) {
           const deadLettered = await this.deadLetterIncoming(peerId, envelope, 'not_granted');
           if (!deadLettered) return;
           continue;
@@ -888,6 +888,11 @@ export class RealMacLink implements MacLink {
   /** Channels this build understands; anything else from a peer is refused before journaling. */
   private isKnownChannel(channel: LinkChannel): boolean {
     return channel === 'control' || channel === 'chat' || channel === 'jobs' || this.isReplyChannel(channel);
+  }
+
+  /** Known channels whose handler registers later in startup; 'control' has no consumer in this build, so it never waits. */
+  private waitsForHandler(channel: LinkChannel): boolean {
+    return channel !== 'control' && this.isKnownChannel(channel);
   }
 
   private isReplyChannel(channel: LinkChannel): boolean {
