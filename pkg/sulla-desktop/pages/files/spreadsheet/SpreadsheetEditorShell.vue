@@ -91,14 +91,14 @@
     <section v-if="state.remoteUpdate" class="spreadsheet-remote-update" role="status">
       <div class="spreadsheet-remote-update-copy">
         <b>Sulla updated this file</b>
-        <span v-if="state.remoteUpdate.hasLocalEdits"> while you had it open. Your unsaved edits are still here.</span>
+        <span v-if="state.remoteUpdate.hasLocalEdits"> while you had it open. Your unsaved edits are still here; choose Keep mine to save them over that version, or Use Sulla’s version to discard them.</span>
         <span v-else-if="state.remoteUpdate.refreshed"> while you had it open. The grid now shows the latest workbook.</span>
         <span v-else> while you had it open. The latest version could not be loaded; the current grid is unchanged.</span>
       </div>
       <div class="spreadsheet-remote-update-actions">
-        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" @click="keepMine">Keep mine</button>
-        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" class="primary" @click="reloadRemote">Use Sulla’s version</button>
-        <button v-else-if="!state.remoteUpdate.refreshed" type="button" class="primary" @click="reloadRemote">Retry refresh</button>
+        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" :disabled="state.remoteUpdateResolving" @click="keepMine">Keep mine</button>
+        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" class="primary" :disabled="state.remoteUpdateResolving" @click="reloadRemote">Use Sulla’s version</button>
+        <button v-else-if="!state.remoteUpdate.refreshed" type="button" class="primary" :disabled="state.remoteUpdateResolving" @click="reloadRemote">Retry refresh</button>
         <button v-else type="button" @click="controller.dismissRemoteUpdate()">Dismiss</button>
       </div>
     </section>
@@ -312,6 +312,7 @@ const state = ref<SpreadsheetEditorSnapshot>({
   error:'',
   notice:'',
   remoteUpdate:null,
+  remoteUpdateResolving:false,
   databaseAvailable:false,
   databaseRevision:0,
 });
@@ -517,12 +518,10 @@ function saveNow():void {
 }
 
 function keepMine():void {
-  if (!window.confirm('Save your version over Sulla’s update? Sulla’s version stays in this file’s history.')) return;
   void controller.keepMine();
 }
 
 function reloadRemote():void {
-  if (state.value.remoteUpdate?.hasLocalEdits && !window.confirm('Use Sulla’s version and discard your unsaved spreadsheet edits?')) return;
   void controller.reloadRemote();
 }
 
