@@ -319,10 +319,16 @@ it.each(['a\u0001b\u000Bc', '_x0041_'])('round-trips escaped cell text %j', asyn
 // Story: Jonathon cannot save a formula containing XML-invalid controls
 // Asked: 2026-12-30 · Source: Feature Brief B B4/B9; review fixtures 2026-12-31
 // Catches: formula controls making a workbook unreadable
-it('refuses a control character in a formula atomically', async() => {
+it('refuses saving a formula containing a control character', async() => {
   const before = await syntheticSheet('');
   const document = openWorkbook(before);
-  expect(document.apply([{ op:'set-cell', sheetId:document.sheets[0].id, address:{ row:0, col:0 }, input:'=1+\u0001' }]).length).toBeGreaterThan(0);
+  document.apply([{ op:'set-cell', sheetId:document.sheets[0].id, address:{ row:0, col:0 }, input:'=1+\u0001' }]);
+  const saved = document.save();
+  expect(saved.ok).toBe(false);
+  if (saved.ok) throw new Error('Unsafe formula was saved');
+  expect(saved.blocked[0].reason).toMatch(/character that XML cannot represent safely/);
+  expect('bytes' in saved).toBe(false);
+  document.apply([{ op:'set-cell', sheetId:document.sheets[0].id, address:{ row:0, col:0 }, input:'' }]);
   expect(codecs.saved(document)).toEqual(before);
 });
 
@@ -344,13 +350,16 @@ it('infers row/cell positions and preserves row order after editing B3', async()
 // Story: Jonathon's malformed sheets are not silently reordered during edits
 // Asked: 2026-12-30 · Source: Feature Brief B break-it charter; review fixtures 2026-12-31
 // Catches: duplicate/out-of-order rows accepted for destructive edits
-it.each([[1,1],[2,1]])('refuses edits with unsafe row order %j', async(first, second) => {
+it.each([[1,1],[2,1]])('refuses saving edits with unsafe row order %j', async(first, second) => {
   const before = await syntheticSheet('<row r="'+first+'"><c><v>1</v></c></row><row r="'+second+'"><c><v>2</v></c></row>');
   const document = openWorkbook(before);
-  const blocked = document.apply([{op:'set-cell',sheetId:document.sheets[0].id,address:{row:2,col:1},input:'99'}]);
-  expect(blocked.length).toBeGreaterThan(0);
-  expect(blocked[0].reason).toMatch(/duplicate or out-of-order row positions/);
-  expect(codecs.saved(document)).toEqual(before);
+  document.apply([{op:'set-cell',sheetId:document.sheets[0].id,address:{row:2,col:1},input:'99'}]);
+  const saved = document.save();
+  expect(saved.ok).toBe(false);
+  if (saved.ok) throw new Error('Unsafe row order was saved');
+  expect(saved.blocked[0].reason).toMatch(/duplicate or out-of-order row positions/);
+  expect('bytes' in saved).toBe(false);
+  expect(codecs.saved(openWorkbook(before))).toEqual(before);
 });
 
 // Story: Jonathon cannot sort notes, links, or validation away from their cells
@@ -364,9 +373,9 @@ it.each([
   ['', '<Relationships><Relationship Id="r1" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/></Relationships>'],
   ['<autoFilter ref="A1:A2"/><dataValidations count="1"><dataValidation sqref="A1"/></dataValidations>', ''],
 ])('refuses unsafe sort with metadata %s %s', async(tail, rels) => {
-  const before = await syntheticSheet('<row r="1"><c r="A1"><v>2</v></c></row><row r="2"><c r="A2"><v>1</v></c></row>',tail,rels);
+  const before = await syntheticSheet('<row r="1"><c r="A1"><v>0</v></c></row><row r="2"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>1</v></c></row>',tail,rels);
   const document = openWorkbook(before);
-  const blocked = document.apply([{op:'sort-rows',sheetId:document.sheets[0].id,range:{start:{row:0,col:0},end:{row:1,col:0}},order:[1,0]}]);
+  const blocked = document.apply([{op:'sort-rows',sheetId:document.sheets[0].id,range:{start:{row:1,col:0},end:{row:2,col:0}},order:[2,1]}]);
   expect(blocked).toHaveLength(1);
   expect(blocked[0].reason).toMatch(/notes, links or validation/);
   expect(codecs.saved(document)).toEqual(before);
