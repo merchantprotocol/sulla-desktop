@@ -56,7 +56,11 @@ agent works on. This folder holds the core classes; the launcher,
    workspace. The main checkout is detached so every branch is free.
 3. **Attach** (`BranchWorktreeManager.attach(workspace, branch, jobId)`):
    take the writer lease, refresh origin refs (`WorkspaceOriginRefresher`,
-   outside any lock), then under `git.lock` only `git worktree add` at
+   outside any lock), then under `git.lock` add the worktree without checkout;
+   after its admin dir is resolved and prepared for the base owner, checkout
+   and sparse-checkout commands run as that owner. Attach paths resolve the
+   admin dir from the validated `.git` gitfile, never from the basename. An
+   existing path with invalid metadata is preserved and fails closed. Add at
    `<root>/wt/<branch-slug>` (existing local branch, fast-forwarded first
    when origin is strictly ahead, left alone and reported `diverged` when
    both moved; else tracked from origin; else new from `base`/origin's
@@ -108,6 +112,24 @@ after a VM restart). Session dirs sit under `ws-<slug>/`, so the launcher's
 per-agent sweeps never match them. Job ids contain no `.`, so `.` separates
 a session id from its per-lifecycle suffix and the sweeper can always map a
 leftover dir back to its owner.
+
+**Shared Git metadata.** The main `.git` directory is root-owned `0750`;
+`config`, `hooks`, `info`, and `packed-refs` are root-owned and read-only
+(`config`/metadata files `0644`, hook/info directories `0755`). The root
+workspace refresher runs `fetch --prune` and `pack-refs --all --prune`, then
+reasserts the protected config/ref-file modes. Only `objects`, `refs`, and
+`logs` are group-shared (`02770` directories, `0660` regular files), while
+`.git/worktrees` is base-owned `02750` and each worktree admin directory is
+session-owned `02750` (`config.worktree`, when present, stays root-owned).
+Each admin directory is resolved from the worktree's validated `.git` gitfile
+and checked against its `gitdir` back-pointer and `commondir`; it is not
+guessed from the worktree basename. Git commands that inspect or change a
+worktree run as that worktree's owner with the common dir and configuration
+environment pinned explicitly. The protected common config sets
+`push.default=current` and `push.autoSetupRemote=false`, and removes any old
+`fetch.prune` value. The root `WorkspaceOriginRefresher` alone runs
+`fetch --prune` and packs refs; sessions must not run `fetch --prune` or
+`branch -d`, because packed refs and common refs are root-owned/read-only.
 
 **Image.** The in-container `sulla` CLI reads `SULLA_AGENT_SESSION_DIR` from
 its own environment or, when an agent shell scrubbed it (Codex), from the
@@ -335,7 +357,8 @@ into its own node_modules.
 
 Inside `<root>`: `main/` (checkout), `main.tmp/` (clone in progress),
 `wt/<slug>/` (writer worktrees), `wt-ro/<slug>/` (reader worktrees),
-`.sulla/` (leases, locks, install marker, git `HOME`, `rescue/`). The root is
+`.sulla/` (leases, locks, install marker, `rescue/`). Git commands use a
+scrubbed nonexistent `HOME`/`XDG_CONFIG_HOME` and `/dev/null` excludes. The root is
 bind-mounted at the **same path** inside the container, because git worktree
 metadata stores absolute paths. Branch slugs are readable plus an 8-char hash,
 so `feature/a` and `feature-a` never collide.
@@ -408,9 +431,14 @@ running ones to drain.
   that takes the lease over (no lease, or a lease of a job the probe reports
   dead; never a job re-acquiring its own lease) an `index.lock`/`HEAD.lock`
   older than a minute is removed, unless a git process is still running in
-  that worktree. A worktree left
-  half-created by a crash during `worktree add` is unlocked, pruned and
-  rebuilt; a killed clone leaves only `main.tmp/`, discarded next ensure.
+  that worktree. A newly added worktree stays locked as `sulla-initializing`
+  until checkout/reset, permissions, and config validation all succeed; a
+  validated interrupted initialization is removed and recreated only when
+  the path is root- or checkout-owned. Session-owned or unrecognized paths
+  fail closed and are never wiped. A stale registration whose worktree path
+  is absent is unlocked and pruned. An existing partial path with invalid
+  gitfile/admin metadata is preserved and fails closed rather than being
+  wiped; a killed clone leaves only `main.tmp/`, discarded next ensure.
 - **150 agents joining within 10 s**: one in-flight ensure per repo per
   process, plus `ensure.lock` and re-checks inside it across processes:
   exactly one container, one clone, one install (the install re-checks its
@@ -432,7 +460,9 @@ running ones to drain.
   itself fails the sessions are resumed (`kill -CONT -1`). Every worktree's branch is recorded; local-only work (worktrees
   unpushed, dirty or not inspectable) is saved to
   `.sulla/rescue/<timestamp>/` (a `git bundle` of unpushed commits, a binary
-  patch of uncommitted changes, a tarball of untracked files), and every
+  patch of uncommitted changes, a tarball of untracked files). Git outputs
+  are redirected into a root-owned `0700` staging directory; untracked files
+  are read by `tar` as the worktree owner. Every
   other local branch origin lacks plus every stash entry goes into
   `refs.bundle` (stashes as `refs/sulla-rescue/stash-<n>`); all are
   reported in `rescued` (`kind: worktree | branch | stash`). Then, under
@@ -447,16 +477,12 @@ running ones to drain.
 
 ## Known limits
 
-- **Session secrets are not isolated from each other (accepted).** Every
-  session in a workspace container runs as the same uid, so an agent that
-  names another session's dir in `SULLA_AGENT_SESSION_DIR` (and drops its
-  own `SULLA_TOOL_SESSION`) can read that session's lease. Jonathon ruled
-  that all agents are one Sulla, so cross-session reads are an accepted
-  trade-off; real isolation needs a per-session uid. No extra CLI guard was
-  added: `load_sulla_api_token` already refuses a dir whose leases do not
-  match the caller's `SULLA_TOOL_SESSION` (exit 77, "No current lease"), and
-  any guard keyed on `SULLA_TOOL_SESSION` is bypassed by unsetting it, since
-  the walk only recovers it from ancestors that set it.
+- **Session state uses per-session UIDs.** Secret and provider-file
+  directories are owner-only; provider files are owner-readable only. Shared
+  workspace sessions still share the workspace GID for Git's shared object
+  and ref stores, so shared worktree content and package-store access must
+  remain group-readable but not group-writable. Read-only `runShared` commands
+  drop to an unprivileged uid before running branch scripts.
 - `SharedWorkspaceLiveSessions` and the stale recycler only see sessions of
   this app process (one desktop app per VM).
 

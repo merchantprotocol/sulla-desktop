@@ -14,6 +14,7 @@ import {
   removeGuestPathAtomic,
   writeGuestFileAtomic,
 } from './GuestRuntimeTransport';
+import type { GuestRuntimeIdentity } from './GuestRuntimeTransport';
 import { ContainerLifecycleLostError } from '../languagemodels/cliFaultRecovery';
 
 import type {
@@ -51,7 +52,11 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
   private readonly contentFiles = new Map<string, Promise<{ storageTarget: string; providerTarget: string }>>();
   private disposed = false;
 
-  private constructor(storageRoot: string, containerPath: string = CONTAINER_PROVIDER_FILES_PATH) {
+  private constructor(
+    storageRoot: string,
+    containerPath: string = CONTAINER_PROVIDER_FILES_PATH,
+    private readonly owner?: GuestRuntimeIdentity,
+  ) {
     this.storageRoot = storageRoot;
     this.containerPath = containerPath;
     this.bindMount = `${ this.storageRoot }:${ this.containerPath }:ro`;
@@ -68,16 +73,22 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
    */
   static async create(
     storageParent = GUEST_PROVIDER_FILES_ROOT,
-    options: { containerParent?: string; prefix?: string } = {},
+    options: { containerParent?: string; prefix?: string; owner?: GuestRuntimeIdentity } = {},
   ): Promise<ContainerProviderFileTransport> {
-    const storageRoot = await createGuestRuntimeDirectory(storageParent, options.prefix ?? 'container-');
-    // The provider runs as a different UID. Allow traversal without directory
-    // listing; the Docker bind remains read-only.
-    await chmodGuestPath(storageRoot, 0o711);
-    if (!options.containerParent) return new ContainerProviderFileTransport(storageRoot);
+    const storageRoot = await createGuestRuntimeDirectory(storageParent, options.prefix ?? 'container-', {
+      // Shared workspace containers run provider processes as per-session uids;
+      // preserve a traversable parent while the trusted guest uid creates files.
+      ...(options.containerParent ? { parentMode: 0o711 } : {}),
+      ...(options.owner ? { owner: options.owner } : {}),
+    });
+    // A single-agent provider uses the container's separate uid, so allow
+    // traversal without directory listing. Shared-session directories stay
+    // owner-only for the provider's session uid; both binds are read-only.
+    if (!options.owner) await chmodGuestPath(storageRoot, 0o711);
+    if (!options.containerParent) return new ContainerProviderFileTransport(storageRoot, undefined, options.owner);
     const containerPath = path.posix.join(options.containerParent, path.posix.basename(storageRoot));
     assertWorkspacePath(options.containerParent, containerPath);
-    return new ContainerProviderFileTransport(storageRoot, containerPath);
+    return new ContainerProviderFileTransport(storageRoot, containerPath, options.owner);
   }
 
   /** Reopens the exact bind source of a retained container after the guest was restarted. */
@@ -98,7 +109,9 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
     if (this.disposed) {
       throw new ContainerLifecycleLostError(new Error('Container provider files were released when the agent container lifecycle ended'));
     }
-    const mode = ((request.mode ?? 0o600) & 0o700) | 0o044;
+    // Shared session files are owner-readable only; sibling UIDs share a GID
+    // and must not inherit read access to another session's bearer material.
+    const mode = this.owner ? 0o400 : ((request.mode ?? 0o600) & 0o700) | 0o044;
     // Only the system prompt repeats turn after turn; attachments and MCP
     // configs are one-off and keep their delete-on-dispose lifetime.
     if (request.purpose !== 'system-prompt') return this.writeOnce(request, mode);
@@ -109,7 +122,7 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
     if (!cached) {
       cached = (async() => {
         const { storageTarget, providerTarget } = this.targetsFor(`${ digest }-system-prompt.md`);
-        await writeGuestFileAtomic(storageTarget, request.data, mode);
+        await writeGuestFileAtomic(storageTarget, request.data, mode, this.owner);
         return { storageTarget, providerTarget };
       })();
       this.contentFiles.set(cacheKey, cached);
@@ -131,7 +144,8 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
   private async writeOnce(request: ProviderFileRequest, mode: number): Promise<ProviderFileRef> {
     const safeName = request.suggestedName.replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 120) || 'provider-file';
     const { storageTarget, providerTarget } = this.targetsFor(`${ crypto.randomUUID() }-${ safeName }`);
-    await writeGuestFileAtomic(storageTarget, request.data, mode);
+    await writeGuestFileAtomic(storageTarget, request.data, mode, this.owner);
+    const asRoot = Boolean(this.owner);
     let disposed = false;
 
     return {
@@ -139,7 +153,7 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
       dispose() {
         if (disposed) return;
         disposed = true;
-        removeGuestPathAtomic(storageTarget).catch(() => { /* already removed */ });
+        removeGuestPathAtomic(storageTarget, { asRoot }).catch(() => { /* already removed */ });
       },
     };
   }
@@ -147,6 +161,6 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.contentFiles.clear();
-    await removeGuestPathAtomic(this.storageRoot);
+    await removeGuestPathAtomic(this.storageRoot, { asRoot: Boolean(this.owner) });
   }
 }

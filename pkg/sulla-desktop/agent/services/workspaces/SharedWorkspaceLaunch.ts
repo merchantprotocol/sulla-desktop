@@ -14,6 +14,7 @@ import {
 } from './SharedWorkspaceSession';
 import { SharedWorkspaceSessionRelease, WorkspaceDetachPolicy, type SharedWorkspaceSessionReleaseReport, type WorkspaceDetachContext } from './WorkspaceDetachPolicy';
 import type { SharedWorkspaceServices } from './SharedWorkspaceServices';
+import type { GuestRuntimeIdentity } from '../GuestRuntimeTransport';
 import type {
   AgentImageProvider, AttachedWorktree, DetachReport, GuestIdentityProvider, SharedWorkspace, WorkspaceGuestCommands, WorktreeLocalState,
 } from './SharedWorkspaceTypes';
@@ -59,6 +60,8 @@ export interface SharedWorkspaceJoin {
   session:   SharedWorkspaceSession;
   workspace: SharedWorkspace;
   worktree:  AttachedWorktree;
+  /** Kernel uid/gid selected for this session's execs and lease files. */
+  identity:  GuestRuntimeIdentity;
   /** The workspace container's create-time CA trust (label `sulla.threat-proxy.ca=present` and its CA mount). */
   caPresent: boolean;
   /** The session home did not exist: provider homes start empty, so stored provider session ids must be reset. */
@@ -332,14 +335,16 @@ export class SharedWorkspaceLaunch {
       return { kind: 'sandboxed', reason: `branch ${ branch } could not be attached: ${ (error as Error).message }` };
     }
     let homeIsNew: boolean;
+    let identity: GuestRuntimeIdentity;
     try {
-      ({ homeIsNew } = await timed('dirsMs', () => this.directories.prepare(session)));
+      ({ homeIsNew, identity } = await timed('dirsMs', () => this.directories.prepare(session, worktree.path)));
+      await services.store.prepareSharedSessionAccess(workspace, identity.gid);
     } catch (error) {
       // A fresh attach is undone (detach keeps unpushed/dirty work); a resume keeps its lease for the next wake.
       if (!request.recoverExistingWorkspace) await services.worktrees.detach(session.holderId).catch(() => undefined);
       return { kind: 'sandboxed', reason: `session dirs for ${ session.sessionId } could not be created: ${ (error as Error).message }` };
     }
-    return { kind: 'joined', join: { session, workspace, worktree, caPresent: fitness.caPresent, homeIsNew, storeEnv: services.store.environment(), decision, timings } };
+    return { kind: 'joined', join: { session, workspace, worktree, identity, caPresent: fitness.caPresent, homeIsNew, storeEnv: services.store.environment(), decision, timings } };
   }
 
   /**

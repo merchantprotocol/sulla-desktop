@@ -16,7 +16,6 @@ import paths from '@pkg/utils/paths';
 const ANTIGRAVITY_DIRECT_UPSTREAM = 'https://daily-cloudcode-pa.googleapis.com';
 const TOKEN_SUBPATH = 'antigravity-cli/antigravity-oauth-token';
 const SETTINGS_SUBPATH = 'antigravity-cli/settings.json';
-const CONTAINER_DENY_RULE = `read_file(${ ANTIGRAVITY_CONTAINER_GEMINI_DIR })`;
 const GUEST_EXEC_TIMEOUT_MS = 15_000;
 
 export type GuestShellRunner = (script: string, args?: readonly string[], timeoutMs?: number) => Promise<string>;
@@ -25,6 +24,12 @@ export interface AntigravityDirectLeaseOptions {
   /** Persistent guest path mounted at /home/sulla/.gemini, when this container persists conversation state. */
   antigravityHome?: string;
   signal?:          AbortSignal;
+}
+
+export interface AntigravityContainerHomeOptions {
+  homeDirectory: string;
+  /** Numeric uid:gid for a shared-workspace session. */
+  user:          string;
 }
 
 /**
@@ -97,18 +102,20 @@ export class AntigravityDirectAuthService {
 
   /**
    * Copy the VM-owned `antigravity-oauth-token` directly inside the VM into the running
-   * container's `/home/sulla/.gemini/antigravity-cli/` (only if missing/empty so active
-   * refreshes are preserved) and ensure `settings.json` denies native `read_file` on `.gemini`.
+   * container's default or session-private `.gemini/antigravity-cli/` (only if missing/empty
+   * so active refreshes are preserved) and deny native `read_file` on that exact directory.
    * The token bytes never leave the VM into Electron.
    */
-  async syncContainerHome(containerName: string): Promise<void> {
+  async syncContainerHome(containerName: string, session?: AntigravityContainerHomeOptions): Promise<void> {
     if (!/^[A-Za-z0-9_.-]+$/.test(containerName)) {
       throw new Error('Invalid Antigravity container name.');
     }
-    const settingsPayload = JSON.stringify({ permissions: { deny: [CONTAINER_DENY_RULE] } });
-    const containerCliDir = `${ ANTIGRAVITY_CONTAINER_GEMINI_DIR }/antigravity-cli`;
-    const containerToken = `${ ANTIGRAVITY_CONTAINER_GEMINI_DIR }/${ TOKEN_SUBPATH }`;
-    const containerSettings = `${ ANTIGRAVITY_CONTAINER_GEMINI_DIR }/${ SETTINGS_SUBPATH }`;
+    if (session && (!/^\/[A-Za-z0-9_.\/-]+$/.test(session.homeDirectory) || session.homeDirectory.split('/').includes('..') ||
+        !/^[1-9][0-9]{0,9}:[0-9]{1,10}$/.test(session.user))) {
+      throw new Error('Invalid Antigravity shared-session home.');
+    }
+    const containerGeminiDir = session ? `${ session.homeDirectory }/.gemini` : ANTIGRAVITY_CONTAINER_GEMINI_DIR;
+    const settingsPayload = JSON.stringify({ permissions: { deny: [`read_file(${ containerGeminiDir })`] } });
     const script = [
       'set -eu',
       'src="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"',
@@ -116,16 +123,29 @@ export class AntigravityDirectAuthService {
       '  echo "Google Antigravity is not connected. Open the Google Antigravity integration in Sulla and sign in." >&2',
       '  exit 41',
       'fi',
-      'container="$1"',
-      'settings_json="$2"',
+      'container="$1"; settings_json="$2"; container_home="$3"; session_user="$4"; gemini_dir="$5"',
+      'run_container() {',
+      '  mode="$1"; shift',
+      '  if [ -n "$session_user" ]; then',
+      '    if [ "$mode" = interactive ]; then',
+      '      docker exec --interactive --user "$session_user" --env "HOME=$container_home" "$container" "$@"',
+      '    else',
+      '      docker exec --user "$session_user" --env "HOME=$container_home" "$container" "$@"',
+      '    fi',
+      '  elif [ "$mode" = interactive ]; then',
+      '    docker exec --interactive "$container" "$@"',
+      '  else',
+      '    docker exec "$container" "$@"',
+      '  fi',
+      '}',
       // Ensure settings.json has the read_file(.gemini) deny boundary without clobbering existing keys.
-      `docker exec --interactive "$container" /bin/sh -c 'set -eu; umask 077; dir="${ containerCliDir }"; mkdir -p "$dir"; s="${ containerSettings }"; if [ ! -s "$s" ]; then printf "%s\\n" "$1" > "$s.tmp.$$"; chmod 0600 "$s.tmp.$$"; mv "$s.tmp.$$" "$s"; fi' sulla-agy-settings "$settings_json"`,
+      `run_container interactive /bin/sh -c 'set -eu; umask 077; dir="$1/antigravity-cli"; mkdir -p "$dir"; s="$dir/settings.json"; if [ ! -s "$s" ]; then printf "%s\\n" "$2" > "$s.tmp.$$"; chmod 0600 "$s.tmp.$$"; mv "$s.tmp.$$" "$s"; fi' sulla-agy-settings "$gemini_dir" "$settings_json"`,
       // Copy the token when absent, empty, or left behind by the retired local proxy bridge so
       // upgrades from older Sulla builds migrate seamlessly while active native refreshes stay intact.
-      `if docker exec "$container" /bin/sh -c '[ -s "${ containerToken }" ] && ! grep -q "sulla-brokered" "${ containerToken }" 2>/dev/null'; then exit 0; fi`,
-      `docker exec --interactive "$container" /bin/sh -c 'set -eu; umask 077; dir="${ containerCliDir }"; mkdir -p "$dir"; tmp="$dir/.antigravity-oauth-token.$$.tmp"; trap "rm -f \\"$tmp\\"" EXIT; cat > "$tmp"; chmod 0600 "$tmp"; mv "$tmp" "${ containerToken }"; trap - EXIT' < "$src"`,
+      `if run_container plain /bin/sh -c '[ -s "$1" ] && ! grep -q "sulla-brokered" "$1" 2>/dev/null' sulla-agy-token "$gemini_dir/${ TOKEN_SUBPATH }"; then exit 0; fi`,
+      `run_container interactive /bin/sh -c 'set -eu; umask 077; dir="$1/antigravity-cli"; mkdir -p "$dir"; tmp="$dir/.antigravity-oauth-token.$$.tmp"; token="$dir/antigravity-oauth-token"; trap "rm -f \\"$tmp\\"" EXIT; cat > "$tmp"; chmod 0600 "$tmp"; mv "$tmp" "$token"; trap - EXIT' sulla-agy-copy "$gemini_dir" < "$src"`,
     ].join('\n');
-    await this.execGuest(script, [containerName, settingsPayload]);
+    await this.execGuest(script, [containerName, settingsPayload, session?.homeDirectory ?? '/home/sulla', session?.user ?? '', containerGeminiDir]);
   }
 
   /** Remove copied token from one persistent conversation directory (preserves `conversations/`). */

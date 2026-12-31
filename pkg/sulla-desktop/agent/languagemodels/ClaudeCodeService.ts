@@ -2331,7 +2331,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     return await this.transportProvider().files.write({
       context,
       purpose:       'mcp-config',
-      suggestedName: `mcp-${ session.id }.json`,
+      // The path is visible in the provider process argv; never derive it from the bearer session id.
+      suggestedName: 'mcp-config.json',
       data:          JSON.stringify(payload),
       mode:          0o600,
     });

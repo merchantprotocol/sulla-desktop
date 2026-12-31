@@ -97,10 +97,14 @@ async function existingGuestPath(target: string, roots = GUEST_PATH_ROOTS): Prom
   return assertGuestPath(resolved, roots);
 }
 
-export async function createGuestRuntimeDirectory(parent: string, prefix: string): Promise<string> {
+export async function createGuestRuntimeDirectory(parent: string, prefix: string, options: { parentMode?: number; owner?: GuestRuntimeIdentity } = {}): Promise<string> {
   const boundedParent = assertGuestPath(parent, [GUEST_RUNTIME_ROOT]);
   const safePrefix = prefix.replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 80) || 'runtime-';
-  const { uid, gid } = await getGuestRuntimeIdentity();
+  const parentMode = options.parentMode ?? 0o700;
+  if (parentMode !== 0o700 && parentMode !== 0o711) throw new Error('Invalid guest runtime parent mode');
+  const runtimeIdentity = await getGuestRuntimeIdentity();
+  const owner = options.owner ?? runtimeIdentity;
+  if (![owner.uid, owner.gid].every(value => Number.isSafeInteger(value) && value >= 0)) throw new Error('Invalid guest directory ownership');
   const created = await runGuest([
     'sh', '-c',
     [
@@ -111,14 +115,18 @@ export async function createGuestRuntimeDirectory(parent: string, prefix: string
       '[ "$(realpath "$5")" = "$5" ]',
       '[ "$(stat -c %u:%g "$5")" = "$3:$4" ]',
       '[ ! -L "$1" ]',
-      'sudo install -d -m 0700 -o "$3" -g "$4" "$1"',
+      'sudo install -d -m "$6" -o "$3" -g "$4" "$1"',
       'parent=$(realpath "$1")',
       'case "$parent" in "$5"|"$5"/*) ;; *) exit 73;; esac',
       '[ "$(stat -c %u:%g "$parent")" = "$3:$4" ]',
       '[ -w "$parent" ] && [ -x "$parent" ]',
-      'mktemp -d "$parent/$2XXXXXXXX"',
+      'created=$(mktemp -d "$parent/$2XXXXXXXX")',
+      'sudo chown -h "$7:$8" "$created"',
+      'sudo chmod 0700 "$created"',
+      'printf "%s" "$created"',
     ].join('; '),
-    'sulla-guest-mkdir', boundedParent, safePrefix, String(uid), String(gid), GUEST_RUNTIME_ROOT,
+    'sulla-guest-mkdir', boundedParent, safePrefix, String(runtimeIdentity.uid), String(runtimeIdentity.gid), GUEST_RUNTIME_ROOT,
+    parentMode.toString(8), String(owner.uid), String(owner.gid),
   ]);
   return await existingGuestPath(created, [boundedParent]);
 }
@@ -189,10 +197,13 @@ export async function seedGitWorktreeIntoStableGuest(
   throw new Error('Legacy /mnt/worktrees seed transport is unsupported; use a verified caller-container checkout.');
 }
 
-export async function writeGuestFileAtomic(target: string, data: string | Buffer, mode = 0o600): Promise<void> {
+export async function writeGuestFileAtomic(target: string, data: string | Buffer, mode = 0o600, owner?: GuestRuntimeIdentity): Promise<void> {
   const boundedTarget = assertGuestPath(target);
   if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) throw new Error('Invalid guest file mode');
+  if (owner && ![owner.uid, owner.gid].every(value => Number.isSafeInteger(value) && value >= 0)) throw new Error('Invalid guest file ownership');
+  // The owner path uses sudo for chown/atomic rename; it's safe for workspace provider files only because their container bind is read-only (:ro).
   await runGuest([
+    ...(owner ? ['sudo'] : []),
     'sh', '-c',
     [
       'set -eu',
@@ -203,11 +214,13 @@ export async function writeGuestFileAtomic(target: string, data: string | Buffer
       'next="$parent/.$(basename "$1").next-$3"',
       'trap \'rm -f -- "$next"\' EXIT',
       'cat > "$next"',
+      ...(owner ? ['chown "$5:$6" "$next"'] : []),
       'chmod "$2" "$next"',
       'mv -f -- "$next" "$1"',
       'trap - EXIT',
     ].join('; '),
     'sulla-guest-write', boundedTarget, mode.toString(8), crypto.randomUUID(), GUEST_RUNTIME_ROOT,
+    ...(owner ? [String(owner.uid), String(owner.gid)] : []),
   ], data);
 }
 
@@ -247,10 +260,11 @@ export async function chownGuestPaths(targets: string[], identity: GuestRuntimeI
   ]);
 }
 
-export async function removeGuestPathAtomic(target: string): Promise<void> {
+export async function removeGuestPathAtomic(target: string, options: { asRoot?: boolean } = {}): Promise<void> {
   const boundedTarget = assertGuestPath(target);
   if (boundedTarget === GUEST_RUNTIME_ROOT) throw new Error('Refusing to remove the guest runtime root');
   await runGuest([
+    ...(options.asRoot ? ['sudo'] : []),
     'sh', '-c',
     [
       'set -eu',
