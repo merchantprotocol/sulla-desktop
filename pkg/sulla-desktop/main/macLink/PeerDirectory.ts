@@ -18,15 +18,15 @@ export interface PairedPeerRecord {
   /** Peer's device public key, pinned at pairing (same encoding deviceKey.getDevicePublicKey returns). */
   publicKey: string;
   keyFingerprint: string;
-  /** Tailscale login pinned when pairing used the tailnet path; null for manual LAN pairing. */
+  /** Owner login pinned when the provider could confirm it; otherwise null. */
   tailnetLogin: string | null;
-  /** Internal route constraint: null tailnetLogin is valid only for a manually paired LAN peer. */
+  /** Internal route constraint; tailnet peers never fall back to LAN addresses. */
   pairingRoute: 'tailnet' | 'lan';
-  /** Peer's MagicDNS name, e.g. "imac.tail1234.ts.net", used for the direct route. */
+  /** Peer name retained for display and legacy migration; direct routing uses addresses only. */
   dnsName: string;
-  /** Peer's Tailscale Serve HTTPS port (default 8443). */
+  /** Legacy remote-access port metadata, not used by MacLink direct routing. */
   httpsPort: number;
-  /** Authenticated direct endpoints, e.g. https://mac.tailnet.ts.net:8443 or http://mac.local:6125. */
+  /** Authenticated direct endpoints: tailnet IPs or home-LAN addresses over plain HTTP/WebSocket. */
   addresses: string[];
   pairedAt: number;
   /** v1.1: pairing epoch; seq and dedupe are scoped to it. New on every (re-)pair. */
@@ -49,7 +49,7 @@ export interface PeerLinkTranscript {
   epoch: string;
 }
 
-/** Transport facts used to enforce the pairing-time login and LAN restrictions. */
+/** Transport facts used to enforce pinned-peer identity and LAN-route restrictions. */
 export interface PeerLinkTranscriptContext {
   transport: 'serve' | 'lan' | 'cloud';
   sourceAddress: string;
@@ -81,8 +81,8 @@ export interface PeerAuthenticator {
   prove(input: { nonce: string; localDeviceId: PeerDeviceId; peerDeviceId: PeerDeviceId; route: LinkRoute; epoch: string }): Promise<string>;
   /**
    * Accept only a non-revoked paired peer whose signature verifies against its pinned key.
-   * Serve direct requests require the exact pinned owner login. LAN direct requests may omit a login
-   * only for a LAN-paired peer from a non-loopback, non-Tailscale source; the key signature is mandatory.
+   * Serve identity is unavailable through the local TCP forward, so its signed device-key transcript is mandatory.
+   * LAN direct requests remain limited to a LAN-paired peer from a non-loopback, non-Tailscale source.
    * Cloud requests carry no login and still require the pinned device-key signature.
    */
   verify(input: { deviceId: PeerDeviceId; localDeviceId: PeerDeviceId; nonce: string; signature: string; route: LinkRoute; epoch: string; tailnetLogin: string | null; transport: 'serve' | 'lan'; sourceAddress: string }): Promise<PairedPeerRecord | null>;

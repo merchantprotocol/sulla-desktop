@@ -69,7 +69,7 @@ function showPairError(result: Extract<MacLinkPairResult, { ok: false }>): strin
   const messages: Record<typeof result.reason, string> = {
     'bad-code': 'That code doesn’t match. Check the other Mac and try again.',
     expired: 'That code expired. Ask the other Mac to show a new one.',
-    'different-login': 'These Macs are signed in to different Tailscale accounts. Sign in to the same account on both.',
+    'different-login': 'The tailnet provider reports a different owner or a tagged node. Choose a user-owned peer or pair over the home LAN.',
     unreachable: 'That Mac isn’t reachable. Check that Sulla is open on it and both Macs are on the same network or tailnet.',
     'tailscale-missing': 'Pairing couldn’t reach that Mac. Check that Sulla is open and both Macs are on the same network or tailnet.',
     locked: 'Too many wrong codes. Ask the other Mac to show a new code.',

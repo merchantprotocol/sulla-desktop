@@ -183,6 +183,10 @@ export class RemoteAccessRoutes {
 
   /** Sessionless S1 routes shared by the loopback PWA and the narrow LAN listener. */
   mountMacPairingRoutes(app: Express): void {
+    app.get('/api/remote/v1/mac-pair/health', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, service: 'sulla-mac-link' });
+    });
     app.get('/api/remote/v1/mac-pair/challenge', (req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
       if (!this.allowMacPairRequest(req)) { res.status(429).json({ ok: false, reason: 'error', message: 'Too many pairing requests. Wait one minute and retry.' }); return; }
@@ -460,9 +464,6 @@ export class RemoteAccessRoutes {
   }
 
   private trustedMacPairingHeaders(req: Request): Record<string, string | string[] | undefined> {
-    const remoteAddress = req.socket.remoteAddress ?? '';
-    const normalized = remoteAddress.toLowerCase().replace(/^::ffff:/, '');
-    if (normalized === '::1' || normalized === '127.0.0.1' || normalized.startsWith('127.')) return req.headers;
     return Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== 'tailscale-user-login'));
   }
 }

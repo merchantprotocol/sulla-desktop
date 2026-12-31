@@ -60,7 +60,7 @@ export class MacPairingServiceProvider {
         void pairing.refreshTailnetState().catch(error => console.warn('[MacPairingService] Could not reconcile the tailnet listener.', error));
       }
     });
-    SullaTailscale.instance().onBeforeDisable(() => remoteAccessProvider.getCoordinator().disableMacLinkTailnetServe());
+    SullaTailscale.instance().onBeforeDaemonStop(() => pairing.stopTailnetForwarding());
     void pairing.initialize().catch(error => console.error('[MacPairingService] Could not restore the restricted LAN listener.', error));
     new MacPairingIpcController(directory, pairing).register();
   }

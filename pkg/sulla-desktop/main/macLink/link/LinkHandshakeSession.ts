@@ -38,9 +38,9 @@ export interface LinkHandshakeSessionOptions {
   route: AuthenticatedLinkRoute;
   direction: 'inbound' | 'outbound';
   expectedPeer?: PairedPeerRecord;
-  /** Actual Serve-injected identity; null is the mandatory device-key LAN path. */
+  /** Provider-confirmed owner identity; raw TCP Serve and LAN paths may have none. */
   requestTailnetLogin?: string | null;
-  resolveTailnetIdentity?: () => Promise<{ status: 'confirmed' | 'unavailable' | 'tagged'; login: string | null }>;
+  resolveTailnetIdentity?: (peerId: PeerDeviceId) => Promise<{ status: 'confirmed' | 'unavailable' | 'tagged'; login: string | null }>;
   transport: LinkTransportKind;
   sourceAddress: string;
   localDeviceId: () => PeerDeviceId;
@@ -201,7 +201,7 @@ export class LinkHandshakeSession {
     if (proof.role !== expectedRole) return this.fail('Unexpected link proof role');
     const transcript = this.transcript(proof.role);
     const tailnetIdentity = this.options.resolveTailnetIdentity
-      ? await this.options.resolveTailnetIdentity()
+      ? await this.options.resolveTailnetIdentity(peerId)
       : this.options.requestTailnetLogin
         ? { status: 'confirmed' as const, login: this.options.requestTailnetLogin }
         : { status: 'unavailable' as const, login: null };

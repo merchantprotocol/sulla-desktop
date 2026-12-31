@@ -25,6 +25,7 @@ export interface TailscaleNodeResponse {
   HostName?: unknown;
   DNSName?: unknown;
   TailscaleIPs?: unknown;
+  Tags?: unknown;
   OS?: unknown;
   Online?: unknown;
   LastSeen?: unknown;
@@ -50,7 +51,7 @@ export class TailscaleLocalClient {
 
   /** Reads the backend's machine, peer, login, and HTTPS certificate state. */
   async status(timeoutMs = 8_000): Promise<TailscaleStatusResponse> {
-    const { stdout } = await this.run(['status', '--json'], timeoutMs);
+    const { stdout } = await this.runCli(['status', '--json'], timeoutMs);
     try {
       return JSON.parse(stdout) as TailscaleStatusResponse;
     } catch (error) {
@@ -63,7 +64,7 @@ export class TailscaleLocalClient {
     let output = '';
     let failure: unknown;
     try {
-      const result = await this.run(['up', `--hostname=${ hostName }`], 10_000);
+      const result = await this.runCli(['up', `--hostname=${ hostName }`], 10_000);
       output = `${ result.stdout }\n${ result.stderr }`;
     } catch (error) {
       failure = error;
@@ -84,10 +85,10 @@ export class TailscaleLocalClient {
 
   /** Removes the current machine from its selected tailnet. */
   async logout(): Promise<void> {
-    await this.run(['logout'], 10_000);
+    await this.runCli(['logout'], 10_000);
   }
 
-  private run(args: string[], timeoutMs: number): Promise<CommandResult> {
+  runCli(args: string[], timeoutMs = 10_000): Promise<CommandResult> {
     return this.executor.run(this.invocation.binary, [...this.invocation.baseArgs, ...args], timeoutMs);
   }
 

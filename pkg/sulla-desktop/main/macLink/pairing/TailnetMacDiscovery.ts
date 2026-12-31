@@ -3,10 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { DEFAULT_REMOTE_HTTPS_PORT } from '../../remoteWeb/RemoteAccessAuth';
+import net from 'node:net';
+import { DEFAULT_REMOTE_LOCAL_PORT } from '../../remoteWeb/RemoteAccessAuth';
 import type { PeerDirectory, PairedPeerRecord } from '../PeerDirectory';
 import { MacPairingHttpClient } from './MacPairingHttpClient';
-import type { TailnetProvider, TailnetProviderStatus, TailnetState } from './TailnetProvider';
+import type { TailnetPeer, TailnetProvider, TailnetProviderStatus, TailnetState } from './TailnetProvider';
+import { TailnetSocketAgent } from '../link/TailnetSocketAgent';
 
 export type TailnetDiscoveryState = TailnetState;
 
@@ -58,23 +60,25 @@ export class TailnetMacDiscovery {
       return { tailscale: 'not-running', selfLogin: status.selfLogin, selfDnsName: status.selfDnsName, selfAddresses: status.selfAddresses, macs: [], message: error instanceof Error ? error.message : 'Tailscale peer list is unavailable.' };
     }
     const selfAddresses = new Set(status.selfAddresses.map(value => this.normalizeHost(value)));
-    if (status.selfDnsName) selfAddresses.add(this.normalizeHost(status.selfDnsName));
     const pairedByAddress = this.indexPairedAddresses(this.directory.list());
     const candidates = peers.filter(peer => peer.online && this.isMac(peer.os)
-      && !!status.selfLogin && !!peer.userLogin && peer.userLogin.trim().toLowerCase() === status.selfLogin.trim().toLowerCase()
+      && peer.ownerStatus !== 'tagged'
+      && !(status.selfLogin && peer.userLogin && peer.userLogin.trim().toLowerCase() !== status.selfLogin.trim().toLowerCase())
       && peer.isSulla !== false
-      && this.normalizeHost(peer.dnsName) !== this.normalizeHost(status.selfDnsName ?? '')
       && !peer.addresses.some(address => selfAddresses.has(this.normalizeHost(address))));
     const results = await Promise.all(candidates.map(async peer => {
-      if (!(await this.isSullaHealthResponder(peer.dnsName))) return null;
-      const matched = peer.addresses.map(address => pairedByAddress.get(this.normalizeHost(address))).find(Boolean)
-        ?? pairedByAddress.get(this.normalizeHost(peer.dnsName));
+      if (!(await this.isSullaHealthResponder(peer, pairedByAddress))) return null;
+      const tailnetAddresses = peer.addresses.filter(address => this.isTailnetIp(address));
+      const matched = tailnetAddresses.map(address => pairedByAddress.get(this.normalizeHost(address))).find(Boolean);
+      const name = peer.name || tailnetAddresses[0] || peer.dnsName;
+      const address = tailnetAddresses[0];
+      const port = address ? this.portForAddress(address, matched) : DEFAULT_REMOTE_LOCAL_PORT;
       return {
-        name: peer.name || peer.dnsName,
-        dnsName: peer.dnsName,
+        name,
+        dnsName: address ? `${this.urlHost(address)}:${port}` : peer.dnsName || name,
         os: peer.os || 'macOS',
         online: true,
-        addresses: [...new Set([peer.dnsName, ...peer.addresses])],
+        addresses: tailnetAddresses.map(host => `http://${this.urlHost(host)}:${this.portForAddress(host, matched)}`),
         paired: Boolean(matched),
         ...(matched ? { deviceId: matched.deviceId } : {}),
       } satisfies TailnetMacSummary;
@@ -88,20 +92,27 @@ export class TailnetMacDiscovery {
     };
   }
 
-  private async isSullaHealthResponder(dnsName: string): Promise<boolean> {
-    const url = `https://${dnsName}:${DEFAULT_REMOTE_HTTPS_PORT}/api/remote/v1/health`;
-    try {
-      const response = await this.http.request(url, 'GET', undefined, await this.provider.agentFor(url), 2_500);
-      if (response.status < 200 || response.status >= 300 || !response.body || typeof response.body !== 'object') return false;
-      const body = response.body as Record<string, unknown>;
-      return body.ok === true && body.service === 'sulla-remote-web';
-    } catch { return false }
+  private async isSullaHealthResponder(peer: TailnetPeer, pairedByAddress: Map<string, PairedPeerRecord>): Promise<boolean> {
+    for (const address of peer.addresses.filter(value => this.isTailnetIp(value))) {
+      const paired = pairedByAddress.get(this.normalizeHost(address));
+      const port = this.portForAddress(address, paired);
+      const host = this.normalizeHost(address);
+      const url = `http://${this.urlHost(host)}:${port}/api/remote/v1/mac-pair/health`;
+      try {
+        const agent = new TailnetSocketAgent(await this.provider.dial(host, port, { timeoutMs: 2_500 }));
+        const response = await this.http.request(url, 'GET', undefined, agent, 2_500);
+        if (response.status >= 200 && response.status < 300 && response.body && typeof response.body === 'object') {
+          const body = response.body as Record<string, unknown>;
+          if (body.ok === true && body.service === 'sulla-mac-link') return true;
+        }
+      } catch { /* An offline or non-Sulla peer is not a discovery result. */ }
+    }
+    return false;
   }
 
   private indexPairedAddresses(peers: PairedPeerRecord[]): Map<string, PairedPeerRecord> {
     const result = new Map<string, PairedPeerRecord>();
     for (const peer of peers) {
-      result.set(this.normalizeHost(peer.dnsName), peer);
       for (const address of peer.addresses) {
         try { result.set(this.normalizeHost(new URL(address).hostname), peer) } catch { /* directory validation prevents this */ }
       }
@@ -112,6 +123,28 @@ export class TailnetMacDiscovery {
   private isMac(osName: string): boolean {
     const normalized = osName.trim().toLowerCase();
     return normalized === 'macos' || normalized === 'darwin' || normalized === 'mac os';
+  }
+
+  private portForAddress(address: string, paired?: PairedPeerRecord): number {
+    for (const candidate of paired?.addresses ?? []) {
+      try {
+        const url = new URL(candidate);
+        if (this.normalizeHost(url.hostname) === this.normalizeHost(address)) return Number(url.port || DEFAULT_REMOTE_LOCAL_PORT);
+      } catch { /* Ignore malformed persisted addresses; the default listener port is used. */ }
+    }
+    return DEFAULT_REMOTE_LOCAL_PORT;
+  }
+
+  private urlHost(address: string): string {
+    return net.isIP(address) === 6 ? `[${address}]` : address;
+  }
+
+  private isTailnetIp(address: string): boolean {
+    const normalized = this.normalizeHost(address).replace(/^\[|\]$/g, '');
+    if (normalized.startsWith('fd7a:115c:a1e0:')) return true;
+    const octets = normalized.split('.').map(Number);
+    return octets.length === 4 && octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255)
+      && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
   }
 
   private normalizeHost(value: string): string { return value.trim().toLowerCase().replace(/\.$/, '') }

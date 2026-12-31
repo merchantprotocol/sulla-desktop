@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { Agent, IncomingMessage } from 'node:http';
+import type { IncomingMessage } from 'node:http';
 import { WebSocket } from 'ws';
 
 import type { PeerDeviceId } from '../MacLinkContract';
@@ -11,6 +11,7 @@ import type { PairedPeerRecord, PeerDirectory } from '../PeerDirectory';
 import { SystemLinkClock, type LinkClock } from './LinkClock';
 import { LinkHandshakeSession, type LinkTranscriptProofProvider, type LinkTransportKind } from './LinkHandshakeSession';
 import { LinkWireFrameValidator } from './LinkWireFrameValidator';
+import { TailnetSocketAgent } from './TailnetSocketAgent';
 import { MAC_LINK_SOCKET_PATH, type LinkRoute, type LinkRouteFrameEvent, type LinkRouteStateEvent, type LinkUpgradeEndpoint, type LinkWireFrame } from './LinkRoute';
 import type { TailnetProviderRegistry, TailnetRouteProvider } from './TailnetAgentRegistry';
 
@@ -27,8 +28,6 @@ interface DirectEndpoint {
   tailnet: boolean;
   host: string;
   port: number;
-  secure: boolean;
-  servername?: string;
 }
 
 interface TailnetIdentityResolution { status: 'confirmed' | 'unavailable' | 'tagged'; login: string | null }
@@ -134,14 +133,14 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
   /** Called only by the dedicated Mac LAN/tailnet listener after Host and browser-header checks. */
   handleConnection(request: IncomingMessage, socket: WebSocket): void {
     const sourceAddress = request.socket.remoteAddress ?? '';
-    const login = this.isLoopbackAddress(sourceAddress) ? this.header(request.headers['tailscale-user-login']) : null;
-    const tailnet = !!login || this.isTailnetIp(sourceAddress);
+    const loopback = this.isLoopbackAddress(sourceAddress);
+    const tailnet = loopback || this.isTailnetIp(sourceAddress);
     const transport: LinkTransportKind = tailnet ? 'serve' : 'lan';
     new LinkSocketSession(
       socket,
       'inbound',
       undefined,
-      login,
+      null,
       transport,
       sourceAddress,
       this.localDeviceId,
@@ -152,7 +151,9 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       (session, ready) => this.installSession(session, 'inbound', ready),
       (peerId, frame) => this.emitFrame(peerId, frame, sourceAddress),
       peerId => this.sessionClosed(socket, peerId, 'inbound'),
-      tailnet && !login ? () => this.tailnetIdentityForAddress(sourceAddress) : undefined,
+      loopback
+        ? async() => ({ status: 'unavailable', login: null })
+        : tailnet ? peerId => this.tailnetIdentityForPeer(peerId) : undefined,
     );
   }
 
@@ -209,21 +210,22 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     }
     let socket: WebSocket;
     const transport: LinkTransportKind = endpoint.tailnet ? 'serve' : 'lan';
-    let tailnetIdentity: TailnetIdentityResolution | undefined;
+    let tailnetConnection: { socket: import('node:net').Socket; identity: TailnetIdentityResolution } | undefined;
     try {
-      const tailnetTransport = endpoint.tailnet ? await this.tailnetTransport(peer, endpoint) : undefined;
-      if (endpoint.tailnet && !tailnetTransport) return this.dialCandidate(peer, endpoints, index + 1);
-      const agent = tailnetTransport?.agent;
-      tailnetIdentity = tailnetTransport?.identity;
-      if (!this.desiredPeers.has(peer.deviceId) || this.localDeviceId() >= peer.deviceId) return;
+      tailnetConnection = endpoint.tailnet ? await this.tailnetTransport(peer, endpoint) : undefined;
+      if (endpoint.tailnet && !tailnetConnection) return this.dialCandidate(peer, endpoints, index + 1);
+      if (!this.desiredPeers.has(peer.deviceId) || this.localDeviceId() >= peer.deviceId) {
+        tailnetConnection?.socket.destroy();
+        return;
+      }
       const url = new URL(endpoint.url);
       socket = new WebSocket(url.toString(), {
         handshakeTimeout: CONNECT_TIMEOUT_MS,
         maxPayload: MAX_FRAME_BYTES,
-        ...(agent ? { agent } : {}),
-        ...(endpoint.servername ? { servername: endpoint.servername } : {}),
+        ...(tailnetConnection ? { agent: new TailnetSocketAgent(tailnetConnection.socket) } : {}),
       });
     } catch {
+      tailnetConnection?.socket.destroy();
       await this.dialCandidate(peer, endpoints, index + 1);
       return;
     }
@@ -242,7 +244,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       (session, ready) => this.installSession(session, 'outbound', ready),
       (peerId, frame) => this.emitFrame(peerId, frame, endpoint.host),
       peerId => this.sessionClosed(socket, peerId, 'outbound', peer, endpoints, index),
-      tailnetIdentity ? async() => tailnetIdentity! : undefined,
+      tailnetConnection ? async() => tailnetConnection!.identity : undefined,
     );
     this.sessions.set(peer.deviceId, session);
     socket.once('open', () => session.beginOutbound());
@@ -307,35 +309,27 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     }
   }
 
-  private header(value: string | string[] | undefined): string | null {
-    const first = Array.isArray(value) ? value[0] : value;
-    const login = typeof first === 'string' ? first.trim().toLowerCase() : '';
-    return login || null;
-  }
-
   private endpoints(peer: PairedPeerRecord): DirectEndpoint[] {
     const addressed = peer as PeerWithAddresses;
     const values = Array.isArray(addressed.addresses) ? addressed.addresses : [];
     const results: DirectEndpoint[] = [];
-    const peerDnsName = peer.dnsName.trim().toLowerCase().replace(/\.$/, '');
     for (const candidate of values) {
       try {
         const trimmed = candidate.trim();
         const source = trimmed.includes('://') ? trimmed : `http://${ trimmed }`;
         const parsed = new URL(source);
-        const secure = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
-        if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password ||
+        if (!['http:', 'ws:'].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password ||
             (parsed.pathname !== '/' && parsed.pathname !== '') || parsed.search || parsed.hash) continue;
         const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-        const port = parsed.port ? Number(parsed.port) : secure ? 443 : 80;
-        if (!Number.isInteger(port) || port < 1 || port > 65_535 || port === peer.httpsPort) continue;
+        const port = parsed.port ? Number(parsed.port) : 80;
+        if (!Number.isInteger(port) || port < 1 || port > 65_535) continue;
         const tailnet = this.isTailnetHost(host);
         if ((peer.pairingRoute === 'tailnet' && !tailnet) || (peer.pairingRoute === 'lan' && tailnet)) continue;
-        if (secure && (!tailnet || !host.endsWith('.ts.net') || host !== peerDnsName)) continue;
-        parsed.protocol = secure ? 'wss:' : 'ws:';
+        if (host.endsWith('.ts.net')) continue;
+        parsed.protocol = 'ws:';
         parsed.port = String(port);
         parsed.pathname = MAC_LINK_SOCKET_PATH;
-        results.push({ url: parsed.toString(), tailnet, host, port, secure, ...(secure ? { servername: peerDnsName } : {}) });
+        results.push({ url: parsed.toString(), tailnet, host, port });
       } catch { /* Ignore malformed or unsafe peer addresses and try the next paired address. */ }
     }
     return results;
@@ -344,7 +338,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
   private async tailnetTransport(
     peer: PairedPeerRecord,
     endpoint: DirectEndpoint,
-  ): Promise<{ agent?: Agent; identity: TailnetIdentityResolution } | null> {
+  ): Promise<{ socket: import('node:net').Socket; identity: TailnetIdentityResolution } | null> {
     const provider = this.tailnetProviders?.current();
     if (!provider) return null;
     try {
@@ -352,25 +346,34 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       if (status.state !== 'ok' || status.mode === 'off') return null;
       const identity = await this.tailnetIdentity(provider, endpoint.host);
       if (identity.status === 'tagged') return null;
-      if (identity.status === 'confirmed' &&
-          (peer.pairingRoute !== 'tailnet' || peer.tailnetLogin === null || identity.login === null ||
-           !this.sameLogin(peer.tailnetLogin, identity.login))) return null;
-      const agentUrl = new URL(endpoint.url);
-      agentUrl.protocol = endpoint.secure ? 'https:' : 'http:';
-      agentUrl.pathname = '/';
-      agentUrl.search = '';
-      agentUrl.hash = '';
-      const agent = await provider.agentFor(agentUrl.toString());
-      if (status.mode === 'built-in' && !agent) return null;
-      return { ...(agent ? { agent } : {}), identity };
+      if (identity.status === 'confirmed' && identity.login &&
+          ((peer.tailnetLogin && !this.sameLogin(peer.tailnetLogin, identity.login)) ||
+           (status.selfLogin && !this.sameLogin(status.selfLogin, identity.login)))) return null;
+      const socket = await provider.dial(endpoint.host, endpoint.port, { timeoutMs: CONNECT_TIMEOUT_MS });
+      return { socket, identity };
     }
     catch { return null }
   }
 
-  private async tailnetIdentityForAddress(address: string): Promise<TailnetIdentityResolution> {
+  private async tailnetIdentityForPeer(peerId: PeerDeviceId): Promise<TailnetIdentityResolution> {
     const provider = this.tailnetProviders?.current();
     if (!provider) return { status: 'unavailable', login: null };
-    return this.tailnetIdentity(provider, address);
+    const peer = this.directory.get(peerId) as PeerWithAddresses | undefined;
+    if (!peer) return { status: 'unavailable', login: null };
+    for (const address of peer.addresses ?? []) {
+      try {
+        const host = new URL(address).hostname.replace(/^\[|\]$/g, '');
+        if (!this.isTailnetIp(host)) continue;
+        const identity = await this.tailnetIdentity(provider, host);
+        if (identity.status !== 'unavailable') {
+          const local = await provider.status();
+          if (identity.status === 'confirmed' && local.selfLogin && identity.login &&
+              !this.sameLogin(local.selfLogin, identity.login)) return { status: 'tagged', login: null };
+          return identity;
+        }
+      } catch { /* Ignore malformed directory values and try the remaining pinned route endpoints. */ }
+    }
+    return { status: 'unavailable', login: null };
   }
 
   private async tailnetIdentity(provider: TailnetRouteProvider, address: string): Promise<TailnetIdentityResolution> {
@@ -381,7 +384,9 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       const peer = peers.find(candidate => candidate.addresses.some(value => this.normalizeHost(value) === host));
       if (!peer) return { status: 'unavailable', login: null };
       const login = peer.userLogin?.trim().toLowerCase() ?? '';
-      return login ? { status: 'confirmed', login } : { status: 'tagged', login: null };
+      const ownerStatus = peer.ownerStatus ?? (login ? 'confirmed' : 'unavailable');
+      if (ownerStatus === 'tagged') return { status: 'tagged', login: null };
+      return ownerStatus === 'confirmed' && login ? { status: 'confirmed', login } : { status: 'unavailable', login: null };
     } catch { return { status: 'unavailable', login: null } }
   }
 
@@ -394,7 +399,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
   }
 
   private isTailnetHost(host: string): boolean {
-    return host.endsWith('.ts.net') || this.isTailnetIp(host);
+    return this.isTailnetIp(host);
   }
 
   private isTailnetIp(host: string): boolean {
@@ -433,7 +438,7 @@ class LinkSocketSession {
     private readonly ready: (linkSession: LinkSocketSession, session: SessionReady) => void,
     private readonly frame: (peerId: PeerDeviceId, frame: LinkWireFrame) => void,
     private readonly closed: (peerId: PeerDeviceId) => void,
-    resolveTailnetIdentity?: () => Promise<TailnetIdentityResolution>,
+    resolveTailnetIdentity?: (peerId: PeerDeviceId) => Promise<TailnetIdentityResolution>,
   ) {
     this.handshake = new LinkHandshakeSession({
       route: 'direct',

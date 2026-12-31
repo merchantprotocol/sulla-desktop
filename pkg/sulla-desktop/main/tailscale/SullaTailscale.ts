@@ -18,7 +18,7 @@ import type { Dispatcher } from 'undici';
 import type { TailscaleEnabledStore } from './TailscaleEnabledStore';
 import type { TailnetDialRoute } from './TailnetDialer';
 import type { SystemTailscaleSession } from './SystemTailscaleDetector';
-import type { CommandExecutor } from './TailscaleProcess';
+import type { CommandExecutor, CommandResult } from './TailscaleProcess';
 import type { TailnetDialOptions, TailnetEvent, TailnetListener, TailnetMode, TailnetPeer, TailnetStatus } from '@pkg/shared/tailscale';
 import type { TailscaleStatusResponse } from './TailscaleLocalClient';
 
@@ -54,6 +54,7 @@ export class SullaTailscale {
   private readonly hostName: TailscaleHostNameProvider;
   private readonly peerDirectory = new TailnetPeerDirectory();
   private readonly listeners = new Set<TailnetListener>();
+  private readonly beforeDaemonStopListeners = new Set<() => void | Promise<void>>();
   private readonly dialer: TailnetDialer;
   private readonly setInterval: typeof setInterval;
   private readonly clearInterval: typeof clearInterval;
@@ -108,6 +109,7 @@ export class SullaTailscale {
 
   /** Stops the monitor and private daemon without changing the persisted enabled setting. */
   async stop(): Promise<void> {
+    await this.notifyBeforeDaemonStop();
     this.stopMonitor();
     this.activeRoute = null;
     this.activeCli = null;
@@ -137,6 +139,7 @@ export class SullaTailscale {
   /** Enables or disables Tailscale and starts/stops Sulla's private daemon accordingly. */
   async setEnabled(on: boolean): Promise<TailnetStatus> {
     if (!on) {
+      await this.notifyBeforeDaemonStop();
       let failure: unknown;
       try { await this.enabledStore.setEnabled(false) } catch (error) { failure = error }
       this.stopMonitor();
@@ -188,7 +191,10 @@ export class SullaTailscale {
     try {
       const enabled = await this.enabledStore.getEnabled();
       const target = enabled ? await this.resolveTarget(false) : null;
-      if (target?.mode === 'built-in') await target.client.logout();
+      if (target?.mode === 'built-in') {
+        await this.notifyBeforeDaemonStop();
+        await target.client.logout();
+      }
     } catch (error) {
       failure = error;
     }
@@ -239,6 +245,20 @@ export class SullaTailscale {
     return this.activeCli ? { binary: this.activeCli.binary, baseArgs: [...this.activeCli.baseArgs] } : null;
   }
 
+  /** Runs one command against the currently selected daemon without using a host shell. */
+  async runCli(args: string[], timeoutMs = 10_000, expectedMode?: 'built-in' | 'system'): Promise<CommandResult> {
+    if (!this.activeCli || (expectedMode && this.activeRoute?.mode !== expectedMode)) {
+      throw new TailscaleError('not_enabled', 'Tailscale CLI is not connected to the expected active node');
+    }
+    return this.executor.run(this.activeCli.binary, [...this.activeCli.baseArgs, ...args], timeoutMs);
+  }
+
+  /** Runs registered cleanup handlers before Sulla's embedded daemon is stopped or logged out. */
+  onBeforeDaemonStop(listener: () => void | Promise<void>): () => void {
+    this.beforeDaemonStopListeners.add(listener);
+    return () => this.beforeDaemonStopListeners.delete(listener);
+  }
+
   /** Subscribes to state and peer changes; the returned function removes the listener. */
   on(listener: TailnetListener): () => void {
     this.listeners.add(listener);
@@ -261,7 +281,10 @@ export class SullaTailscale {
     const forceBuiltIn = await this.enabledStore.getForceBuiltIn?.() ?? false;
     const system = forceBuiltIn ? null : await this.systemDetector.findSignedIn();
     if (system) {
-      await this.daemon.stop();
+      if (this.daemon.isRunning) {
+        await this.notifyBeforeDaemonStop();
+        await this.daemon.stop();
+      }
       this.daemon.resetRestartBudget();
       const target = this.systemTarget(system);
       this.setRoute(target);
@@ -394,6 +417,15 @@ export class SullaTailscale {
       else this.publishPeers([]);
     } finally {
       this.monitorRunning = false;
+    }
+  }
+
+  private async notifyBeforeDaemonStop(): Promise<void> {
+    for (const listener of [...this.beforeDaemonStopListeners]) {
+      try { await listener() }
+      catch (error) {
+        console.warn('[Tailscale] Pre-stop cleanup did not complete:', error instanceof Error ? error.message : 'unknown error');
+      }
     }
   }
 }
