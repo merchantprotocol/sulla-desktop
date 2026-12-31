@@ -67,7 +67,7 @@ class RemoteStopFollowThrough {
       try { jobIds = [...new Set([...jobIds, ...(await this.cascades.cascadeJobs(jobIds[0]).then(jobs => jobs.map(job => job.jobId)))])] }
       catch { /* The pre-stop snapshot still covers every descendant it could read. */ }
     }
-    let linkRows;
+    let linkRows: Awaited<ReturnType<AgentJobRemoteLinkRepository['listForJobs']>>;
     let linkReadWarning: string | undefined;
     try { linkRows = await this.links.listForJobs(jobIds) }
     catch {
