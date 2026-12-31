@@ -8,19 +8,23 @@ import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
 import { RemoteJobProtocol, type RemoteJobResultBody } from './RemoteJobProtocol';
 
 export type RemoteJobInboxHandler = (record: RemoteJobInboxRecord) => Promise<void>;
+export type RemoteJobInboxDeadLetterHandler = (record: RemoteJobInboxRecord, error: string) => Promise<void>;
 
 /** Independently drains durable inbox lanes; urgent stop receipts never queue behind normal work. */
 export class RemoteJobInboxProcessor {
   private readonly handlers = new Map<string, RemoteJobInboxHandler>();
+  private readonly deadLetterHandlers = new Map<string, RemoteJobInboxDeadLetterHandler>();
   private started = false;
   private urgentDrain?: Promise<void>;
   private normalDrain?: Promise<void>;
   private urgentDirty = false;
   private normalDirty = false;
   private readonly launchingPeers = new Set<string>();
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private retryDelayMs = 1_000;
 
   constructor(
-    private readonly inbox: Pick<RemoteJobInboxRepository, 'nextPerPeer' | 'findResultParts' | 'markProcessed' | 'markProcessedMany' | 'markFailed' | 'markFailedMany'> = new RemoteJobInboxRepository(),
+    private readonly inbox: Pick<RemoteJobInboxRepository, 'nextPerPeer' | 'findResultParts' | 'markProcessed' | 'markProcessedMany' | 'markFailedMany' | 'markDeadLetterProcessed'> = new RemoteJobInboxRepository(),
     private readonly codec: RemoteJobPayloadCodec = new RemoteJobPayloadCodec(),
   ) {}
 
@@ -30,8 +34,17 @@ export class RemoteJobInboxProcessor {
     return () => { if (this.handlers.get(type) === handler) this.handlers.delete(type); };
   }
 
+  registerDeadLetterHandler(type: string, handler: RemoteJobInboxDeadLetterHandler): () => void {
+    this.deadLetterHandlers.set(type, handler);
+    return () => { if (this.deadLetterHandlers.get(type) === handler) this.deadLetterHandlers.delete(type) };
+  }
+
   start(): void { this.started = true; this.wake(); }
-  stop(): void { this.started = false; }
+  stop(): void {
+    this.started = false;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+  }
 
   /** Fire-and-forget by design: link handlers only persist inbox rows and never run launches. */
   wake(): void {
@@ -68,6 +81,11 @@ export class RemoteJobInboxProcessor {
       if (!rows.length) return;
       let succeeded = false;
       for (const row of rows) {
+        if (row.attempts >= 5) {
+          if (await this.finishDeadLetter(row, row.error ?? 'Remote-job inbox handler failed after five attempts.')) succeeded = true;
+          else blockedPeers.add(row.peerDeviceId);
+          continue;
+        }
         const handler = this.handlers.get(row.type);
         let relatedIds = [row.envelopeId];
         try {
@@ -76,9 +94,9 @@ export class RemoteJobInboxProcessor {
           if (row.type === 'job.result' && RemoteJobProtocol.validate(row.type, row.body) && 'part' in row.body && row.body.part) {
             const partial = row.body as RemoteJobResultBody;
             if (!row.peerEpoch || !row.peerKeyFingerprint || row.peerPairedAt === null) throw new Error('Chunked result has no authenticated pairing binding.');
-            const parts = await this.inbox.findResultParts(row.peerDeviceId, row.peerEpoch, row.peerKeyFingerprint, row.peerPairedAt, partial.remoteJobId, partial.taskIndex);
+            const parts = await this.inbox.findResultParts(row.peerDeviceId, row.peerEpoch, row.peerKeyFingerprint, row.peerPairedAt, partial.remoteJobId, partial.taskIndex, partial.resultHash);
             relatedIds = parts.map(part => part.envelopeId);
-            if (parts.length !== partial.part.count) { blockedPeers.add(row.peerDeviceId); continue; }
+            if (parts.length !== partial.part.count) throw new Error(`Incomplete remote-job result payload for ${ partial.remoteJobId }#${ partial.taskIndex }.`);
             const body = this.codec.reassemble(parts.map(part => part.body as RemoteJobResultBody));
             if (!body) throw new Error(`Incomplete remote-job result payload for ${ partial.remoteJobId }#${ partial.taskIndex }.`);
             record = { ...row, body };
@@ -94,7 +112,11 @@ export class RemoteJobInboxProcessor {
           succeeded = true;
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          await this.inbox.markFailedMany(relatedIds, message);
+          try { await this.failRows(relatedIds, message) }
+          catch (failure) {
+            console.warn('[RemoteJobInboxProcessor] failed to record an inbox attempt; retry will be scheduled.');
+            this.scheduleRetry();
+          }
           blockedPeers.add(row.peerDeviceId);
         }
       }
@@ -110,10 +132,43 @@ export class RemoteJobInboxProcessor {
       processed = true;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      await this.inbox.markFailedMany(envelopeIds, message);
+      try { await this.failRows(envelopeIds, message) }
+      catch {
+        console.warn('[RemoteJobInboxProcessor] failed to record a spawn attempt; retry will be scheduled.');
+        this.scheduleRetry();
+      }
     } finally {
       this.launchingPeers.delete(record.peerDeviceId);
     }
     if (processed) this.wake();
+  }
+
+  private async failRows(envelopeIds: readonly string[], error: string): Promise<void> {
+    const exhausted = await this.inbox.markFailedMany(envelopeIds, error);
+    for (const row of exhausted) await this.finishDeadLetter(row, error);
+    this.scheduleRetry();
+  }
+
+  private async finishDeadLetter(record: RemoteJobInboxRecord, error: string): Promise<boolean> {
+    try {
+      await this.deadLetterHandlers.get(record.type)?.(record, error);
+      await this.inbox.markDeadLetterProcessed([record.envelopeId], error);
+      return true;
+    } catch {
+      console.warn(`[RemoteJobInboxProcessor] dead-letter handling failed for ${ record.type }; retry will be scheduled.`);
+      this.scheduleRetry();
+      return false;
+    }
+  }
+
+  private scheduleRetry(): void {
+    if (!this.started || this.retryTimer) return;
+    const delay = this.retryDelayMs;
+    this.retryDelayMs = Math.min(this.retryDelayMs * 2, 60_000);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      this.wake();
+    }, delay);
+    (this.retryTimer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
   }
 }

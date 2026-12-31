@@ -80,6 +80,7 @@ export class AgentJobServiceProvider {
   readonly custodyCallerVerifier: CustodyCallerVerifier;
   readonly custodyLineage: JobTaskCustodyLineage;
   private remoteJobsStart?: Promise<void>;
+  private remoteJobsRefresh?: Promise<void>;
 
   constructor(runActivity: RunActivityReader & SettledRunActivity = RunActivity, powerHold: AgentWorkPowerHold = new LazySleepPreventionHold()) {
     const connection = new DesktopPostgresConnection(postgresClient);
@@ -131,7 +132,16 @@ export class AgentJobServiceProvider {
       });
       this.remoteJobsStart = tracked;
     }
-    return this.remoteJobsStart;
+    return this.remoteJobsStart.then(() => {
+      if (!this.remoteJobsRefresh) {
+        const refreshing = this.refreshRemoteJobLinkBindings();
+        const tracked = refreshing.finally(() => {
+          if (this.remoteJobsRefresh === tracked) this.remoteJobsRefresh = undefined;
+        });
+        this.remoteJobsRefresh = tracked;
+      }
+      return this.remoteJobsRefresh;
+    });
   }
 
   private async startRemoteJobsOnce(): Promise<void> {
@@ -139,6 +149,7 @@ export class AgentJobServiceProvider {
       { RemoteJobServiceProvider },
       { HiddenTaskRemoteLaunchAdapter },
       { SpawnAgentRemoteLaunchDelegate },
+      { SpawnAgentWorker },
       { LocalSendJobMessageRouter },
       { agentCompletionProvider },
       { agentDefinitionService },
@@ -146,11 +157,12 @@ export class AgentJobServiceProvider {
       import('../Services/remoteJobs/RemoteJobServiceProvider'),
       import('../Services/remoteJobs/HiddenTaskRemoteLaunchAdapter'),
       import('../Services/remoteJobs/SpawnAgentRemoteLaunchDelegate'),
+      import('../../tools/agents/spawn_agent'),
       import('../Services/remoteJobs/LocalSendJobMessageRouter'),
       import('./AgentCompletionServiceProvider'),
       import('../../services/AgentDefinitionService'),
     ]);
-    const link = MacLinkRegistry.instance();
+    const link = () => MacLinkRegistry.instance();
     if (!this.remoteJobMirror) {
       const inbox = new RemoteJobInbox(new RemoteJobInboxRepository(), link);
       this.remoteJobMirror = new RemoteJobMirror({
@@ -176,15 +188,21 @@ export class AgentJobServiceProvider {
         wrapUp: this.wrapUp,
         delivery: this.delivery,
         recovery: agentCompletionProvider.recovery,
-        launcher: new HiddenTaskRemoteLaunchAdapter(new SpawnAgentRemoteLaunchDelegate()),
+        launcher: new HiddenTaskRemoteLaunchAdapter(new SpawnAgentRemoteLaunchDelegate({ create: () => new SpawnAgentWorker() })),
         messages: new LocalSendJobMessageRouter(),
         agentResolver: agentDefinitionService,
         link,
+        cascades: this.jobs,
+        checkins: this.messaging,
       });
     }
-    // Executor and mirror register their roles before one shared durable jobs handler starts.
-    await this.remoteJobService.start();
-    await this.remoteJobMirror.start();
+  }
+
+  private async refreshRemoteJobLinkBindings(): Promise<void> {
+    // Epic A currently exposes no registry-install event; each startup/use
+    // resolves the current link and rebinds the receiver/listeners when it changed.
+    await this.remoteJobService?.start();
+    await this.remoteJobMirror?.start();
   }
 }
 

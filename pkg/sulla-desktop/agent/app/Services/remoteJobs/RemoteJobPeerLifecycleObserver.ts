@@ -10,6 +10,7 @@ import type { RemoteJobStopHandler } from './RemoteJobStopHandler';
 /** Mirrors authenticated link liveness into job links and stops remote-owned work on revocation. */
 export class RemoteJobPeerLifecycleObserver {
   private unsubscribe?: () => void;
+  private activeLink?: MacLink;
 
   constructor(
     private readonly links: Pick<AgentJobRemoteLinkRepository, 'setLinkState'>,
@@ -18,11 +19,14 @@ export class RemoteJobPeerLifecycleObserver {
   ) {}
 
   start(): void {
-    if (this.unsubscribe) return;
     const link = this.link();
-    this.unsubscribe = link.on(event => {
-      void this.handle(event).catch(error => console.warn('[RemoteJobPeerLifecycleObserver] peer event handling failed:', error));
-    });
+    if (this.activeLink !== link) {
+      this.unsubscribe?.();
+      this.activeLink = link;
+      this.unsubscribe = link.on(event => {
+        void this.handle(event).catch(error => console.warn('[RemoteJobPeerLifecycleObserver] peer event handling failed:', error));
+      });
+    }
     for (const peer of link.peers()) {
       void this.links.setLinkState(peer.deviceId, this.state(peer.route)).catch(error => {
         console.warn(`[RemoteJobPeerLifecycleObserver] could not refresh route for ${ peer.deviceId }:`, error);
@@ -33,6 +37,7 @@ export class RemoteJobPeerLifecycleObserver {
   stop(): void {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
+    this.activeLink = undefined;
   }
 
   private async handle(event: MacLinkEvent): Promise<void> {
