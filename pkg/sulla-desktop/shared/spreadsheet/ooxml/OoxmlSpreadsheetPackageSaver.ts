@@ -28,10 +28,13 @@ export class OoxmlSpreadsheetPackageSaver {
     const currentIds = new Set(state.sheets.map(sheet => sheet.info.id));
 
     for (const sheet of state.sheets) {
-      const bytes = sheet.part.write(sheet.overrides);
+      const bytes = sheet.part.write(sheet.overrides, sheet.freeze, sheet.columnWidths);
       const original = this.zip.hasPart(sheet.info.partName) ? this.zip.readPart(sheet.info.partName) : null;
 
       if (!this.sameBytes(bytes, original)) changed.set(sheet.info.partName, bytes);
+    }
+    if (state.styles?.changed && this.index.parts.stylesName) {
+      changed.set(this.index.parts.stylesName, state.styles.write());
     }
     for (const initial of this.baseState.sheets) {
       if (currentIds.has(initial.info.id)) continue;

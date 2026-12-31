@@ -5,11 +5,13 @@
 
 import type {
   CellAddress, CellRange, CellValue, PreservedFeature, SpreadsheetBlockedEdit, SpreadsheetCell,
-  SpreadsheetDocument, SpreadsheetEdit, SpreadsheetFormat, SpreadsheetSaveResult, SheetSummary,
+  SpreadsheetColumnWidth, SpreadsheetDocument, SpreadsheetEdit, SpreadsheetFormat, SpreadsheetSaveResult,
+  SpreadsheetStylePatch, SheetSummary,
 } from '../SpreadsheetContracts';
 import { FormulaTextMapper } from './FormulaTextMapper';
 import { OoxmlFormulaDependency } from './OoxmlFormulaDependency';
 import { OoxmlSpreadsheetPackageSaver } from './OoxmlSpreadsheetPackageSaver';
+import { OoxmlStylesPart } from './OoxmlStylesPart';
 import { OoxmlWorkbookIndex, type OoxmlSheetInfo } from './OoxmlWorkbookIndex';
 import { OoxmlWorksheetPart } from './OoxmlWorksheetPart';
 import { OoxmlZipWriter } from './OoxmlZipWriter';
@@ -18,12 +20,15 @@ export interface OoxmlSheetState {
   info: OoxmlSheetInfo;
   part: OoxmlWorksheetPart;
   overrides: Map<string, SpreadsheetCell | null>;
+  freeze: { rows: number; cols: number };
+  columnWidths: Map<number, number>;
 }
 
 export interface OoxmlDocumentState {
   sheets: OoxmlSheetState[];
   workbookChanged: boolean;
   structureChanged: boolean;
+  styles: OoxmlStylesPart | null;
 }
 
 /** Workbook facade backed by immutable source bytes and a replayable ordered edit log. */
@@ -32,6 +37,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
   readonly warnings: readonly string[] = [];
   readonly preserved: readonly PreservedFeature[];
   private readonly baseState: OoxmlDocumentState;
+  private readonly baseStyles: OoxmlStylesPart | null;
   private readonly saver: OoxmlSpreadsheetPackageSaver;
   private readonly dependencies = new OoxmlFormulaDependency();
   private state: OoxmlDocumentState;
@@ -48,6 +54,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     this.preserved = index.preservedFeatures.map(feature => ({
       kind: feature.kind as PreservedFeature['kind'], sheet: feature.sheet, detail: feature.detail,
     }));
+    this.baseStyles = index.parts.stylesBytes ? new OoxmlStylesPart(index.parts.stylesBytes) : null;
     this.baseState = this.createBaseState();
     this.state = this.cloneState(this.baseState);
     this.saver = new OoxmlSpreadsheetPackageSaver(index, zip, this.baseState, bytes);
@@ -69,8 +76,20 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       return {
         id: sheet.info.id, name: sheet.info.name, rowCount, colCount,
         hidden: sheet.info.hidden, readOnly: sheet.info.readOnly,
+        ...(sheet.freeze.rows || sheet.freeze.cols ? { frozen: { ...sheet.freeze } } : {}),
       };
     });
+  }
+
+  getColumnWidths(sheetId: string): readonly SpreadsheetColumnWidth[] {
+    const sheet = this.state.sheets.find(item => item.info.id === sheetId);
+
+    if (!sheet) return [];
+    const widths = new Map(sheet.part.columnWidths);
+
+    for (const [col, width] of sheet.columnWidths) widths.set(col, width);
+
+    return [...widths.entries()].sort((left, right) => left[0] - right[0]).map(([col, width]) => ({ col, width }));
   }
 
   get edits(): readonly SpreadsheetEdit[] {
@@ -83,10 +102,10 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     if (!sheet) return { value: { kind: 'empty' } };
     const key = sheet.part.cellKey(address);
 
-    if (sheet.overrides.has(key)) return this.copyCell(sheet.overrides.get(key) ?? { value: { kind: 'empty' } });
+    if (sheet.overrides.has(key)) return this.decorateCell(this.state, sheet.overrides.get(key) ?? { value: { kind: 'empty' } });
     const node = sheet.part.cells.get(sheet.part.ref(address));
 
-    return node ? this.copyCell(node.cell) : { value: { kind: 'empty' } };
+    return node ? this.decorateCell(this.state, node.cell) : { value: { kind: 'empty' } };
   }
 
   readRange(sheetId: string, range: CellRange): SpreadsheetCell[][] {
@@ -147,9 +166,13 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       info: { ...info },
       part: this.readableSheetPart(info),
       overrides: new Map<string, SpreadsheetCell | null>(),
+      freeze: { rows: 0, cols: 0 },
+      columnWidths: new Map<number, number>(),
     }));
 
-    return { sheets, workbookChanged: false, structureChanged: false };
+    for (const sheet of sheets) sheet.freeze = { ...sheet.part.frozen };
+
+    return { sheets, workbookChanged: false, structureChanged: false, styles: this.baseStyles?.clone() ?? null };
   }
 
   private readableSheetPart(info: OoxmlSheetInfo): OoxmlWorksheetPart {
@@ -167,9 +190,13 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
   private cloneState(state: OoxmlDocumentState): OoxmlDocumentState {
     return {
-      sheets: state.sheets.map(sheet => ({ info: { ...sheet.info }, part: sheet.part, overrides: new Map(sheet.overrides) })),
+      sheets: state.sheets.map(sheet => ({
+        info: { ...sheet.info }, part: sheet.part, overrides: new Map(sheet.overrides),
+        freeze: { ...sheet.freeze }, columnWidths: new Map(sheet.columnWidths),
+      })),
       workbookChanged: state.workbookChanged,
       structureChanged: state.structureChanged,
+      styles: state.styles?.clone() ?? null,
     };
   }
 
@@ -182,10 +209,12 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
     if (edit.op === 'set-cell') {
       if (!this.validAddress(edit.address)) return this.block(edit, 'Cell address is outside Excel worksheet limits');
-      const current = this.readCellFromState(sheet, edit.address);
+      const current = this.readCellFromState(state, sheet, edit.address);
       if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
       const parsed = this.parseInput(edit.input);
-      const next = current.styleRef === undefined ? parsed : { ...parsed, styleRef: current.styleRef };
+      const next = current.styleRef === undefined ? parsed : {
+        ...parsed, styleRef: current.styleRef, ...(current.style ? { style: current.style } : {}),
+      };
       const key = sheet.part.cellKey(edit.address);
       const base = sheet.part.cells.get(sheet.part.ref(edit.address))?.cell;
 
@@ -197,7 +226,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     }
     if (edit.op === 'set-cell-result') {
       if (!this.validAddress(edit.address)) return this.block(edit, 'Cell address is outside Excel worksheet limits');
-      const current = this.readCellFromState(sheet, edit.address);
+      const current = this.readCellFromState(state, sheet, edit.address);
 
       if (!current.formula) return this.block(edit, 'Only a formula cell can receive an evaluated result');
       if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
@@ -244,6 +273,11 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
       return { changed: true };
     }
+    if (edit.op === 'set-style') return this.setStyle(state, sheet, edit);
+    if (edit.op === 'set-col-width') return this.setColumnWidth(sheet, edit);
+    if (edit.op === 'set-freeze') return this.setFreeze(sheet, edit);
+    if (edit.op === 'merge' || edit.op === 'unmerge') return this.block(edit, 'Merged cells are blocked until the codec can prove no occupied cells or preserved references would be lost', sheet.info.name);
+    if (edit.op === 'add-chart') return this.block(edit, 'Chart creation is not supported by this OOXML package layer', sheet.info.name);
     if (edit.op === 'insert-rows' || edit.op === 'delete-rows' || edit.op === 'insert-cols' || edit.op === 'delete-cols' || edit.op === 'sort-rows') {
       return this.block(edit, 'Structural cell moves are blocked until formulas and preserved ranges can be rewritten safely');
     }
@@ -278,11 +312,108 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData></sheetData></worksheet>';
     const part = new OoxmlWorksheetPart(new TextEncoder().encode(xml), [], this.formulas);
 
-    state.sheets.splice(edit.index, 0, { info, part, overrides: new Map() });
+    state.sheets.splice(edit.index, 0, {
+      info, part, overrides: new Map(), freeze: { rows: 0, cols: 0 }, columnWidths: new Map(),
+    });
     state.workbookChanged = true;
     state.structureChanged = true;
 
     return { changed: true };
+  }
+
+  private setStyle(
+    state: OoxmlDocumentState,
+    sheet: OoxmlSheetState,
+    edit: Extract<SpreadsheetEdit, { op: 'set-style' }>,
+  ): { changed: boolean; blocked?: SpreadsheetBlockedEdit } {
+    if (!this.validRange(edit.range)) return this.block(edit, 'Style range is outside Excel worksheet limits');
+    const rows = edit.range.end.row - edit.range.start.row + 1;
+    const cols = edit.range.end.col - edit.range.start.col + 1;
+
+    if (rows * cols > 250_000) return this.block(edit, 'Style range exceeds the safe 250,000-cell edit limit');
+    if (!state.styles) return this.block(edit, 'This workbook has no linked styles part, so formatting cannot be written without changing unrelated package parts', sheet.info.name);
+    if (!this.validStylePatch(edit.style)) return this.block(edit, 'Style values must use supported properties and valid color/number-format values');
+    let changed = false;
+
+    try {
+      for (let row = edit.range.start.row; row <= edit.range.end.row; row++) {
+        for (let col = edit.range.start.col; col <= edit.range.end.col; col++) {
+          const address = { row, col };
+          const current = this.readCellFromState(state, sheet, address);
+          const styleRef = current.styleRef ?? 0;
+          const edges = edit.style.border === 'outer' ? {
+            top: row === edit.range.start.row,
+            right: col === edit.range.end.col,
+            bottom: row === edit.range.end.row,
+            left: col === edit.range.start.col,
+          } : undefined;
+          const nextStyleRef = state.styles.applyPatch(styleRef, edit.style, edges);
+
+          if (nextStyleRef === styleRef) continue;
+          const next: SpreadsheetCell = { ...current, styleRef: nextStyleRef, style: state.styles.readStyle(nextStyleRef) };
+          const key = sheet.part.cellKey(address);
+          const base = sheet.part.cells.get(sheet.part.ref(address))?.cell;
+
+          if (this.sameCell(next, base)) sheet.overrides.delete(key);
+          else sheet.overrides.set(key, next);
+          changed = true;
+        }
+      }
+    }
+    catch (error) {
+      return this.block(edit, error instanceof Error ? error.message : 'Unable to create a safe cell style', sheet.info.name);
+    }
+
+    return { changed };
+  }
+
+  private setColumnWidth(
+    sheet: OoxmlSheetState,
+    edit: Extract<SpreadsheetEdit, { op: 'set-col-width' }>,
+  ): { changed: boolean; blocked?: SpreadsheetBlockedEdit } {
+    if (!Number.isInteger(edit.col) || edit.col < 0 || edit.col >= 16_384) return this.block(edit, 'Column is outside Excel worksheet limits');
+    if (!Number.isFinite(edit.width) || edit.width < 6 || edit.width > 1_790) return this.block(edit, 'Column width must be between 6 and 1,790 layout pixels');
+    if (!sheet.part.canSetColumnWidth(edit.col)) return this.block(edit, 'Overlapping OOXML column definitions make this width edit ambiguous', sheet.info.name);
+    const originalWidth = sheet.part.columnWidth(edit.col) ?? sheet.part.defaultColumnWidth;
+    const currentWidth = sheet.columnWidths.get(edit.col) ?? originalWidth;
+
+    if (currentWidth === edit.width) return { changed: false };
+    if (edit.width === originalWidth) sheet.columnWidths.delete(edit.col);
+    else sheet.columnWidths.set(edit.col, edit.width);
+
+    return { changed: true };
+  }
+
+  private setFreeze(
+    sheet: OoxmlSheetState,
+    edit: Extract<SpreadsheetEdit, { op: 'set-freeze' }>,
+  ): { changed: boolean; blocked?: SpreadsheetBlockedEdit } {
+    if (!Number.isInteger(edit.rows) || edit.rows < 0 || edit.rows >= 1_048_576
+      || !Number.isInteger(edit.cols) || edit.cols < 0 || edit.cols >= 16_384) {
+      return this.block(edit, 'Frozen row and column counts must be within Excel worksheet limits', sheet.info.name);
+    }
+    if (sheet.freeze.rows === edit.rows && sheet.freeze.cols === edit.cols) return { changed: false };
+    sheet.freeze = { rows: edit.rows, cols: edit.cols };
+
+    return { changed: true };
+  }
+
+  private validStylePatch(style: SpreadsheetStylePatch): boolean {
+    const supported = ['bold', 'italic', 'underline', 'fontColor', 'fillColor', 'border', 'numberFormat', 'horizontalAlign', 'verticalAlign', 'wrap'];
+
+    if (!style || !Object.keys(style).length || Object.keys(style).some(key => !supported.includes(key))) return false;
+    if (style.bold !== undefined && typeof style.bold !== 'boolean') return false;
+    if (style.italic !== undefined && typeof style.italic !== 'boolean') return false;
+    if (style.underline !== undefined && typeof style.underline !== 'boolean') return false;
+    if (style.wrap !== undefined && typeof style.wrap !== 'boolean') return false;
+    if (style.fontColor !== undefined && !/^#[\da-f]{6}$/i.test(style.fontColor)) return false;
+    if (style.fillColor !== undefined && !/^#[\da-f]{6}$/i.test(style.fillColor)) return false;
+    if (style.numberFormat !== undefined && (!style.numberFormat || style.numberFormat.length > 255)) return false;
+    if (style.border !== undefined && !['none', 'all', 'outer', 'bottom'].includes(style.border)) return false;
+    if (style.horizontalAlign !== undefined && !['left', 'center', 'right'].includes(style.horizontalAlign)) return false;
+    if (style.verticalAlign !== undefined && !['top', 'middle', 'bottom'].includes(style.verticalAlign)) return false;
+
+    return true;
   }
 
   private parseInput(input: string): SpreadsheetCell {
@@ -297,12 +428,18 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     return { value: { kind: 'text', text: input } };
   }
 
-  private readCellFromState(sheet: OoxmlSheetState, address: CellAddress): SpreadsheetCell {
+  private readCellFromState(state: OoxmlDocumentState, sheet: OoxmlSheetState, address: CellAddress): SpreadsheetCell {
     const key = sheet.part.cellKey(address);
 
-    if (sheet.overrides.has(key)) return sheet.overrides.get(key) ?? { value: { kind: 'empty' } };
+    if (sheet.overrides.has(key)) return this.decorateCell(state, sheet.overrides.get(key) ?? { value: { kind: 'empty' } });
 
-    return sheet.part.cells.get(sheet.part.ref(address))?.cell ?? { value: { kind: 'empty' } };
+    return this.decorateCell(state, sheet.part.cells.get(sheet.part.ref(address))?.cell ?? { value: { kind: 'empty' } });
+  }
+
+  private decorateCell(state: OoxmlDocumentState, cell: SpreadsheetCell): SpreadsheetCell {
+    const copy = this.copyCell(cell);
+
+    return state.styles && cell.styleRef !== undefined ? { ...copy, style: state.styles.readStyle(cell.styleRef) } : copy;
   }
 
   private sameCell(left: SpreadsheetCell, right: SpreadsheetCell | null | undefined): boolean {
@@ -324,7 +461,17 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
   }
 
   private copyCell(cell: SpreadsheetCell): SpreadsheetCell {
-    return { ...cell, value: this.copyValue(cell.value) };
+    return {
+      ...cell,
+      value: this.copyValue(cell.value),
+      ...(cell.style ? {
+        style: {
+          ...cell.style,
+          ...(cell.style.borderEdges ? { borderEdges: { ...cell.style.borderEdges } } : {}),
+          ...(cell.style.borderColors ? { borderColors: { ...cell.style.borderColors } } : {}),
+        },
+      } : {}),
+    };
   }
 
   private copyValue(value: CellValue): CellValue {

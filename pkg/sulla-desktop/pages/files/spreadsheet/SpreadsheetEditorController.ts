@@ -9,7 +9,7 @@ import { SpreadsheetSaveSchedulerFactory } from './io/SpreadsheetSaveSchedulerFa
 import { SpreadsheetCodecRegistry } from './SpreadsheetCodecRegistry';
 import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFactory';
 
-import type { SpreadsheetDocument, SpreadsheetEdit, SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch, SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { WorkspaceDocumentFile } from '@pkg/shared/workspaceTabRequest';
 
 export interface SpreadsheetEditorSnapshot {
@@ -100,6 +100,24 @@ export class SpreadsheetEditorController {
 
     if (!sheet || sheet.hidden || !this.grid.activateSheet(sheetId)) return;
     this.publish({ activeSheetId:sheetId });
+  }
+
+  applyStyle(style:SpreadsheetStylePatch):boolean {
+    if (!this.grid || this.disposed) return false;
+
+    return this.grid.applyStyle(style);
+  }
+
+  applyColumnWidth(width:number):boolean {
+    if (!this.grid || this.disposed) return false;
+
+    return this.grid.applyColumnWidth(width);
+  }
+
+  applyFreeze(rows:number, cols:number):boolean {
+    if (!this.grid || this.disposed) return false;
+
+    return this.grid.applyFreeze(rows, cols);
   }
 
   async saveNow():Promise<boolean> {

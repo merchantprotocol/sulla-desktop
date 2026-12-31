@@ -12,7 +12,7 @@ import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 
 import { SpreadsheetDocumentUniverAdapter } from './SpreadsheetDocumentUniverAdapter';
 
-import type { SpreadsheetDocument, SpreadsheetEdit } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 
 type UniverWorkbook = ReturnType<ReturnType<typeof createUniver>['univerAPI']['createWorkbook']>;
 
@@ -55,6 +55,79 @@ export class SpreadsheetUniverSession {
     if (!sheet) return false;
     this.workbook.setActiveSheet(sheet);
     return true;
+  }
+
+  applyStyle(style:SpreadsheetStylePatch):boolean {
+    const sheet = this.workbook.getActiveSheet();
+    const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+    const bounds = selected?.getRange();
+
+    if (!selected || !bounds) {
+      this.reportError('Select a cell or range before formatting it.');
+      return false;
+    }
+    if (!this.applyEdits([this.adapter.styleEdit(sheet.getSheetId(), bounds, style)])) return false;
+
+    try {
+      if (style.bold !== undefined) selected.setFontWeight(style.bold ? 'bold' : 'normal');
+      if (style.italic !== undefined) selected.setFontStyle(style.italic ? 'italic' : 'normal');
+      if (style.underline !== undefined) selected.setFontLine(style.underline ? 'underline' : 'none');
+      if (style.fontColor !== undefined) selected.setFontColor(style.fontColor);
+      if (style.fillColor !== undefined) selected.setBackgroundColor(style.fillColor);
+      if (style.numberFormat !== undefined) selected.setNumberFormat(style.numberFormat);
+      if (style.horizontalAlign !== undefined) selected.setHorizontalAlignment(style.horizontalAlign === 'right' ? 'normal' : style.horizontalAlign);
+      if (style.verticalAlign !== undefined) selected.setVerticalAlignment(style.verticalAlign);
+      if (style.wrap !== undefined) selected.setWrap(style.wrap);
+      if (style.border !== undefined) {
+        const borderType = style.border === 'all' ? this.univerAPI.Enum.BorderType.ALL
+          : style.border === 'outer' ? this.univerAPI.Enum.BorderType.OUTSIDE
+            : style.border === 'bottom' ? this.univerAPI.Enum.BorderType.BOTTOM : this.univerAPI.Enum.BorderType.NONE;
+
+        selected.setBorder(borderType, this.univerAPI.Enum.BorderStyleTypes.THIN, '#000000');
+      }
+      return true;
+    }
+    catch (error) {
+      this.reportError(this.errorMessage(error));
+      return false;
+    }
+  }
+
+  applyColumnWidth(width:number):boolean {
+    const sheet = this.workbook.getActiveSheet();
+    const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+    const bounds = selected?.getRange();
+
+    if (!bounds) {
+      this.reportError('Select a cell in the column you want to resize.');
+      return false;
+    }
+    const col = bounds.startColumn;
+
+    if (!this.applyEdits([this.adapter.columnWidthEdit(sheet.getSheetId(), col, width)])) return false;
+    try {
+      sheet.setColumnWidth(col, width);
+      return true;
+    }
+    catch (error) {
+      this.reportError(this.errorMessage(error));
+      return false;
+    }
+  }
+
+  applyFreeze(rows:number, cols:number):boolean {
+    const sheet = this.workbook.getActiveSheet();
+
+    if (!this.applyEdits([this.adapter.freezeEdit(sheet.getSheetId(), rows, cols)])) return false;
+    try {
+      if (!rows && !cols) sheet.cancelFreeze();
+      else sheet.setFreeze({ startRow:rows, startColumn:cols, xSplit:cols, ySplit:rows });
+      return true;
+    }
+    catch (error) {
+      this.reportError(this.errorMessage(error));
+      return false;
+    }
   }
 
   dispose():void {
