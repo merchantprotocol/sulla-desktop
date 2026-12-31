@@ -101,12 +101,14 @@ export class DesktopRelayRequestHandlers {
         || !msg.targetDeviceId || msg.targetDeviceId !== await this.resolveDeviceId()) return;
     if (!msg.accountId) return;
     const scope = { accountId: msg.accountId, workspaceId: msg.workspaceId, hostDeviceId: msg.targetDeviceId };
-    const allowed = await this.chat.approveViewer?.(msg.viewerId, msg.viewerKey) === true;
+    const allowed = !this.isRevokedCloudViewer(msg.viewerId)
+      && await this.chat.approveViewer?.(msg.viewerId, msg.viewerKey) === true;
     const models = allowed ? await this.chat.modelCapabilities?.().catch(() => []) ?? [] : [];
     const consent = allowed && await this.chat.allowScopedHistory?.() === true;
     const threads = consent ? await this.chat.discoverThreads?.(scope).catch(() => []) ?? [] : [];
     const currentConsent = threads.length > 0 && await this.chat.allowScopedHistory?.() === true;
-    const current = allowed && await this.chat.approveViewer?.(msg.viewerId, msg.viewerKey) === true
+    const current = allowed && !this.isRevokedCloudViewer(msg.viewerId)
+      && await this.chat.approveViewer?.(msg.viewerId, msg.viewerKey) === true
       && msg.accountId === await this.chat.currentRelayAccount?.();
     this.outbox.send({ type: 'relay_inventory_result', relayScope: 'v1', relayRequest: msg.relayRequest,
       allowed: current, models: current ? models : [], threads: current && currentConsent ? threads : [] });
@@ -119,7 +121,7 @@ export class DesktopRelayRequestHandlers {
     const respond: RelayFrameSink = frame => this.outbox.sendScoped(thread, frame, msg.relayRequest);
     const accountId = await this.chat.currentRelayAccount?.();
     const hostDeviceId = await this.resolveDeviceId();
-    if (this.isPeerRevokedOrUnconfiguredPaired(msg.viewerId)) {
+    if (this.isRevokedCloudViewer(msg.viewerId)) {
       respond({ type: 'error', reason: 'peer_revoked', definitelyNotAccepted: true });
       return;
     }
@@ -341,6 +343,21 @@ export class DesktopRelayRequestHandlers {
     const peer = this.peerDirectory?.get(peerDeviceId);
     if (peer) return !!peer.revokedAt;
     return !this.peerDirectory && this.chat.isPairedMacViewer?.(peerDeviceId) === true;
+  }
+
+  /** Cloud viewer ids share the paired device-id namespace, but only a durable directory record makes that mapping authoritative. */
+  private pairedDeviceIdForCloudViewer(viewerId: unknown): string | undefined {
+    if (!this.validId(viewerId)) return undefined;
+    const peer = this.peerDirectory?.get(viewerId);
+    if (peer) return peer.deviceId;
+    // During startup before pairing services install their durable directory,
+    // retain the existing legacy paired-viewer refusal path.
+    return !this.peerDirectory && this.chat.isPairedMacViewer?.(viewerId) === true ? viewerId : undefined;
+  }
+
+  private isRevokedCloudViewer(viewerId: unknown): boolean {
+    const peerDeviceId = this.pairedDeviceIdForCloudViewer(viewerId);
+    return !!peerDeviceId && this.isPeerRevokedOrUnconfiguredPaired(peerDeviceId);
   }
 
   handleCancel(msg: RelayIncomingFrame, respond?: RelayFrameSink): void {

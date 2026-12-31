@@ -7,6 +7,8 @@ import { BrowserWindow, ipcMain, powerMonitor, type IpcMainInvokeEvent, type Web
 
 import { RemoteChatViewer } from './RemoteChatViewer';
 import { RemoteChatTransportRouter } from './RemoteChatTransportRouter';
+import { MacLinkRegistry } from '@pkg/main/macLink/MacLinkRegistry';
+import { getDesktopRelayClient } from '@pkg/main/desktopRelay';
 
 export function initRemoteChatViewerIpc(): void {
   const trusted = (event: IpcMainInvokeEvent) => !!BrowserWindow.fromWebContents(event.sender)
@@ -21,7 +23,12 @@ export function initRemoteChatViewerIpc(): void {
   const cloud = new RemoteChatViewer(frame => {
     viewer.emitCloudFrame(frame);
   });
-  viewer = new RemoteChatTransportRouter(cloud, emit);
+  // Resolve these only after the main-process providers have installed their
+  // live instances; the router itself must not capture the loopback stub.
+  viewer = new RemoteChatTransportRouter(cloud, emit, {
+    resolveLink: () => MacLinkRegistry.instance(),
+    resolveRelay: () => getDesktopRelayClient(),
+  });
   ipcMain.handle('remote-chat:connect', async (event) => {
     if (!trusted(event)) return null;
     if (!windows.has(event.sender)) {

@@ -99,7 +99,10 @@ export class MacLinkChatEgressGuard {
     case 'message':
       return typeof value.content === 'string' && conversationId && id
         ? { type: value.type, conversationId, ...(clientRunId ? { clientRunId } : {}), id,
-          content: this.sanitizeText(value.content), ...(value.outcome === 'completed' || value.outcome === 'failed' || value.outcome === 'stopped' ? { outcome: value.outcome } : {}) } : undefined;
+          content: this.sanitizeText(value.content),
+          ...(value.contentTruncated === true && Number.isSafeInteger(value.contentLength) && Number(value.contentLength) > value.content.length
+            ? { contentTruncated: true, contentLength: Number(value.contentLength) } : {}),
+          ...(value.outcome === 'completed' || value.outcome === 'failed' || value.outcome === 'stopped' ? { outcome: value.outcome } : {}) } : undefined;
     case 'card': {
       const card = this.allowlistedToolCard(value.content);
       return card && conversationId && id ? { type: 'card', conversationId, id, content: card } : undefined;

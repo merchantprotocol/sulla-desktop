@@ -42,7 +42,7 @@ const MESSAGE_ID = /^[A-Za-z0-9_.:%-]{1,200}$/;
 export class MacLinkChatHistoryRepository {
   constructor(
     private readonly database: Database = postgresClient,
-    private readonly guard: MacLinkChatEgressGuard = new MacLinkChatEgressGuard(),
+    guard: MacLinkChatEgressGuard = new MacLinkChatEgressGuard(),
     private readonly redactor: MacLinkChatHistoryRedactor = new MacLinkChatHistoryRedactor(guard),
   ) {}
 
@@ -164,7 +164,7 @@ export class MacLinkChatHistoryRepository {
   private safeContent(role: string, content: string | null): string | undefined {
     if (typeof content !== 'string') return undefined;
     if (role === 'tool') return this.redactor.toolCardContent(content);
-    return role === 'user' || role === 'assistant' ? this.guard.sanitizeText(content) : undefined;
+    return role === 'user' || role === 'assistant' ? this.redactor.text(content) : undefined;
   }
 
   private isValidScope(scope: HistoryScope): boolean {

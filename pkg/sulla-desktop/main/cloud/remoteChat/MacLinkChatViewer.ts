@@ -185,7 +185,13 @@ export class MacLinkChatViewer {
       this.streamOffsets.set(key, offset);
       const conversationId = this.runThreads.get(key);
       if (!conversationId) return;
-      if (offset !== previous + 1) this.emit({ type: 'relay_history_changed', conversationId, deviceId: peerId, transport: 'mac-link' });
+      if (offset !== previous + 1) {
+        // Ephemeral frames are full snapshots, but a gap means we cannot know
+        // whether this snapshot is current. Drop it and reconcile via durable
+        // host history instead of painting a potentially stale partial reply.
+        this.emit({ type: 'relay_history_changed', conversationId, deviceId: peerId, transport: 'mac-link' });
+        return;
+      }
       const frame = type === 'chat.chunk'
         ? { type: 'chunk', conversationId, clientRunId: streamId, delta }
         : { type: 'activity', conversationId, clientRunId: streamId, message: delta };

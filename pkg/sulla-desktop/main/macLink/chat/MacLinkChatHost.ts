@@ -209,9 +209,11 @@ export class MacLinkChatHost {
     const streamKey = streamId ? `${ peerId }:${ streamId }` : '';
     let output = value;
     if (type === 'chunk' && streamId && typeof value.delta === 'string') {
-      const safeSnapshot = this.guard.streamSnapshot(streamKey, value.delta);
+      const redactedSnapshot = this.redactor.frame(value);
+      if (!redactedSnapshot || typeof redactedSnapshot.delta !== 'string') return;
+      const safeSnapshot = this.guard.streamSnapshot(streamKey, redactedSnapshot.delta);
       if (safeSnapshot === undefined) return;
-      output = { ...value, delta: safeSnapshot.slice(0, MAX_EPHEMERAL_SNAPSHOT_CHARS) };
+      output = { ...redactedSnapshot, delta: safeSnapshot.slice(0, MAX_EPHEMERAL_SNAPSHOT_CHARS) };
     }
     if (['done', 'stopped', 'error'].includes(type) && streamId) {
       const tail = this.guard.flushStream(streamKey);
@@ -237,7 +239,8 @@ export class MacLinkChatHost {
       return;
     }
     if (frameBytes > MAX_DURABLE_CHAT_FRAME_BYTES && frame.type === 'done') {
-      frame = { ...frame, content: '' };
+      const content = typeof frame.content === 'string' ? frame.content : '';
+      frame = { ...frame, content: content.slice(0, 16 * 1024), contentTruncated: true, contentLength: content.length };
     }
     const terminal = ['done', 'stopped', 'error'].includes(String(frame.type));
     let sent = await this.sendDurable(peerId, 'chat.frame', { frame });
@@ -262,11 +265,14 @@ export class MacLinkChatHost {
 
   private sendEphemeral(peerId: PeerDeviceId, type: string, streamId: string, delta: string): void {
     if (!this.link.peer(peerId) || !this.relay.pairedPeerAuthorized(peerId)) return;
+    const redactedDelta = this.redactor.text(delta);
+    if (redactedDelta === undefined) return;
+    const safeDelta = this.guard.sanitizeText(redactedDelta);
     const key = `${ peerId }:${ streamId }`;
     const offset = (this.outboundStreamOffsets.get(key) ?? 0) + 1;
     this.outboundStreamOffsets.set(key, offset);
     const sent = this.link.sendEphemeral(peerId, 'chat', type, {
-      streamId, offset, delta: delta.slice(0, MAX_EPHEMERAL_SNAPSHOT_CHARS),
+      streamId, offset, delta: safeDelta.slice(0, MAX_EPHEMERAL_SNAPSHOT_CHARS),
     });
     if (!sent) this.debug('MacLink chat ephemeral frame was not delivered');
   }

@@ -17,7 +17,7 @@ export class MacLinkChatHistoryRedactor {
 
   frame(value: Frame): Frame | undefined {
     const result = { ...value };
-    for (const key of ['content', 'message', 'reason']) {
+    for (const key of ['content', 'message', 'reason', 'delta']) {
       if (typeof result[key] === 'string') result[key] = this.secretGuard.sanitizeText(result[key] as string);
     }
     if (result.type === 'card') {
@@ -26,6 +26,10 @@ export class MacLinkChatHistoryRedactor {
       result.content = content;
     }
     return result;
+  }
+
+  text(value: unknown): string | undefined {
+    return typeof value === 'string' ? this.secretGuard.sanitizeText(value) : undefined;
   }
 
   historyPage(value: unknown): HistoryPage | undefined {

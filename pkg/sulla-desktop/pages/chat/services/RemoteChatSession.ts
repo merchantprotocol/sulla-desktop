@@ -478,7 +478,7 @@ export class RemoteChatSession {
     if (this.disposed) return;
     const directBinding = this.bound.value && this.isMacLinkDevice(this.bound.value.deviceId);
     if (frame.type === 'mac_link_peer_online' && typeof frame.deviceId === 'string') {
-      if (this.bound.value?.deviceId === frame.deviceId || this.selected.value?.id === frame.deviceId) void this.refresh();
+      if (this.bound.value?.deviceId === frame.deviceId || this.selected.value?.id === frame.deviceId) void this.refresh(true);
       return;
     }
     if (frame.type === 'viewer_invalidated') { if (!directBinding) this.offline(true, true); return }
