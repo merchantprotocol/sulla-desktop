@@ -466,7 +466,7 @@ export class RealMacLink implements MacLink {
       const currentPeer = this.directory.get(peerId);
       if (!currentPeer || currentPeer.revokedAt || currentPeer.epoch !== envelope.epoch) return;
       const rejected = envelope.type === LINK_REJECTED_ENVELOPE_TYPE ||
-        !this.hasChannelGrant(currentPeer, envelope.channel, 'inbound') || !this.handlers.has(envelope.channel);
+        !this.hasChannelGrant(currentPeer, envelope.channel, 'inbound') || !this.isKnownChannel(envelope.channel);
       const knownIncarnation = this.journal.peerIncarnation(peerId);
       if (knownIncarnation && knownIncarnation !== frame.senderIncarnation) return;
       if (await this.journal.observePeerIncarnation(peerId, frame.senderIncarnation)) {
@@ -839,11 +839,13 @@ export class RealMacLink implements MacLink {
           continue;
         }
         const peer = this.directory.get(peerId);
-        if (!peer || !this.hasChannelGrant(peer, channel, 'inbound') || !handler) {
+        if (!peer || !this.hasChannelGrant(peer, channel, 'inbound') || (!handler && !this.isKnownChannel(channel))) {
           const deadLettered = await this.deadLetterIncoming(peerId, envelope, 'not_granted');
           if (!deadLettered) return;
           continue;
         }
+        // A known channel whose handler is not registered yet (startup order) waits; handle() drains it later.
+        if (!handler && envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE) return;
         try {
           if (envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE) await handler!(envelope);
         } catch {
@@ -881,6 +883,11 @@ export class RealMacLink implements MacLink {
       return direction === 'outbound' ? peer.grants.useThisMac : peer.grants.thisMacCanUse;
     }
     return direction === 'outbound' ? peer.grants.thisMacCanUse : peer.grants.useThisMac;
+  }
+
+  /** Channels this build understands; anything else from a peer is refused before journaling. */
+  private isKnownChannel(channel: LinkChannel): boolean {
+    return channel === 'control' || channel === 'chat' || channel === 'jobs' || this.isReplyChannel(channel);
   }
 
   private isReplyChannel(channel: LinkChannel): boolean {
