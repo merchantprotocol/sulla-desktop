@@ -12,16 +12,63 @@ import type { PairedPeerRecord, PeerAuthenticator, PeerDirectory } from '../Peer
 import type { LinkClock } from './LinkClock';
 
 export type AuthenticatedLinkRoute = Exclude<LinkRouteKind, 'offline'>;
+export type LinkHandshakeRole = 'initiator' | 'responder';
+export type LinkTransportKind = 'serve' | 'lan' | 'cloud';
+
+export interface LinkHandshakeTranscript {
+  purpose: typeof MAC_LINK_SIGNATURE_PURPOSE;
+  role: LinkHandshakeRole;
+  initiatorId: PeerDeviceId;
+  responderId: PeerDeviceId;
+  initiatorNonce: string;
+  responderNonce: string;
+  route: AuthenticatedLinkRoute;
+  epoch: string;
+}
+
+/**
+ * Required S1 authenticator extension. The v1 PeerAuthenticator API only
+ * signs one nonce and cannot prove a two-nonce transcript. Pairing implements
+ * these methods with its device-key signer and pinned-key verifier.
+ */
+export interface LinkTranscriptProofProvider {
+  proveTranscript(input: {
+    transcript: LinkHandshakeTranscript;
+    localDeviceId: PeerDeviceId;
+    peerDeviceId: PeerDeviceId;
+  }): Promise<string>;
+  verifyTranscript(input: {
+    transcript: LinkHandshakeTranscript;
+    challengeNonce: string;
+    deviceId: PeerDeviceId;
+    localDeviceId: PeerDeviceId;
+    signature: string;
+    tailnetLogin: string | null;
+    transport: LinkTransportKind;
+    sourceAddress: string;
+  }): Promise<PairedPeerRecord | null>;
+}
+
 export type LinkHandshakeFrame =
-  | { kind: 'hello'; deviceId: PeerDeviceId; nonce: string; tailnetLogin: string | null; route: AuthenticatedLinkRoute; epoch: string; purpose: string }
-  | { kind: 'proof'; deviceId: PeerDeviceId; nonce: string; signature: string; route: AuthenticatedLinkRoute; epoch: string; purpose: string };
+  | { kind: 'hello'; deviceId: PeerDeviceId; nonce: string; route: AuthenticatedLinkRoute; epoch: string; purpose: string }
+  | {
+    kind: 'challenge'; deviceId: PeerDeviceId; initiatorId: PeerDeviceId; responderId: PeerDeviceId;
+    initiatorNonce: string; responderNonce: string; route: AuthenticatedLinkRoute; epoch: string; purpose: string;
+  }
+  | {
+    kind: 'proof'; deviceId: PeerDeviceId; role: LinkHandshakeRole; initiatorId: PeerDeviceId; responderId: PeerDeviceId;
+    initiatorNonce: string; responderNonce: string; signature: string;
+    route: AuthenticatedLinkRoute; epoch: string; purpose: string;
+  };
 
 export interface LinkHandshakeSessionOptions {
   route: AuthenticatedLinkRoute;
   direction: 'inbound' | 'outbound';
   expectedPeer?: PairedPeerRecord;
-  /** Actual Serve-injected identity, if any; null is valid for the mandatory LAN key-proof path. */
+  /** Actual Serve-injected identity; null is the mandatory device-key LAN path. */
   requestTailnetLogin?: string | null;
+  transport: LinkTransportKind;
+  sourceAddress: string;
   localDeviceId: () => PeerDeviceId;
   directory: PeerDirectory;
   authenticator: PeerAuthenticator;
@@ -32,10 +79,13 @@ export interface LinkHandshakeSessionOptions {
   failed: (reason: string) => void;
 }
 
-/** Route-independent nonce/proof state machine shared by direct and Cloud transports. */
+/** Route-independent mutual device-key proof state machine for direct and Cloud. */
 export class LinkHandshakeSession {
   private peerId?: PeerDeviceId;
-  private localNonce?: string;
+  private initiatorId?: PeerDeviceId;
+  private responderId?: PeerDeviceId;
+  private initiatorNonce?: string;
+  private responderNonce?: string;
   private remoteEpoch?: string;
   private authenticated = false;
   private failedState = false;
@@ -49,12 +99,23 @@ export class LinkHandshakeSession {
   get epoch(): string | undefined { return this.remoteEpoch }
 
   beginOutbound(): void {
-    if (this.options.direction !== 'outbound' || !this.options.expectedPeer || this.failedState || this.started) return;
+    const expected = this.options.expectedPeer;
+    if (this.options.direction !== 'outbound' || !expected || this.failedState || this.started) return;
     this.started = true;
     this.armTimeout();
-    this.peerId = this.options.expectedPeer.deviceId;
-    this.localNonce = this.options.authenticator.createChallenge();
-    this.sendHello();
+    this.peerId = expected.deviceId;
+    this.initiatorId = this.options.localDeviceId();
+    this.responderId = expected.deviceId;
+    this.remoteEpoch = expected.epoch;
+    this.initiatorNonce = this.options.authenticator.createChallenge();
+    void this.send({
+      kind: 'hello',
+      deviceId: this.initiatorId,
+      nonce: this.initiatorNonce,
+      route: this.options.route,
+      epoch: expected.epoch,
+      purpose: MAC_LINK_SIGNATURE_PURPOSE,
+    });
   }
 
   beginInbound(): void {
@@ -66,15 +127,21 @@ export class LinkHandshakeSession {
   /** Returns true when the value was consumed by the handshake state machine. */
   async receive(value: unknown): Promise<boolean> {
     if (this.failedState) return true;
-    if (value && typeof value === 'object' && (value as { kind?: unknown }).kind === 'hello') {
+    if (!value || typeof value !== 'object') return this.rejectOrPass('Malformed link handshake frame');
+    const kind = (value as { kind?: unknown }).kind;
+    if (kind === 'hello') {
       await this.receiveHello(value as LinkHandshakeFrame & { kind: 'hello' });
       return true;
     }
-    if (value && typeof value === 'object' && (value as { kind?: unknown }).kind === 'proof') {
+    if (kind === 'challenge') {
+      await this.receiveChallenge(value as LinkHandshakeFrame & { kind: 'challenge' });
+      return true;
+    }
+    if (kind === 'proof') {
       await this.receiveProof(value as LinkHandshakeFrame & { kind: 'proof' });
       return true;
     }
-    if (!this.authenticated) this.fail('Application frame before device-key handshake');
+    if (!this.authenticated) this.fail('Application frame before device-key transcript handshake');
     return false;
   }
 
@@ -85,7 +152,8 @@ export class LinkHandshakeSession {
   }
 
   private async receiveHello(hello: LinkHandshakeFrame & { kind: 'hello' }): Promise<void> {
-    if (this.authenticated || !this.validHello(hello) || hello.deviceId === this.options.localDeviceId()) {
+    const localId = this.options.localDeviceId();
+    if (this.options.direction !== 'inbound' || this.authenticated || !this.validHello(hello) || hello.deviceId === localId) {
       return this.fail('Invalid peer challenge');
     }
     const expected = this.options.expectedPeer;
@@ -94,98 +162,173 @@ export class LinkHandshakeSession {
     const record = this.options.directory.get(hello.deviceId);
     if (!record || record.revokedAt || record.epoch !== hello.epoch) return this.fail('Peer is not paired in this epoch');
 
+    // Do not sign or verify the hello nonce. First challenge the caller with a
+    // fresh responder nonce; only a valid initiator transcript proof can earn
+    // the responder's device-key signature.
     this.peerId = hello.deviceId;
-    this.remoteEpoch = hello.epoch;
-    if (!this.localNonce) {
-      this.localNonce = this.options.authenticator.createChallenge();
-      this.sendHello();
-    }
-    let signature: string;
-    try {
-      signature = await this.options.authenticator.prove({
-        nonce: hello.nonce,
-        localDeviceId: this.options.localDeviceId(),
-        peerDeviceId: hello.deviceId,
-        route: this.options.route,
-        epoch: record.epoch,
-      });
-    } catch { return this.fail('Unable to sign link proof') }
-    if (this.failedState) return;
+    this.initiatorId = hello.deviceId;
+    this.responderId = localId;
+    this.initiatorNonce = hello.nonce;
+    this.responderNonce = this.options.authenticator.createChallenge();
+    this.remoteEpoch = record.epoch;
     await this.send({
-      kind: 'proof',
-      deviceId: this.options.localDeviceId(),
-      nonce: hello.nonce,
-      signature,
+      kind: 'challenge',
+      deviceId: localId,
+      initiatorId: hello.deviceId,
+      responderId: localId,
+      initiatorNonce: hello.nonce,
+      responderNonce: this.responderNonce,
       route: this.options.route,
       epoch: record.epoch,
       purpose: MAC_LINK_SIGNATURE_PURPOSE,
     });
   }
 
+  private async receiveChallenge(challenge: LinkHandshakeFrame & { kind: 'challenge' }): Promise<void> {
+    const expected = this.options.expectedPeer;
+    const localId = this.options.localDeviceId();
+    if (this.options.direction !== 'outbound' || this.authenticated || !expected || !this.validChallenge(challenge) ||
+        challenge.initiatorId !== localId || challenge.responderId !== expected.deviceId ||
+        challenge.deviceId !== expected.deviceId || challenge.initiatorNonce !== this.initiatorNonce ||
+        challenge.epoch !== expected.epoch) return this.fail('Invalid responder challenge');
+
+    this.responderNonce = challenge.responderNonce;
+    const transcript = this.transcript('initiator');
+    let signature: string;
+    try {
+      signature = await this.transcriptProvider().proveTranscript({
+        transcript,
+        localDeviceId: localId,
+        peerDeviceId: expected.deviceId,
+      });
+    } catch { return this.fail('Unable to sign initiator transcript proof') }
+    if (this.failedState) return;
+    await this.send(this.proofFrame('initiator', signature));
+  }
+
   private async receiveProof(proof: LinkHandshakeFrame & { kind: 'proof' }): Promise<void> {
+    if (!this.validProof(proof)) return this.fail('Invalid peer transcript proof');
     const peerId = this.peerId;
-    const nonce = this.localNonce;
+    const initiatorNonce = this.initiatorNonce;
+    const responderNonce = this.responderNonce;
     const epoch = this.remoteEpoch;
-    if (this.authenticated || !peerId || !nonce || !epoch || proof.deviceId !== peerId || proof.nonce !== nonce ||
-        proof.epoch !== epoch || proof.route !== this.options.route || proof.purpose !== MAC_LINK_SIGNATURE_PURPOSE ||
-        typeof proof.signature !== 'string' || proof.signature.length === 0) {
-      return this.fail('Invalid peer proof');
+    if (!peerId || proof.deviceId !== peerId || !initiatorNonce || !responderNonce || !epoch) {
+      return this.fail('Incomplete link transcript');
     }
-    const localRecord = this.options.expectedPeer ?? this.options.directory.get(peerId);
-    const tailnetLogin = this.options.direction === 'inbound'
-      ? (this.options.requestTailnetLogin ?? null)
-      : (localRecord?.tailnetLogin ?? null);
+    const expectedRole = this.options.direction === 'inbound' ? 'initiator' : 'responder';
+    if (proof.role !== expectedRole) return this.fail('Unexpected link proof role');
+    const transcript = this.transcript(proof.role);
     let verified: PairedPeerRecord | null;
     try {
-      verified = await this.options.authenticator.verify({
+      verified = await this.transcriptProvider().verifyTranscript({
+        transcript,
+        challengeNonce: this.options.direction === 'inbound' ? responderNonce : initiatorNonce,
         deviceId: peerId,
         localDeviceId: this.options.localDeviceId(),
-        nonce,
         signature: proof.signature,
-        route: this.options.route,
-        epoch,
-        // S1b widens PeerAuthenticator to nullable so LAN and Cloud use only the
-        // pinned key. Keep null at runtime when this branch is built against S1b.
-        tailnetLogin: tailnetLogin as Parameters<PeerAuthenticator['verify']>[0]['tailnetLogin'],
+        tailnetLogin: this.options.direction === 'inbound' ? (this.options.requestTailnetLogin ?? null) : null,
+        transport: this.options.transport,
+        sourceAddress: this.options.sourceAddress,
       });
-    } catch { return this.fail('Peer proof could not be verified') }
+    } catch { return this.fail('Peer transcript could not be verified') }
     if (this.failedState) return;
-    if (!verified || verified.deviceId !== peerId || verified.epoch !== epoch) return this.fail('Peer proof refused');
+    if (!verified || verified.deviceId !== peerId || verified.epoch !== epoch || verified.revokedAt) {
+      return this.fail('Peer transcript proof refused');
+    }
+
+    if (this.options.direction === 'inbound') {
+      // The responder signs only after the initiator proof has verified.
+      let signature: string;
+      try {
+        signature = await this.transcriptProvider().proveTranscript({
+          transcript: this.transcript('responder'),
+          localDeviceId: this.options.localDeviceId(),
+          peerDeviceId: peerId,
+        });
+      } catch { return this.fail('Unable to sign responder transcript proof') }
+      if (this.failedState) return;
+      await this.send(this.proofFrame('responder', signature));
+      if (this.failedState) return;
+    }
+
     this.authenticated = true;
     this.options.clock.clearTimeout(this.timeout);
     this.options.ready(peerId, epoch);
   }
 
-  private sendHello(): void {
-    const epoch = this.options.expectedPeer?.epoch ?? this.remoteEpoch;
-    if (!this.localNonce || !this.peerId || !epoch) return;
-    void this.send({
-      kind: 'hello',
+  private proofFrame(role: LinkHandshakeRole, signature: string): LinkHandshakeFrame {
+    return {
+      kind: 'proof',
       deviceId: this.options.localDeviceId(),
-      nonce: this.localNonce,
-      // The recipient uses its transport-injected header (if present), never this claim, for direct login checks.
-      tailnetLogin: null,
+      role,
+      initiatorId: this.initiatorId!,
+      responderId: this.responderId!,
+      initiatorNonce: this.initiatorNonce!,
+      responderNonce: this.responderNonce!,
+      signature,
       route: this.options.route,
-      epoch,
+      epoch: this.remoteEpoch!,
       purpose: MAC_LINK_SIGNATURE_PURPOSE,
-    });
+    };
+  }
+
+  private transcript(role: LinkHandshakeRole): LinkHandshakeTranscript {
+    return {
+      purpose: MAC_LINK_SIGNATURE_PURPOSE,
+      role,
+      initiatorId: this.initiatorId!,
+      responderId: this.responderId!,
+      initiatorNonce: this.initiatorNonce!,
+      responderNonce: this.responderNonce!,
+      route: this.options.route,
+      epoch: this.remoteEpoch!,
+    };
+  }
+
+  private transcriptProvider(): LinkTranscriptProofProvider {
+    const provider = this.options.authenticator as PeerAuthenticator & Partial<LinkTranscriptProofProvider>;
+    if (typeof provider.proveTranscript !== 'function' || typeof provider.verifyTranscript !== 'function') {
+      throw new Error('PeerAuthenticator must implement transcript-bound MacLink proofs');
+    }
+    return provider as PeerAuthenticator & LinkTranscriptProofProvider;
+  }
+
+  private validHello(value: LinkHandshakeFrame & { kind: 'hello' }): boolean {
+    return value?.kind === 'hello' && this.validId(value.deviceId) && this.validNonce(value.nonce) &&
+      value.route === this.options.route && this.validEpoch(value.epoch) && value.purpose === MAC_LINK_SIGNATURE_PURPOSE;
+  }
+
+  private validChallenge(value: LinkHandshakeFrame & { kind: 'challenge' }): boolean {
+    return value?.kind === 'challenge' && this.validId(value.deviceId) && this.validId(value.initiatorId) &&
+      this.validId(value.responderId) && this.validNonce(value.initiatorNonce) && this.validNonce(value.responderNonce) &&
+      value.route === this.options.route && this.validEpoch(value.epoch) && value.purpose === MAC_LINK_SIGNATURE_PURPOSE;
+  }
+
+  private validProof(value: LinkHandshakeFrame & { kind: 'proof' }): boolean {
+    return value?.kind === 'proof' && this.validId(value.deviceId) && (value.role === 'initiator' || value.role === 'responder') &&
+      value.initiatorId === this.initiatorId && value.responderId === this.responderId &&
+      value.initiatorNonce === this.initiatorNonce && value.responderNonce === this.responderNonce &&
+      value.route === this.options.route && value.epoch === this.remoteEpoch &&
+      value.purpose === MAC_LINK_SIGNATURE_PURPOSE && typeof value.signature === 'string' && value.signature.length > 0;
+  }
+
+  private validId(value: unknown): value is PeerDeviceId { return typeof value === 'string' && value.length > 0 && value.length <= 256 }
+  private validNonce(value: unknown): value is string { return typeof value === 'string' && value.length >= 16 && value.length <= 512 }
+  private validEpoch(value: unknown): value is string { return typeof value === 'string' && value.length > 0 && value.length <= 512 }
+
+  private armTimeout(): void {
+    if (this.failedState || this.authenticated || this.timeout !== undefined) return;
+    this.timeout = this.options.clock.setTimeout(() => this.fail('Handshake timeout'), this.options.timeoutMs);
+  }
+
+  private rejectOrPass(reason: string): boolean {
+    if (!this.authenticated) { this.fail(reason); return true }
+    return false;
   }
 
   private async send(frame: LinkHandshakeFrame): Promise<void> {
     try { await this.options.send(frame) }
     catch { this.fail('Unable to send device-key handshake frame') }
-  }
-
-  private validHello(value: LinkHandshakeFrame & { kind: 'hello' }): boolean {
-    return value?.kind === 'hello' && typeof value.deviceId === 'string' && value.deviceId.length > 0 &&
-      typeof value.nonce === 'string' && value.nonce.length >= 16 && value.nonce.length <= 512 &&
-      (value.tailnetLogin === null || typeof value.tailnetLogin === 'string') && value.route === this.options.route &&
-      typeof value.epoch === 'string' && value.epoch.length > 0 && value.purpose === MAC_LINK_SIGNATURE_PURPOSE;
-  }
-
-  private armTimeout(): void {
-    if (this.failedState || this.authenticated || this.timeout !== undefined) return;
-    this.timeout = this.options.clock.setTimeout(() => this.fail('Handshake timeout'), this.options.timeoutMs);
   }
 
   private fail(reason: string): void {

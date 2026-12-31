@@ -9,7 +9,7 @@ import { WebSocket } from 'ws';
 import type { PeerDeviceId } from '../MacLinkContract';
 import type { PairedPeerRecord, PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
 import { SystemLinkClock, type LinkClock } from './LinkClock';
-import { LinkHandshakeSession } from './LinkHandshakeSession';
+import { LinkHandshakeSession, type LinkTransportKind } from './LinkHandshakeSession';
 import { LinkWireFrameValidator } from './LinkWireFrameValidator';
 import type { LinkRoute, LinkRouteFrameEvent, LinkRouteStateEvent, LinkUpgradeEndpoint, LinkWireFrame } from './LinkRoute';
 import type { TailnetProviderRegistry } from './TailnetAgentRegistry';
@@ -114,11 +114,14 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
   /** Called only by RemoteAccessServer after its existing noServer upgrade accepts this exact path. */
   handleConnection(request: IncomingMessage, socket: WebSocket): void {
     const login = this.header(request.headers['tailscale-user-login']);
+    const transport: LinkTransportKind = login ? 'serve' : 'lan';
     new LinkSocketSession(
       socket,
       'inbound',
       undefined,
       login,
+      transport,
+      request.socket.remoteAddress ?? '',
       this.localDeviceId,
       this.directory,
       this.authenticator,
@@ -181,6 +184,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       return;
     }
     let socket: WebSocket;
+    const transport: LinkTransportKind = endpoint.tailnet ? 'serve' : 'lan';
     try {
       const agent = endpoint.tailnet ? await this.tailnetAgent(endpoint) : undefined;
       if (!this.desiredPeers.has(peer.deviceId) || this.localDeviceId() >= peer.deviceId) return;
@@ -205,6 +209,8 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       'outbound',
       peer,
       null,
+      transport,
+      endpoint.host,
       this.localDeviceId,
       this.directory,
       this.authenticator,
@@ -362,6 +368,8 @@ class LinkSocketSession {
     private readonly direction: Direction,
     private readonly expectedPeer: PairedPeerRecord | undefined,
     requestLogin: string | null,
+    transport: LinkTransportKind,
+    sourceAddress: string,
     localDeviceId: () => PeerDeviceId,
     directory: PeerDirectory,
     authenticator: PeerAuthenticator,
@@ -375,6 +383,8 @@ class LinkSocketSession {
       direction,
       expectedPeer,
       requestTailnetLogin: requestLogin,
+      transport,
+      sourceAddress,
       localDeviceId,
       directory,
       authenticator,

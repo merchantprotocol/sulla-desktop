@@ -128,6 +128,8 @@ export class CloudRelayLinkRouteAdapter implements LinkRoute {
       direction: 'outbound',
       expectedPeer: connection.peer,
       requestTailnetLogin: null,
+      transport: 'cloud',
+      sourceAddress: '',
       localDeviceId: this.localDeviceId,
       directory: this.directory,
       authenticator: this.authenticator,
