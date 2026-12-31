@@ -262,7 +262,10 @@ export class RemoteJobExecutor {
 
   private async reject(peerDeviceId: string, requestId: string, code: string, message: string): Promise<void> {
     const body: RemoteJobRejectedBody = { v: 1, requestId, code, message: message.slice(0, 400) };
-    await this.sender.send(peerDeviceId, 'job.rejected', body, { id: this.ids.create(`${ peerDeviceId }:${ requestId }:rejected:${ code }`) });
+    await this.sender.send(peerDeviceId, 'job.rejected', body, {
+      id: this.ids.create(`${ peerDeviceId }:${ requestId }:rejected:${ code }`),
+      urgent: true,
+    });
   }
 
   private scheduleLaunch(job: AgentJob, taskIndex: number, body: RemoteJobSpawnBody, parentThreadId: string): void {
