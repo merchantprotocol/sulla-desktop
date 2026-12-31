@@ -19,6 +19,7 @@ import { RemoteAccessRoutes } from './RemoteAccessRoutes';
 import type { RemoteHeartbeatController } from './RemoteHeartbeatAdapter';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
+import { RemoteCloudDeviceInfoService } from './RemoteCloudDeviceInfoService';
 
 /**
  * Strict CSP for the PWA. Scripts load only from this origin (no inline script);
@@ -61,6 +62,7 @@ export class RemoteAccessServer {
   private readonly app: Express;
   private readonly wss = new WebSocketServer({ noServer: true });
   private readonly clients = new Set<ConnectedClient>();
+  private readonly cloudDeviceInfo = new RemoteCloudDeviceInfoService();
   private server: http.Server | null = null;
   private macPairingServer: http.Server | null = null;
   private readonly macPairingServers: http.Server[] = [];
@@ -89,6 +91,7 @@ export class RemoteAccessServer {
       isSecureRequest:    req => this.isSecureRequest(req),
       disconnectSession:  sessionId => this.disconnectSession(sessionId),
       notifyTabsChanged:  () => { void this.broadcastTabs(); },
+      getCloudDeviceInfo: () => this.cloudDeviceInfo.get(),
     });
     this.routes.mount(this.app);
     this.setupStaticPwa();
@@ -200,7 +203,7 @@ export class RemoteAccessServer {
     this.unsubTabs = this.options.tabs.onChange(() => { void this.broadcastTabs(); });
     this.unsubChat = this.options.chat.onEvent((event) => {
       this.broadcast(event);
-      if (event.type === 'chat.done' || event.type === 'chat.stopped' || event.type === 'chat.message' || event.type === 'decision.pending' || event.type === 'decision.resolved') {
+      if (event.type === 'chat.done' || event.type === 'chat.error' || event.type === 'chat.message' || event.type === 'decision.pending' || event.type === 'decision.resolved') {
         void this.broadcastTabs();
       }
     });
@@ -440,7 +443,7 @@ export class RemoteAccessServer {
     this.broadcast({ type: 'tabs.updated', activeTabId, tabs });
   }
 
-  private broadcast(payload: Record<string, unknown>): void {
+  private broadcast(payload: unknown): void {
     const text = JSON.stringify(payload);
     for (const client of this.clients) {
       if (client.socket.readyState === WebSocket.OPEN) {

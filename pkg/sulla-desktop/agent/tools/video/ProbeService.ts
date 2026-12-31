@@ -17,11 +17,11 @@ export interface MediaProbe {
 export class ProbeService {
   constructor(private readonly toolchain = new MediaToolchain(), private readonly runner = new MediaProcessRunner()) {}
 
-  async inspect(input: string, measureLoudness = true): Promise<MediaProbe> {
+  async inspect(input: string, measureLoudness = true, signal?: AbortSignal): Promise<MediaProbe> {
     const ffprobe = await this.toolchain.requireBinary('ffprobe');
     let result;
     try {
-      result = await this.runner.run(ffprobe, ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', input], { timeoutMs: 60_000 });
+      result = await this.runner.run(ffprobe, ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', input], { timeoutMs: 60_000, signal });
     } catch (error) {
       throw new Error(`Could not probe ${ input }: ${ error instanceof Error ? error.message : String(error) }`);
     }
@@ -48,13 +48,13 @@ export class ProbeService {
       bitrate: raw.format?.bit_rate ? Number(raw.format.bit_rate) : undefined,
       streams,
     };
-    if (measureLoudness && streams.some(stream => stream.type === 'audio')) probe.loudness = await this.loudness(input);
+    if (measureLoudness && streams.some(stream => stream.type === 'audio')) probe.loudness = await this.loudness(input, signal);
     return probe;
   }
 
-  async loudness(input: string): Promise<{ integratedLufs?: number; truePeakDbfs?: number; lra?: number }> {
+  async loudness(input: string, signal?: AbortSignal): Promise<{ integratedLufs?: number; truePeakDbfs?: number; lra?: number }> {
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
-    const result = await this.runner.runFfmpeg(ffmpeg, ['-i', input, '-filter_complex', '[0:a:0]ebur128=peak=true', '-f', 'null', '-'], { timeoutMs: 60 * 60_000 });
+    const result = await this.runner.runFfmpeg(ffmpeg, ['-i', input, '-filter_complex', '[0:a:0]ebur128=peak=true', '-f', 'null', '-'], { timeoutMs: 60 * 60_000, signal });
     return this.parseLoudnessReport(result.stderr);
   }
 

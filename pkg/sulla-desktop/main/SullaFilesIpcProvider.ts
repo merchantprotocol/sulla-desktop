@@ -28,6 +28,7 @@ import { OrgFilesDesktopRuntime } from './cloud/orgFiles/OrgFilesDesktopRuntime'
 import { openUrlInApp } from '@pkg/window';
 import { INLINE_HTML_PREVIEW_PARTITION } from '@pkg/shared/inlineHtmlPreview';
 import { CHAT_PANE_WEB_PARTITION } from '@pkg/shared/chatPaneWeb';
+import { INTEGRATION_PANEL_GUEST_PARTITION } from '@pkg/shared/integrationPanelGuest';
 
 import type { Protocol } from 'electron';
 import type { SullaFilesClient } from './sullaFilesClient';
@@ -108,6 +109,18 @@ export class SullaFilesIpcProvider {
       logger,
       undefined,
       InlineHtmlPreviewSessionPolicy.PUBLIC_WEB,
+    ).install();
+    // Plugin integration panels use a separate in-memory session with no network, permissions,
+    // downloads, popups, preload or Node integration. Their CSP-wrapped HTML is the only source.
+    new InlineHtmlPreviewSessionPolicy(
+      Electron.session.fromPartition(INTEGRATION_PANEL_GUEST_PARTITION, { cache: false }),
+      Electron.app,
+      openUrlInApp,
+      () => false,
+      INTEGRATION_PANEL_GUEST_PARTITION,
+      logger,
+      undefined,
+      InlineHtmlPreviewSessionPolicy.INTEGRATION_PANEL,
     ).install();
     const previewRead = new SullaFilesIpcPreviewReadService(api);
     this.deps.registerUseCaseSuggestions(watcher);

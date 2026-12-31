@@ -14,7 +14,8 @@ Sulla Extensions are the runtime-facing plugin paths. Database-backed functions 
 - `before_tool_call` and `before_model_call` are filters; a filter may return a replacement value or `{ denied: true, reason }`; other hooks are actions.
 - Hook payloads redact keys matching secret, token, password, credential, API key, private key, authorization, or cookie; protected values cannot be replaced by a hook.
 - Hook execution defaults to a 1,000 ms timeout, audits success, denial, errors, timeouts, and permission denial, and keeps core execution running after failures.
-- UI slots are `sidebar_entry`, `settings_tab`, and `chat_card`; each contribution needs `id`, `label`, and `component`.
+- UI slots are `sidebar_entry`, `settings_tab`, `chat_card`, and `integration_panel`; each contribution needs `id`, `label`, and `component`.
+- An `integration_panel` contribution also names `integration` (an integration id such as `slack`) and its `component` is a relative `.html` file inside the function folder; it shows as an extra tab on that integration's detail page in a sandboxed frame (opaque origin, no network, no IPC, no vault) and can never replace the Account tab.
 - Extension hook declarations are loaded from installed function manifests; hook grants are persisted per extension and hook and default to denied.
 - Recipe extensions expose install, start, stop, status, and uninstall operations; stopping requires explicit confirmation and preserves data on disk by default.
 - Signed integration package manifests use `apiVersion: sulla/v1`, `kind: integration`, `id`, semver `version`, `sullaApi`, `permissions`, `entry`, `integrity`, Ed25519 `signature`, `auth`, `baseUrls`, and optional `proxyPaths`.

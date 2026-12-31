@@ -15,6 +15,8 @@ import { sanitizeTabTitle } from '../shared/TabStripPopup';
 
 import { CHAT_VIEW_NATIVE_BACKGROUND, STARTUP_BACKGROUND } from '@pkg/config/theme';
 import { FilesPreviewFrameNavigationGuard } from '@pkg/main/FilesPreviewFrameNavigationGuard';
+import { IntegrationPanelFrameNavigationGuard } from '@pkg/main/IntegrationPanelFrameNavigationGuard';
+import { INTEGRATION_PANEL_GUEST_PARTITION } from '@pkg/shared/integrationPanelGuest';
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
 import { TabOpenTelemetry, type TabRevealReason } from '@pkg/main/TabOpenTelemetry';
 import { WorkspaceTabRequestValidator } from '@pkg/shared/workspaceTabRequest';
@@ -564,11 +566,14 @@ export class InternalTabViewManager {
   }
 
   private installPreviewContainment(webContents: Electron.WebContents): void {
+    // This listener installs navigation, popup and WebRTC policy on the dedicated panel guest only.
+    new IntegrationPanelFrameNavigationGuard(Electron.session.fromPartition(INTEGRATION_PANEL_GUEST_PARTITION, { cache: false })).attach(webContents);
     webContents.setWindowOpenHandler?.((details) => {
       // Internal tab views run with nodeIntegration: true and webSecurity: false.
       // Never spawn raw Electron child BrowserWindows — neither from preview iframes
       // (whose external links route via NAVIGATION_BRIDGE -> onOpenExternal) nor
       // from the host renderer itself (matching window/index.ts default deny policy).
+      // Integration-panel guests deny popups through their own guest webContents handler.
       if (this.previewSourceUrlFromWindowOpen(details, webContents)) {
         return { action: 'deny' };
       }

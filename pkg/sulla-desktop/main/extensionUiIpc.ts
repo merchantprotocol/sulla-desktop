@@ -8,6 +8,9 @@ import { SullaSettingsModel } from '../agent/database/models/SullaSettingsModel'
 import { isExtensionPermissionHookName, listExtensionHookAuditEvents, revokeAllExtensionHookGrants, setExtensionHookGrant } from '../agent/extensions/HookRegistry';
 import type { ExtensionPermissionHookName } from '../agent/extensions/HookRegistry';
 import { extensionUI, ExtensionUISlot } from '../agent/extensions/ExtensionUIRegistry';
+import { IntegrationPanelDocumentReader } from '../agent/extensions/IntegrationPanelDocumentReader';
+import { IntegrationPanelSettingsStore } from '../agent/extensions/IntegrationPanelSettingsStore';
+import type { IntegrationPanelSettingsRef } from '../agent/extensions/IntegrationPanelSettingsStore';
 import { LocalExtensionMetadataReader } from '../agent/extensions/LocalExtensionMetadataReader';
 import { resolveAllIntegrationsDirs, resolveSullaFunctionsDir } from '../agent/utils/sullaPaths';
 
@@ -22,6 +25,10 @@ export interface ExtensionUiIpcDependencies {
   broadcast(channel: string, payload: unknown): void;
   /** Reads installed extensions from disk. Defaults to the sulla home and resources directories. */
   localMetadata?: Pick<LocalExtensionMetadataReader, 'list'>;
+  /** Reads plugin integration panel HTML for the sandboxed frame. Defaults to the installed functions directory. */
+  panelDocuments?: Pick<IntegrationPanelDocumentReader, 'read'>;
+  /** Namespaced settings for plugin integration panels. Defaults to the Sulla settings store. */
+  panelSettings?:  Pick<IntegrationPanelSettingsStore, 'get' | 'set'>;
 }
 
 type PermissionRows = Awaited<ReturnType<ExtensionUiIpcController['listPermissions']>>;
@@ -29,6 +36,8 @@ type PermissionRows = Awaited<ReturnType<ExtensionUiIpcController['listPermissio
 /** extensions-ui:* and extension-permissions:* — extension UI slots and hook/integration grants. */
 export class ExtensionUiIpcController implements IpcController {
   private readonly localMetadata: Pick<LocalExtensionMetadataReader, 'list'>;
+  private readonly panelDocuments: Pick<IntegrationPanelDocumentReader, 'read'>;
+  private readonly panelSettings: Pick<IntegrationPanelSettingsStore, 'get' | 'set'>;
 
   constructor(private readonly ipc: IpcRegistrar, private readonly deps: ExtensionUiIpcDependencies) {
     this.localMetadata = deps.localMetadata ?? new LocalExtensionMetadataReader({
@@ -36,6 +45,14 @@ export class ExtensionUiIpcController implements IpcController {
       integrationsDirs: resolveAllIntegrationsDirs(),
       listUi:           extensionId => extensionUI.list().filter(item => item.extensionId === extensionId),
       logger:           { warn: message => console.warn(message) },
+    });
+    this.panelDocuments = deps.panelDocuments ?? new IntegrationPanelDocumentReader({
+      functionsDirs: [resolveSullaFunctionsDir()],
+      listUi:        () => extensionUI.list('integration_panel'),
+    });
+    this.panelSettings = deps.panelSettings ?? new IntegrationPanelSettingsStore({
+      listUi:   () => extensionUI.list('integration_panel'),
+      settings: { get: (key, fallback) => SullaSettingsModel.get(key, fallback), set: (key, value, cast) => SullaSettingsModel.set(key, value, cast) },
     });
   }
 
@@ -80,6 +97,10 @@ export class ExtensionUiIpcController implements IpcController {
       if (event.outcome === 'permission_denied') this.deps.broadcast('extension-permission-needed', event);
     });
     this.ipc.handle('extensions-ui:list', (_event, slot?: ExtensionUISlot) => extensionUI.list(slot));
+    this.ipc.handle('extensions-ui:panel-document', (_event, input: { extensionId: string; panelId: string }) => this.panelDocuments.read(String(input?.extensionId || ''), String(input?.panelId || '')));
+    // The renderer passes the panel's registered identity, never anything the plugin frame sent; the store re-checks it.
+    this.ipc.handle('extensions-ui:panel-settings-get', (_event, ref: IntegrationPanelSettingsRef) => this.panelSettings.get(ref));
+    this.ipc.handle('extensions-ui:panel-settings-set', (_event, ref: IntegrationPanelSettingsRef, values: unknown) => this.panelSettings.set(ref, values));
     // Disk-only: paints the installed list before the DB is up. Grants arrive with extension-permissions:list.
     this.ipc.handle('extension-permissions:local', () => this.localMetadata.list());
     // null while the DB is down (not []), so the UI shows "available when Sulla finishes starting" instead of "none installed".

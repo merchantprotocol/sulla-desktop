@@ -21,7 +21,7 @@ import { ConversationServersA2aCompositeListener } from './ConversationServersA2
 import { ConversationAgentDmCatchUpPoller } from './ConversationAgentDmCatchUpPoller';
 import { AgentDmDeliveryReceiptReporter } from './AgentDmDeliveryReceiptReporter';
 import { ConversationAgentDmDeliveryReceiptSink } from './ConversationAgentDmDeliveryReceiptSink';
-import { ConversationAgentDmDeliveryLog } from './ConversationServersA2aDeliveryObserver';
+import { ConversationAgentDmDeliveryLog, type ConversationServersA2aDeliveryObserver } from './ConversationServersA2aDeliveryObserver';
 import { ConversationAgentDmSameDevicePolicy } from './ConversationServersA2aOwnDevicePolicy';
 import {
   ConversationServersA2aListener,
@@ -76,6 +76,7 @@ export class ConversationServersA2aListenerFactory {
     /** True while the Cloud LiveEvents socket is open; slows the DM catch-up poll to a safety net. */
     liveConnected?(): boolean;
     logger?: Pick<Console, 'log' | 'warn'>;
+    deliveryObserver?: ConversationServersA2aDeliveryObserver;
     dmPollIntervalMs?: number;
   }) {}
 
@@ -90,6 +91,7 @@ export class ConversationServersA2aListenerFactory {
       dedupe: new ConversationServerA2aDedupeRepository(),
       threads,
       skips: new ConversationServerA2aSkipLedgerRepository(),
+      ...(this.dependencies.deliveryObserver ? { deliveryObserver: this.dependencies.deliveryObserver } : {}),
       inboundSink: {
         receiveRemoteA2a: async(envelope: Parameters<ConversationServersA2aInboundSink['receiveRemoteA2a']>[0]) => (await this.dependencies.loadBackend()).receiveRemoteA2a(envelope),
       },

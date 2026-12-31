@@ -22,6 +22,8 @@ import { agentWindowRegistry, initialTabsQuery, setAgentWindowCreator, setAgentW
 import { supportWindowHost } from './SupportWindowHost';
 import { TabTransferService } from '@pkg/main/tabs/TabTransferService';
 import { FilesPreviewFrameNavigationGuard } from '@pkg/main/FilesPreviewFrameNavigationGuard';
+import { IntegrationPanelFrameNavigationGuard } from '@pkg/main/IntegrationPanelFrameNavigationGuard';
+import { INTEGRATION_PANEL_GUEST_PARTITION } from '@pkg/shared/integrationPanelGuest';
 import { InternalTabViewManager } from './internalTabViewManager';
 
 import type { FailureDetails } from '@pkg/backend/backend';
@@ -142,6 +144,7 @@ export function createWindow(name: string, url: string, options: Electron.Browse
     event.preventDefault();
   });
   new FilesPreviewFrameNavigationGuard().attach(window.webContents);
+  new IntegrationPanelFrameNavigationGuard(Electron.session.fromPartition(INTEGRATION_PANEL_GUEST_PARTITION, { cache: false })).attach(window.webContents);
   window.webContents.setWindowOpenHandler((details) => {
     if (isInternalURL(details.url)) {
       window?.webContents.loadURL(details.url);

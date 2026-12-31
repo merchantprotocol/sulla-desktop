@@ -33,6 +33,10 @@ entitlements:
     entitlements:
     - com.apple.security.cs.allow-unsigned-executable-memory
   - paths:
+    - Contents/Resources/resources/darwin/tailscale/tailscale
+    - Contents/Resources/resources/darwin/tailscale/tailscaled
+    entitlements: []
+  - paths:
     - Contents/Frameworks/Sulla Desktop Helper (GPU).app
     entitlements:
     - com.apple.security.cs.allow-jit
