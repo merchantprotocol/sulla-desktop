@@ -480,10 +480,10 @@ export class OoxmlChartPackage {
   private writeChartXml(chart: SpreadsheetChart, sheets: readonly OoxmlSheetInfo[]): string {
     const series = chart.series.map((item, index) => {
       const title = item.titleRange
-        ? `<c:tx><c:strRef><c:f>${ this.cellFormula(item.sheetId, item.titleRange, sheets) }</c:f></c:strRef></c:tx>`
+        ? `<c:tx><c:strRef>${ this.formulaElement(item.sheetId, item.titleRange, sheets) }</c:strRef></c:tx>`
         : `<c:tx><c:v>${ StreamingXmlTokenizer.escapeText(item.name) }</c:v></c:tx>`;
 
-      return `<c:ser><c:idx val="${ index }"/><c:order val="${ index }"/>${ title }<c:cat><c:strRef><c:f>${ this.cellFormula(item.sheetId, item.categoryRange, sheets) }</c:f></c:strRef></c:cat><c:val><c:numRef><c:f>${ this.cellFormula(item.sheetId, item.valueRange, sheets) }</c:f></c:numRef></c:val></c:ser>`;
+      return `<c:ser><c:idx val="${ index }"/><c:order val="${ index }"/>${ title }<c:cat><c:strRef>${ this.formulaElement(item.sheetId, item.categoryRange, sheets) }</c:strRef></c:cat><c:val><c:numRef>${ this.formulaElement(item.sheetId, item.valueRange, sheets) }</c:numRef></c:val></c:ser>`;
     });
     const seriesXml = series.join('');
     const title = chart.title?.trim()
@@ -501,6 +501,10 @@ export class OoxmlChartPackage {
     const legend = chart.type === 'pie' || chart.series.length > 1 ? '<c:legend><c:legendPos val="r"/><c:overlay val="0"/></c:legend>' : '';
 
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart>${ title }<c:plotArea><c:layout/>${ plot }</c:plotArea>${ legend }<c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart><c:spPr><a:ln><a:noFill/></a:ln></c:spPr></c:chartSpace>`;
+  }
+
+  private formulaElement(sheetId: string, range: CellRange, sheets: readonly OoxmlSheetInfo[]): string {
+    return `<c:f>${ StreamingXmlTokenizer.escapeText(this.cellFormula(sheetId, range, sheets)) }</c:f>`;
   }
 
   private cellFormula(sheetId: string, range: CellRange, sheets: readonly OoxmlSheetInfo[]): string {
