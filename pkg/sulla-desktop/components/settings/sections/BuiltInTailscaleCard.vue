@@ -19,6 +19,9 @@ const card = shallowReactive(new TailscaleCardController({
   writeClipboard: text => navigator.clipboard.writeText(text),
 }));
 
+const TAILSCALE_LICENSE_URL = 'https://github.com/tailscale/tailscale/blob/v1.106.8/LICENSE';
+const openLicenses = () => { window.open(TAILSCALE_LICENSE_URL, '_blank', 'noopener,noreferrer'); };
+
 onMounted(() => { void card.mount(); });
 onBeforeUnmount(() => card.dispose());
 </script>
@@ -89,7 +92,7 @@ onBeforeUnmount(() => card.dispose());
       </template>
     </div>
 
-    <div class="f6-foot">Ships signed with Sulla and updates with it · <button type="button" class="mk-link">Open-source licenses</button></div>
+    <div class="f6-foot">Ships signed with Sulla and updates with it · <button type="button" class="mk-link" @click="openLicenses">Open-source licenses</button></div>
   </PrefCard>
 </template>
 
