@@ -37,6 +37,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
   let stored: Map<string, any>;
   let launched: string[];
   let stopped: string[];
+  let cascaded: string[];
   let routed: { jobId: string; messageId: string; text: string }[];
   let holdClaims: boolean;
   let duringClaim: (() => Promise<void>) | undefined;
@@ -61,7 +62,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
       stopped.push(`${ jobId }#${ taskIndex }`);
       await save(job);
     },
-    async stopJobCascade(jobId: string) { for (let i = 0; i < stored.get(jobId).tasks.length; i++) await jobs.stopJobTask(jobId, i) },
+    async stopJobCascade(jobId: string) { cascaded.push(jobId); for (let i = 0; i < stored.get(jobId).tasks.length; i++) await jobs.stopJobTask(jobId, i) },
     async markTaskCompletionDelivered() {},
     // Same contract as AgentJobService: only a queued task can be claimed for launch.
     async claimQueuedRemoteTaskLaunch(jobId: string, taskIndex: number) {
@@ -90,7 +91,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
       recovery: { registerPendingCompletionSink: () => {} },
       launcher: { launch: (request: any) => { launched.push(request.job.jobId); return new Promise<void>(() => {}) } },
       messages: { route: async(input: any) => { routed.push(input) } },
-      agentResolver: { findBySlug: async() => ({}) },
+      agentResolver: { findBySlug: async(slug: string) => ({ slug, enabled: true, status: 'production' }) },
       link: executor,
     } as any);
     const inbox = new RemoteJobInbox(inboxRows, executor);
@@ -135,6 +136,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     stored = new Map();
     launched = [];
     stopped = [];
+    cascaded = [];
     received = [];
     routed = [];
     holdClaims = false;
@@ -365,5 +367,22 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     await vi.waitFor(() => expect(stopped).toEqual(['exec-1#0']));
     await new Promise(resolve => setImmediate(resolve));
     expect(launched).toEqual([]);
+  });
+
+  // Story: A "stop now" from this Mac also stops the sub-agents the iMac agent started
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, parent-stop cascade
+  // Catches: a stop that names a task index ending only that task and orphaning its children
+  it('stops the whole job tree on the iMac when the stop names a task', async() => {
+    await boot();
+    await spawn('req-1');
+    await vi.waitFor(() => expect(replies('job.accepted')).toHaveLength(1));
+
+    await parent.send('E', 'jobs', 'job.stop', {
+      v: 1, stopId: 'stop-tree', requestId: 'req-1', remoteJobId: 'exec-1', taskIndex: 0,
+      parentDeviceId: 'P', mode: 'now', reason: 'test', sentAt: new Date().toISOString(),
+    }, { id: 'stop-tree' });
+
+    await vi.waitFor(() => expect(replies('job.stopped')).toHaveLength(1));
+    expect(cascaded).toEqual(['exec-1']);
   });
 });

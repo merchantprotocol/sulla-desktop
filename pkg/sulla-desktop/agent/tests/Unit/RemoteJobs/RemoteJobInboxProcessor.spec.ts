@@ -42,8 +42,18 @@ class MemoryInbox {
   async findResultParts() { return [] }
   async markProcessed(id: string) { await this.markProcessedMany([id]) }
   async markProcessedMany(ids: readonly string[]) { for (const row of this.rows) if (ids.includes(row.envelopeId)) row.done = true }
-  async markFailed() {}
-  async markFailedMany() {}
+  dead: string[] = [];
+
+  async markFailedMany(ids: readonly string[]) {
+    const failed = this.rows.filter(row => ids.includes(row.envelopeId));
+    for (const row of failed) row.attempts++;
+    return failed.filter(row => row.attempts >= 5);
+  }
+
+  async markDeadLetterProcessed(ids: readonly string[]) {
+    this.dead.push(...ids);
+    await this.markProcessedMany(ids);
+  }
 }
 
 const settle = async() => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)) };
@@ -109,5 +119,49 @@ describe('remote job inbox processing', () => {
     await settle();
 
     expect(handled).toEqual(['other']);
+  });
+
+  // Story: One broken message from the iMac never wedges the queue or blocks a stop
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC11
+  // Catches: hot retry loops, a poison message retried forever, or a stop stuck behind it
+  it('backs off, gives up after five attempts, and handles stops meanwhile', async() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const inbox = new MemoryInbox();
+    const processor = new RemoteJobInboxProcessor(inbox);
+    const handled: string[] = [];
+    const lost: string[] = [];
+    let attempts = 0;
+    processor.register('job.checkin', async row => {
+      if (row.envelopeId === 'bad') {
+        attempts++;
+        throw new Error('synthetic failure');
+      }
+      handled.push(row.envelopeId);
+    });
+    processor.register('job.stop', async row => { handled.push(row.envelopeId) });
+    processor.registerDeadLetterHandler('job.checkin', async row => { lost.push(row.envelopeId) });
+    inbox.add('bad', 'job.checkin');
+    inbox.add('after-bad', 'job.checkin');
+    try {
+      processor.start();
+      await settle();
+      inbox.add('stop', 'job.stop');
+      processor.wake();
+      await settle();
+      expect(handled).toEqual(['stop']);
+
+      for (let i = 0; i < 6; i++) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        await settle();
+      }
+
+      expect(attempts).toBe(5);
+      expect(lost).toEqual(['bad']);
+      expect(inbox.dead).toEqual(['bad']);
+      expect(handled).toEqual(['stop', 'after-bad']);
+    } finally {
+      processor.stop();
+      vi.useRealTimers();
+    }
   });
 });

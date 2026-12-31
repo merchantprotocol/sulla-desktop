@@ -62,7 +62,21 @@ function world() {
   const worker = new SpawnAgentWorker(); worker.name = 'spawn_agent';
   worker.setState({ metadata: { subAgentDepth: 0, wsChannel: 'coding-manager', threadId: 'thread-p' } } as any);
   worker.schemaDef = agentToolManifests.find(m => m.name === 'spawn_agent')!.schemaDef!;
-  (worker as any).remoteSpawns = new RemoteSpawnDispatcher(new RemoteDeviceDirectory(local), links as any, local, undefined, createJob as any);
+  (worker as any).remoteSpawns = new RemoteSpawnDispatcher({
+    devices: new RemoteDeviceDirectory(local),
+    links:   links as any,
+    jobs:    {
+      createJob,
+      getJob:        async(jobId: string) => jobs.find(job => job.jobId === jobId),
+      updateJobTask: async(jobId: string, index: number, patch: object) => {
+        Object.assign(jobs.find(job => job.jobId === jobId).tasks[index], patch);
+      },
+    } as any,
+    runtime:         { abortScopes },
+    delivery:        { deliver: async() => {} } as any,
+    startRemoteJobs: async() => {},
+    link:            local,
+  });
   const launchedHere = vi.spyOn(worker as any, 'launchHidden').mockResolvedValue({ successBoolean: true, responseString: 'local', result: {} });
   const sent = (type: string) => atImac.filter(envelope => envelope.type === type);
 
@@ -125,6 +139,39 @@ describe('spawn_agent on a paired Mac', () => {
     await vi.waitFor(() => expect(w.sent('job.stop')).toHaveLength(10));
     expect(w.sent('job.stop').every(e => e.urgent)).toBe(true);
     expect(w.sent('job.stop').map(e => e.body.requestId).sort()).toEqual(spawns.map(e => e.body.requestId).sort());
+  });
+});
+
+describe('spawn_agent refusals for a paired Mac', () => {
+  // Story: A sub-agent on the iMac always has a parent thread to report back to
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC9 and AC10
+  // Catches: a job started on the iMac whose state and result have nowhere to go
+  it('refuses a remote target when there is no parent thread, and says why', async() => {
+    const w = world();
+    w.worker.setState({ metadata: { subAgentDepth: 0, wsChannel: 'coding-manager' } } as any);
+
+    const response: any = await w.worker.call({ tasks: [{ prompt: 'synthetic brief', targetDevice: 'iMac' }] });
+
+    expect(response.success).toBe(false);
+    expect(JSON.stringify(response)).toContain('parent threadId');
+    expect(w.sent('job.spawn')).toHaveLength(0);
+    expect(w.jobs).toHaveLength(0);
+    expect(w.launchedHere).not.toHaveBeenCalled();
+  });
+
+  // Story: Waiting for a result (async:false) is never silently turned into fire-and-forget
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC9
+  // Catches: a caller that expects the answer inline getting an early success with no result
+  it('refuses async:false with a remote target and launches nothing', async() => {
+    const w = world();
+
+    const response: any = await w.worker.call({ async: false, tasks: [{ prompt: 'synthetic brief', targetDevice: 'iMac' }] });
+
+    expect(response.success).toBe(false);
+    expect(JSON.stringify(response)).toContain('async:false');
+    expect(w.sent('job.spawn')).toHaveLength(0);
+    expect(w.jobs).toHaveLength(0);
+    expect(w.launchedHere).not.toHaveBeenCalled();
   });
 });
 
