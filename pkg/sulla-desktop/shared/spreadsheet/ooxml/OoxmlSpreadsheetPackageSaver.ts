@@ -37,7 +37,12 @@ export class OoxmlSpreadsheetPackageSaver {
         // Read-only sheets may carry placeholder worksheet bytes (for example, chartsheets).
         // Leave them out of the changed map so the ZIP writer copies their original records.
         if (sheet.info.readOnly) continue;
-        const bytes = sheet.part.write(sheet.overrides, sheet.freeze, sheet.columnWidths);
+        const bytes = sheet.part.write(
+          sheet.overrides,
+          sheet.freeze,
+          sheet.columnWidths,
+          sheet.mergeChanged ? sheet.mergeRanges : undefined,
+        );
         const original = this.zip.hasPart(sheet.info.partName) ? this.zip.readPart(sheet.info.partName) : null;
 
         if (!this.sameBytes(bytes, original)) changed.set(sheet.info.partName, bytes);

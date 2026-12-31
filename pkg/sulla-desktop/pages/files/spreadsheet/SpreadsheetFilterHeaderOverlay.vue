@@ -107,7 +107,7 @@ function clear():void {
 <style scoped>
 .spreadsheet-filter-headers {
   position: absolute;
-  z-index: 5;
+  z-index: 20;
   inset: 0;
   overflow: visible;
   pointer-events: none;

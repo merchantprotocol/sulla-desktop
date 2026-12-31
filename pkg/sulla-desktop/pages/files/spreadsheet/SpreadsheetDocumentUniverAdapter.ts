@@ -40,6 +40,10 @@ export class SpreadsheetDocumentUniverAdapter {
     return this.editMapper.freeze(sheetId, rows, cols);
   }
 
+  mergeEdit(sheetId:string, bounds:UniverRangeBounds, operation:'merge' | 'unmerge'):SpreadsheetEdit {
+    return this.editMapper.merge(sheetId, bounds, operation);
+  }
+
   structureEdit(
     sheetId:string,
     operation:'insert-rows' | 'delete-rows' | 'insert-cols' | 'delete-cols',
@@ -179,7 +183,12 @@ export class SpreadsheetDocumentUniverAdapter {
       scrollLeft:0,
       defaultColumnWidth:100,
       defaultRowHeight:22,
-      mergeData:[],
+      mergeData:(this.document.getMergedRanges?.(summary.id) ?? []).map(range => ({
+        startRow:range.start.row,
+        startColumn:range.start.col,
+        endRow:range.end.row,
+        endColumn:range.end.col,
+      })),
       cellData,
       rowData:{},
       columnData,
@@ -293,5 +302,16 @@ export class SpreadsheetDocumentUniverEditMapper {
 
   freeze(sheetId:string, rows:number, cols:number):SpreadsheetEdit {
     return { op:'set-freeze', sheetId, rows, cols };
+  }
+
+  merge(sheetId:string, bounds:UniverRangeBounds, operation:'merge' | 'unmerge'):SpreadsheetEdit {
+    return {
+      op:operation,
+      sheetId,
+      range:{
+        start:{ row:bounds.startRow, col:bounds.startColumn },
+        end:{ row:bounds.endRow, col:bounds.endColumn },
+      },
+    };
   }
 }
