@@ -4,7 +4,7 @@ import { expect, it } from 'vitest';
 import { SpreadsheetLiveRefreshController, type SpreadsheetRemoteUpdate } from '../../../../pages/files/spreadsheet/SpreadsheetLiveRefreshController';
 import { SpreadsheetFileGateway, type SpreadsheetFileChange, type SpreadsheetFileIoPort } from '../../../../pages/files/spreadsheet/io/SpreadsheetFileGateway';
 
-function fixture(dirty = false) {
+async function fixture(dirty = false) {
   let notify:(change:SpreadsheetFileChange) => void = () => undefined;
   let version = 'v1';
   let local = dirty ? 'local edits' : '';
@@ -30,7 +30,9 @@ function fixture(dirty = false) {
     setRemoteUpdate:next => { update = next },
     setNotice:() => undefined,
   });
-  controller.connect({ fileId:'synthetic', collectionId:'synthetic', path:'test.csv' });
+  const ref = { fileId:'synthetic', collectionId:'synthetic', path:'test.csv' };
+  await gateway.read(ref);
+  controller.connect(ref);
   return { controller, notify:(next:string) => notify({ currentVersion:next }), state:() => ({ version, local, update }) };
 }
 
@@ -38,7 +40,7 @@ function fixture(dirty = false) {
 // Asked: 2026-12-30 · Source: Feature Brief B (B15)
 // Catches: remote Files versions being ignored instead of reloaded
 it('reloads a clean sheet on a new version', async() => {
-  const f = fixture();
+  const f = await fixture();
   f.notify('v2');
   await Promise.resolve();
   expect(f.state()).toMatchObject({ version:'v2', update:{ refreshed:true, hasLocalEdits:false } });
@@ -49,7 +51,7 @@ it('reloads a clean sheet on a new version', async() => {
 // Asked: 2026-12-30 · Source: Feature Brief B (B15)
 // Catches: a remote update silently discarding local changes or Keep mine clearing conflict protection
 it('keeps dirty edits and loads remote only on explicit choice', async() => {
-  const f = fixture(true);
+  const f = await fixture(true);
   f.notify('v2');
   expect(f.state()).toMatchObject({ version:'v1', local:'local edits', update:{ hasLocalEdits:true, versionId:'v2' } });
   f.controller.keepMine();
@@ -63,8 +65,8 @@ it('keeps dirty edits and loads remote only on explicit choice', async() => {
 // Story: Jonathon's own saves don't create a spurious remote-update conflict
 // Asked: 2026-12-30 · Source: Feature Brief B (B15)
 // Catches: a save notification racing the save result and showing a conflict banner
-it('suppresses the own-save notification but retains stale-save conflicts', () => {
-  const f = fixture(true);
+it('suppresses the own-save notification but retains stale-save conflicts', async() => {
+  const f = await fixture(true);
   f.controller.onSaveSnapshot({ status:'saving', label:'Saving…', versionId:'v1' });
   f.notify('v2');
   f.controller.onSaveSnapshot({ status:'saved', label:'Saved', versionId:'v2' });
