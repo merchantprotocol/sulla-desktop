@@ -906,8 +906,9 @@ export class RealMacLink implements MacLink {
   }
 
   private isAllowedTerminalNotice(channel: LinkChannel, type?: string, requested = true): boolean {
-    if (!requested || !this.isReplyChannel(channel)) return false;
-    return channel === MAC_LINK_CHAT_REPLY_CHANNEL || type === 'job.rejected' || type === 'job.stopped';
+    // Only a job refusal/stop on jobs.reply may leave without useThisMac; chat replies always need the grant.
+    if (!requested || channel !== MAC_LINK_JOBS_REPLY_CHANNEL) return false;
+    return type === 'job.rejected' || type === 'job.stopped';
   }
 
   private async deadLetterIncoming(peerId: PeerDeviceId, envelope: LinkEnvelope, reason: string): Promise<boolean> {
