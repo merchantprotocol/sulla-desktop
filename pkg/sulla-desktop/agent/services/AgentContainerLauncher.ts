@@ -16,6 +16,7 @@ import { CapabilityRevocationDetector, CapabilityRevocationStreamObserver } from
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
 import { AgentContainerEventStream, GuestDockerEventSource, type AgentContainerGoneDetail } from './AgentContainerEventStream';
 import type { AgentContainerExecTarget } from './AgentContainerExecTarget';
+import { AgentSessionDirectory } from './AgentSessionDirectory';
 import { agentExecutionReadiness } from './AgentExecutionReadiness';
 import { AgentRuntimeWorkloads } from './AgentRuntimeWorkloads';
 import { BranchWriterBusyError, SharedWorkspaceSessionBusyError } from './workspaces/SharedWorkspaceErrors';
@@ -1314,6 +1315,8 @@ interface ContainerProviderTransportOptions {
   secretMountPath?: string;
   /** Shared-workspace session env (HOME, provider homes, tmp, session dir); passed as `docker exec --env` before the command's own env. */
   sessionEnv?:   Readonly<Record<string, string>>;
+  /** Runs in front of the provider command inside the container (AgentSessionDirectory.DROP_ENV). */
+  commandPrefix?: readonly string[];
   files:         ContainerProviderFileTransport;
   identity:      GuestRuntimeIdentity;
   bridgeFor(provider: ProviderName, launchModel?: string): Promise<ProviderCliBridgeLease>;
@@ -1431,6 +1434,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
     }
     args.push(
       this.options.containerName,
+      ...(this.options.commandPrefix ?? []),
       '/bin/sh', '-c', [
         'set -eu',
         'IFS= read -r encoded_env',
@@ -1581,7 +1585,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
       const mcpUrl = agentContainerRelayUrl(getMCPServerHost().getVmReachableUrl());
       const ref = crypto.randomUUID();
       const configName = `mcp-${ ref }.json`;
-      const target = `${ this.options.secretMountPath ?? '/run/secrets/sulla-agent' }/${ configName }`;
+      const target = `${ this.options.secretMountPath ?? AgentSessionDirectory.DEFAULT }/${ configName }`;
       const payload = JSON.stringify({
         mcpServers: {
           // Claude expands ${VAR} references in MCP headers at process start.
@@ -2250,7 +2254,8 @@ export async function createAgentContainerLifecycle(
     const sharedExec: AgentContainerExecTarget | undefined = sharedJoin && sharedSessionEnv
       ? { container: sharedJoin.session.containerName, workdir: sharedJoin.worktree.path, env: sharedSessionEnv }
       : undefined;
-    const binding: AgentContainerRuntimeBinding = { ...toolBinding, workspacePath, ...(sharedExec ? { exec: sharedExec } : {}) };
+    const dropSessionDirEnv = AgentSessionDirectory.namesDefault(retainedContainer?.details?.Config?.Env);
+    const binding: AgentContainerRuntimeBinding = { ...toolBinding, workspacePath, ...(sharedExec ? { exec: sharedExec } : {}), ...(dropSessionDirEnv ? { dropSessionDirEnv } : {}) };
     // Hold the shared CLI cache lease from the version check until the
     // container exists; its mounts then protect the versions it uses.
     cliAdmission = cliCache ? await cliCache.fence.admit(cliSettings.pinned.length, launchSignal) : undefined;
@@ -2267,14 +2272,14 @@ export async function createAgentContainerLifecycle(
     }
     const binds = isSubconsciousWriter
       ? [
-        `${ secretDir }:/run/secrets/sulla-agent:ro`,
+        `${ secretDir }:${ AgentSessionDirectory.DEFAULT }:ro`,
         providerFiles.bindMount,
         ...(antigravityBinDir ? [`${ antigravityBinDir }:${ ANTIGRAVITY_CONTAINER_BIN_DIR }:ro`] : []),
         ...egress.binds,
         ...cliSettings.binds,
       ]
       : [
-        `${ secretDir }:/run/secrets/sulla-agent:ro`,
+        `${ secretDir }:${ AgentSessionDirectory.DEFAULT }:ro`,
         providerFiles.bindMount,
         `${ memorySeedPath }:/opt/sulla-memory-seed:ro`,
         ...(antigravityBinDir ? [`${ antigravityBinDir }:${ ANTIGRAVITY_CONTAINER_BIN_DIR }:ro`] : []),
@@ -2599,6 +2604,7 @@ export async function createAgentContainerLifecycle(
       bridgeEndpoint: claudeBridgeUrl,
       secretMountPath: containerSecretMountPath,
       ...(sharedJoin && sharedSessionEnv ? { sessionEnv: sharedSessionEnv } : {}),
+      ...(dropSessionDirEnv ? { commandPrefix: AgentSessionDirectory.DROP_ENV } : {}),
       files:          providerFiles,
       identity,
       bridgeFor,

@@ -5,6 +5,7 @@
 
 import * as path from 'node:path';
 
+import { AgentSessionDirectory } from '../AgentSessionDirectory';
 import { GUEST_PROVIDER_FILES_ROOT } from '../GuestRuntimeTransport';
 
 import type { SharedWorkspaceLayout } from './SharedWorkspaceLayout';
@@ -13,7 +14,7 @@ import type { GuestIdentityProvider, WorkspaceGuestCommands } from './SharedWork
 /** Guest tmpfs root of every agent secret dir (per-agent sandboxes use `<root>/<container>-<jti>`). */
 export const AGENT_SECRETS_ROOT = '/dev/shm/sulla-agent-secrets';
 /** In-container mount of a workspace's secret parent; each session's dir is a direct child. */
-export const SHARED_WORKSPACE_SECRETS_MOUNT = '/run/secrets/sulla-ws';
+export const SHARED_WORKSPACE_SECRETS_MOUNT = AgentSessionDirectory.SHARED_ROOT;
 /** In-container mount of a workspace's provider-files parent; each session's dir is a direct child. */
 export const SHARED_WORKSPACE_PROVIDER_FILES_MOUNT = '/run/sulla-provider-files-ws';
 /** Virtual per-session pod id prefix. Never `sulla-agent-`: per-agent cleanup paths match that. */
@@ -179,7 +180,7 @@ export class SharedWorkspaceSessionEnvironment {
       TMP:                     session.tmpDir,
       TEMP:                    session.tmpDir,
       CLAUDE_CODE_TMPDIR:      session.tmpDir,
-      SULLA_AGENT_SESSION_DIR: input.secretMountPath,
+      ...AgentSessionDirectory.environment(input.secretMountPath),
       SULLA_AGENT_PROVIDER:    input.provider,
       SULLA_AGENT_MODEL:       input.model ?? '',
       SULLA_AGENT_MODE:        'transport',
