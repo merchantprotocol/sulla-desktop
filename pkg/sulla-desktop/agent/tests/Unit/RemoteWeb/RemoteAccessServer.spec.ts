@@ -94,7 +94,7 @@ describe('RemoteAccessServer end-to-end loopback flow', () => {
   it('pairs, verifies 4-point diagnostics, controls chat tabs, streams messages, and disconnects on revoke', async() => {
     const auth = new RemoteAccessAuth(new MemoryStorage());
     await auth.initialize();
-    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'acct-test@sulla');
 
     const dispatchedCommands: RemoteTabCommand[] = [];
     let tabsRef: RemoteTabRegistry;
@@ -157,17 +157,17 @@ describe('RemoteAccessServer end-to-end loopback flow', () => {
       binaryPath:         '/usr/local/bin/tailscale',
       backendState:       'Running',
       connected:          true,
-      dnsName:            'seths-mac.tail1234.ts.net',
-      tailnetName:        'seth.ts.net',
+      dnsName:            'seths-mac.acct-test.n.sulladesktop.com',
+      tailnetName:        'acct-test',
       tailscaleIp:        '100.64.0.12',
-      tailscaleUserLogin: 'seth@example.com',
+      tailscaleUserLogin: 'acct-test@sulla',
       authUrl:            null,
       httpsCertsEnabled:  true,
       serveActive:        true,
       servePort:          8443,
       serveTarget:        'http://127.0.0.1:6125',
       serveConflict:      null,
-      serveUrl:           'https://seths-mac.tail1234.ts.net:8443',
+      serveUrl:           'https://seths-mac.acct-test.n.sulladesktop.com:8443',
       reachabilityOk:     true,
       reachabilityError:  null,
       checkedAt:          new Date().toISOString(),
@@ -184,6 +184,8 @@ describe('RemoteAccessServer end-to-end loopback flow', () => {
     });
 
     const port = await activeServer.start(0);
+    const boundAddress = (activeServer as unknown as { server: http.Server | null }).server?.address();
+    expect(boundAddress && typeof boundAddress !== 'string' ? boundAddress.address : null).toBe('127.0.0.1');
 
     // 1. Public health works; protected tabs return 401
     const health = await httpRequest(port, 'GET', '/api/remote/v1/health');
@@ -195,10 +197,10 @@ describe('RemoteAccessServer end-to-end loopback flow', () => {
 
     // 2. Pair with Tailscale headers
     const tsHeaders = {
-      Host:                   'seths-mac.tail1234.ts.net:8443',
-      Origin:                 'https://seths-mac.tail1234.ts.net:8443',
+      Host:                   'seths-mac.acct-test.n.sulladesktop.com:8443',
+      Origin:                 'https://seths-mac.acct-test.n.sulladesktop.com:8443',
       'X-Forwarded-Proto':    'https',
-      'Tailscale-User-Login': 'seth@example.com',
+      'Tailscale-User-Login': 'acct-test@sulla',
     };
     const paired = await httpRequest(port, 'POST', '/api/remote/v1/auth/pair', {
       headers: tsHeaders,
@@ -289,11 +291,11 @@ describe('RemoteAccessServer end-to-end loopback flow', () => {
     expect(await closedPromise).toBe(4001);
   });
 
-  // risk: permissions — cross-site WebSocket hijacking and CSRF from another *.ts.net origin
-  it('rejects a paired cookie presented from another ts.net origin on the WS upgrade and on POST stop', async() => {
+  // risk: permissions — cross-site WebSocket hijacking and CSRF from another *.n.sulladesktop.com origin
+  it('rejects a paired cookie presented from another Sulla network origin on the WS upgrade and on POST stop', async() => {
     const auth = new RemoteAccessAuth(new MemoryStorage());
     await auth.initialize();
-    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'acct-test@sulla');
     const tabs = new RemoteTabRegistry({ sendCommand: () => true });
     const channel = new FakeChannel();
     const chat = new RemoteChatBridge(
@@ -309,16 +311,16 @@ describe('RemoteAccessServer end-to-end loopback flow', () => {
       tabs,
       chat,
       staticDir:          path.resolve(process.cwd(), 'pkg/sulla-desktop/remote-web'),
-      getTailscaleStatus: () => ({ dnsName: 'seths-mac.tail1234.ts.net' }) as TailscaleStatusSnapshot,
+      getTailscaleStatus: () => ({ dnsName: 'seths-mac.acct-test.n.sulladesktop.com' }) as TailscaleStatusSnapshot,
       getAppVersion:      () => '1.0.0-test',
     });
     const port = await activeServer.start(0);
 
-    const goodOrigin = 'https://seths-mac.tail1234.ts.net:8443';
+    const goodOrigin = 'https://seths-mac.acct-test.n.sulladesktop.com:8443';
     const base = {
-      Host:                   'seths-mac.tail1234.ts.net:8443',
+      Host:                   'seths-mac.acct-test.n.sulladesktop.com:8443',
       'X-Forwarded-Proto':    'https',
-      'Tailscale-User-Login': 'seth@example.com',
+      'Tailscale-User-Login': 'acct-test@sulla',
     };
     const paired = await httpRequest(port, 'POST', '/api/remote/v1/auth/pair', {
       headers: { ...base, Origin: goodOrigin },
@@ -335,7 +337,7 @@ describe('RemoteAccessServer end-to-end loopback flow', () => {
     });
 
     // Attacker page on another node in the same tailnet
-    const evil = 'https://other.tail1234.ts.net';
+    const evil = 'https://other.acct-test.n.sulladesktop.com';
     expect(await upgradeStatus({ ...base, Cookie: cookie, Origin: evil })).toBe(403);
     expect(await upgradeStatus({ ...base, Cookie: cookie, Origin: `${ evil }:8443` })).toBe(403);
     expect(await upgradeStatus({ ...base, Cookie: cookie })).toBe(403);
@@ -355,7 +357,7 @@ describe('RemoteAccessServer end-to-end loopback flow', () => {
     expect(stopOk.status).not.toBe(401);
 
     // PWA shell is served with a strict CSP and cannot be framed
-    const shell = await httpRequest(port, 'GET', '/', { headers: { Host: 'seths-mac.tail1234.ts.net:8443' } });
+    const shell = await httpRequest(port, 'GET', '/', { headers: { Host: 'seths-mac.acct-test.n.sulladesktop.com:8443' } });
     expect(shell.status).toBe(200);
     expect(String(shell.headers['content-security-policy'])).toContain("script-src 'self'");
     expect(String(shell.headers['content-security-policy'])).toContain("frame-ancestors 'none'");

@@ -4,11 +4,11 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { AgentGraphState } from '../nodes/Graph';
+import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
 
 type AgentConfig = AgentGraphState['metadata']['agent'];
 
 interface ToolRegistryPort {
-  getSlimPrimaryLLMTools(): Promise<any[]>;
   getToolNamesForCategory(category: string): string[];
   getToolNames(): string[];
   convertToolToLLM(name: string): Promise<any>;
@@ -19,19 +19,19 @@ export interface ResolvedHeartbeatTools {
   llmTools: any[];
 }
 
-/** Applies the chat agent tool policy while omitting only interactive tools on the unwatched channel. */
+/** Applies the same chat agent tool policy to Heartbeat without removing interactive tools. */
 export class HeartbeatToolResolver {
-  private readonly excludedInteractiveToolNames = new Set(['ask_user_question', 'answer_decision']);
-
   constructor(private readonly toolRegistry: ToolRegistryPort) {}
 
   async resolve(agentConfig: AgentConfig): Promise<ResolvedHeartbeatTools> {
     const configuredTools = agentConfig?.tools;
     if (!Array.isArray(configuredTools) || configuredTools.length === 0) {
-      const slimTools = await this.toolRegistry.getSlimPrimaryLLMTools();
-      const llmTools = slimTools.filter(tool => !this.excludedInteractiveToolNames.has(tool?.function?.name));
+      // Empty means no per-agent restriction: use the standard full chat-agent set.
+      const registered = new Set(this.toolRegistry.getToolNames());
+      const allowedToolNames = FULL_AGENT_TOOL_NAMES.filter(name => registered.has(name));
+      const llmTools = await Promise.all(allowedToolNames.map(name => this.toolRegistry.convertToolToLLM(name)));
       return {
-        allowedToolNames: llmTools.map(tool => tool.function.name),
+        allowedToolNames,
         llmTools,
       };
     }
@@ -39,7 +39,7 @@ export class HeartbeatToolResolver {
     // BaseNode applies an agent's allowlist and then adds the standard meta tools.
     const allowlist = new Set([...configuredTools, ...this.toolRegistry.getToolNamesForCategory('meta')]);
     const registered = new Set(this.toolRegistry.getToolNames());
-    const allowedToolNames = [...allowlist].filter(name => registered.has(name) && !this.excludedInteractiveToolNames.has(name));
+    const allowedToolNames = [...allowlist].filter(name => registered.has(name));
     const llmTools = await Promise.all(allowedToolNames.map(name => this.toolRegistry.convertToolToLLM(name)));
     return { allowedToolNames, llmTools };
   }

@@ -244,8 +244,8 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       const current = this.readCellFromState(state, sheet, edit.address);
 
       if (!current.formula) return this.block(edit, 'Only a formula cell can receive an evaluated result');
-      if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
       if (this.sameValue(current.value, edit.value)) return { changed: false };
+      if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
       if (!this.dependencies.isDownstreamOfEdit(state, sheet, edit.address, prior)) return this.block(edit, 'Formula result is not downstream of an edit in this session');
       sheet.overrides.set(sheet.part.cellKey(edit.address), { ...current, value: this.copyValue(edit.value) });
 
@@ -267,11 +267,17 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     }
     if (edit.op === 'delete-sheet') {
       if (state.sheets.length <= 1) return this.block(edit, 'A workbook must keep at least one sheet');
-      if (state.charts.some(chart => chart.sheetId === sheet.info.id)) return this.block(edit, 'This sheet has chart drawings that cannot be safely detached', sheet.info.name);
+      if (state.charts.some(chart => chart.sheetId === sheet.info.id || chart.series.some(series => series.sheetId === sheet.info.id))) {
+        return this.block(edit, 'This sheet hosts or feeds chart data that cannot be safely detached', sheet.info.name);
+      }
       if (this.dependencies.referencesSheet(state, sheet.info.name) || this.index.hasPackageReferenceToSheet(sheet.info.name)) return this.block(edit, 'Deleting this sheet could break formulas, names, charts, or preserved references', sheet.info.name);
       const relationPart = this.index.relationshipTarget(sheet.info.partName);
 
       if (this.zip.hasPart(relationPart)) return this.block(edit, 'This sheet has related parts that cannot be safely detached', relationPart);
+      const remainingSheets = state.sheets.filter(item => item !== sheet);
+      const positionError = this.sheetPositionError(remainingSheets);
+
+      if (positionError) return this.block(edit, positionError, sheet.info.name);
       state.sheets.splice(state.sheets.indexOf(sheet), 1);
       state.workbookChanged = true;
       state.structureChanged = true;
@@ -283,8 +289,13 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       const currentIndex = state.sheets.indexOf(sheet);
 
       if (currentIndex === edit.index) return { changed: false };
-      state.sheets.splice(currentIndex, 1);
-      state.sheets.splice(edit.index, 0, sheet);
+      const reorderedSheets = [...state.sheets];
+      reorderedSheets.splice(currentIndex, 1);
+      reorderedSheets.splice(edit.index, 0, sheet);
+      const positionError = this.sheetPositionError(reorderedSheets);
+
+      if (positionError) return this.block(edit, positionError, sheet.info.name);
+      state.sheets.splice(0, state.sheets.length, ...reorderedSheets);
       state.workbookChanged = true;
 
       return { changed: true };
@@ -387,10 +398,16 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     };
     const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData></sheetData></worksheet>';
     const part = new OoxmlWorksheetPart(new TextEncoder().encode(xml), [], this.formulas);
-
-    state.sheets.splice(edit.index, 0, {
+    const newSheet: OoxmlSheetState = {
       info, part, overrides: new Map(), freeze: { rows: 0, cols: 0 }, columnWidths: new Map(),
-    });
+    };
+    const nextSheets = [...state.sheets];
+
+    nextSheets.splice(edit.index, 0, newSheet);
+    const positionError = this.sheetPositionError(nextSheets);
+
+    if (positionError) return this.block(edit, positionError);
+    state.sheets.splice(0, state.sheets.length, ...nextSheets);
     state.workbookChanged = true;
     state.structureChanged = true;
 
@@ -595,6 +612,16 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       anchor: { ...chart.anchor },
       series: chart.series.map(item => this.copyChartSeries(item)),
     };
+  }
+
+  private sheetPositionError(sheets: readonly OoxmlSheetState[]): string | null {
+    try {
+      this.index.validateSheetPositions(sheets.map(sheet => sheet.info));
+
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : 'Workbook sheet positions cannot be updated safely';
+    }
   }
 
   private validSheetName(name: string): boolean {

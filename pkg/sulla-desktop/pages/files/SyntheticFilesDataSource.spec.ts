@@ -31,6 +31,18 @@ describe('SyntheticFilesDataSource', () => {
   };
   const pathOf = async(fileId:string) => (await source.load()).files.find(file => file.id === fileId)?.path;
 
+  // risk: data integrity — saving byte-identical text must not advance its version in the preview adapter.
+  it('returns unchanged for byte-identical content without creating a version', async() => {
+    const file = (await source.load()).files.find(item => item.id === 'synthetic-readme')!;
+    const beforeCount = file.versionCount;
+    const saved = await source.saveContent({ fileId: file.id, baseVersionId: file.currentVersionId, content: '' });
+    const after = (await source.load()).files.find(item => item.id === file.id)!;
+
+    expect(saved).toMatchObject({ status: 'unchanged', versionId: file.currentVersionId, content: '' });
+    expect(after.currentVersionId).toBe(file.currentVersionId);
+    expect(after.versionCount).toBe(beforeCount);
+  });
+
   it('lists active files and only listed trash rows (not the nested trashed folder), for the selected collection', async() => {
     const snapshot = await source.load();
 

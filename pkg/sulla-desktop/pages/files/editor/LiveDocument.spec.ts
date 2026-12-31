@@ -23,9 +23,21 @@ class FakeLivePeer {
   doc = A.from<{ text:string }>({ text: 'hello' });
   offline = false;
   private state = A.initSyncState();
+  private onEvent?:(event:FilesLiveEvent)=>void;
+
+  publishRemoteEdit(writer:{name:string;kind:string},text:string):void {
+    const headsBefore=A.getHeads(this.doc);
+    this.doc=A.change(this.doc,draft=>{draft.text=text});
+    const headsAfter=A.getHeads(this.doc);
+    const [nextState,message]=A.generateSyncMessage(this.doc,this.state);
+    this.state=nextState;
+    if(message)this.onEvent?.({type:'sync',message:encode(message)});
+    this.onEvent?.({type:'remote-edit',writer,headsBefore,headsAfter});
+  }
 
   source():FilesDataSource {
     return { openLive: async(_fileId:string, _onEvent:(event:FilesLiveEvent) => void):Promise<FilesLiveConnection> => {
+      this.onEvent=_onEvent;
       this.state = A.initSyncState();
       return {
         join:  { peerId: 'peer-1', editable: true, versionId: 'v1', lineage: A.getHistory(this.doc)[0].change.hash },
@@ -46,6 +58,19 @@ class FakeLivePeer {
 const open = (peer:FakeLivePeer, store:LiveDocumentRecoveryStore, statuses:string[] = []) => new LiveDocument(peer.source(), 'file-1', () => undefined, status => statuses.push(status), () => undefined, store);
 
 describe('LiveDocument recovery', () => {
+  // risk: data accuracy — a remote writer banner must identify the exact before/after live text.
+  it('delivers a synced remote writer event with its document heads', async() => {
+    const peer=new FakeLivePeer();
+    const remoteEdits:Array<{writer:{name:string;kind:string};before:string;after:string}> = [];
+    const document=new LiveDocument(peer.source(),'file-remote',()=>undefined,()=>undefined,()=>undefined,new LiveDocumentRecoveryStore(),undefined,undefined,change=>remoteEdits.push(change));
+
+    await document.start();
+    peer.publishRemoteEdit({name:'agent-remote',kind:'agent'},'remote replacement');
+
+    expect(remoteEdits).toEqual([{writer:{name:'agent-remote',kind:'agent'},before:'hello',after:'remote replacement'}]);
+    await document.close();
+  });
+
   it('keeps offline edits for the next editor of the same file, in the injected store only', async() => {
     const peer = new FakeLivePeer();
     const store = new LiveDocumentRecoveryStore();

@@ -54,9 +54,10 @@ asarUnpack:
   - 'node_modules/sherpa-onnx-*/**'
 electronLanguages: [ en-US ]
 extraResources:
-  # Tailscale CLI + daemon are staged here for the package's one target CPU;
-  # resources/ is copied outside app.asar. package.ts pre-signs these two Mach-Os
-  # with empty entitlements, then signIgnore preserves them while electron-builder seals the app.
+  # Tailscale CLI + daemon and Sulla's network daemon are staged here for the
+  # package's one target CPU; resources/ is copied outside app.asar. package.ts
+  # pre-signs these Mach-Os with empty entitlements, then signIgnore preserves
+  # them while electron-builder seals the app.
   - resources/
   - '!resources/host/'
   # Lima was removed (#1535); stale local Lima/qemu downloads must never ship.

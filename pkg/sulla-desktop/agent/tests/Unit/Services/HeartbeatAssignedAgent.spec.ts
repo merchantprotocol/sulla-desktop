@@ -24,7 +24,7 @@ describe('Heartbeat exact picker routing', () => {
     const subject = resolver({ heartbeat: config('Heartbeat', pin('fixture-a', 'agent-owned')) });
     const first = await subject.resolve('heartbeat', { kind: 'model', choice: pin('fixture-b', 'picked-one') });
     const second = await subject.resolve('heartbeat', { kind: 'model', choice: pin('fixture-a', 'picked-two') });
-    expect(first).toMatchObject({ agentId: 'heartbeat', modelChoice: pin('fixture-b', 'picked-one'), metadataModelChoice: pin('fixture-b', 'picked-one'), modelChoiceSource: 'heartbeat_default' });
+    expect(first).toMatchObject({ agentId: 'heartbeat', modelChoice: pin('fixture-b', 'picked-one'), metadataModelChoice: pin('fixture-b', 'picked-one'), modelChoiceSource: 'settings' });
     expect(first.heartbeatRun).toMatchObject({ assignedAgentId: 'heartbeat', ranAsAgentId: 'heartbeat', fellBack: false, modelChoice: pin('fixture-b', 'picked-one') });
     expect(second.modelChoice).toEqual(pin('fixture-a', 'picked-two'));
   });

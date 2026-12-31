@@ -5,6 +5,7 @@
 
 import * as A from '@automerge/automerge';
 import * as Y from 'yjs';
+import { DocumentLineEndings, type DocumentLineEndingInfo } from './DocumentLineEndings';
 
 export type TextDoc = { text:string };
 
@@ -23,27 +24,28 @@ export class AutomergeYjsBridge {
   readonly ytext = this.ydoc.getText('text');
   readonly undoManager:Y.UndoManager;
   private current:A.Doc<TextDoc>;
+  private readonly lineEndings = new DocumentLineEndings();
+  private readonly lineEndingInfo:DocumentLineEndingInfo;
   private editingBlocked=false;
 
   constructor(doc:A.Doc<TextDoc>, private readonly onLocalChange:() => void = () => {}) {
     this.current = doc;
-    this.ydoc.transact(() => this.ytext.insert(0, doc.text ?? ''), AUTOMERGE_ORIGIN);
+    this.lineEndingInfo = this.lineEndings.inspect(doc.text ?? '');
+    this.ydoc.transact(() => this.ytext.insert(0, this.lineEndings.toEditor(doc.text ?? '', this.lineEndingInfo)), AUTOMERGE_ORIGIN);
     this.undoManager = new Y.UndoManager(this.ytext, { trackedOrigins: new Set([LOCAL_ORIGIN]) });
-    this.ytext.observe((event, transaction) => {
+    this.ytext.observe((_event, transaction) => {
       if (transaction.origin === AUTOMERGE_ORIGIN) return;
       if (this.editingBlocked) {
         // Binding callbacks may still run before the view applies its read-only prop.
-        this.ydoc.transact(()=>this.replace(this.current.text??''),AUTOMERGE_ORIGIN);
+        this.updateEditorText(this.lineEndings.toEditor(this.current.text??'', this.lineEndingInfo),AUTOMERGE_ORIGIN);
         return;
       }
-      let index = 0;
+      // Y.Text observers run after the transaction, so its current value is already the
+      // edited text. Applying event.delta to it would replay the patch a second time.
+      const sourceText = this.lineEndings.toSource(this.ytext.toString(), this.lineEndingInfo);
       const next = A.change(this.current, draft => {
         if (typeof draft.text !== 'string') draft.text = '';
-        for (const op of event.delta) {
-          if (op.retain) index += op.retain;
-          else if (typeof op.insert === 'string') { A.splice(draft, ['text'], index, 0, op.insert); index += op.insert.length }
-          else if (op.delete) A.splice(draft, ['text'], index, op.delete);
-        }
+        A.updateText(draft, ['text'], sourceText);
       });
       if (next === this.current) return;
       this.current = next;
@@ -53,7 +55,7 @@ export class AutomergeYjsBridge {
   }
 
   get doc():A.Doc<TextDoc> { return this.current }
-  get text():string { return this.ytext.toString() }
+  get text():string { return this.lineEndings.toSource(this.ytext.toString(), this.lineEndingInfo) }
 
   /** Applies a remote Automerge update (for example receiveSyncMessage) and replays its patches into Y.Text. */
   receive(apply:(doc:A.Doc<TextDoc>) => A.Doc<TextDoc>):boolean {
@@ -62,16 +64,7 @@ export class AutomergeYjsBridge {
     const after = A.getHeads(next);
     this.current = next;
     if (before.join(',') === after.join(',')) return false;
-    const patches = A.diff(next, before, after);
-    this.ydoc.transact(() => {
-      for (const patch of patches) {
-        if (patch.path[0] !== 'text') continue;
-        if (patch.path.length === 1) { this.replace(typeof next.text === 'string' ? next.text : ''); return }
-        const at = Number(patch.path[1]);
-        if (patch.action === 'splice') this.ytext.insert(at, patch.value);
-        else if (patch.action === 'del') this.ytext.delete(at, patch.length ?? 1);
-      }
-    }, AUTOMERGE_ORIGIN);
+    this.updateEditorText(this.lineEndings.toEditor(typeof next.text === 'string' ? next.text : '', this.lineEndingInfo), AUTOMERGE_ORIGIN);
     this.reconcile();
     return true;
   }
@@ -84,13 +77,18 @@ export class AutomergeYjsBridge {
   /** Detach an unrelated CRDT while keeping the editor's binding instance. */
   reset(doc:A.Doc<TextDoc>):void {
     this.current=doc;
-    this.ydoc.transact(()=>this.replace(doc.text??''),AUTOMERGE_ORIGIN);
+    this.updateEditorText(this.lineEndings.toEditor(doc.text??'', this.lineEndingInfo),AUTOMERGE_ORIGIN);
     this.undoManager.clear();
   }
 
   /** Replaces the text through Yjs with a minimal edit, so it is undoable and synced like typing. */
   setText(value:string):void {
-    const before = this.text;
+    this.updateEditorText(this.lineEndings.toEditor(value, this.lineEndingInfo), LOCAL_ORIGIN);
+  }
+
+  /** Minimal LF-coordinate patch keeps CodeMirror and Y.Text positions aligned for CRLF files. */
+  private updateEditorText(value:string, origin:unknown):void {
+    const before = this.ytext.toString();
     if (before === value) return;
     let from = 0;
     while (from < before.length && from < value.length && before[from] === value[from]) from++;
@@ -99,18 +97,16 @@ export class AutomergeYjsBridge {
     this.ydoc.transact(() => {
       if (before.length - end > from) this.ytext.delete(from, before.length - end - from);
       if (value.length - end > from) this.ytext.insert(from, value.slice(from, value.length - end));
-    }, LOCAL_ORIGIN);
+    }, origin);
   }
 
   /** Automerge wins: if the two views ever disagree, Y.Text is rebuilt from Automerge. */
   private reconcile():void {
-    const expected = typeof this.current.text === 'string' ? this.current.text : '';
-    if (this.text === expected) return;
+    const expected = this.lineEndings.toEditor(typeof this.current.text === 'string' ? this.current.text : '', this.lineEndingInfo);
+    if (this.ytext.toString() === expected) return;
     console.warn('[Files] Live editor view drifted from Automerge; rebuilding it from Automerge.');
-    this.ydoc.transact(() => this.replace(expected), AUTOMERGE_ORIGIN);
+    this.updateEditorText(expected, AUTOMERGE_ORIGIN);
   }
-
-  private replace(value:string):void { this.ytext.delete(0, this.ytext.length); this.ytext.insert(0, value) }
 
   destroy():void { this.undoManager.destroy(); this.ydoc.destroy() }
 }

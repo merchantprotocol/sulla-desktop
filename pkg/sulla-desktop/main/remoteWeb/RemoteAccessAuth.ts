@@ -62,6 +62,8 @@ const DEFAULT_CONFIG: RemoteAccessConfig = {
   defaultAgentId:        'sulla-desktop',
 };
 
+const DEFAULT_SULLA_NETWORK_DNS_DOMAIN = 'n.sulladesktop.com';
+
 /**
  * Owns pairing tokens, HttpOnly device sessions, Tailscale-User-Login locking,
  * and Host/Origin checks against DNS rebinding and cross-site WebSocket hijacking.
@@ -80,11 +82,15 @@ export class RemoteAccessAuth {
   private readonly pairedListeners = new Set<(session: PairedDeviceSummary) => void>();
   private ownerTailscaleLogin: string | null = null;
   private allowedDnsName: string | null = null;
+  private readonly networkDnsDomain: string;
 
   constructor(
     private readonly storage: RemoteAuthStorage,
     private readonly now: () => Date = () => new Date(),
-  ) {}
+    networkDnsDomain: string = process.env.SULLA_NET_DNS_DOMAIN || DEFAULT_SULLA_NETWORK_DNS_DOMAIN,
+  ) {
+    this.networkDnsDomain = this.normalizeNetworkDnsDomain(networkDnsDomain);
+  }
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
@@ -113,7 +119,8 @@ export class RemoteAccessAuth {
   }
 
   setTailscaleContext(dnsName: string | null, ownerLogin: string | null): void {
-    this.allowedDnsName = dnsName ? dnsName.trim().toLowerCase().replace(/\.$/, '') : null;
+    const normalizedDnsName = dnsName ? dnsName.trim().toLowerCase().replace(/\.$/, '') : '';
+    this.allowedDnsName = this.isSullaNetworkDnsName(normalizedDnsName) ? normalizedDnsName : null;
     this.ownerTailscaleLogin = ownerLogin ? ownerLogin.trim().toLowerCase() : null;
   }
 
@@ -401,6 +408,17 @@ export class RemoteAccessAuth {
     if (!this.allowedDnsName || hostname !== this.allowedDnsName) return false;
     const port = this.portOf(host);
     return port === null || port === this.state.config.httpsPort;
+  }
+
+  private normalizeNetworkDnsDomain(domain: string): string {
+    return domain.trim().toLowerCase().replace(/^\.+|\.+$/g, '') || DEFAULT_SULLA_NETWORK_DNS_DOMAIN;
+  }
+
+  private isSullaNetworkDnsName(hostname: string): boolean {
+    const suffix = `.${ this.networkDnsDomain }`;
+    if (!hostname.endsWith(suffix)) return false;
+    const labels = hostname.slice(0, -suffix.length).split('.');
+    return labels.length === 2 && labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
   }
 
   private expectedOrigin(): string | null {

@@ -141,7 +141,7 @@ export function getBuiltinAgentSpecs(): BuiltinAgentSpec[] {
     name:        HeartbeatAgentDefinition.displayName,
     description: HeartbeatAgentDefinition.description,
     provider:    null,
-    runLocation: 'vm',
+    runLocation: 'container',
     card: {
       frontDoor:    false,
       whenToCall:   'Background Heartbeat operator; selected in Preferences → AI models → Defaults → Heartbeat.',
@@ -154,7 +154,7 @@ export function getBuiltinAgentSpecs(): BuiltinAgentSpec[] {
     tools:   [],
     skills:  [],
     routines: [],
-    config:  { type: 'worker', front_door: false },
+    config:  { type: 'lead', front_door: false },
     prompt:  HeartbeatAgentDefinition.prompt,
   };
   // The persona and prompt have one source in HeartbeatAgentDefinition; replace any stale JSON

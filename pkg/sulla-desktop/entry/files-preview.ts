@@ -12,6 +12,7 @@
  */
 import { createApp } from 'vue';
 
+import '../assets/styles/themes.css';
 import FilesPreviewHarness from '../pages/files/FilesPreviewHarness.vue';
 
 document.body.style.margin = '0';

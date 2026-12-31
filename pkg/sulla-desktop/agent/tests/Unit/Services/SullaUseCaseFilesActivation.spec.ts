@@ -292,7 +292,7 @@ describe('published legacy agent registration retry', () => {
   it('projects a published config.yaml package and its sibling markdown into an enabled runtime definition', async() => {
     // risk: canonical Files agents silently fail activation or lose their model, run-location, tool, skill, or prompt configuration.
     const slug = 'budgeter-config-test';
-    const config = `name: Budgeter from config\ndescription: Projects team budgets.\ntype: budgeter\nmodelChoice:\n  mode: class\n  class: coding\nrunLocation: vm\nenabled: true\nagentAwareness: false\nmodelSlot: primary\ntools:\n  - budget-review\nskills:\n  - budget-skill\nroutines:\n  - weekly-budget\nwhenToCall: Review a budget before an approval.\nwhenNotToCall: Do not make financial decisions.\nsend: The proposed budget and variance.\nreturns: A reviewed budget.\ncostTier: medium\ncanCall:\n  - codex-sol-worker\nfrontDoor: false\n`;
+    const config = `name: Budgeter from config\ndescription: Projects team budgets.\ntype: budgeter\nmodelChoice:\n  mode: class\n  class: coding\nrunLocation: vm\nenabled: true\nagentAwareness: false\nmodelSlot: primary\ntools:\n  - budget-review\nskills:\n  - budget-skill\nroutines:\n  - weekly-budget\nwhenToCall: Review a budget before an approval.\nwhenNotToCall: Do not make financial decisions.\nsend: The proposed budget and variance.\nreturns: A reviewed budget.\ncostTier: medium\nversion: 2.3.0\ncanCall:\n  - codex-sol-worker\nfrontDoor: false\n`;
     const prompt = 'Review the budget documents before suggesting changes.';
     const soul = 'Be precise with totals and assumptions.';
     const goals = 'Flag unexplained budget variance.';
@@ -315,7 +315,7 @@ describe('published legacy agent registration retry', () => {
 
     const projected = (await db.query(`SELECT slug,name,description,enabled,status,source_kind,system_prompt,soul_content,goals_content,
       allowed_tools,skill_refs,routine_refs,prompt_files,config->>'type' AS type,config->'modelChoice' AS config_model_choice,
-      model_choice,run_location,agent_awareness,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door
+      model_choice,version,run_location,agent_awareness,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door
       FROM agent_definitions WHERE slug=$1`, [slug])).rows[0] as Record<string, unknown>;
     expect(projected).toMatchObject({
       slug,
@@ -333,6 +333,7 @@ describe('published legacy agent registration retry', () => {
       type: 'budgeter',
       config_model_choice: { mode: 'class', class: 'coding' },
       model_choice: { mode: 'class', class: 'coding' },
+      version: '2.3.0',
       run_location: 'vm',
       agent_awareness: false,
       when_to_call: 'Review a budget before an approval.',
@@ -349,6 +350,16 @@ describe('published legacy agent registration retry', () => {
       'goals.md': goals,
       'review-notes.md': 'Extra prompt reference.',
     });
+
+    // Story: Editing modelChoice or version in an agent's config.yaml takes effect on the running agent
+    // Asked: 2026-12-30 · Source: epic PR #4904, config.yaml projection change (#4911)
+    // Catches: a republished config.yaml leaving the old model_choice and version in agent_definitions
+    const updated = config.replace('  mode: class\n  class: coding\n', '  mode: list\n').replace('version: 2.3.0', 'version: 2.4.0');
+    versionContents.set(versionKey('config-file', 'config-file-v2'), updated);
+    Object.assign(packageRows.find(row => row.id === 'config-file')!, { published_version_id: 'config-file-v2', current_version_id: 'config-file-v2' });
+    await new SullaUseCaseFiles(request).scan();
+    expect((await db.query('SELECT model_choice,version FROM agent_definitions WHERE slug=$1', [slug])).rows)
+      .toEqual([{ model_choice: { mode: 'list' }, version: '2.4.0' }]);
   });
 
   it('does not activate a config.yaml package that only has a draft version', async() => {
