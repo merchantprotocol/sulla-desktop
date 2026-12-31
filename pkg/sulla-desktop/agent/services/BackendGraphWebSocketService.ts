@@ -78,6 +78,7 @@ import { agentRestartResumePacket } from './AgentRestartResumePacket';
 import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingModel';
 import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxEntryDeliveryOutcome, type AgentInboxRepository, type AgentInboxTarget, type AgentInboxWakeContext, type RemoteA2aStopEnvelope } from './AgentInbox';
 import type { A2aInboundEnvelope, AgentDmScope, RemoteA2aSkipNotice } from '../../shared/conversationServerA2a';
+import { RemoteA2aOriginValidator } from '../../shared/RemoteA2aOriginValidator';
 import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentInboxRepository';
 import { DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
 import { PeerInboxMessageHandler } from './PeerInboxMessageHandler';
@@ -278,6 +279,7 @@ type DispatchToAgentArgs = [channelId: string, triggerType: string, message: str
 
 export class BackendGraphWebSocketService {
   private static readonly MAX_PENDING_TURN_PROOF_IDS = 200;
+  private readonly remoteA2aOriginValidator: RemoteA2aOriginValidator | undefined = new RemoteA2aOriginValidator();
 
   /**
    * Update-install safety probe. It reads existing ownership signals without
@@ -1734,7 +1736,9 @@ export class BackendGraphWebSocketService {
     // One human row can address several local agents, so its inbox id is per agent; A2A rows have one recipient.
     const messageId = stop
       ? `cloud-a2a-stop:${ cloudMessageId }:${ localAgentId }`
-      : (envelope as A2aInboundEnvelope).authorKind === 'human'
+      : (envelope as A2aInboundEnvelope).origin
+        ? `${ (envelope as A2aInboundEnvelope).origin!.channel }:${ (envelope as A2aInboundEnvelope).origin!.eventId }:${ localAgentId }`
+        : (envelope as A2aInboundEnvelope).authorKind === 'human'
         ? `cloud-human:${ cloudMessageId }:${ localAgentId }`
         : `cloud-a2a:${ cloudMessageId }`;
     const inboxEnvelope = stop
@@ -1849,9 +1853,11 @@ export class BackendGraphWebSocketService {
     const seq = value.seq;
     const hopCount = value.hopCount;
     const body = value.body;
+    const origin = this.validateRemoteA2aOrigin(value.origin);
+    const minimumSequence = origin?.channel === 'slack' ? 0 : 1;
     if (!isLocalAgentId(recipientLocalAgentId)
-      || !Number.isSafeInteger(seq) || Number(seq) < 1
-      || !Number.isSafeInteger(hopCount) || Number(hopCount) < 1
+      || !Number.isSafeInteger(seq) || Number(seq) < minimumSequence
+      || !Number.isSafeInteger(hopCount) || Number(hopCount) < minimumSequence
       || typeof body !== 'string' || !body.trim() || body.length > 4000) {
       throw new Error('Invalid remote A2A message envelope');
     }
@@ -1878,7 +1884,14 @@ export class BackendGraphWebSocketService {
       receivedAt: requiredText('receivedAt', 64),
       ...this.validateRemoteA2aScope(value.scope),
       ...this.validateHumanAuthor(value),
+      ...(origin ? { origin } : {}),
     };
+  }
+
+  private validateRemoteA2aOrigin(input: unknown): A2aInboundEnvelope['origin'] {
+    // Some legacy/test callers use Object.create and therefore skip field initializers.
+    const validator = this.remoteA2aOriginValidator ?? new RemoteA2aOriginValidator();
+    return validator.validate(input);
   }
 
   /** Human-authored rows keep their marker and, for a DM, the participant the agent answers. */
@@ -5637,6 +5650,7 @@ export class BackendGraphWebSocketService {
   // ------------------------------------------------------------------
 
   private isHumanRunInput(metadata: Record<string, any> | undefined, decisionTurn: boolean, inputSource?: string): boolean {
+    if (metadata?.trustLevel === 'information_only' || metadata?.remoteA2a?.origin?.trustLevel === 'information_only') return false;
     if (decisionTurn || metadata?.humanSend || metadata?.source === 'slack' || metadata?.remoteA2a?.authorKind === 'human') return true;
     const metaInputSource = typeof metadata?.inputSource === 'string' ? metadata.inputSource.trim().toLowerCase() : '';
     const directInputSource = typeof inputSource === 'string' ? inputSource.trim().toLowerCase() : '';

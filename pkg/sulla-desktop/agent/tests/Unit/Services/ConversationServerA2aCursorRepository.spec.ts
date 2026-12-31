@@ -41,6 +41,8 @@ describe('durable A2A repositories', () => {
     await dedupe.remember('server-a', 'channel-a', 'cloud-2');
     await dedupe.remember('server-a', 'channel-a', 'cloud-3');
     const localThreadId = await threads.getOrCreateLocalThreadId('server-a', 'channel-a', 'root-a', 'agent-a');
+    expect(await threads.getLocalThreadId('server-a', 'channel-a', 'root-a', 'agent-a')).toBe(localThreadId);
+    expect(await threads.getLocalThreadId('server-a', 'channel-a', 'root-a', 'agent-b')).toBeUndefined();
     await threads.rememberLocalThreadParticipant('server-a', 'channel-a', {
       threadRootId: 'root-a', registrationId: 'registration-a', localAgentId: 'agent-a', localThreadId,
     });

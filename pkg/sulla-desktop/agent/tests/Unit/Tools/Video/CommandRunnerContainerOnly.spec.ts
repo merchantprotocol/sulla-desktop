@@ -64,7 +64,10 @@ describe('video tools run only in the agent container', () => {
     ));
     expect(result).toMatchObject({ exitCode: 0, stdout: 'ran' });
     expect(runtime.argv.slice(0, 6)).toEqual(['exec', '--', 'docker', 'exec', '-i', 'agent-pod-9']);
-    expect(runtime.argv.slice(6)).toEqual(['/bin/bash', '-lc', "cd -- '/work/My Recordings' && '/opt/my tools/ffmpeg' -i 'a b 🎥.mp4'"]);
+    expect(runtime.argv.slice(6, 8)).toEqual(['/bin/bash', '-lc']);
+    // The script first puts the container's own `claude` launcher on PATH (#4839), then runs the command as given.
+    expect(runtime.argv[8].endsWith("; cd -- '/work/My Recordings' && '/opt/my tools/ffmpeg' -i 'a b 🎥.mp4'")).toBe(true);
+    expect(runtime.argv).toHaveLength(9);
   });
 
   // Story: Same as above for the explicitly requested VM path

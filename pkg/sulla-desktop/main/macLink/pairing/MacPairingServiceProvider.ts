@@ -10,7 +10,7 @@ import { getDevicePublicKey, signDeviceMessageExact } from '../../cloud/deviceKe
 import { PrivateFile } from '../../cloud/device/PrivateFile';
 import { MAC_LINK_SIGNATURE_PURPOSE } from '../MacLinkContract';
 import { remoteAccessProvider } from '../../remoteWeb/RemoteAccessServiceProvider';
-import { TailscaleServeService } from '../../remoteWeb/TailscaleServeService';
+import { SullaTailscale } from '../../tailscale/SullaTailscale';
 import { FilePeerDirectory } from './FilePeerDirectory';
 import { DeviceKeyPeerAuthenticator } from './DeviceKeyPeerAuthenticator';
 import { MacLinkServices } from './MacLinkServices';
@@ -18,7 +18,7 @@ import { MacPairingIpcController } from './MacPairingIpcController';
 import { MacPairingService } from './MacPairingService';
 import { MacPairingHttpClient } from './MacPairingHttpClient';
 import { TailnetMacDiscovery } from './TailnetMacDiscovery';
-import { RegisteredTailnetProvider, SystemCliTailnetProvider, TailnetProviderRegistry } from './TailnetProvider';
+import { RegisteredTailnetProvider, SullaTailscaleProvider, TailnetProviderRegistry } from './TailnetProvider';
 import { RemoteAccessMacLinkEndpointHost } from '../link/RemoteAccessMacLinkEndpointHost';
 
 /** Composition root for durable peer trust, pairing routes and renderer IPC. */
@@ -35,9 +35,8 @@ export class MacPairingServiceProvider {
       sign: (parts: ReadonlyArray<string | number>) => signDeviceMessageExact(MAC_LINK_SIGNATURE_PURPOSE, [...parts]),
     };
     const authenticator = new DeviceKeyPeerAuthenticator(directory, signer);
-    const tailscale = new TailscaleServeService();
     const tailnetRegistry = new TailnetProviderRegistry();
-    tailnetRegistry.register(new SystemCliTailnetProvider(tailscale));
+    tailnetRegistry.register(new SullaTailscaleProvider(() => SullaTailscale.instance()));
     const tailnetProvider = new RegisteredTailnetProvider(tailnetRegistry);
     const http = new MacPairingHttpClient();
     const discovery = new TailnetMacDiscovery(tailnetProvider, directory, http);
@@ -55,6 +54,13 @@ export class MacPairingServiceProvider {
 
     const endpointHost = new RemoteAccessMacLinkEndpointHost(remoteAccessProvider.getCoordinator());
     MacLinkServices.install(new MacLinkServices(directory, authenticator, pairing, tailnetProvider, tailnetRegistry, endpointHost));
+    SullaTailscale.instance().on((event) => {
+      tailnetRegistry.notifyChanged();
+      if (event.type === 'status-changed') {
+        void pairing.refreshTailnetState().catch(error => console.warn('[MacPairingService] Could not reconcile the tailnet listener.', error));
+      }
+    });
+    SullaTailscale.instance().onBeforeDaemonStop(() => pairing.stopTailnetForwarding());
     void pairing.initialize().catch(error => console.error('[MacPairingService] Could not restore the restricted LAN listener.', error));
     new MacPairingIpcController(directory, pairing).register();
   }

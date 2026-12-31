@@ -134,6 +134,8 @@ export class PackageTargetAssetManifest {
 
   static readonly hostMachOBinaries = Object.freeze([
     'darwin/sulla-runtime/sulla-runtime',
+    'darwin/tailscale/tailscale',
+    'darwin/tailscale/tailscaled',
   ] as const);
 
   static readonly required = Object.freeze([
@@ -144,6 +146,11 @@ export class PackageTargetAssetManifest {
     'darwin/sulla-runtime/guest/vmlinuz',
     'darwin/sulla-runtime/guest/initramfs.img',
     'darwin/sulla-runtime/guest/usr.erofs',
+    'darwin/tailscale/tailscale',
+    'darwin/tailscale/tailscaled',
+    'darwin/tailscale/LICENSE',
+    'darwin/tailscale/NOTICE',
+    'darwin/tailscale/CHECKSUMS.json',
   ] as const);
 
   static readonly guestImages = Object.freeze([

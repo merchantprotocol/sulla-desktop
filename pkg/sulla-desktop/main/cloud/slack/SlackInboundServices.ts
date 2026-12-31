@@ -6,16 +6,16 @@ import { SlackConversationThreadRepository } from '@pkg/agent/app/Repositories/S
 import { getWebSocketClientService } from '@pkg/agent/services/WebSocketClientService';
 import { sendJobMessage } from '@pkg/agent/tools/agents/send_job_message';
 import type { ChatChannelSender, JobChannelSender } from '@pkg/agent/channels/ChannelInboundDelivery';
-import type { PersistentThreadFactory } from '@pkg/agent/channels/types';
+import type { BindingKind, PersistentThreadFactory } from '@pkg/agent/channels/types';
 
 /** Delivers chat messages through the same local graph websocket used by Desktop chat. */
 export class LocalSlackChatSender implements ChatChannelSender {
   constructor(private readonly bus = getWebSocketClientService()) {}
 
-  async send(threadId: string, content: string, metadata: Record<string, string>): Promise<void> {
-    const accepted = await this.bus.send('sulla-desktop', {
+  async send(threadId: string, content: string, metadata: Record<string, string>, agentId?: string): Promise<void> {
+    const accepted = await this.bus.send(agentId || 'sulla-desktop', {
       type: 'user_message',
-      data: { content, threadId, metadata },
+      data: { content, threadId, metadata: { ...metadata, agentId: agentId || 'sulla-desktop' } },
       timestamp: Date.now(),
     });
     if (!accepted) throw new Error('Slack chat delivery was not accepted');
@@ -36,8 +36,10 @@ export class ExistingSlackJobSender implements JobChannelSender {
 export class ConversationHistorySlackThreadFactory implements PersistentThreadFactory {
   constructor(private readonly threads = new SlackConversationThreadRepository()) {}
 
-  async create(title: string, metadata: { channel: 'slack'; workspaceId: string; conversationId: string; senderId?: string }): Promise<string> {
-    const identity = metadata.senderId ? `dm:${metadata.senderId}` : 'inbox';
+  async create(title: string, metadata: { channel: 'slack'; workspaceId: string; conversationId: string; kind: BindingKind; senderId?: string; agentId?: string }): Promise<string> {
+    const identity = metadata.kind === 'dm_person' && metadata.senderId
+      ? `dm:${metadata.senderId}`
+      : metadata.kind === 'thread_reply' ? `channel:${metadata.conversationId}` : 'inbox';
     const digest = createHash('sha256').update(`${metadata.channel}:${metadata.workspaceId}:${identity}`).digest('hex').slice(0, 32);
     const threadId = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
     await this.threads.ensureThread(threadId, title);

@@ -28,6 +28,7 @@ import { AgentContainerPruneIpc } from '@pkg/main/agentContainerPrune/AgentConta
 import { VmStorageRetentionIpc } from '@pkg/main/vmStorageRetention/VmStorageRetentionIpc';
 import { AgentTranscriptStorageUsageIpc } from '@pkg/main/storageRetention/AgentTranscriptStorageUsageIpc';
 import { TrainingLogsIpc } from '@pkg/main/trainingLogs/TrainingLogsIpc';
+import { TailscaleIpc } from './TailscaleIpc';
 
 /**
  * Composition root for Sulla's startup and shutdown. Constructing it does no
@@ -50,6 +51,7 @@ export class SullaStartup {
   // read services earlier ones resolved (tab views, vault key, vault status).
   readonly mainProcessIpc = new MainProcessIpcStartup([
     new MainProcessBootstrapIpc(),
+    new TailscaleIpc(),
     new BrowserTabCdpIpc(),
     new BrowserTabViewIpc(),
     new InlineBrowserSessionIpc(),

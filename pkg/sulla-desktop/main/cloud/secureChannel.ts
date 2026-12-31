@@ -185,7 +185,9 @@ export class SecureDesktopChannel {
     });
     ws.addEventListener('message', (ev) => {
       this.lastInboundAt = Date.now();
-      this.onMessage(String(ev.data)).catch(() => undefined);
+      this.onMessage(String(ev.data)).catch(() => {
+        console.warn('[SecureChannel] Inbound frame dispatch failed');
+      });
     });
     ws.addEventListener('close', (ev: any) => {
       if (this.ws !== ws) return;

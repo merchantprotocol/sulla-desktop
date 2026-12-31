@@ -58,6 +58,8 @@ import {
   QuestionReceiptPolicy,
 } from '@pkg/agent/tools/meta/askUserQuestionShared';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
+import { ClaudeCodeVaultNotConnectedError, CLAUDE_CODE_VAULT_NOT_CONNECTED_MESSAGE } from '@pkg/agent/services/ProviderBridgeLeasePool';
+import { isContainerLifecycleLost } from '@pkg/agent/languagemodels/cliFaultRecovery';
 import { ClerkToolSessionResolver } from './ClerkToolSessionResolver';
 import { TwilioToolSessionResolver } from './TwilioToolSessionResolver';
 import { buildGraphToolHandler, resolveGraphToolSurface, type GraphToolCallResult } from './graphToolSurface';
@@ -400,6 +402,87 @@ export class MCPServerHost {
         (req as any).sullaSession = session;
         next();
       };
+
+      // A container shell child may request only a Claude Code bridge for the
+      // exact live job bound to this existing MCP session. The response is
+      // capability material, so it is never cached or logged here.
+      app.post('/claude-code-bridge', requireSession, async (req: Request, res: Response) => {
+        res.setHeader('Cache-Control', 'no-store, private');
+        res.setHeader('Pragma', 'no-cache');
+        const session = (req as any).sullaSession as ToolSession;
+        const executionContext = session.executionContext;
+        if (!session.containerBound || !executionContext?.pod_id) {
+          res.status(403).json({ error: 'agent_container_session_required' });
+          return;
+        }
+        try {
+          const binding = agentContainerRuntimeRegistry.require(executionContext);
+          const pool = agentContainerRuntimeRegistry.providerBridgePool(binding);
+          if (!pool) {
+            res.status(410).json({ error: 'agent_container_lifecycle_ended' });
+            return;
+          }
+          const lease = await pool.lease('claude-code', undefined, 'container-shell-claude');
+          // The request may have started while the job was live and completed
+          // after its lifecycle unregistered the pool. Do not return a stale
+          // capability to a session that no longer owns this lease.
+          if (agentContainerRuntimeRegistry.providerBridgePool(binding) !== pool) {
+            res.status(410).json({ error: 'agent_container_lifecycle_ended' });
+            return;
+          }
+          const environment = lease.config.environment;
+          const oauthCapability = environment.CLAUDE_CODE_OAUTH_TOKEN;
+          const apiKeyCapability = environment.ANTHROPIC_API_KEY;
+          if (oauthCapability) {
+            res.json({
+              baseUrl: lease.config.baseUrl,
+              capability: oauthCapability,
+              authMode: 'oauth',
+              environmentVariable: 'CLAUDE_CODE_OAUTH_TOKEN',
+            });
+            return;
+          }
+          if (apiKeyCapability) {
+            res.json({
+              baseUrl: lease.config.baseUrl,
+              capability: apiKeyCapability,
+              authMode: 'api-key',
+              environmentVariable: 'ANTHROPIC_API_KEY',
+            });
+            return;
+          }
+          res.status(503).json({ error: 'Claude Code vault bridge is unavailable' });
+        } catch (error) {
+          const errorRecord = error && typeof error === 'object' ? error as { name?: unknown; code?: unknown; reason?: unknown } : {};
+          const safeName = typeof errorRecord.name === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(errorRecord.name)
+            ? errorRecord.name
+            : 'UnknownError';
+          const safeCode = typeof errorRecord.code === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(errorRecord.code)
+            ? errorRecord.code
+            : 'none';
+          console.warn(`${ LOG } claude-code-bridge lease failed: name=${ safeName } code=${ safeCode }`);
+          const reason = typeof errorRecord.reason === 'string' ? errorRecord.reason : '';
+          let lifecycleEnded = isContainerLifecycleLost(error) ||
+            reason === 'container_not_registered' || reason === 'container_owner_not_rehydrated';
+          if (!lifecycleEnded && executionContext?.pod_id) {
+            try {
+              agentContainerRuntimeRegistry.require(executionContext);
+            } catch (registryError) {
+              const registryReason = registryError && typeof registryError === 'object'
+                ? (registryError as { reason?: unknown }).reason
+                : undefined;
+              lifecycleEnded = registryReason === 'container_not_registered' || registryReason === 'container_owner_not_rehydrated';
+            }
+          }
+          if (lifecycleEnded) {
+            res.status(410).json({ error: 'agent_container_lifecycle_ended' });
+            return;
+          }
+          res.status(503).json({ error: error instanceof ClaudeCodeVaultNotConnectedError
+            ? CLAUDE_CODE_VAULT_NOT_CONNECTED_MESSAGE
+            : 'Claude Code vault bridge is unavailable' });
+        }
+      });
 
       // Stateless StreamableHTTP — spin up a fresh server+transport per
       // request. This matches the pattern in the MCP SDK's own stateless

@@ -27,6 +27,7 @@ import { isTerminalRunError } from '@pkg/agent/workflow/agentNodeError';
 import { AgentReadinessStatus, MemoryWaitNoticeStatus } from '@pkg/shared/agentReadinessStatus';
 import { readAgentResultCard } from '@pkg/shared/agentResults/AgentResultCard';
 import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
+import { RemoteA2aOriginValidator } from '@pkg/shared/RemoteA2aOriginValidator';
 import { CloudSyncMessageId } from '@pkg/shared/CloudSyncMessageId';
 import type { ProducerIdentity, ReplyAttemptSupersededEventPayload } from '@pkg/agent/types/ProducerIdentity';
 
@@ -273,6 +274,8 @@ class ProducerIdentityReconciler {
 
 /** Accepts remote A2A provenance only on the dedicated backend event with an explicit chat thread. */
 class RemoteA2aMetadataReader {
+  constructor(private readonly originValidator = new RemoteA2aOriginValidator()) {}
+
   read(type: string, payload: unknown): RemoteA2aMetadataRead {
     if (type !== 'remote_a2a_card') return { kind: 'none' };
     const data = this.asRecord(payload);
@@ -304,7 +307,7 @@ class RemoteA2aMetadataReader {
   private isInboundEnvelope(value: unknown): value is A2aInboundEnvelope {
     const envelope = this.asRecord(value);
     const sender = this.asRecord(envelope?.sender);
-    if (!envelope || !sender) return false;
+    if (!envelope || !sender || (envelope.origin !== undefined && !this.isOrigin(envelope.origin))) return false;
 
     return typeof envelope.cloudMessageId === 'string' && !!envelope.cloudMessageId &&
       typeof envelope.serverId === 'string' && typeof envelope.channelId === 'string' &&
@@ -315,6 +318,11 @@ class RemoteA2aMetadataReader {
       (sender.deviceLabel === null || typeof sender.deviceLabel === 'string') &&
       typeof envelope.recipientRegistrationId === 'string' &&
       typeof envelope.recipientLocalAgentId === 'string' && typeof envelope.receivedAt === 'string';
+  }
+
+  private isOrigin(value: unknown): boolean {
+    try { return this.originValidator.validate(value) !== undefined }
+    catch { return false }
   }
 
   private isStop(value: unknown): value is RemoteA2aStopMetadata {
