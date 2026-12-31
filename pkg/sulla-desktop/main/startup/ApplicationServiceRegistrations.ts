@@ -284,9 +284,9 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
           // is registered even when no renderer ever opens the capsule.
           const providerPath = ['..', 'macLink', 'link', 'MacLinkServiceProvider'].join('/');
           const providerModule = module.require(providerPath) as {
-            macLinkServiceProvider?: { startConfigured(): Promise<unknown> };
+            macLinkServiceProvider?: { configureFromInstalledServices(): Promise<unknown> };
           };
-          const link = await providerModule.macLinkServiceProvider?.startConfigured();
+          const link = await providerModule.macLinkServiceProvider?.configureFromInstalledServices();
           if (!link) return;
           startRemoteChatMacLinkHost();
           console.log('[Background] MacLink chat host initialized');
