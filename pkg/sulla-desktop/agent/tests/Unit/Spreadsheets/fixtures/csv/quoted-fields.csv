@@ -1,0 +1,7 @@
+id,text,extra
+1,"a, b",x
+2,"say ""hi""",y
+3,"line one
+line two",z
+4,"",""
+5,"always quoted","q"
