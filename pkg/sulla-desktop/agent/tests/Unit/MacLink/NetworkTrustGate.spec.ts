@@ -14,7 +14,7 @@ import { NetworkTrustIpcController } from '@pkg/main/macLink/network/NetworkTrus
 import { NetworkTrustStore } from '@pkg/main/macLink/network/NetworkTrustStore';
 import { NetworkTrustChannels } from '@pkg/shared/macLinkNetworkTrust';
 
-const ipc = vi.hoisted(() => ({ handlers: new Map<string, (event: unknown, input: unknown) => Promise<unknown>>(), window: { current: null as unknown } }));
+const ipc = vi.hoisted(() => ({ handlers: new Map<string, (event: unknown, input: unknown) => Promise<unknown>>(), window: { current: null as unknown }, windows: [] as unknown[] }));
 
 vi.mock('electron', () => ({
   app:           { on: () => undefined, removeListener: () => undefined },
@@ -22,7 +22,7 @@ vi.mock('electron', () => ({
     handle:        (channel: string, handler: (event: unknown, input: unknown) => Promise<unknown>) => ipc.handlers.set(channel, handler),
     removeHandler: (channel: string) => ipc.handlers.delete(channel),
   },
-  BrowserWindow: { getAllWindows: () => [], fromWebContents: () => ipc.window.current },
+  BrowserWindow: { getAllWindows: () => ipc.windows, fromWebContents: () => ipc.window.current },
 }));
 
 const identity = (name: string) => ({ key: `${ name }-mac|10.0.0.0/24`, gatewayMac: `${ name }-mac`, subnet: '10.0.0.0/24', displayName: name });
@@ -67,6 +67,7 @@ describe('Story 7: network trust gate', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     ipc.handlers.clear();
+    ipc.windows.length = 0;
   });
 
   // Story 7: LAN surfaces close the moment the Mac leaves a trusted network
@@ -165,5 +166,24 @@ describe('Story 7: network trust gate', () => {
 
     expect(await answer(cafe.key)).toEqual({ ok: true });
     expect(surface.running).toBe(true);
+  });
+
+  // Story 7: The question about an unknown network reaches the open app window
+  // Asked: 2026-12-30 · Source: Epic A coding-manager brief, network trust gate (#4917)
+  // Catches: the prompt never appearing, so the person can never trust a network
+  it('sends the trust question to a loaded app window', async() => {
+    const { gate, join } = await createGate();
+    // Like Electron, the page URL lives on webContents; BrowserWindow has no getURL().
+    const send = vi.fn();
+    ipc.windows.push({
+      isDestroyed: () => false,
+      webContents: { isDestroyed: () => false, isLoading: () => false, getURL: () => 'app://./index.html', send },
+    });
+    new NetworkTrustIpcController(gate).register();
+
+    join(cafe);
+    await wait(DEBOUNCE_MS);
+
+    expect(send).toHaveBeenCalledWith(NetworkTrustChannels.question, expect.objectContaining({ key: cafe.key }));
   });
 });
