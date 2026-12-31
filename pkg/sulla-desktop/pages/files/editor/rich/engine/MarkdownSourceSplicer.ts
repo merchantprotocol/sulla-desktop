@@ -179,7 +179,7 @@ export class MarkdownSourceSplicer {
     const anchor = next?.sourceRange.from ?? previous?.sourceRange.to ?? 0;
     const eol = this.eolAt(sourceMap.source, anchor, sourceMap.eol);
     const rendered = inserted.map(({ node, pos }) => this.serializeBlock(sourceMap, state, node, pos, (position) => position, unmapPosition, dirtyRanges, undefined, eol)).join(eol);
-    const prefix = previous?.nodeType === 'table' && !next ? `${ eol }${ eol }` : previous ? eol : '';
+    const prefix = next || !previous ? '' : previous.nodeType === 'table' ? `${ eol }${ eol }` : eol;
     const suffix = next?.nodeType === 'table' ? `${ eol }${ eol }` : next ? eol : '';
     const text = `${ prefix }${ rendered }${ suffix }`;
     return { from: anchor, to: anchor, text, pmFrom: currentFrom, pmTo: currentTo, structural: true };
