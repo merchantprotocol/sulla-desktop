@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { CellAddress, CellValue, SpreadsheetCell } from '../SpreadsheetContracts';
+import type { CellAddress, CellRange, CellValue, SpreadsheetCell } from '../SpreadsheetContracts';
 import { FormulaTextMapper } from './FormulaTextMapper';
 import { OoxmlFormulaReferenceMapper, type OoxmlStructuralEdit } from './OoxmlFormulaReferenceMapper';
 import { StreamingXmlTokenizer, type XmlToken } from './StreamingXmlTokenizer';
@@ -43,7 +43,9 @@ export class OoxmlWorksheetPart {
   readonly cells = new Map<string, OoxmlCellNode>();
   readonly rows = new Map<number, OoxmlRowNode>();
   readonly columnWidths = new Map<number, number>();
+  readonly mergeRanges: CellRange[] = [];
   readonly frozen: { rows: number; cols: number };
+  hasUnsupportedMergeData = false;
   defaultColumnWidth = 64;
   rowCount = 0;
   colCount = 0;
@@ -82,10 +84,12 @@ export class OoxmlWorksheetPart {
     overrides: ReadonlyMap<string, SpreadsheetCell | null>,
     freeze: { rows: number; cols: number } = this.frozen,
     columnWidthOverrides: ReadonlyMap<number, number> = new Map(),
+    mergeRanges?: readonly CellRange[],
   ): Uint8Array {
     const freezeChanged = freeze.rows !== this.frozen.rows || freeze.cols !== this.frozen.cols;
+    const mergeRangesChanged = mergeRanges !== undefined && !this.sameMergeRanges(mergeRanges, this.mergeRanges);
 
-    if (!overrides.size && !freezeChanged && !columnWidthOverrides.size) return new Uint8Array(this.originalBytes);
+    if (!overrides.size && !freezeChanged && !columnWidthOverrides.size && !mergeRangesChanged) return new Uint8Array(this.originalBytes);
     const patches: Array<{ start: number; end: number; replacement: string }> = [];
     const insertions = new Map<string, Array<{ address: CellAddress; cell: SpreadsheetCell }>>();
     const finalCells = new Map(this.cells);
@@ -183,6 +187,7 @@ export class OoxmlWorksheetPart {
     }
     let result = this.applyPatches(this.xml, patches);
 
+    if (mergeRangesChanged) result = this.writeMergedRanges(result, mergeRanges ?? []);
     if (freezeChanged) result = this.writeFreeze(result, freeze);
     if (columnWidthOverrides.size) result = this.writeColumnWidths(result, columnWidthOverrides);
 
@@ -470,6 +475,7 @@ export class OoxmlWorksheetPart {
     let token;
 
     while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && token.localName === 'mergeCell') this.readMergeRange(token.attributes.ref);
       if (token.kind === 'start' && token.localName === 'dimension') this.dimensionTag = token.raw;
       if (token.kind === 'start' && token.localName === 'sheetFormatPr') {
         const defaultWidth = Number(token.attributes.defaultColWidth);
@@ -725,6 +731,59 @@ export class OoxmlWorksheetPart {
       rows: this.validSplit(attrs.ySplit),
       cols: this.validSplit(attrs.xSplit),
     };
+  }
+
+  private readMergeRange(ref:string | undefined):void {
+    const parts = ref?.split(':') ?? [];
+    const start = parts.length === 2 ? this.address(parts[0] ?? '') : null;
+    const end = parts.length === 2 ? this.address(parts[1] ?? '') : null;
+
+    if (!start || !end || !this.validMergeRange({ start, end })
+      || this.mergeRanges.some(range => this.rangesIntersect(range, { start, end }))) {
+      this.hasUnsupportedMergeData = true;
+      return;
+    }
+    this.mergeRanges.push({ start, end });
+  }
+
+  private writeMergedRanges(xml:string, ranges:readonly CellRange[]):string {
+    const existing = this.childElementsOf(xml, 'worksheet', 'mergeCells')[0];
+
+    if (!ranges.length) return existing ? this.replaceSpan(xml, existing.start, existing.end, '') : xml;
+    const mergeCellName = this.elementName('mergeCell');
+    const mergeCellsName = this.elementName('mergeCells');
+    const cells = ranges.map(range => `<${ mergeCellName } ref="${ this.ref(range.start) }:${ this.ref(range.end) }"/>`).join('');
+
+    if (existing) {
+      const opening = this.setAttribute(existing.openTag, 'count', String(ranges.length)).replace(/\s*\/\s*>$/, '>');
+      const replacement = `${ opening }${ cells }</${ mergeCellsName }>`;
+
+      return this.replaceSpan(xml, existing.start, existing.end, replacement);
+    }
+    const sheetData = this.childElementsOf(xml, 'worksheet', 'sheetData')[0];
+
+    if (!sheetData) throw new Error('Worksheet is missing its sheetData element');
+    const added = `<${ mergeCellsName } count="${ ranges.length }">${ cells }</${ mergeCellsName }>`;
+
+    return `${ xml.slice(0, sheetData.end) }${ added }${ xml.slice(sheetData.end) }`;
+  }
+
+  private validMergeRange(range:CellRange):boolean {
+    return range.start.row >= 0 && range.end.row < 1_048_576
+      && range.start.col >= 0 && range.end.col < 16_384
+      && range.start.row <= range.end.row && range.start.col <= range.end.col
+      && (range.start.row < range.end.row || range.start.col < range.end.col);
+  }
+
+  private rangesIntersect(left:CellRange, right:CellRange):boolean {
+    return left.start.row <= right.end.row && left.end.row >= right.start.row
+      && left.start.col <= right.end.col && left.end.col >= right.start.col;
+  }
+
+  private sameMergeRanges(left:readonly CellRange[], right:readonly CellRange[]):boolean {
+    return left.length === right.length && left.every(range => right.some(candidate =>
+      range.start.row === candidate.start.row && range.start.col === candidate.start.col
+      && range.end.row === candidate.end.row && range.end.col === candidate.end.col));
   }
 
   private writeFreeze(xml: string, freeze: { rows: number; cols: number }): string {

@@ -206,6 +206,14 @@ export class SpreadsheetEditorController {
     return this.grid.applyFreeze(rows, cols);
   }
 
+  mergeSelection():boolean {
+    return this.grid?.mergeSelection() ?? false;
+  }
+
+  unmergeSelection():boolean {
+    return this.grid?.unmergeSelection() ?? false;
+  }
+
   createChart(type:SpreadsheetChartType, title:string):boolean {
     if (!this.grid || this.disposed) return false;
 

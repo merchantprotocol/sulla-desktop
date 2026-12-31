@@ -25,6 +25,8 @@ export interface OoxmlSheetState {
   overrides: Map<string, SpreadsheetCell | null>;
   freeze: { rows: number; cols: number };
   columnWidths: Map<number, number>;
+  mergeRanges: CellRange[];
+  mergeChanged: boolean;
 }
 
 export interface OoxmlDocumentState {
@@ -98,6 +100,12 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     for (const [col, width] of sheet.columnWidths) widths.set(col, width);
 
     return [...widths.entries()].sort((left, right) => left[0] - right[0]).map(([col, width]) => ({ col, width }));
+  }
+
+  getMergedRanges(sheetId:string):readonly CellRange[] {
+    const sheet = this.state.sheets.find(item => item.info.id === sheetId);
+
+    return sheet?.mergeRanges.map(range => this.copyRange(range)) ?? [];
   }
 
   get charts(): readonly SpreadsheetChart[] {
@@ -178,13 +186,15 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
   }
 
   private createBaseState(): OoxmlDocumentState {
-    const sheets = this.index.initialSheets.map(info => ({
-      info: { ...info },
-      part: this.readableSheetPart(info),
-      overrides: new Map<string, SpreadsheetCell | null>(),
-      freeze: { rows: 0, cols: 0 },
-      columnWidths: new Map<number, number>(),
-    }));
+    const sheets = this.index.initialSheets.map(info => {
+      const part = this.readableSheetPart(info);
+
+      return {
+        info:{ ...info }, part, overrides:new Map<string, SpreadsheetCell | null>(),
+        freeze:{ rows:0, cols:0 }, columnWidths:new Map<number, number>(),
+        mergeRanges:part.mergeRanges.map(range => this.copyRange(range)), mergeChanged:false,
+      };
+    });
 
     for (const sheet of sheets) sheet.freeze = { ...sheet.part.frozen };
 
@@ -212,6 +222,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       sheets: state.sheets.map(sheet => ({
         info: { ...sheet.info }, part: sheet.part, overrides: new Map(sheet.overrides),
         freeze: { ...sheet.freeze }, columnWidths: new Map(sheet.columnWidths),
+        mergeRanges:sheet.mergeRanges.map(range => this.copyRange(range)), mergeChanged:sheet.mergeChanged,
       })),
       workbookChanged: state.workbookChanged,
       structureChanged: state.structureChanged,
@@ -316,7 +327,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     if (edit.op === 'set-style') return this.setStyle(state, sheet, edit);
     if (edit.op === 'set-col-width') return this.setColumnWidth(sheet, edit);
     if (edit.op === 'set-freeze') return this.setFreeze(sheet, edit);
-    if (edit.op === 'merge' || edit.op === 'unmerge') return this.block(edit, 'Merged cells are blocked until the codec can prove no occupied cells or preserved references would be lost', sheet.info.name);
+    if (edit.op === 'merge' || edit.op === 'unmerge') return this.applyMergeEdit(state, sheet, edit);
     if (edit.op === 'add-chart') return this.addChart(state, sheet, edit);
     if (edit.op === 'sort-rows') return this.sortRows(state, sheet, edit);
     if (edit.op === 'insert-rows' || edit.op === 'delete-rows' || edit.op === 'insert-cols' || edit.op === 'delete-cols') {
@@ -413,7 +424,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData></sheetData></worksheet>';
     const part = new OoxmlWorksheetPart(new TextEncoder().encode(xml), [], this.formulas);
     const newSheet: OoxmlSheetState = {
-      info, part, overrides: new Map(), freeze: { rows: 0, cols: 0 }, columnWidths: new Map(),
+      info, part, overrides: new Map(), freeze: { rows: 0, cols: 0 }, columnWidths: new Map(), mergeRanges:[], mergeChanged:false,
     };
     const nextSheets = [...state.sheets];
 
@@ -433,6 +444,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     target:OoxmlSheetState,
     edit:OoxmlStructuralEdit,
   ):{ changed:boolean; blocked?:SpreadsheetBlockedEdit } {
+    if (target.mergeRanges.length) return this.block(edit, 'Unmerge this worksheet before inserting or deleting rows or columns.', target.info.name);
     const rowOperation = edit.op.endsWith('rows');
     const limit = rowOperation ? 1_048_576 : 16_384;
 
@@ -498,6 +510,12 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       || edit.range.start.col !== 0 || edit.range.end.col < columnCount - 1
       || rowTotal * columnCount > 250_000 || edit.order.length !== rowTotal) {
       return this.block(edit, 'Sort must cover complete data rows below the header and stay within the safe 250,000-cell limit.', target.info.name);
+    }
+    if (target.part.hasUnsupportedMergeData) {
+      return this.block(edit, 'This worksheet contains merged ranges that cannot be sorted safely.', target.info.name);
+    }
+    if (target.mergeRanges.some(range => this.rangesIntersect(range, edit.range))) {
+      return this.block(edit, 'Sorting rows that intersect a merged cell is blocked. Unmerge the cells before sorting.', target.info.name);
     }
     const seen = new Set<number>();
     const newRowForOld = new Map<number, number>();
@@ -808,6 +826,62 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
   private validRange(range: CellRange): boolean {
     return this.validChartRange(range);
+  }
+
+  private applyMergeEdit(
+    state:OoxmlDocumentState,
+    sheet:OoxmlSheetState,
+    edit:Extract<SpreadsheetEdit, { op:'merge' | 'unmerge' }>,
+  ):{ changed:boolean; blocked?:SpreadsheetBlockedEdit } {
+    if (sheet.part.hasUnsupportedMergeData) return this.block(edit, 'This worksheet contains merged ranges that cannot be rewritten safely.', sheet.info.name);
+    if (!this.validRange(edit.range)) return this.block(edit, 'Merged cell range is outside Excel worksheet limits.', sheet.info.name);
+
+    if (edit.op === 'unmerge') {
+      const next = sheet.mergeRanges.filter(range => !this.rangesIntersect(range, edit.range));
+
+      if (next.length === sheet.mergeRanges.length) return { changed:false };
+      sheet.mergeRanges = next;
+      sheet.mergeChanged = !this.sameMergeRanges(sheet.mergeRanges, sheet.part.mergeRanges);
+      return { changed:true };
+    }
+    const rows = edit.range.end.row - edit.range.start.row + 1;
+    const columns = edit.range.end.col - edit.range.start.col + 1;
+
+    if (rows === 1 && columns === 1) return this.block(edit, 'Select at least two cells before merging.', sheet.info.name);
+    if (rows * columns > 250_000) return this.block(edit, 'A merged range is limited to 250,000 cells.', sheet.info.name);
+    const existing = sheet.mergeRanges.find(range => this.sameRange(range, edit.range));
+
+    if (existing) return { changed:false };
+    if (sheet.mergeRanges.some(range => this.rangesIntersect(range, edit.range))) {
+      return this.block(edit, 'The selected range overlaps existing merged cells. Unmerge them before creating a new merge.', sheet.info.name);
+    }
+    for (let row = edit.range.start.row; row <= edit.range.end.row; row++) {
+      for (let col = edit.range.start.col; col <= edit.range.end.col; col++) {
+        if (row === edit.range.start.row && col === edit.range.start.col) continue;
+        const cell = this.readCellFromState(state, sheet, { row, col });
+
+        if (cell.formula !== undefined || cell.formulaSharedIndex !== undefined || cell.value.kind !== 'empty') {
+          return this.block(edit, 'Move or clear every value outside the top-left cell before merging; merging would discard those cells.', sheet.info.name);
+        }
+      }
+    }
+    sheet.mergeRanges = [...sheet.mergeRanges, this.copyRange(edit.range)];
+    sheet.mergeChanged = !this.sameMergeRanges(sheet.mergeRanges, sheet.part.mergeRanges);
+    return { changed:true };
+  }
+
+  private sameRange(left:CellRange, right:CellRange):boolean {
+    return left.start.row === right.start.row && left.start.col === right.start.col
+      && left.end.row === right.end.row && left.end.col === right.end.col;
+  }
+
+  private rangesIntersect(left:CellRange, right:CellRange):boolean {
+    return left.start.row <= right.end.row && left.end.row >= right.start.row
+      && left.start.col <= right.end.col && left.end.col >= right.start.col;
+  }
+
+  private sameMergeRanges(left:readonly CellRange[], right:readonly CellRange[]):boolean {
+    return left.length === right.length && left.every(range => right.some(candidate => this.sameRange(range, candidate)));
   }
 
   private chartVector(range: CellRange): boolean {
