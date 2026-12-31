@@ -194,11 +194,27 @@ describe('Mac-to-Mac direct route', () => {
     expect(!!ends.connected.mac).toBe(pinned);
   });
 
-  // Story 2: A Mac paired over Tailscale is not accepted from the plain network, whatever header it sends
-  // Asked: 2026-12-30 · Source: Feature Brief trust requirement, AC12
-  // Catches: a LAN device spoofing the owner's login header
-  it('refuses a tailnet-paired Mac arriving from a LAN address', async() => {
+  // Story 8: Paired Macs on the same network link directly, and the pinned key is what admits them
+  // Asked: 2026-12-30 10:22 PM · Source: FEATURE-mac-to-mac.md Brief change (direct linking on the same network), link contract v1.3
+  // Catches: a tailnet-paired Mac being refused on the home network, or the plain network admitting an unpinned key that types the owner login
+  it.each([
+    ['accepts the pinned device key', true],
+    ['refuses any other key', false],
+  ])('from a LAN address, %s', async(_label, pinned) => {
+    if (!pinned) {
+      ends.directories.mac = new MemoryPeerDirectory([peerRecord('imac', { publicKey: identity().publicKey, ...at('imac') })]);
+      (ends as any).acceptor = ends.route('mac');
+    }
     await ends.connect({ from: '192.168.1.66', login: OWNER });
+
+    expect(!!ends.connected.mac).toBe(pinned);
+  });
+
+  // Story 2: A public source address never gets a link session, whatever header it sends
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC12
+  // Catches: the listener treating a routable internet caller like a Mac on the home network
+  it('refuses the pinned key arriving from a public address', async() => {
+    await ends.connect({ from: '203.0.113.9', login: OWNER });
 
     expect(ends.connected.mac).toBeUndefined();
   });
