@@ -29,8 +29,8 @@ const hasBlockingIssue = computed(() => Boolean(ts.value?.issues.some(i => i.sev
 
 const toggleSubtitle = computed(() => {
   if (!ts.value) return 'Checking Tailscale installation and connection…';
-  if (!ts.value.installed) return 'Install Tailscale first to enable private mobile PWA access.';
-  if (!ts.value.connected) return `Tailscale is ${ ts.value.backendState }. Connect Tailscale to enable.`;
+  if (!ts.value.installed) return 'Sign in to Tailscale above to enable private mobile PWA access.';
+  if (!ts.value.connected) return `Tailscale is ${ ts.value.backendState }. Sign in to Tailscale above to enable.`;
   if (enabled.value && ts.value.serveUrl) return `Serving mobile PWA privately at ${ ts.value.serveUrl }`;
   return 'Expose a private, installable mobile PWA for open chat tabs and new threads over your tailnet.';
 });
