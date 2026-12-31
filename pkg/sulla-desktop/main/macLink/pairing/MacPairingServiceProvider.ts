@@ -9,6 +9,7 @@ import { desktopDeviceIdentity } from '../../cloud/device/DesktopDeviceIdentity'
 import { getDevicePublicKey, signDeviceMessageExact } from '../../cloud/deviceKey';
 import { PrivateFile } from '../../cloud/device/PrivateFile';
 import { MAC_LINK_SIGNATURE_PURPOSE } from '../MacLinkContract';
+import { DEFAULT_MAC_LINK_LOCAL_PORT } from '../../remoteWeb/RemoteAccessAuth';
 import { remoteAccessProvider } from '../../remoteWeb/RemoteAccessServiceProvider';
 import { SullaTailscale } from '../../tailscale/SullaTailscale';
 import { FilePeerDirectory } from './FilePeerDirectory';
@@ -54,7 +55,12 @@ export class MacPairingServiceProvider {
     tailnetRegistry.register(new SullaTailscaleProvider(() => SullaTailscale.instance()));
     const tailnetProvider = new RegisteredTailnetProvider(tailnetRegistry);
     const http = new MacPairingHttpClient();
-    const discovery = new TailnetMacDiscovery(tailnetProvider, directory, http);
+    const discovery = new TailnetMacDiscovery(
+      tailnetProvider,
+      directory,
+      http,
+      () => remoteAccessProvider.getAuth().getConfig().macLinkPort ?? DEFAULT_MAC_LINK_LOCAL_PORT,
+    );
     const identity = { deviceId: async() => (await desktopDeviceIdentity().deviceId()).value };
     const lanBonjourRuntime = new SystemLanBonjourRuntime();
     const lanPowerMonitor: LanBonjourPowerMonitor = {

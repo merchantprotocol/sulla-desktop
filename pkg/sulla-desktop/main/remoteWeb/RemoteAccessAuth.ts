@@ -9,6 +9,7 @@ import type { PairedDeviceSummary, RemoteAccessConfig } from '@pkg/shared/remote
 
 export const REMOTE_SESSION_COOKIE = 'sulla_remote_session';
 export const DEFAULT_REMOTE_LOCAL_PORT = 6125;
+export const DEFAULT_MAC_LINK_LOCAL_PORT = DEFAULT_REMOTE_LOCAL_PORT + 1;
 export const DEFAULT_REMOTE_HTTPS_PORT = 8443;
 /** A pairing code is single-use and only valid for this long after it was minted. */
 export const PAIRING_TOKEN_TTL_MS = 10 * 60 * 1000;
@@ -61,6 +62,7 @@ const DEFAULT_CONFIG: RemoteAccessConfig = {
   enabled:               false,
   httpsPort:             DEFAULT_REMOTE_HTTPS_PORT,
   localPort:             DEFAULT_REMOTE_LOCAL_PORT,
+  macLinkPort:           DEFAULT_MAC_LINK_LOCAL_PORT,
   requireTailscaleLogin: true,
   allowedLogins:         [],
   defaultAgentId:        'sulla-desktop',
@@ -97,11 +99,13 @@ export class RemoteAccessAuth {
   async initialize(): Promise<void> {
     if (this.initialized) return;
     const loaded = await this.storage.load();
+    const localPort = this.sanitizePort(loaded?.config?.localPort, DEFAULT_REMOTE_LOCAL_PORT);
     const config: RemoteAccessConfig = {
       ...DEFAULT_CONFIG,
       ...(loaded?.config ?? {}),
       httpsPort:     this.sanitizePort(loaded?.config?.httpsPort, DEFAULT_REMOTE_HTTPS_PORT),
-      localPort:     this.sanitizePort(loaded?.config?.localPort, DEFAULT_REMOTE_LOCAL_PORT),
+      localPort,
+      macLinkPort:   this.distinctMacLinkPort(this.sanitizePort(loaded?.config?.macLinkPort, DEFAULT_MAC_LINK_LOCAL_PORT), localPort),
       allowedLogins: Array.isArray(loaded?.config?.allowedLogins)
         ? loaded!.config!.allowedLogins.map(v => String(v).trim().toLowerCase()).filter(Boolean)
         : [],
@@ -167,11 +171,16 @@ export class RemoteAccessAuth {
   }
 
   async updateConfig(patch: Partial<RemoteAccessConfig>): Promise<RemoteAccessConfig> {
+    const localPort = patch.localPort !== undefined ? this.sanitizePort(patch.localPort, this.state.config.localPort) : this.state.config.localPort;
+    const macLinkPort = patch.macLinkPort !== undefined
+      ? this.sanitizePort(patch.macLinkPort, this.state.config.macLinkPort ?? DEFAULT_MAC_LINK_LOCAL_PORT)
+      : this.state.config.macLinkPort ?? DEFAULT_MAC_LINK_LOCAL_PORT;
     const next: RemoteAccessConfig = {
       ...this.state.config,
       ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
       ...(patch.httpsPort !== undefined ? { httpsPort: this.sanitizePort(patch.httpsPort, this.state.config.httpsPort) } : {}),
-      ...(patch.localPort !== undefined ? { localPort: this.sanitizePort(patch.localPort, this.state.config.localPort) } : {}),
+      localPort,
+      macLinkPort: this.distinctMacLinkPort(macLinkPort, localPort),
       ...(typeof patch.requireTailscaleLogin === 'boolean' ? { requireTailscaleLogin: patch.requireTailscaleLogin } : {}),
       ...(Array.isArray(patch.allowedLogins)
         ? { allowedLogins: [...new Set(patch.allowedLogins.map(v => String(v).trim().toLowerCase()).filter(Boolean))] }
@@ -627,6 +636,11 @@ export class RemoteAccessAuth {
   private sanitizePort(value: unknown, fallback: number): number {
     const n = Number(value);
     return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
+  }
+
+  private distinctMacLinkPort(port: number, remoteAccessPort: number): number {
+    if (port !== remoteAccessPort) return port;
+    return remoteAccessPort < 65535 ? remoteAccessPort + 1 : remoteAccessPort - 1;
   }
 
   private generateToken(bytes: number): string {

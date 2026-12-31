@@ -9,6 +9,7 @@ import type { PairedDeviceSummary, RemoteAccessConfig, RemoteAccessStatus, Tails
 
 import { QrSvgEncoder } from './QrSvgEncoder';
 import type { RemoteAccessAuth } from './RemoteAccessAuth';
+import { DEFAULT_MAC_LINK_LOCAL_PORT } from './RemoteAccessAuth';
 import type { RemoteAccessMacLinkUpgradeHandler, RemoteAccessServer } from './RemoteAccessServer';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
@@ -153,9 +154,9 @@ export class RemoteAccessCoordinator {
   async ensureMacLinkListener(includeTailnetInterfaces = true, includeLanInterfaces = false): Promise<number> {
     await this.auth.initialize();
     const cfg = this.auth.getConfig();
-    const localPort = await this.server.startMacPairingListener(cfg.localPort, includeTailnetInterfaces, includeLanInterfaces);
+    const macLinkPort = await this.server.startMacPairingListener(cfg.macLinkPort ?? DEFAULT_MAC_LINK_LOCAL_PORT, includeTailnetInterfaces, includeLanInterfaces);
     this.emitStatus(this.buildStatusSnapshot());
-    return localPort;
+    return macLinkPort;
   }
 
   getMacLinkListenerAddresses(): string[] {

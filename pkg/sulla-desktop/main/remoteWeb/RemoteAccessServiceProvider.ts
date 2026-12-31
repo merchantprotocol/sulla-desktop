@@ -9,9 +9,10 @@ import path from 'node:path';
 import { app } from 'electron';
 
 import { hostPort } from '@pkg/utils/instance';
+import type { RemoteAccessConfig } from '@pkg/shared/remoteAccess';
 import type { TailnetStatus } from '@pkg/shared/tailscale';
 
-import { DEFAULT_REMOTE_LOCAL_PORT, RemoteAccessAuth } from './RemoteAccessAuth';
+import { DEFAULT_MAC_LINK_LOCAL_PORT, DEFAULT_REMOTE_LOCAL_PORT, RemoteAccessAuth } from './RemoteAccessAuth';
 import { RemoteAccessCoordinator } from './RemoteAccessCoordinator';
 import {
   DesktopRemoteAgentChannelAdapter,
@@ -140,12 +141,14 @@ export class RemoteAccessServiceProvider {
 
     // Ensure isolated test instances offset the default loopback port cleanly.
     const defaultPort = hostPort(DEFAULT_REMOTE_LOCAL_PORT);
-    if (defaultPort !== DEFAULT_REMOTE_LOCAL_PORT) {
+    const defaultMacLinkPort = hostPort(DEFAULT_MAC_LINK_LOCAL_PORT);
+    if (defaultPort !== DEFAULT_REMOTE_LOCAL_PORT || defaultMacLinkPort !== DEFAULT_MAC_LINK_LOCAL_PORT) {
       void auth.initialize().then(() => {
-        if (auth.getConfig().localPort === DEFAULT_REMOTE_LOCAL_PORT) {
-          return auth.updateConfig({ localPort: defaultPort });
-        }
-        return undefined;
+        const config = auth.getConfig();
+        const patch: Partial<RemoteAccessConfig> = {};
+        if (config.localPort === DEFAULT_REMOTE_LOCAL_PORT) patch.localPort = defaultPort;
+        if ((config.macLinkPort ?? DEFAULT_MAC_LINK_LOCAL_PORT) === DEFAULT_MAC_LINK_LOCAL_PORT) patch.macLinkPort = defaultMacLinkPort;
+        return Object.keys(patch).length ? auth.updateConfig(patch) : undefined;
       }).catch(() => undefined);
     }
 
