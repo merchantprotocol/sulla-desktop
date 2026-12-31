@@ -66,6 +66,8 @@ export async function sendJobMessage(input: {
   jobId: string;
   taskIndex?: number;
   message: string;
+  /** Optional transport id for exactly-once ingestion of remote messages. */
+  messageId?: string;
   waitForWake?: boolean;
   messageKind?: 'decision';
   reviewItems?: string[];
@@ -79,6 +81,9 @@ export async function sendJobMessage(input: {
   }
   if (taskIndex !== undefined && (!Number.isFinite(taskIndex) || !Number.isInteger(taskIndex) || taskIndex < 0)) {
     return reply.unavailable(jobId, taskIndex, 'taskIndex must be a finite non-negative integer');
+  }
+  if (input.messageId !== undefined && (!input.messageId.trim() || input.messageId.length > 512)) {
+    return reply.unavailable(jobId, taskIndex, 'messageId must be a non-empty string of at most 512 characters');
   }
 
   const returnedJob = await agentJobProvider.jobs.job(jobId);
@@ -158,7 +163,8 @@ export async function sendJobMessage(input: {
   const messageKind: AgentJobMessageKind = input.messageKind ?? 'orchestrator';
   const queued = await Promise.all(targets.map(async(target) => ({
     target,
-    record: await AgentJobMessagingModel.queueMessage(target, reviewMessageByTask.get(target.taskIndex) ?? message, messageKind),
+    record: await AgentJobMessagingModel.queueMessage(target, reviewMessageByTask.get(target.taskIndex) ?? message, messageKind,
+      input.messageId ? (targets.length === 1 ? input.messageId : `${ input.messageId }:${ target.taskIndex }`) : undefined),
   })));
   for (const { target, record } of queued) {
     try { await input.onQueued?.({ id: record.id, taskIndex: target.taskIndex, threadId: target.threadId ?? '' }) }

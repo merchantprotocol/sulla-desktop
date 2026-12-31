@@ -4,7 +4,7 @@
 
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
 import type { AgentStateService } from '../AgentStateService';
-import type { AgentJobRemoteLinkRepository } from './AgentJobRemoteLinkRepository';
+import type { AgentJobRemoteLink, AgentJobRemoteLinkRepository } from './AgentJobRemoteLinkRepository';
 import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
 import type { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteParentThreadId } from './RemoteParentThreadId';
@@ -60,12 +60,12 @@ export class RemoteJobStateForwarder {
         console.warn(`[RemoteJobStateForwarder] job.state send failed for ${ next.jobId }#${ taskIndex }:`, error);
       }
       if (task.status === 'stopped' && oldTask?.status !== 'stopped') {
-        await this.sendStopReceipt(next, taskIndex, task.stoppedBy, link.peerDeviceId);
+        await this.sendStopReceipt(next, taskIndex, task.stoppedBy, link);
       }
     }
   }
 
-  private async sendStopReceipt(job: AgentJob, taskIndex: number, stoppedBy: AgentJob['stoppedBy'] | AgentJob['tasks'][number]['stoppedBy'], peerDeviceId: string): Promise<void> {
+  private async sendStopReceipt(job: AgentJob, taskIndex: number, stoppedBy: AgentJob['stoppedBy'] | AgentJob['tasks'][number]['stoppedBy'], link: AgentJobRemoteLink): Promise<void> {
     const component = stoppedBy && typeof stoppedBy === 'object' && 'system' in stoppedBy ? stoppedBy.system : '';
     // Revocation closes the link before local stop completes; there is no authorized route for a receipt.
     if (component === 'peer-revoked') return;
@@ -75,9 +75,10 @@ export class RemoteJobStateForwarder {
     const receivedAt = this.now();
     const requestStopId = wrapUp ? component.split(':').slice(2).join(':') : undefined;
     const stopId = requestStopId || this.ids.create(`local-stop:${ job.jobId }:${ taskIndex }:${ stoppedAt }`);
-    await this.sender.send(peerDeviceId, 'job.stopped', {
+    await this.sender.send(link.peerDeviceId, 'job.stopped', {
       v: 1,
       stopId,
+      requestId: link.requestId,
       remoteJobId: job.jobId,
       taskIndex,
       receivedAt: new Date(receivedAt).toISOString(),

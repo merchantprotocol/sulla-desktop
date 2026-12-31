@@ -16,13 +16,15 @@ import { RemoteJobExecutor } from './RemoteJobExecutor';
 import { RemoteJobExecutorRepository, type RemoteJobExecutorRepositoryPort } from './RemoteJobExecutorRepository';
 import type { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
 import { RemoteJobPeerLifecycleObserver } from './RemoteJobPeerLifecycleObserver';
+import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
 import { RemoteJobStateForwarder } from './RemoteJobStateForwarder';
 import { RemoteJobStopHandler } from './RemoteJobStopHandler';
 import { RemoteParentCompletionRouter } from './RemoteParentCompletionRouter';
 import type { RemoteAgentResolver, RemoteJobMessageRouter, RemoteTaskLaunchAdapter } from './RemoteJobExecutor';
 
 export interface RemoteJobServiceDependencies {
-  jobs: Pick<AgentJobService, 'createJob' | 'getJob' | 'updateJobTask' | 'failJob' | 'stopJobTask' | 'stopJobCascade' | 'markTaskCompletionDelivered'>;
+  jobs: Pick<AgentJobService, 'createJob' | 'getJob' | 'updateJobTask' | 'claimQueuedRemoteTaskLaunch' | 'ensureTaskAbortSignal'
+    | 'failJob' | 'stopJobTask' | 'stopJobCascade' | 'markTaskCompletionDelivered'>;
   links?: Pick<AgentJobRemoteLinkRepository, 'create' | 'findByRequest' | 'findByLocalTask' | 'listForPeer' | 'setLinkState'>;
   executorRepository?: RemoteJobExecutorRepositoryPort;
   processor: RemoteJobInboxProcessor;
@@ -55,6 +57,7 @@ export class RemoteJobServiceProvider {
     const link = dependencies.link ?? (() => MacLinkRegistry.instance());
     this.link = link;
     const now = dependencies.now ?? Date.now;
+    const authorization = new RemoteJobPeerAuthorization(link);
     this.links = dependencies.links ?? new AgentJobRemoteLinkRepository();
     const executorRepository = dependencies.executorRepository ?? new RemoteJobExecutorRepository();
     this.executorRepository = executorRepository;
@@ -63,11 +66,10 @@ export class RemoteJobServiceProvider {
     const stops = new RemoteJobStopHandler(
       dependencies.jobs,
       this.links,
-      executorRepository,
       dependencies.wrapUp,
       this.sender,
       now,
-      peerDeviceId => (typeof link === 'function' ? link() : link).peer(peerDeviceId)?.name ?? peerDeviceId,
+      binding => authorization.isCurrent(binding),
     );
     this.stops = stops;
     this.executor = new RemoteJobExecutor(
@@ -82,6 +84,7 @@ export class RemoteJobServiceProvider {
       now,
       peerDeviceId => (typeof link === 'function' ? link() : link).peer(peerDeviceId)?.name ?? peerDeviceId,
       peerDeviceId => (typeof link === 'function' ? link() : link).peer(peerDeviceId) !== undefined,
+      binding => authorization.isCurrent(binding),
     );
     const completionForwarder = new RemoteCompletionForwarder(this.links, this.sender, {
       markTaskCompletionDelivered: (jobId, taskIndex) => dependencies.jobs.markTaskCompletionDelivered(jobId, taskIndex),
@@ -95,9 +98,14 @@ export class RemoteJobServiceProvider {
     if (this.started) return;
     const link = typeof this.link === 'function' ? this.link() : this.link;
     for (const peerDeviceId of await this.executorRepository.executorPeerDeviceIds()) {
-      if (link.peer(peerDeviceId)) continue;
-      await this.links.setLinkState(peerDeviceId, 'down');
-      await this.stops.peerRevoked(peerDeviceId);
+      const peer = link.peer(peerDeviceId);
+      if (!peer) {
+        await this.links.setLinkState(peerDeviceId, 'down');
+        await this.stops.peerRevoked(peerDeviceId);
+        continue;
+      }
+      await this.stops.revokeStaleBindings(peerDeviceId);
+      await this.links.setLinkState(peerDeviceId, peer.online && peer.route !== 'offline' ? peer.route : 'down');
     }
     this.dependencies.delivery.registerRemoteParentRouter(this.remoteCompletions);
     this.dependencies.recovery.registerPendingCompletionSink(this.remoteCompletions);

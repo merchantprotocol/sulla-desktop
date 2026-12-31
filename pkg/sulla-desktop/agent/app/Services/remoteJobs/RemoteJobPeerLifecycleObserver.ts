@@ -13,7 +13,7 @@ export class RemoteJobPeerLifecycleObserver {
 
   constructor(
     private readonly links: Pick<AgentJobRemoteLinkRepository, 'setLinkState'>,
-    private readonly stops: Pick<RemoteJobStopHandler, 'peerRevoked'>,
+    private readonly stops: Pick<RemoteJobStopHandler, 'peerRevoked' | 'revokeStaleBindings'>,
     private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance(),
   ) {}
 
@@ -37,6 +37,7 @@ export class RemoteJobPeerLifecycleObserver {
 
   private async handle(event: MacLinkEvent): Promise<void> {
     if (event.type === 'peer-added' || event.type === 'peer-updated') {
+      await this.stops.revokeStaleBindings(event.peer.deviceId);
       await this.links.setLinkState(event.peer.deviceId, this.state(event.peer.route));
       return;
     }

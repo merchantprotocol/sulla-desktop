@@ -106,6 +106,8 @@ export interface AgentJobTask extends ResultTracking {
   providerCliSnapshot?:   import('../../../shared/providerCliSelection').ProviderCliSnapshot;
   /** Durable identity of the first user input that started this task's current generation. */
   inputProducerId?: string;
+  /** Binds a remote request id to the exact durable executor payload across interrupted inserts/retries. */
+  remoteRequestFingerprint?: string;
   provider?: string;
   model?: string;
   effort?:                string;

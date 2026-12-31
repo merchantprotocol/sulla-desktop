@@ -26,9 +26,7 @@ export class RemoteJobEnvelopeSender {
     for (const item of encoded) {
       const part = item.body && 'part' in item.body ? item.body.part : undefined;
       const id = part && part.count > 1 ? this.ids.create(`${ options.id }:part:${ part.index }`) : options.id;
-      // MacLink v1.1 adds the urgent durable lane. Keep this additive option
-      // forward-compatible with the v1 contract still present on older bases.
-      const sendOptions = { id, ...(options.urgent ? { urgent: true } : {}) } as LinkSendOptions;
+      const sendOptions: LinkSendOptions = { id, ...(options.urgent ? { urgent: true } : {}) };
       const receipt = await this.link().send(peerDeviceId, 'jobs', item.type, item.body, sendOptions);
       if (!receipt.persisted) return false;
     }

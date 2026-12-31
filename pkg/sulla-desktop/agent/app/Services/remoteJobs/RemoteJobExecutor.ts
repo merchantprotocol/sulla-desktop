@@ -17,6 +17,7 @@ import type { RemoteJobExecutorRepositoryPort } from './RemoteJobExecutorReposit
 import { RemoteJobPrincipal } from './RemoteJobPrincipal';
 import type { RemoteJobStopHandler } from './RemoteJobStopHandler';
 import { normalizeContract, assertContractSchema } from '../../../tools/agents/contract';
+import type { RemoteJobPeerBinding } from './RemoteJobPeerAuthorization';
 
 export interface RemoteTaskLaunchRequest {
   job: AgentJob;
@@ -41,7 +42,7 @@ export interface RemoteAgentResolver {
   findBySlug(slug: string): Promise<unknown>;
 }
 
-type RemoteJobStore = Pick<AgentJobService, 'createJob' | 'getJob' | 'updateJobTask' | 'failJob' | 'stopJobTask' | 'stopJobCascade'>;
+type RemoteJobStore = Pick<AgentJobService, 'createJob' | 'getJob' | 'claimQueuedRemoteTaskLaunch' | 'ensureTaskAbortSignal' | 'failJob' | 'stopJobTask' | 'stopJobCascade'>;
 type RemoteLinkStore = Pick<AgentJobRemoteLinkRepository, 'create' | 'findByRequest' | 'findByLocalTask' | 'listForPeer'>;
 
 /** E-side inbox consumer. It persists idempotent identity before detached launch and scopes every command to its parent peer. */
@@ -62,7 +63,8 @@ export class RemoteJobExecutor {
     private readonly agentResolver: RemoteAgentResolver,
     private readonly now: () => number = Date.now,
     private readonly peerName: (deviceId: string) => string = deviceId => deviceId,
-    private readonly isPeerPaired: (deviceId: string) => boolean = () => true,
+    private readonly isPeerPaired: (deviceId: string) => boolean = () => false,
+    private readonly isPairBindingCurrent: (binding: RemoteJobPeerBinding) => boolean = () => false,
   ) {}
 
   start(processor: RemoteJobInboxProcessor): void {
@@ -88,34 +90,16 @@ export class RemoteJobExecutor {
       const job = await this.jobs.getJob(pending.jobId);
       const task = job?.tasks[pending.taskIndex];
       const parent = this.parents.parse(pending.parentThreadId);
-      if (!job || !task || task.status !== 'queued' || !parent || parent.deviceId !== pending.peerDeviceId ||
-        !this.isPeerPaired(parent.deviceId) || job.parentChannel !== 'remote' || job.parentThreadId !== pending.parentThreadId) continue;
-      const body: RemoteJobSpawnBody = {
-        v: 1,
-        requestId: pending.requestId,
-        parent: {
-          deviceId: parent.deviceId,
-          jobId: parent.jobId,
-          taskIndex: parent.taskIndex,
-          threadId: pending.parentThreadId,
-          depth: Math.max(0, (Number(task.depth) || 1) - 1),
-        },
-        task: {
-          taskIndex: pending.taskIndex,
-          ...(task.agentId ? { agentId: task.agentId } : {}),
-          ...(task.label ? { label: task.label } : {}),
-          prompt: task.prompt,
-          ...(task.contract ? { contract: task.contract } : {}),
-          ...(task.model ? { model: task.model } : {}),
-          ...(task.provider ? { provider: task.provider } : {}),
-          ...(task.runLocation ? { runLocation: task.runLocation } : {}),
-        },
-      };
-      this.scheduleLaunch(job, pending.taskIndex, body, pending.parentThreadId);
+      const link = await this.links.findByLocalTask(pending.jobId, pending.taskIndex);
+      if (!job || !task || task.status !== 'queued' || !parent || parent.deviceId !== pending.peerDeviceId || !link ||
+        link.requestId !== pending.requestId || !this.isPeerPaired(parent.deviceId) || !this.isPairBindingCurrent(link) ||
+        job.parentChannel !== 'remote' || job.parentThreadId !== pending.parentThreadId) continue;
+      this.scheduleLaunch(job, pending.taskIndex, link);
     }
   }
 
   private async handleSpawn(record: RemoteJobInboxRecord): Promise<void> {
+    if (!this.isAuthorized(record)) return;
     if (!RemoteJobProtocol.validate(record.type, record.body)) {
       const candidate = record.body && typeof record.body === 'object' && !Array.isArray(record.body)
         ? (record.body as Record<string, unknown>).requestId
@@ -131,12 +115,21 @@ export class RemoteJobExecutor {
       return;
     }
     const parentThreadId = this.parents.create({ deviceId: body.parent.deviceId, jobId: body.parent.jobId, taskIndex: body.parent.taskIndex });
+    const requestFingerprint = RemoteJobProtocol.spawnRequestFingerprint(body);
     const existing = await this.links.findByRequest(record.peerDeviceId, body.requestId);
-    const stoppedBeforeLaunch = await this.executorRepository.hasStopTombstone(record.peerDeviceId, body.requestId);
+    const stoppedBeforeLaunch = await this.executorRepository.hasStopTombstone(record.peerDeviceId, body.requestId, record.peerEpoch ?? '');
     if (existing) {
       const job = await this.jobs.getJob(existing.localJobId);
-      if (!job || !this.matchesParent(job, existing.parentThreadId, record.peerDeviceId)) return;
+      if (!this.matchesLink(record, existing) || existing.requestFingerprint !== requestFingerprint || existing.parentThreadId !== parentThreadId) {
+        await this.reject(record.peerDeviceId, body.requestId, 'request_conflict', 'This requestId is already bound to a different parent, task, or pairing epoch.');
+        return;
+      }
+      if (!job || !this.matchesParent(job, parentThreadId, record.peerDeviceId)) return;
       const task = job.tasks[existing.localTaskIndex];
+      if (task?.remoteRequestFingerprint !== requestFingerprint) {
+        await this.reject(record.peerDeviceId, body.requestId, 'request_conflict', 'The durable task does not match this requestId payload.');
+        return;
+      }
       if (stoppedBeforeLaunch && task?.status === 'queued') {
         await this.stops.stopUnlaunched(record.peerDeviceId, body.requestId, existing, job);
         await this.reject(record.peerDeviceId, body.requestId, 'stopped', 'This remote spawn was stopped before it launched.');
@@ -146,8 +139,9 @@ export class RemoteJobExecutor {
         await this.reject(record.peerDeviceId, body.requestId, 'stopped', 'This remote spawn was stopped before it launched.');
         return;
       }
+      if (!this.matchesLink(record, existing)) return;
       await this.accept(record.peerDeviceId, body.requestId, job, existing.localTaskIndex);
-      this.scheduleLaunch(job, existing.localTaskIndex, body, parentThreadId);
+      this.scheduleLaunch(job, existing.localTaskIndex, existing);
       return;
     }
     if (stoppedBeforeLaunch) {
@@ -164,10 +158,16 @@ export class RemoteJobExecutor {
     }
     try { assertContractSchema(normalizeContract(body.task.contract)) }
     catch { await this.reject(record.peerDeviceId, body.requestId, 'invalid_contract', 'The supplied return contract is invalid.'); return; }
+    if (!this.isAuthorized(record)) return;
 
     const priorJobId = await this.executorRepository.findJobIdForRequest(parentThreadId, body.requestId);
     let job = priorJobId ? await this.jobs.getJob(priorJobId) : undefined;
-    if (!job) job = await this.jobs.createJob([this.task(body)], 'remote', parentThreadId, this.jobOptions(record.peerDeviceId));
+    if (job && job.tasks[0]?.remoteRequestFingerprint !== requestFingerprint) {
+      await this.reject(record.peerDeviceId, body.requestId, 'request_conflict', 'The durable task does not match this requestId payload.');
+      return;
+    }
+    if (!this.isAuthorized(record)) return;
+    if (!job) job = await this.jobs.createJob([this.task(body, requestFingerprint)], 'remote', parentThreadId, this.jobOptions(record.peerDeviceId));
     const taskIndex = 0;
     const link = await this.links.create({
       localJobId: job.jobId,
@@ -179,46 +179,65 @@ export class RemoteJobExecutor {
       remoteTaskIndex: body.parent.taskIndex,
       requestId: body.requestId,
       parentThreadId,
+      requestFingerprint,
+      peerEpoch: record.peerEpoch ?? undefined,
+      peerKeyFingerprint: record.peerKeyFingerprint ?? undefined,
+      peerPairedAt: record.peerPairedAt ?? undefined,
       linkState: 'down',
     });
 
     // A stop may have entered the urgent lane while createJob was being persisted.
-    if (await this.executorRepository.hasStopTombstone(record.peerDeviceId, body.requestId)) {
+    if (await this.executorRepository.hasStopTombstone(record.peerDeviceId, body.requestId, record.peerEpoch ?? '')) {
       await this.stops.stopUnlaunched(record.peerDeviceId, body.requestId, link, job);
       await this.reject(record.peerDeviceId, body.requestId, 'stopped', 'This remote spawn was stopped before it launched.');
       return;
     }
+    if (!this.matchesLink(record, link)) {
+      await this.stops.stopUnlaunched(record.peerDeviceId, body.requestId, link, job);
+      return;
+    }
     await this.accept(record.peerDeviceId, body.requestId, job, taskIndex);
-    this.scheduleLaunch(job, taskIndex, body, parentThreadId);
+    this.scheduleLaunch(job, taskIndex, link);
   }
 
   private async handleMessage(record: RemoteJobInboxRecord): Promise<void> {
+    if (!this.isAuthorized(record)) return;
     if (!RemoteJobProtocol.validate(record.type, record.body)) return;
     const body = record.body as RemoteJobMessageBody;
-    const candidates = await this.links.listForPeer(record.peerDeviceId);
-    const candidatesForJob = candidates.filter(link => link.role === 'executor' && link.localJobId === body.remoteJobId &&
-      (body.taskIndex === undefined || link.localTaskIndex === body.taskIndex));
-    const links: AgentJobRemoteLink[] = [];
-    for (const link of candidatesForJob) {
-      const job = await this.jobs.getJob(link.localJobId);
-      const parent = this.parents.parse(job?.parentThreadId);
-      if (job?.parentChannel === 'remote' && parent?.deviceId === record.peerDeviceId &&
-        new RemoteJobPrincipal(link.peerDeviceId).authorizes(link, record.peerDeviceId)) links.push(link);
-    }
-    if (!links.length) {
+    if (body.parentDeviceId !== record.peerDeviceId) return;
+    const link = await this.links.findByRequest(record.peerDeviceId, body.requestId);
+    if (!link || !this.matchesLink(record, link) || link.role !== 'executor' ||
+      (body.remoteJobId !== undefined && body.remoteJobId !== link.localJobId) ||
+      (body.taskIndex !== undefined && body.taskIndex !== link.localTaskIndex)) {
       console.warn('[RemoteJobExecutor] dropped message for a job without a matching remote parent.');
       return;
     }
+    const job = await this.jobs.getJob(link.localJobId);
+    const parent = this.parents.parse(job?.parentThreadId);
+    if (!job || job.parentChannel !== 'remote' || parent?.deviceId !== record.peerDeviceId ||
+      !new RemoteJobPrincipal(link.peerDeviceId).authorizes(link, record.peerDeviceId)) return;
+    if (!this.matchesLink(record, link)) return;
     await this.messages.route({
-      jobId: body.remoteJobId,
-      ...(body.taskIndex !== undefined ? { taskIndex: body.taskIndex } : {}),
+      jobId: link.localJobId,
+      taskIndex: link.localTaskIndex,
       messageId: body.messageId,
       text: body.text,
       fromLabel: body.fromLabel,
     });
   }
 
-  private task(body: RemoteJobSpawnBody): AgentJobTask {
+  private isAuthorized(record: RemoteJobInboxRecord): boolean {
+    return this.isPeerPaired(record.peerDeviceId) && this.isPairBindingCurrent(record);
+  }
+
+  private matchesLink(record: RemoteJobInboxRecord, link: AgentJobRemoteLink): boolean {
+    return this.isAuthorized(record) && record.peerDeviceId === link.peerDeviceId
+      && record.peerEpoch === link.peerEpoch
+      && record.peerKeyFingerprint === link.peerKeyFingerprint
+      && record.peerPairedAt === link.peerPairedAt;
+  }
+
+  private task(body: RemoteJobSpawnBody, requestFingerprint: string): AgentJobTask {
     const taskIndex = 0;
     const threadId = `remote-agent-${ body.requestId }-${ taskIndex }`;
     return {
@@ -230,6 +249,7 @@ export class RemoteJobExecutor {
       visibility: 'hidden',
       threadId,
       inputProducerId: `remote-job-spawn:${ body.requestId }`,
+      remoteRequestFingerprint: requestFingerprint,
       depth: body.parent.depth + 1,
       contract: normalizeContract(body.task.contract),
       ...(body.task.model ? { model: body.task.model } : {}),
@@ -265,22 +285,41 @@ export class RemoteJobExecutor {
     await this.sender.send(peerDeviceId, 'job.rejected', body, { id: this.ids.create(`${ peerDeviceId }:${ requestId }:rejected:${ code }`) });
   }
 
-  private scheduleLaunch(job: AgentJob, taskIndex: number, body: RemoteJobSpawnBody, parentThreadId: string): void {
+  private scheduleLaunch(job: AgentJob, taskIndex: number, link: AgentJobRemoteLink): void {
     const key = `${ job.jobId }:${ taskIndex }`;
     if (this.launching.has(key) || job.tasks[taskIndex]?.status !== 'queued') return;
     this.launching.add(key);
     void (async() => {
-      // Claim the durable queued slot before delegating; a duplicate spawn or restart must not launch twice.
-      await this.jobs.updateJobTask(job.jobId, taskIndex, { status: 'running', startedAt: this.now() });
-      const claimed = await this.jobs.getJob(job.jobId);
-      if (!claimed || claimed.status === 'stopped' || claimed.tasks[taskIndex]?.status !== 'running') return;
+      if (!this.isPairBindingCurrent(link) || await this.executorRepository.hasStopTombstone(link.peerDeviceId, link.requestId, link.peerEpoch ?? '')) {
+        await this.stops.stopUnlaunched(link.peerDeviceId, link.requestId, link, job);
+        return;
+      }
+      // The queued -> running transition serializes with JobStopService's terminal mutation.
+      // If a stop wins while accepted is in flight, this compare-and-set returns no claim.
+      const claimed = await this.jobs.claimQueuedRemoteTaskLaunch(job.jobId, taskIndex, this.now());
+      if (!claimed || claimed.tasks[taskIndex]?.status !== 'running') return;
+      if (!this.isPairBindingCurrent(link) || await this.executorRepository.hasStopTombstone(link.peerDeviceId, link.requestId, link.peerEpoch ?? '')) {
+        await this.stops.stopUnlaunched(link.peerDeviceId, link.requestId, link, claimed);
+        return;
+      }
+      this.jobs.ensureTaskAbortSignal(job.jobId, taskIndex);
+      const task = claimed.tasks[taskIndex];
       await this.launcher.launch({
         job: claimed,
-        task: body.task,
+        task: {
+          taskIndex,
+          ...(task.agentId ? { agentId: task.agentId } : {}),
+          ...(task.label ? { label: task.label } : {}),
+          prompt: task.prompt,
+          ...(task.contract ? { contract: task.contract } : {}),
+          ...(task.model ? { model: task.model } : {}),
+          ...(task.provider ? { provider: task.provider } : {}),
+          ...(task.runLocation ? { runLocation: task.runLocation } : {}),
+        },
         taskIndex,
-        threadId: claimed.tasks[taskIndex].threadId || `remote-agent-${ body.requestId }-${ taskIndex }`,
-        parentThreadId,
-        parentDepth: body.parent.depth,
+        threadId: task.threadId || `remote-agent-${ link.requestId }-${ taskIndex }`,
+        parentThreadId: link.parentThreadId,
+        parentDepth: Math.max(0, (Number(task.depth) || 1) - 1),
       });
     })().catch(async error => {
       const message = error instanceof Error ? error.message : String(error);

@@ -11,12 +11,12 @@ import type { RemoteJobStopBody, RemoteJobStoppedBody } from './RemoteJobProtoco
 import { RemoteJobProtocol } from './RemoteJobProtocol';
 import type { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
-import type { RemoteJobExecutorRepositoryPort } from './RemoteJobExecutorRepository';
 import { RemoteJobPrincipal } from './RemoteJobPrincipal';
 import { RemoteParentThreadId } from './RemoteParentThreadId';
+import type { RemoteJobPeerBinding } from './RemoteJobPeerAuthorization';
 
 type RemoteStopJobStore = Pick<AgentJobService, 'getJob' | 'stopJobTask' | 'stopJobCascade'>;
-type RemoteStopLinkStore = Pick<AgentJobRemoteLinkRepository, 'create' | 'findByRequest' | 'listForPeer'>;
+type RemoteStopLinkStore = Pick<AgentJobRemoteLinkRepository, 'findByRequest' | 'listForPeer'>;
 
 /** Authorizes executor stops at the parent-device link before invoking the existing local stop/wrap-up services. */
 export class RemoteJobStopHandler {
@@ -26,17 +26,17 @@ export class RemoteJobStopHandler {
   constructor(
     private readonly jobs: RemoteStopJobStore,
     private readonly links: RemoteStopLinkStore,
-    private readonly repository: RemoteJobExecutorRepositoryPort,
     private readonly wrapUp: Pick<JobWrapUpService, 'request'>,
     private readonly sender: RemoteJobEnvelopeSender,
     private readonly now: () => number = Date.now,
-    private readonly peerName: (deviceId: string) => string = deviceId => deviceId,
+    private readonly isPairBindingCurrent: (binding: RemoteJobPeerBinding) => boolean = () => false,
   ) {}
 
   async handle(record: RemoteJobInboxRecord): Promise<void> {
+    if (!this.isPairBindingCurrent(record)) return;
     if (!RemoteJobProtocol.validate(record.type, record.body)) return;
     const body = record.body as RemoteJobStopBody;
-    if (body.parentDeviceId && body.parentDeviceId !== record.peerDeviceId) {
+    if (body.parentDeviceId !== record.peerDeviceId) {
       console.warn('[RemoteJobStopHandler] dropped stop whose parent device did not match its authenticated sender.');
       return;
     }
@@ -46,7 +46,9 @@ export class RemoteJobStopHandler {
       // The durable inbox row itself is the requestId tombstone. A later spawn checks it.
       return;
     }
-    if (!link || parent?.deviceId !== record.peerDeviceId || !new RemoteJobPrincipal(link.peerDeviceId).authorizes(link, record.peerDeviceId)) {
+    if (!link || !this.isPairBindingCurrent(link) || link.peerEpoch !== record.peerEpoch ||
+      link.peerKeyFingerprint !== record.peerKeyFingerprint || link.peerPairedAt !== record.peerPairedAt ||
+      parent?.deviceId !== record.peerDeviceId || !new RemoteJobPrincipal(link.peerDeviceId).authorizes(link, record.peerDeviceId)) {
       console.warn('[RemoteJobStopHandler] dropped stop for a job without a matching remote parent.');
       return;
     }
@@ -71,45 +73,34 @@ export class RemoteJobStopHandler {
   async peerRevoked(peerDeviceId: string): Promise<void> {
     const links = (await this.links.listForPeer(peerDeviceId)).filter(link => link.role === 'executor');
     for (const link of links) {
-      const principal = { kind: 'system', component: 'peer-revoked' } as const;
-      await this.jobs.stopJobTask(link.localJobId, link.localTaskIndex, principal, 'Parent device was revoked.').catch(error => {
-        console.warn(`[RemoteJobStopHandler] revoke stop failed for ${ link.localJobId }#${ link.localTaskIndex }:`, error);
-      });
+      await this.stopRevokedLink(link);
     }
   }
 
-  private async resolveLink(peerDeviceId: string, body: RemoteJobStopBody): Promise<AgentJobRemoteLink | undefined> {
-    const links = await this.links.listForPeer(peerDeviceId);
-    if (body.remoteJobId) {
-      return links.find(link => link.role === 'executor' && link.localJobId === body.remoteJobId &&
-        (body.taskIndex === undefined || link.localTaskIndex === body.taskIndex));
-    }
-    if (!body.requestId) return undefined;
-    const accepted = await this.links.findByRequest(peerDeviceId, body.requestId);
-    if (accepted) return accepted.role === 'executor' ? accepted : undefined;
-    const existing = await this.repository.findJobForRequestFromPeer(peerDeviceId, body.requestId);
-    if (!existing) return undefined;
-    const parent = this.parents.parse(existing.parentThreadId);
-    const job = await this.jobs.getJob(existing.jobId);
-    if (!parent || parent.deviceId !== peerDeviceId || !job) return undefined;
-    return this.links.create({
-      localJobId: job.jobId,
-      localTaskIndex: 0,
-      role: 'executor',
-      peerDeviceId,
-      peerDeviceName: this.peerName(peerDeviceId),
-      remoteJobId: parent.jobId,
-      remoteTaskIndex: parent.taskIndex,
-      requestId: body.requestId,
-      parentThreadId: existing.parentThreadId,
-      linkState: 'down',
+  async revokeStaleBindings(peerDeviceId: string): Promise<void> {
+    const links = (await this.links.listForPeer(peerDeviceId)).filter(link => link.role === 'executor' && !this.isPairBindingCurrent(link));
+    for (const link of links) await this.stopRevokedLink(link);
+  }
+
+  private async stopRevokedLink(link: AgentJobRemoteLink): Promise<void> {
+    const principal = { kind: 'system', component: 'peer-revoked' } as const;
+    await this.jobs.stopJobTask(link.localJobId, link.localTaskIndex, principal, 'Parent device was revoked.').catch(error => {
+      console.warn(`[RemoteJobStopHandler] revoke stop failed for ${ link.localJobId }#${ link.localTaskIndex }:`, error);
     });
+  }
+
+  private async resolveLink(peerDeviceId: string, body: RemoteJobStopBody): Promise<AgentJobRemoteLink | undefined> {
+    const link = await this.links.findByRequest(peerDeviceId, body.requestId);
+    if (!link || link.role !== 'executor') return undefined;
+    if ((body.remoteJobId !== undefined && body.remoteJobId !== link.localJobId) ||
+      (body.taskIndex !== undefined && body.taskIndex !== link.localTaskIndex)) return undefined;
+    return link;
   }
 
   private async stopNow(peerDeviceId: string, link: AgentJobRemoteLink, body: RemoteJobStopBody): Promise<void> {
     const receivedAt = this.now();
     const principal = new RemoteJobPrincipal(peerDeviceId).stop(body.stopId);
-    const taskIndex = body.taskIndex;
+    const taskIndex = body.taskIndex === undefined ? undefined : link.localTaskIndex;
     if (taskIndex === undefined) await this.jobs.stopJobCascade(link.localJobId, principal, body.reason);
     else await this.jobs.stopJobTask(link.localJobId, taskIndex, principal, body.reason);
     const job = await this.jobs.getJob(link.localJobId);
@@ -118,6 +109,7 @@ export class RemoteJobStopHandler {
     const stopped: RemoteJobStoppedBody = {
       v: 1,
       stopId: body.stopId,
+      requestId: body.requestId,
       remoteJobId: job.jobId,
       ...(taskIndex !== undefined ? { taskIndex } : {}),
       receivedAt: new Date(receivedAt).toISOString(),

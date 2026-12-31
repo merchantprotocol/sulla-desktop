@@ -51,6 +51,7 @@ import { RemoteJobInbox } from '../Services/remoteJobs/RemoteJobInbox';
 import { RemoteJobInboxProcessor } from '../Services/remoteJobs/RemoteJobInboxProcessor';
 import { RemoteJobInboxRepository } from '../Services/remoteJobs/RemoteJobInboxRepository';
 import { RemoteJobMirror } from '../Services/remoteJobs/RemoteJobMirror';
+import type { RemoteJobServiceProvider } from '../Services/remoteJobs/RemoteJobServiceProvider';
 
 export class AgentJobServiceProvider {
   readonly jobs: AgentJobRepository;
@@ -74,6 +75,7 @@ export class AgentJobServiceProvider {
   readonly remoteJobProcessor: RemoteJobInboxProcessor;
   remoteJobInbox?: RemoteJobInbox;
   remoteJobMirror?: RemoteJobMirror;
+  remoteJobService?: RemoteJobServiceProvider;
   readonly custody: JobCustodyService;
   readonly custodyCallerVerifier: CustodyCallerVerifier;
   readonly custodyLineage: JobTaskCustodyLineage;
@@ -122,26 +124,7 @@ export class AgentJobServiceProvider {
   /** Starts the one durable jobs-channel receiver after desktop storage is ready. */
   startRemoteJobs(): Promise<void> {
     if (!this.remoteJobsStart) {
-      let mirror = this.remoteJobMirror;
-      if (!mirror) {
-        const link = MacLinkRegistry.instance();
-        const inbox = new RemoteJobInbox(new RemoteJobInboxRepository(), link);
-        mirror = new RemoteJobMirror({
-          link,
-          inbox,
-          processor: this.remoteJobProcessor,
-          links: this.remoteJobLinks,
-          jobs: this.service,
-          states: this.states,
-          messaging: this.messaging,
-          delivery: this.delivery,
-          runtime: this.runtime,
-          stops: this.stops,
-        });
-        this.remoteJobInbox = inbox;
-        this.remoteJobMirror = mirror;
-      }
-      const started = mirror.start();
+      const started = this.startRemoteJobsOnce();
       const tracked = started.catch(error => {
         if (this.remoteJobsStart === tracked) this.remoteJobsStart = undefined;
         throw error;
@@ -149,6 +132,59 @@ export class AgentJobServiceProvider {
       this.remoteJobsStart = tracked;
     }
     return this.remoteJobsStart;
+  }
+
+  private async startRemoteJobsOnce(): Promise<void> {
+    const [
+      { RemoteJobServiceProvider },
+      { HiddenTaskRemoteLaunchAdapter },
+      { SpawnAgentRemoteLaunchDelegate },
+      { LocalSendJobMessageRouter },
+      { agentCompletionProvider },
+      { agentDefinitionService },
+    ] = await Promise.all([
+      import('../Services/remoteJobs/RemoteJobServiceProvider'),
+      import('../Services/remoteJobs/HiddenTaskRemoteLaunchAdapter'),
+      import('../Services/remoteJobs/SpawnAgentRemoteLaunchDelegate'),
+      import('../Services/remoteJobs/LocalSendJobMessageRouter'),
+      import('./AgentCompletionServiceProvider'),
+      import('../../services/AgentDefinitionService'),
+    ]);
+    const link = MacLinkRegistry.instance();
+    if (!this.remoteJobMirror) {
+      const inbox = new RemoteJobInbox(new RemoteJobInboxRepository(), link);
+      this.remoteJobMirror = new RemoteJobMirror({
+        link,
+        inbox,
+        processor: this.remoteJobProcessor,
+        links: this.remoteJobLinks,
+        jobs: this.service,
+        states: this.states,
+        messaging: this.messaging,
+        delivery: this.delivery,
+        runtime: this.runtime,
+        stops: this.stops,
+      });
+      this.remoteJobInbox = inbox;
+    }
+    if (!this.remoteJobService) {
+      this.remoteJobService = new RemoteJobServiceProvider({
+        jobs: this.service,
+        links: this.remoteJobLinks,
+        processor: this.remoteJobProcessor,
+        states: this.states,
+        wrapUp: this.wrapUp,
+        delivery: this.delivery,
+        recovery: agentCompletionProvider.recovery,
+        launcher: new HiddenTaskRemoteLaunchAdapter(new SpawnAgentRemoteLaunchDelegate()),
+        messages: new LocalSendJobMessageRouter(),
+        agentResolver: agentDefinitionService,
+        link,
+      });
+    }
+    // Executor and mirror register their roles before one shared durable jobs handler starts.
+    await this.remoteJobService.start();
+    await this.remoteJobMirror.start();
   }
 }
 

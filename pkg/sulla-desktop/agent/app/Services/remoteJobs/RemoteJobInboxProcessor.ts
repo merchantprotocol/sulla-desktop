@@ -75,7 +75,8 @@ export class RemoteJobInboxProcessor {
           let record = row;
           if (row.type === 'job.result' && RemoteJobProtocol.validate(row.type, row.body) && 'part' in row.body && row.body.part) {
             const partial = row.body as RemoteJobResultBody;
-            const parts = await this.inbox.findResultParts(row.peerDeviceId, partial.remoteJobId, partial.taskIndex);
+            if (!row.peerEpoch || !row.peerKeyFingerprint || row.peerPairedAt === null) throw new Error('Chunked result has no authenticated pairing binding.');
+            const parts = await this.inbox.findResultParts(row.peerDeviceId, row.peerEpoch, row.peerKeyFingerprint, row.peerPairedAt, partial.remoteJobId, partial.taskIndex);
             relatedIds = parts.map(part => part.envelopeId);
             if (parts.length !== partial.part.count) { blockedPeers.add(row.peerDeviceId); continue; }
             const body = this.codec.reassemble(parts.map(part => part.body as RemoteJobResultBody));
