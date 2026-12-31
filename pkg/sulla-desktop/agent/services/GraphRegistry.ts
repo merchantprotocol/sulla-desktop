@@ -706,12 +706,20 @@ export function nextMessageId(): string {
 }
 
 async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<AgentGraphState> {
-  const { getModelDefaults, HEARTBEAT_AGENT_ID } = await import('../languagemodels/modelDefaults');
+  const { getModelDefaults, HEARTBEAT_AGENT_ID, legacyHeartbeatDefault } = await import('../languagemodels/modelDefaults');
   const { resolveRoutableAgent, isSullaRoute } = await import('./ChatAgentRouting');
   const heartbeatAgentResolver = new HeartbeatAgentResolver({
     resolveAgent: resolveRoutableAgent,
     findAgent: agentId => agentDefinitionService.findBySlug(agentId),
     loadAgentConfig,
+    legacyHeartbeatPin: async() => {
+      const [provider, model] = await Promise.all([
+        SullaSettingsModel.get('heartbeatProvider', 'default'),
+        SullaSettingsModel.get('heartbeatModelId', ''),
+      ]);
+      const legacy = legacyHeartbeatDefault(provider, model);
+      return legacy?.kind === 'model' && legacy.choice.mode === 'pin' ? legacy.choice : undefined;
+    },
     resolveWorkerRoute: agentId => workerModelRouting.newRoute(agentId),
     providerConnectionState: async providerId => {
       try {
