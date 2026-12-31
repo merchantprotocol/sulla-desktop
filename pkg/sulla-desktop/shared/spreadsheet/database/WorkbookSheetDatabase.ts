@@ -37,6 +37,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
   private primaryTextCache: Map<string, Map<string, string>> | null = null;
   private linkCache: Map<string, string[]> | null = null;
   private reverseLinkCache: Map<string, string[]> | null = null;
+  private readonly provisionalRows = new Map<string, Map<number, { rowId: string; fingerprint: string }>>();
 
   constructor(
     document: SpreadsheetDocument,
@@ -201,6 +202,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const persistenceError = this.applyEdits([...schemaEdits, ...activityEdits]);
 
       if (persistenceError) return this.rollback(savepoint, schemaBefore, activityBefore, operations, persistenceError);
+      for (const table of this.schemaValue.tables) this.provisionalRows.delete(table.sheetId);
     }
     catch (error) {
       return this.rollback(savepoint, schemaBefore, activityBefore, operations, error instanceof Error ? error.message : 'Database operation failed');
@@ -914,12 +916,14 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
         const moved = movedIds.get(row);
 
-        if (!this.hasRowData(table.sheetId, row, rowIdCol) && !moved) continue;
-        let id = moved ?? this.cellText(this.document.readCell(table.sheetId, { row, col: rowIdCol }).value).trim();
-
-        if (!id || seen.has(id)) id = this.idFactory.create('row');
-        seen.add(id);
         const current = moved ?? this.cellText(this.document.readCell(table.sheetId, { row, col: rowIdCol }).value).trim();
+
+        if (!current && !this.hasTableRowData(table, row) && !moved) continue;
+        const duplicate = !!current && seen.has(current);
+        let id = moved && !duplicate ? moved : current && !duplicate ? current : this.provisionalRowId(table, row);
+
+        if (!id) id = this.idFactory.create('row');
+        seen.add(id);
 
         if (current !== id) {
           edits.push(this.textEdit(table.sheetId, { row, col: rowIdCol }, id));
@@ -1592,14 +1596,61 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const idColumn = this.rowIdColumn(table);
     const output = new Map<string, number>();
 
-    if (!sheet || idColumn < 0) return output;
-    for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
-      const id = this.cellText(this.document.readCell(table.sheetId, { row, col: idColumn }).value).trim();
+    if (!sheet) return output;
+    const seen = new Set<string>();
 
-      if (id && !output.has(id)) output.set(id, row);
+    for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
+      const id = idColumn < 0 ? '' : this.cellText(this.document.readCell(table.sheetId, { row, col: idColumn }).value).trim();
+
+      if (id && !seen.has(id)) {
+        output.set(id, row);
+        seen.add(id);
+      }
+      else if (id || this.hasTableRowData(table, row)) output.set(this.provisionalRowId(table, row), row);
     }
 
     return output;
+  }
+
+  private hasTableRowData(table: SheetDbTable, row: number): boolean {
+    for (const column of table.columns) {
+      const index = this.columnIndex(table, column);
+
+      if (index < 0) continue;
+      const cell = this.document.readCell(table.sheetId, { row, col: index });
+
+      if (cell.value.kind !== 'empty' || cell.formula !== undefined) return true;
+    }
+
+    return false;
+  }
+
+  private provisionalRowId(table: SheetDbTable, row: number): string {
+    const fingerprint = this.rowFingerprint(table, row);
+    let rows = this.provisionalRows.get(table.sheetId);
+
+    if (!rows) {
+      rows = new Map();
+      this.provisionalRows.set(table.sheetId, rows);
+    }
+    const previous = rows.get(row);
+
+    if (previous?.fingerprint === fingerprint) return previous.rowId;
+    const provisional = { rowId: this.idFactory.create('row'), fingerprint };
+
+    rows.set(row, provisional);
+    return provisional.rowId;
+  }
+
+  private rowFingerprint(table: SheetDbTable, row: number): string {
+    return JSON.stringify(table.columns.map(column => {
+      const index = this.columnIndex(table, column);
+
+      if (index < 0) return [column.id, null];
+      const cell = this.document.readCell(table.sheetId, { row, col: index });
+
+      return [column.id, cell.value, cell.formula ?? null];
+    }));
   }
 
   private hasRowData(sheetId: string, row: number, rowIdColumn: number): boolean {
