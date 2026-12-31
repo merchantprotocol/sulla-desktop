@@ -38,6 +38,8 @@ const PEER_SILENCE_MS = 4_000;
 const MAX_LATENCY_SAMPLES = 200;
 const MAX_HANDLER_RETRIES = 5;
 const DEAD_LETTER_ERROR = 'Handler failed after bounded retries';
+const MIN_RETRANSMIT_MS = 500;
+const MAX_RETRANSMIT_MS = 5_000;
 
 /** Durable MacLink protocol engine. Routes provide only authenticated raw frames. */
 export class RealMacLink implements MacLink {
@@ -47,6 +49,8 @@ export class RealMacLink implements MacLink {
   private readonly listeners = new Set<(event: MacLinkEvent) => void>();
   private readonly connected = new Map<PeerDeviceId, Map<LinkRoute, boolean>>();
   private readonly routeLastSeen = new Map<PeerDeviceId, Map<LinkRoute, number>>();
+  private readonly inFlight = new Map<string, { route: LinkRoute; seqs: Set<number> }>();
+  private readonly retransmitTimers = new Map<string, unknown>();
   private readonly draining = new Set<string>();
   private readonly retryAttempts = new Map<string, number>();
   private readonly drainRetryTimers = new Map<string, unknown>();
@@ -116,7 +120,7 @@ export class RealMacLink implements MacLink {
     options: LinkSendOptions = {},
   ): Promise<LinkSendReceipt> {
     const pairedPeer = this.assertSendable(to);
-    if (options.requireOnline && !this.selectedRoute(to)) throw new MacLinkError('offline', `Device ${ to } is offline`);
+    if (options.requireOnline && !this.hasFreshRoute(to)) throw new MacLinkError('offline', `Device ${ to } is offline`);
     if (type === LINK_EXPIRED_ENVELOPE_TYPE) throw new Error('MacLink envelope type is reserved');
     const encoded = this.bodyGuard.encode(body);
     const id = options.id ?? randomUUID();
@@ -143,9 +147,7 @@ export class RealMacLink implements MacLink {
     // The journal's fsynced copy is authoritative before transport can observe it.
     // A route outage or a second persistence step must not make send() reject
     // after the durable receipt has already been committed.
-    if (queued.newlyQueued || this.journal.pending(to, channel).some(item => item.id === id && item.epoch === pairedPeer.epoch && !!item.urgent === urgent)) {
-      void this.flushPeer(to, urgent).catch(() => undefined);
-    }
+    if (queued.newlyQueued) void this.flushEnvelope(to, { ...envelope, seq: queued.seq }).catch(() => undefined);
     return { id, seq: queued.seq, persisted: true };
   }
 
@@ -208,6 +210,9 @@ export class RealMacLink implements MacLink {
     for (const unsubscribe of this.routeUnsubscribers) unsubscribe();
     for (const handle of this.drainRetryTimers.values()) this.clock.clearTimeout(handle);
     this.drainRetryTimers.clear();
+    for (const handle of this.retransmitTimers.values()) this.clock.clearTimeout(handle);
+    this.retransmitTimers.clear();
+    this.inFlight.clear();
     await this.directoryChangeTask;
     for (const peerId of this.peersById.keys()) for (const route of this.routes) route.close(peerId);
     await this.journal.close();
@@ -311,13 +316,16 @@ export class RealMacLink implements MacLink {
     else routeTimes.delete(route);
     this.routeLastSeen.set(event.peerId, routeTimes);
     const current = this.peersById.get(event.peerId)!;
+    const previousRoute = current.route;
     if (event.connected) current.lastSeenAt = event.lastSeenAt ?? this.clock.now();
     if (event.lastSeenAt !== undefined) current.lastSeenAt = event.lastSeenAt;
     if (event.rttMs !== undefined) current.rttMs = event.rttMs;
     this.updatePeerRoute(event.peerId);
-    if (event.connected) {
+    if (previousRoute !== current.route) this.clearPeerInFlight(event.peerId);
+    const selected = this.selectedRoute(event.peerId);
+    if (selected && (previousRoute !== current.route || (event.connected && selected === route))) {
       void this.sendResume(event.peerId).catch(() => undefined);
-      void this.flushPeer(event.peerId).catch(() => undefined);
+      if (previousRoute !== current.route) void this.flushPeer(event.peerId).catch(() => undefined);
     }
   }
 
@@ -418,7 +426,10 @@ export class RealMacLink implements MacLink {
       if (frame.epoch !== paired.epoch) return;
       const urgent = !!frame.urgent;
       const delivered = await this.journal.markDeliveredThrough(peerId, frame.channel, frame.epoch, urgent, frame.seq, frame.id);
-      for (const item of delivered) if (!item.expired) this.emitDelivered(peerId, item.envelope);
+      for (const item of delivered) {
+        this.removeInFlight(peerId, item.envelope.channel, item.envelope.epoch, !!item.envelope.urgent, item.envelope.seq);
+        if (!item.expired) this.emitDelivered(peerId, item.envelope);
+      }
       return;
     }
     if (frame.kind === 'done') {
@@ -427,7 +438,10 @@ export class RealMacLink implements MacLink {
       const identity = this.journal.outgoingIdentity(peerId, frame.epoch, frame.id);
       if (!identity || identity.channel !== frame.channel || identity.seq !== frame.seq || identity.urgent !== urgent) return;
       const delivered = await this.journal.markDeliveredThrough(peerId, frame.channel, frame.epoch, urgent, frame.seq, frame.id);
-      for (const item of delivered) if (!item.expired) this.emitDelivered(peerId, item.envelope);
+      for (const item of delivered) {
+        this.removeInFlight(peerId, item.envelope.channel, item.envelope.epoch, !!item.envelope.urgent, item.envelope.seq);
+        if (!item.expired) this.emitDelivered(peerId, item.envelope);
+      }
       if (frame.deadLetter !== undefined) await this.markRemoteDeadLetter(peerId, frame.channel, frame.epoch, urgent, frame.seq, frame.deadLetter);
       await this.emitConsumedThrough(peerId, frame.channel, frame.epoch, urgent, frame.seq);
       return;
@@ -559,7 +573,8 @@ export class RealMacLink implements MacLink {
   }
 
   private async flushEnvelope(peerId: PeerDeviceId, envelope: LinkEnvelope): Promise<void> {
-    if (this.directory.get(peerId)?.epoch !== envelope.epoch || this.revoked.has(peerId)) return;
+    const paired = this.directory.get(peerId);
+    if (!paired || paired.revokedAt || paired.epoch !== envelope.epoch || this.revoked.has(peerId) || this.revoking.has(peerId)) return;
     const urgent = !!envelope.urgent;
     const expiry = this.journal.expiresAt(peerId, envelope.epoch, envelope.id);
     if (expiry !== null && expiry <= this.clock.now()) {
@@ -576,11 +591,78 @@ export class RealMacLink implements MacLink {
     }
     const route = this.selectedRoute(peerId);
     if (!route) return;
+    const key = this.laneKey(peerId, envelope.channel, envelope.epoch, urgent);
+    const current = this.inFlight.get(key);
+    if (current?.route === route && current.seqs.has(envelope.seq)) return;
     // Record the attempt before writing the frame. If the process dies between
     // these steps, conservative TTL handling still avoids replacing a possibly
     // stored envelope with a tombstone on the next boot.
     await this.journal.markAttempted(peerId, envelope.channel, envelope.epoch, urgent, envelope.seq, envelope.id);
-    route.send(peerId, { kind: 'env', envelope });
+    if (!route.send(peerId, { kind: 'env', envelope })) return;
+    const state = this.inFlight.get(key);
+    const flight = state?.route === route ? state : { route, seqs: new Set<number>() };
+    flight.seqs.add(envelope.seq);
+    this.inFlight.set(key, flight);
+    this.scheduleRetransmit(peerId, envelope.channel, envelope.epoch, urgent, route);
+  }
+
+  private hasFreshRoute(peerId: PeerDeviceId): boolean {
+    const route = this.selectedRoute(peerId);
+    if (!route) return false;
+    const lastSeenAt = this.routeLastSeen.get(peerId)?.get(route);
+    return lastSeenAt !== undefined && this.clock.now() - lastSeenAt < 2_000;
+  }
+
+  private laneKey(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean): string {
+    return `${ peerId }\u0000${ LinkJournal.resumeKey(channel, epoch, urgent) }`;
+  }
+
+  private scheduleRetransmit(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, route: LinkRoute): void {
+    const key = this.laneKey(peerId, channel, epoch, urgent);
+    const previous = this.retransmitTimers.get(key);
+    if (previous !== undefined) this.clock.clearTimeout(previous);
+    const rtt = this.peersById.get(peerId)?.rttMs ?? MIN_RETRANSMIT_MS / 2;
+    const delay = Math.max(MIN_RETRANSMIT_MS, Math.min(MAX_RETRANSMIT_MS, Math.ceil(rtt * 2)));
+    const timer = this.clock.setTimeout(() => {
+      this.retransmitTimers.delete(key);
+      const flight = this.inFlight.get(key);
+      const paired = this.directory.get(peerId);
+      if (!flight || flight.route !== route || this.selectedRoute(peerId) !== route || !paired || paired.revokedAt ||
+          paired.epoch !== epoch || this.revoked.has(peerId) || this.revoking.has(peerId)) return;
+      const pending = this.journal.pending(peerId, channel).filter(envelope => envelope.epoch === epoch &&
+        !!envelope.urgent === urgent && flight.seqs.has(envelope.seq));
+      if (!pending.length) {
+        this.inFlight.delete(key);
+        return;
+      }
+      flight.seqs.clear();
+      void Promise.all(pending.map(envelope => this.flushEnvelope(peerId, envelope))).then(() => {
+        if (this.inFlight.get(key)?.route === route) this.scheduleRetransmit(peerId, channel, epoch, urgent, route);
+      }).catch(() => undefined);
+    }, delay);
+    this.retransmitTimers.set(key, timer);
+  }
+
+  private clearPeerInFlight(peerId: PeerDeviceId): void {
+    const prefix = `${ peerId }\u0000`;
+    for (const [key, timer] of this.retransmitTimers) {
+      if (!key.startsWith(prefix)) continue;
+      this.clock.clearTimeout(timer);
+      this.retransmitTimers.delete(key);
+    }
+    for (const key of this.inFlight.keys()) if (key.startsWith(prefix)) this.inFlight.delete(key);
+  }
+
+  private removeInFlight(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number): void {
+    const key = this.laneKey(peerId, channel, epoch, urgent);
+    const flight = this.inFlight.get(key);
+    if (!flight) return;
+    flight.seqs.delete(seq);
+    if (flight.seqs.size > 0) return;
+    this.inFlight.delete(key);
+    const timer = this.retransmitTimers.get(key);
+    if (timer !== undefined) this.clock.clearTimeout(timer);
+    this.retransmitTimers.delete(key);
   }
 
   private emitDelivered(peerId: PeerDeviceId, envelope: LinkEnvelope): void {
