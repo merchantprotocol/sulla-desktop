@@ -143,6 +143,13 @@ export class TailscaleBinaryBundler {
         throw new Error(`Go checksum or origin metadata does not match the pinned Tailscale source ${ pin.version }.`);
       }
 
+      // Resolve both commands' full dependency graph into the temp module. `go get` writes go.mod and
+      // go.sum and verifies every module against GOSUMDB; without it the readonly build below fails.
+      await this.runner.run(
+        ['get', `tailscale.com/cmd/tailscale@${ pin.version }`, `tailscale.com/cmd/tailscaled@${ pin.version }`],
+        { cwd: moduleDirectory, env, capture: false },
+      );
+
       const goSum = (await fs.promises.readFile(path.join(moduleDirectory, 'go.sum'), 'utf8'))
         .split(/\r?\n/)
         .map(line => line.trim().replace(/\s+/g, ' '));
