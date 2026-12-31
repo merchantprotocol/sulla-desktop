@@ -3,111 +3,59 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { WebContents, WebFrameMain } from 'electron';
+import type { Session, WebContents } from 'electron';
 
-import { INTEGRATION_PANEL_FRAME_NAME } from '../agent/extensions/IntegrationPanelFrameContract';
+import { INTEGRATION_PANEL_GUEST_PARTITION } from '../shared/integrationPanelGuest';
 
-type FrameIdentity = Pick<WebFrameMain, 'name' | 'frameTreeNodeId'> &
-  Partial<Pick<WebFrameMain, 'parent' | 'url'>> & { origin?: string };
-
-interface FrameTrackingState {
-  readonly pluginFrameIds: Set<number>;
+interface WebviewAttachDetails {
+  partition?: string;
+  src?:       string;
 }
 
-export interface IntegrationPanelWindowOpenDetails {
-  url?: string;
-  referrer?: { url?: string };
-  frame?: FrameIdentity | null;
+interface GuestFrameNavigationDetails {
+  isMainFrame?: boolean;
+  url?:         string;
+  preventDefault(): void;
 }
 
-/** Main-process containment for plugin `srcdoc` iframes. */
+/** Main-process containment for plugin integration-panel webview guests. */
 export class IntegrationPanelFrameNavigationGuard {
-  private readonly frameTracking = new WeakMap<object, FrameTrackingState>();
+  private readonly attachedGuests = new WeakSet<object>();
 
-  attach(webContents: Pick<WebContents, 'mainFrame' | 'on' | 'setWebRTCIPHandlingPolicy'>): void {
-    webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+  constructor(private readonly panelSession: Session) {}
 
-    const state: FrameTrackingState = {
-      pluginFrameIds: new Set<number>(),
-    };
-    this.frameTracking.set(webContents as object, state);
-
-    // Capture the renderer-provided name before plugin code can mutate window.name.
-    webContents.on('frame-created', (_event, details) => {
-      this.pruneDestroyedFrames(webContents.mainFrame, state);
-      this.isPluginFrame(details.frame, state, webContents.mainFrame);
+  /** Observe the embedder only to install policy on matching guests; never changes its WebRTC policy. */
+  attach(embedder: Pick<WebContents, 'on'>): void {
+    const pendingSources: string[] = [];
+    embedder.on('will-attach-webview', (_event, preferences, rawDetails) => {
+      const details = rawDetails as WebviewAttachDetails;
+      const partition = details.partition || preferences.partition;
+      if (partition === INTEGRATION_PANEL_GUEST_PARTITION) pendingSources.push(details.src ?? '');
     });
-
-    webContents.on('will-frame-navigate', (details) => {
-      this.pruneDestroyedFrames(webContents.mainFrame, state);
-      if (!this.isPluginFrame(details.frame, state, webContents.mainFrame)) return;
-      if (!this.isLocalDocument(details.url)) details.preventDefault();
+    embedder.on('did-attach-webview', (_event, guest) => {
+      if (guest.session !== this.panelSession) return;
+      const initialSource = pendingSources.shift() || guest.getURL();
+      this.attachGuest(guest, initialSource);
     });
+  }
 
-    webContents.on('will-redirect', (event, urlOrDetails: unknown, _isInPlace?: boolean, legacyIsMainFrame?: boolean, frameProcessId?: number, frameRoutingId?: number) => {
-      const mainFrame = webContents.mainFrame;
-      this.pruneDestroyedFrames(mainFrame, state);
-      const details = typeof urlOrDetails === 'object' && urlOrDetails !== null
-        ? urlOrDetails as { url?: string; isMainFrame?: boolean; frame?: WebFrameMain | null }
-        : undefined;
-      const frame = details?.frame ?? mainFrame?.framesInSubtree.find(candidate => candidate.processId === frameProcessId && candidate.routingId === frameRoutingId);
-      const url = details?.url ?? (typeof urlOrDetails === 'string' ? urlOrDetails : '');
-      if (details?.isMainFrame ?? legacyIsMainFrame ?? false) return;
-      if (!frame || !state.pluginFrameIds.has(frame.frameTreeNodeId)) return;
-      if (!this.isLocalDocument(url)) event.preventDefault();
+  private attachGuest(guest: Pick<WebContents, 'on' | 'setWebRTCIPHandlingPolicy' | 'setWindowOpenHandler'>, initialSource: string): void {
+    if (this.attachedGuests.has(guest as object)) return;
+    this.attachedGuests.add(guest as object);
+    guest.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    let initialSourcePending = initialSource.length > 0;
+
+    guest.setWindowOpenHandler(() => ({ action: 'deny' }));
+    guest.on('will-frame-navigate', rawDetails => {
+      const details = rawDetails as GuestFrameNavigationDetails;
+      const url = typeof details.url === 'string' ? details.url : '';
+      if (details.isMainFrame && initialSourcePending && url === initialSource) {
+        initialSourcePending = false;
+        return;
+      }
+      if (!details.isMainFrame && (url === 'about:srcdoc' || url === 'about:blank')) return;
+      details.preventDefault();
     });
-
-    webContents.on('render-process-gone', () => state.pluginFrameIds.clear());
-  }
-
-  /** A plugin frame must never hand a popup off to the host window's normal URL router. */
-  shouldBlockWindowOpen(webContents: Pick<WebContents, 'mainFrame' | 'on'>, details: IntegrationPanelWindowOpenDetails): boolean {
-    const state = this.frameTracking.get(webContents as object);
-    if (!state) return false;
-    const mainFrame = webContents.mainFrame;
-    this.pruneDestroyedFrames(mainFrame, state);
-    return details.frame ? this.isPluginFrame(details.frame, state, mainFrame) : false;
-  }
-
-  private isPluginFrame(frame: FrameIdentity | null | undefined, state: FrameTrackingState, mainFrame: WebFrameMain | null): boolean {
-    if (!frame) return false;
-    const id = frame.frameTreeNodeId;
-    if (!Number.isInteger(id) || !this.isDescendantOfMainFrame(frame, mainFrame)) return false;
-    if (frame.name === INTEGRATION_PANEL_FRAME_NAME) {
-      state.pluginFrameIds.add(id);
-      return true;
-    }
-    if (state.pluginFrameIds.has(id)) return true;
-    if (!this.isOpaqueSrcdocDescendant(frame)) return false;
-    state.pluginFrameIds.add(id);
-    return true;
-  }
-
-  private isOpaqueSrcdocDescendant(frame: FrameIdentity): boolean {
-    if (frame.origin !== 'null' || (frame.url !== 'about:srcdoc' && frame.url !== 'about:blank' && frame.url !== '')) return false;
-    return true;
-  }
-
-  private isDescendantOfMainFrame(frame: FrameIdentity, mainFrame: WebFrameMain | null): boolean {
-    if (!mainFrame || frame.frameTreeNodeId === mainFrame.frameTreeNodeId) return false;
-    let parent = frame.parent;
-    while (parent) {
-      if (parent.frameTreeNodeId === mainFrame.frameTreeNodeId) return true;
-      parent = parent.parent;
-    }
-    return false;
-  }
-
-  /** FrameTreeNode ids are never reused; prune stale entries against the current main frame tree. */
-  private pruneDestroyedFrames(mainFrame: WebFrameMain | null, state: FrameTrackingState): void {
-    const liveFrameIds = new Set(mainFrame?.framesInSubtree.map(frame => frame.frameTreeNodeId) ?? []);
-    for (const id of state.pluginFrameIds) {
-      if (!liveFrameIds.has(id)) state.pluginFrameIds.delete(id);
-    }
-  }
-
-  /** Plugin documents are loaded as `srcdoc`; allow only its two non-network document URLs. */
-  private isLocalDocument(url: string): boolean {
-    return url === 'about:srcdoc' || url === 'about:blank';
+    guest.on('will-redirect', event => event.preventDefault());
   }
 }

@@ -23,15 +23,15 @@ export interface IntegrationPanelDocumentReaderOptions {
 }
 
 /**
- * Loads a plugin's integration panel HTML for the sandboxed frame on the integration page.
+ * Loads a plugin's integration panel HTML for the sandboxed iframe inside its isolated webview guest.
  *
  * Only a registered `integration_panel` contribution can be read, its file must resolve inside its
  * own function folder (symlinks included), and the returned document carries a Content Security
- * Policy that blocks network subresources. Host policy reduces WebRTC egress but does not block
- * it; full WebRTC isolation is a follow-up. Main-process frame navigation and popup guards also
- * block document escapes; the frame
- * runs with `sandbox="allow-scripts"` (opaque origin) and can only communicate through the panel's
- * constrained postMessage bridge.
+ * Policy that blocks network subresources. It runs with `sandbox="allow-scripts"` (opaque origin)
+ * inside a dedicated webview guest with Node, IPC, preload and web-security escape hatches disabled.
+ * The guest session blocks network requests and permissions; its main-process navigation guard
+ * denies document escapes and popups. WebRTC uses `disable_non_proxied_udp`, which reduces egress
+ * but is not a complete WebRTC disable. Panel messages still pass only through the constrained bridge.
  */
 export class IntegrationPanelDocumentReader {
   static readonly CONTENT_SECURITY_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'";

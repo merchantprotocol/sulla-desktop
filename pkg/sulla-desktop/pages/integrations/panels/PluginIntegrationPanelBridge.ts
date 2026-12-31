@@ -7,11 +7,15 @@ import type { IntegrationPanelSettingsRef } from '@pkg/agent/extensions/Integrat
 
 export interface PanelBridgeIpc { invoke(channel: string, ...args: any[]): Promise<any> }
 export interface PanelBridgeTarget { postMessage(message: unknown, targetOrigin: string): void }
+export interface PluginIntegrationPanelBridgeMessage {
+  source: unknown;
+  data:   unknown;
+}
 
 export interface PluginIntegrationPanelBridgeOptions {
   /** The panel's registered identity, from the page, never from the frame. */
   ref:         () => IntegrationPanelSettingsRef;
-  /** The sandboxed frame's window; messages from anything else are ignored. */
+  /** The sandboxed frame's transport target; messages from anything else are ignored. */
   frameWindow: () => (PanelBridgeTarget & object) | null | undefined;
   ipc:         PanelBridgeIpc;
   onResize:    (height: number) => void;
@@ -19,7 +23,7 @@ export interface PluginIntegrationPanelBridgeOptions {
 
 /**
  * The only channel between a sandboxed plugin panel and Sulla. It accepts messages from this
- * panel's own frame and offers exactly three things: resize, read this panel's settings, and
+ * panel's own sandboxed iframe, relayed by its isolated webview shell, and offers exactly three things: resize, read this panel's settings, and
  * write this panel's settings. The storage key is fixed by the main process from `ref`, so the
  * plugin can't name another key, reach the vault or call any other IPC.
  *
@@ -35,7 +39,7 @@ export class PluginIntegrationPanelBridge {
   constructor(private readonly options: PluginIntegrationPanelBridgeOptions) {}
 
   /** Returns a promise only for settings requests, so callers and tests can await the reply. */
-  handle(event: Pick<MessageEvent, 'source' | 'data'>): Promise<void> | void {
+  handle(event: PluginIntegrationPanelBridgeMessage): Promise<void> | void {
     const target = this.options.frameWindow();
     if (!target || event.source !== target) return;
     const data = event.data as { type?: unknown; height?: unknown; values?: unknown } | null;
@@ -58,7 +62,7 @@ export class PluginIntegrationPanelBridge {
     } catch {
       reply = { type: `${ PluginIntegrationPanelBridge.PREFIX }settings-error`, error: 'Settings could not be saved.' };
     }
-    // Opaque-origin frame: '*' is the only usable target, and the window reference is this frame's own.
+    // Opaque-origin frame: '*' is the only usable target, and this target relays only to its own panel iframe.
     target.postMessage(reply, '*');
   }
 }
