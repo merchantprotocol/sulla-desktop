@@ -116,7 +116,14 @@ export interface SheetDbPageGrant {
   /** Optional row filter applied before anything is sent. */
   filters?: SheetDbFilter[];
   /** C11: public published copy of exactly these columns. */
-  publicLink?: { enabled: boolean; linkId?: string };
+  publicLink?: {
+    enabled: boolean;
+    linkId?: string;
+    /** Files object that contains the generated HTML+JSON copy (never the workbook). */
+    publishedFileId?: string;
+    /** Generated Files path, used to verify/recover the copy during refresh or revoke. */
+    publishedPath?: string;
+  };
 }
 
 export interface SheetDbSchema {

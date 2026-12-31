@@ -3,12 +3,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { FilesTool } from './common';
 import type { ToolResponse } from '../base';
 import { NO_ORG_COLLECTION_MESSAGE } from './list_shared';
+import { SpreadsheetFilesWorker } from './spreadsheet/SpreadsheetFilesWorker';
+import { FilesListingPager } from '@pkg/agent/files/FilesListingPager';
 
-/** Copies a source file's current content through Files API into an existing editable org collection. */
-export class FilesShareToOrgWorker extends FilesTool {
+interface ShareFileRecord { id?:string; path?:string; mime?:string; collection_id?:string; current_version_id?:string }
+interface ConnectedPageGrant { id:string; pagePath:string; sheetId:string; columnIds:string[] }
+
+/** Copies a source file unchanged; optionally copies all connected pages at their grant paths. */
+export class FilesShareToOrgWorker extends SpreadsheetFilesWorker {
   name = ''; description = '';
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     if (input.overwrite === true) throw new Error('overwrite is not supported; choose a new name');
@@ -25,17 +29,90 @@ export class FilesShareToOrgWorker extends FilesTool {
     const resolved = input.file_id || sourceIsId ? undefined : await this.resolvePath({ path: source });
     const fileId = input.file_id ?? (sourceIsId ? source : resolved?.fileId);
     if (!fileId) throw new Error('source must resolve to a Files file or file_id');
-    const detail = await this.containerJson<any>(`/v1/files/${encodeURIComponent(fileId)}`, input);
-    const response = await this.containerRequest(`/v1/files/${encodeURIComponent(fileId)}/download`, input);
-    if (!response.ok) throw new Error(`Unable to read source file (${response.status})`);
-    const content = await response.arrayBuffer();
-    const sourcePath = String(detail.path ?? input.source ?? fileId).replaceAll('\\', '/');
+    const detail = await this.containerJson<ShareFileRecord>(`/v1/files/${encodeURIComponent(fileId)}`, input);
+    const sourcePath = String(detail.path ?? input.source ?? fileId).replaceAll('\\', '/').replace(/^\/+/, '');
     const fileName = input.name ?? sourcePath.split('/').filter(Boolean).at(-1);
     if (!fileName) throw new Error('Could not determine source file name');
-    const path = [input.folder, fileName].filter(Boolean).join('/');
-    const upload = await this.containerRequest(`/v1/files/import?collectionId=${encodeURIComponent(collection.id)}&path=${encodeURIComponent(path)}`, input, { method: 'PUT', headers: { 'content-type': detail.mime ?? 'application/octet-stream', 'x-sulla-expected-bytes': String(content.byteLength) }, body: content });
-    if (!upload.ok) throw new Error(`Unable to copy file into organization collection (${upload.status})`);
-    const result = await upload.json() as any;
-    return { successBoolean: true, responseString: JSON.stringify({ collectionId: collection.id, path: result.path, versionId: result.versionId ?? result.current_version_id }) };
+    const includePages = input.include_connected_pages === true;
+    if (includePages && (input.folder || input.name)) throw new Error('include_connected_pages preserves workbook and page paths; omit folder and name overrides.');
+    const destinationPath = includePages ? sourcePath : [input.folder, fileName].filter(Boolean).join('/');
+    const pageCopies = includePages ? await this.connectedPages(fileId, detail, input) : [];
+    const targets = [{ sourceId:fileId, path:destinationPath, mime:detail.mime ?? 'application/octet-stream' }, ...pageCopies];
+    for (const target of targets) {
+      if (await this.fileAtPath(collection.id, target.path, input)) throw new Error(`The organization collection already contains ${ target.path }; no files were copied.`);
+    }
+
+    const copied:Array<{ id:string; path:string; versionId?:string }> = [];
+    try {
+      for (const target of targets) copied.push(await this.copy(target.sourceId, target.path, target.mime, collection.id, input));
+    }
+    catch (error) {
+      try { await this.rollback(copied, input); }
+      catch (rollbackError) { throw new Error(`Organization copy failed, and Files could not remove every partial copy: ${ rollbackError instanceof Error ? rollbackError.message : String(rollbackError) }`); }
+      throw error;
+    }
+    const result = {
+      collectionId:collection.id,
+      workbook:{ path:copied[0].path, fileId:copied[0].id, versionId:copied[0].versionId },
+      connectedPages:copied.slice(1).map(page => ({ path:page.path, fileId:page.id, versionId:page.versionId })),
+      workbookBytesCopiedUnchanged:true,
+    };
+    return { successBoolean: true, responseString: JSON.stringify(result), result };
+  }
+
+  private async connectedPages(fileId:string, detail:ShareFileRecord, input:unknown):Promise<Array<{ sourceId:string; path:string; mime:string }>> {
+    if (!/\.(?:xlsx|xlsm)$/iu.test(String(detail.path ?? ''))) throw new Error('include_connected_pages requires an .xlsx or .xlsm workbook.');
+    const description = await this.spreadsheetService().describeDatabase(fileId, input);
+    const grants = Array.isArray(description.pages) ? description.pages as ConnectedPageGrant[] : [];
+    if (!grants.length) throw new Error('This workbook has no connected page grants to share.');
+    const sourceCollectionId = String(detail.collection_id ?? '');
+    if (!sourceCollectionId) throw new Error('Files did not return the workbook source collection.');
+    const uniquePaths = [...new Set(grants.map(grant => grant.pagePath))];
+    const copies:Array<{ sourceId:string; path:string; mime:string }> = [];
+    for (const pagePath of uniquePaths) {
+      const parts = String(pagePath).replaceAll('\\', '/').split('/');
+      if (!pagePath || pagePath.startsWith('/') || parts.some(part => !part || part === '.' || part === '..') || !/\.html?$/iu.test(pagePath)) {
+        throw new Error('A connected page grant has an unsafe or unsupported Files path.');
+      }
+      const parent = parts.slice(0, -1).join('/');
+      const page = await this.fileAtPath(sourceCollectionId, pagePath, input, parent);
+      if (!page?.id) throw new Error(`Connected page ${ pagePath } is missing from the workbook collection.`);
+      copies.push({ sourceId:page.id, path:pagePath, mime:page.mime ?? 'text/html' });
+    }
+    return copies;
+  }
+
+  private async fileAtPath(collectionId:string, path:string, input:unknown, parentPath = this.parent(path)):Promise<ShareFileRecord | undefined> {
+    for await (const page of FilesListingPager.pages<ShareFileRecord>(url => this.containerRequest(url, input), '/v1/files', { collectionId, path:parentPath, children:'true', trash:'false' })) {
+      const match = page.find(file => file.path === path);
+      if (match) return match;
+    }
+    return undefined;
+  }
+
+  private parent(path:string):string {
+    return path.split('/').slice(0, -1).join('/');
+  }
+
+  private async copy(sourceId:string, path:string, mime:string, collectionId:string, input:unknown):Promise<{ id:string; path:string; versionId?:string }> {
+    const response = await this.containerRequest(`/v1/files/${encodeURIComponent(sourceId)}/download`, input);
+    if (!response.ok) throw new Error(`Unable to read source file (${response.status})`);
+    const content = await response.arrayBuffer();
+    const upload = await this.containerRequest(`/v1/files/import?collectionId=${encodeURIComponent(collectionId)}&path=${encodeURIComponent(path)}`, input, {
+      method:'PUT',
+      headers:{ 'content-type':mime, 'x-sulla-expected-bytes':String(content.byteLength) },
+      body:content,
+    });
+    if (!upload.ok) throw new Error(`Unable to copy ${ path } into the organization collection (${upload.status})`);
+    const result = await upload.json() as ShareFileRecord;
+    if (!result.id) throw new Error(`Files did not return an id for ${ path }.`);
+    return { id:result.id, path:String(result.path ?? path), versionId:result.current_version_id };
+  }
+
+  private async rollback(copied:Array<{ id:string }>, input:unknown):Promise<void> {
+    for (const file of copied.reverse()) {
+      const response = await this.containerRequest(`/v1/files/${encodeURIComponent(file.id)}`, input, { method:'DELETE' });
+      if (!response.ok && response.status !== 404) throw new Error(`Files cleanup failed (${ response.status }).`);
+    }
   }
 }
