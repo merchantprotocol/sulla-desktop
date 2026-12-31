@@ -28,10 +28,23 @@ esac
 # Each call gets its own cache directory under the base folder and removes it
 # on return. Calls never share a cache, so no lock is needed and a long-running
 # command (yarn dev, a watcher) never blocks another yarn command.
-mkdir -p -- "$cache_folder"
-call_cache=$(mktemp -d -- "$cache_folder/call.XXXXXX")
-cleanup() { rm -rf -- "$call_cache"; }
+# The directory is built as `.new.*`, stamped with this wrapper's PID and only
+# then renamed to `call.*`, so the sweep never sees an unowned call cache.
+staging=
+call_cache=
+cleanup() { for dir in "$staging" "$call_cache"; do [ -z "$dir" ] || rm -rf -- "$dir"; done; }
 trap cleanup EXIT
+mkdir -p -- "$cache_folder"
+staging=$(mktemp -d -- "$cache_folder/.new.XXXXXX")
+printf '%s\n' "$$" > "$staging/.sulla-yarn-pid"
+call_cache="$cache_folder/call.${staging##*/.new.}"
+mv -- "$staging" "$call_cache"
+staging=
+
+# A stopped container or a killed call never runs its EXIT trap; remove the
+# caches those calls left behind. Caches of live calls are kept.
+sweep_bin=${SULLA_YARN_CACHE_SWEEP_BIN:-/usr/local/libexec/sulla-yarn-cache-sweep}
+[ ! -x "$sweep_bin" ] || "$sweep_bin" "$cache_folder" || true
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
