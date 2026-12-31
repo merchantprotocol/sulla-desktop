@@ -11,7 +11,7 @@ export interface RichBlockMenuItem {
   description:string;
   group:string;
   keywords:string;
-  command:RichToolbarCommand|'image';
+  command:RichToolbarCommand;
 }
 
 export type RichBlockMenuKeyResult={kind:'insert';item:RichBlockMenuItem}|{kind:'close'}|{kind:'handled'}|{kind:'ignored'};

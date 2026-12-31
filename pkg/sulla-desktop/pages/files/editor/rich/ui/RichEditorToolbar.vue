@@ -42,6 +42,7 @@
       <button class="rich-tool" type="button" title="Code block" aria-label="Code block" :aria-pressed="active.codeBlock" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','code-block')"><svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/></svg></button>
       <button class="rich-tool" type="button" title="Table" aria-label="Table" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','table')"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16"/></svg></button>
       <button class="rich-tool" type="button" title="Divider" aria-label="Divider" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','divider')"><svg viewBox="0 0 24 24"><path d="M4 12h16"/></svg></button>
+      <button class="rich-tool" type="button" title="Image" aria-label="Image" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','image')"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m21 15-5-5L5 20"/></svg></button>
 
       <div v-if="sourceMode" class="rich-source-mode"><span class="rich-pill">Markdown</span><span>Raw file. Edits here show up formatted when you switch back.</span></div>
       <button class="rich-source-toggle" type="button" :aria-pressed="sourceMode" :disabled="disabled" title="View source" @mousedown.prevent @click="emit('toggle-source')">
