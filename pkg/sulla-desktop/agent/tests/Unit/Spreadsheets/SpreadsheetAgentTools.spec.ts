@@ -72,7 +72,8 @@ describe.each(['q1.csv', 'q1.xlsx'])('agent sheet tools on %s', (name) => {
     const reread = new Files(name, files.uploads[0].bytes);
 
     await expect(reread.service.readRange('file-1', {}, undefined, 'A1:B1')).resolves.toMatchObject({
-      values: [[{ value: { text: '00123' } }, { value: { value: 42 } }]],
+      // CSV holds only text; Excel keeps a typed number as a number.
+      values: [[{ value: { text: '00123' } }, { value: name.endsWith('.csv') ? { text: '42' } : { value: 42 } }]],
     });
   });
 
