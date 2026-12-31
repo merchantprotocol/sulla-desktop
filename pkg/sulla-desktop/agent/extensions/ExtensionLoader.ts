@@ -12,7 +12,8 @@ import {
   isSafeExtensionHookName,
 } from './HookRegistry';
 import type { HookRegistration, HookRegistry, RegisteredExtensionHookName } from './HookRegistry';
-import { extensionUI, ExtensionUISlot } from './ExtensionUIRegistry';
+import { EXTENSION_UI_SLOTS, extensionUI, ExtensionUISlot } from './ExtensionUIRegistry';
+import { isValidIntegrationPanelEntry } from './manifest';
 
 export interface ExtensionHookLoaderDependencies {
   /** Test isolation seam; production reloads use the shared registry and enabled database rows. */
@@ -29,9 +30,13 @@ export async function reloadExtensionHooks(dependencies: ExtensionHookLoaderDepe
   for (const fn of functions) {
     const ui = fn.manifest?.ui;
     if (Array.isArray(ui)) for (const item of ui) {
-      if (item && ['sidebar_entry', 'settings_tab', 'chat_card'].includes(item.slot) && item.id && item.label && item.component) {
-        extensionUI.register({ extensionId: `function:${ fn.slug }`, slot: item.slot as ExtensionUISlot, id: item.id, label: item.label, icon: item.icon, component: item.component, order: item.order });
-      }
+      if (!item || !EXTENSION_UI_SLOTS.includes(item.slot) || !item.id || !item.label || !item.component) continue;
+      // Integration panels must name their integration and point at an HTML file the sandboxed frame can show.
+      if (item.slot === 'integration_panel' && !isValidIntegrationPanelEntry(item)) continue;
+      extensionUI.register({
+        extensionId: `function:${ fn.slug }`, slot: item.slot as ExtensionUISlot, id: item.id, label: item.label, icon: item.icon, component: item.component, order: item.order,
+        ...(item.slot === 'integration_panel' ? { integration: String(item.integration).trim() } : {}),
+      });
     }
     const declarations = fn.manifest?.hooks;
     if (!Array.isArray(declarations)) continue;

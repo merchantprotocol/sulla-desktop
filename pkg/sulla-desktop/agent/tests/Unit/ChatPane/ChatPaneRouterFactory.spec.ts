@@ -24,7 +24,7 @@ const store = vi.hoisted(() => ({
 }));
 
 vi.mock('electron', () => ({
-  default:         { app: { isPackaged: true }, BrowserWindow: electron.BrowserWindow },
+  default:         { session: { fromPartition: () => ({}) }, app: { isPackaged: true }, BrowserWindow: electron.BrowserWindow },
   app:             { isPackaged: true },
   BrowserWindow:   electron.BrowserWindow,
   WebContentsView: electron.WebContentsView,
