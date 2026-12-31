@@ -65,9 +65,9 @@ export class OoxmlSpreadsheetCodec implements SpreadsheetCodec {
     if (bytes.length >= 8 && this.startsWith(bytes, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])) {
       if (this.containsUtf16Ascii(bytes, 'EncryptionInfo')) return { reason: 'password-protected', message: 'Password-protected Excel workbooks cannot be opened yet' };
 
-      return { reason: 'legacy-xls', message: 'Legacy .xls workbooks are not supported; save a copy as .xlsx in Excel' };
+      return { reason: 'legacy-xls', message: 'Old .xls format isn\'t supported. Save it as .xlsx in Excel or Numbers, then open that copy.' };
     }
-    if (lowerName.endsWith('.xls')) return { reason: 'legacy-xls', message: 'Legacy .xls workbooks are not supported; save a copy as .xlsx in Excel' };
+    if (lowerName.endsWith('.xls')) return { reason: 'legacy-xls', message: 'Old .xls format isn\'t supported. Save it as .xlsx in Excel or Numbers, then open that copy.' };
     if (!lowerName.endsWith('.xlsx') && !lowerName.endsWith('.xlsm')) return { reason: 'not-a-spreadsheet', message: 'This file is not an .xlsx or .xlsm workbook' };
     if (!bytes.length) return { reason: 'not-a-spreadsheet', message: 'The file is empty and is not an OOXML workbook' };
 

@@ -275,9 +275,17 @@ export class SpreadsheetAgentService {
     const source = typeof metadata.path === 'string' ? metadata.path : typeof metadata.name === 'string' ? metadata.name : '';
     const fileName = source.split('/').at(-1) ?? '';
     if (!fileName || !/\.(?:csv|xlsx|xlsm)$/iu.test(fileName)) {
-      throw new Error(`Files item ${ fileId } is not a supported CSV, XLSX, or XLSM spreadsheet.`);
+      throw new Error(this.unsupportedReason(fileName));
     }
     return fileName;
+  }
+
+  private unsupportedReason(fileName:string):string {
+    const label = fileName ? `"${ fileName }"` : 'This file';
+    if (/\.xls$/iu.test(fileName)) {
+      return `${ label } can't be opened: old .xls format isn't supported. Save it as .xlsx in Excel or Numbers, then try again.`;
+    }
+    return `${ label } isn't a spreadsheet Sulla can open. Use a .xlsx, .xlsm or .csv file.`;
   }
 
   private mime(metadata:SpreadsheetFileMetadata, fileName:string):string {
