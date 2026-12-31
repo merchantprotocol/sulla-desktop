@@ -68,7 +68,12 @@ class BuiltInTailscaleCliProvider implements TailscaleCliProvider {
       this.instancePromise = this.loadModule().then((loaded) => {
         const runtime = loaded as SullaTailscaleModuleContract;
         return runtime.SullaTailscale?.instance() ?? null;
-      }).catch(() => null);
+      }).catch((error: unknown) => {
+        // Reset so the next call retries instead of caching the failure forever.
+        this.instancePromise = null;
+        console.warn('[RemoteAccess] Built-in Tailscale runtime failed to load:', error instanceof Error ? error.message : String(error));
+        return null;
+      });
     }
     return this.instancePromise;
   }
