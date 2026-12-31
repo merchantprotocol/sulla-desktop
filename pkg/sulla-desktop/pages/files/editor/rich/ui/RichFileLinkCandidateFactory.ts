@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { FilesItem } from '../../types';
+import type { FilesItem } from '../../../types';
 import type { RichLinkCandidate } from './RichLinkPopoverModel';
 
 /** Creates safe, collection-relative markdown targets for the Files-first link picker. */

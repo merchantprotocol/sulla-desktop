@@ -102,7 +102,7 @@ export class FuseContentRoutes {
           existingFile:{id:file.id,current_version_id:match??file.current_version_id},message:'Updated through the Files mount'};
         const streamed=await streamUploadChunks(this.config,this.store,uploadInput);
         // Phase 2: a short transaction that only re-checks the version and records metadata.
-        const result=await this.transactions.run('fuse-write-stream',async client=>{
+        const written=await this.transactions.run('fuse-write-stream',async client=>{
           await lockStoredNamespace(client,file.collection_id,file.path);
           // Hold the file row so the head this version is parented on cannot move before it commits.
           await this.writes.lockReplacementFiles(client,[file.id]);
@@ -110,11 +110,14 @@ export class FuseContentRoutes {
           if(current.path!==file.path||current.collection_id!==file.collection_id) throw new HttpError(409,'Files changed concurrently or are busy; retry the write');
           if(match!==undefined&&current.current_version_id!==match) throw new HttpError(409,'Files mount version changed');
           // Without a base the write lands on the locked current head as a new version; history keeps the prior head.
-          const result=await commitStreamedUpload(client,{...uploadInput,existingFile:{id:file.id,current_version_id:current.current_version_id}},streamed);
+          const baseVersionId=current.current_version_id;
+          const result=await commitStreamedUpload(client,{...uploadInput,existingFile:{id:file.id,current_version_id:baseVersionId}},streamed);
           await this.audit.record(request,'fuse-write',result,{versionId:result.current_version_id,publicationStatus:result.publication_status},client);
-          return result;
+          return {result,baseVersionId};
         });
         await completeUploadIntent(this.db,uploadId).catch(()=>undefined);
+        const result=written.result;
+        await this.live.adoptVersion(request,file.id,written.baseVersionId,result.current_version_id,'filesystem');
         const hash=result.source_hash;
         response.setHeader('ETag',`"${result.current_version_id}"`); response.setHeader('X-Sulla-Source-Hash',hash);
         response.json({id:result.id,collectionId:result.collection_id,path:result.path,mime:result.mime,size:result.size,versionId:result.current_version_id,sourceHash:hash,mtimeMs:Date.now()});
@@ -126,6 +129,7 @@ export class FuseContentRoutes {
       const written = await this.contentWrite(request, request.params.id, match, sourceHash, Buffer.from(request.body as Buffer))
         .catch(error => { if (ContentReadFailureLog.isServerFailure(error)) this.contentReadFailures.report(error, { route: 'fuse-write', fileId: request.params.id, versionId: match }); throw error });
       const result = written.result;
+      if(written.baseVersionId!==result.current_version_id)await this.live.adoptVersion(request,result.id,written.baseVersionId,result.current_version_id,'filesystem');
       response.setHeader('ETag',`"${result.current_version_id}"`); response.setHeader('X-Sulla-Source-Hash',written.sourceHash);
       this.metrics?.observeFuseRoute(performance.now() - routeStarted);
       response.json({id:result.id,collectionId:result.collection_id,path:result.path,mime:result.mime,size:result.size,versionId:result.current_version_id,sourceHash:written.sourceHash,mtimeMs:Date.now()});
@@ -169,6 +173,7 @@ export class FuseContentRoutes {
         return result;
       });
       await completeUploadIntent(this.db,uploadId).catch(()=>undefined);
+      await this.live.adoptVersion(request,target.id,target.current_version_id,result.current_version_id,'filesystem');
       this.metrics?.observeFuseRoute(performance.now() - routeStarted);
       const nextHash=streamed.sourceHash;
       response.setHeader('ETag',`"${result.current_version_id}"`); response.setHeader('X-Sulla-Source-Hash',nextHash);
@@ -230,24 +235,25 @@ export class FuseContentRoutes {
     if (stale || (match !== undefined && sourceHash !== undefined) || Number(file.size) === submitted.length) {
       const currentHash = await this.storedContentHash(file.id, file.current_version_id);
       // Identical content (or a replay of an already-committed write) is a no-op; never move the head.
-      if (currentHash === submittedHash) return { result: file, sourceHash: submittedHash };
+      if (currentHash === submittedHash) return { result: file, sourceHash: submittedHash, baseVersionId:file.current_version_id };
       if (stale) throw new HttpError(409, 'Files mount version changed');
       if (match !== undefined && sourceHash !== undefined && sourceHash !== currentHash) throw new HttpError(409, 'Files mount version changed');
     }
     const staged = await this.versions.stage(file.collection_id, submitted);
-    const result = await this.transactions.run('fuse-write', async client => {
+    const written = await this.transactions.run('fuse-write', async client => {
       await lockStoredNamespace(client, file.collection_id, file.path);
       const current = await this.access.requireFile(request, file.id, 'edit', client);
       if (current.path !== file.path || current.collection_id !== file.collection_id)
         throw new HttpError(409, 'Files changed concurrently or are busy; retry the write');
       if (match !== undefined && current.current_version_id !== match) throw new HttpError(409, 'Files mount version changed');
       // versions.insert locks the file row; without a base the new version is parented on that locked head.
-      const written = await this.versions.insert(client, { collectionId: file.collection_id, fileId: file.id, path: file.path, mime: file.mime,
+      const baseVersionId=current.current_version_id;
+      const result = await this.versions.insert(client, { collectionId: file.collection_id, fileId: file.id, path: file.path, mime: file.mime,
         bytes: submitted, staged, actor, createdByType: actor.agentId ? 'agent' : 'agent-run', createdById: actor.agentId ?? actor.jobId ?? actor.userId,
         message: 'Updated through the Files mount', baseVersionId: match });
-      await this.audit.record(request,'fuse-write',written,{versionId:written.current_version_id,publicationStatus:written.publication_status},client);
-      return written;
+      await this.audit.record(request,'fuse-write',result,{versionId:result.current_version_id,publicationStatus:result.publication_status},client);
+      return {result,baseVersionId};
     });
-    return { result, sourceHash: staged.sourceHash };
+    return {result:written.result,sourceHash:staged.sourceHash,baseVersionId:written.baseVersionId};
   }
 }

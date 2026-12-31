@@ -55,17 +55,18 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import type { FilesItem } from './types';
+import type { FilesItem } from '../types';
 import type { EditorCollaboration } from './codeMirror';
 import TextEditingArea from './TextEditingArea.vue';
 import { RichDocumentEngine } from './rich/engine/RichDocumentEngine';
 import { RichMarkdownSchemaFactory } from './rich/ui/RichMarkdownSchemaFactory';
-import { RichBlockMenu, type RichBlockMenuItem } from './rich/ui/RichBlockMenu';
+import RichBlockMenu from './rich/ui/RichBlockMenu.vue';
+import type { RichBlockMenuItem } from './rich/ui/RichBlockMenuModel';
 import RichBlockInsertHandle from './rich/ui/RichBlockInsertHandle.vue';
 import RichEditorToolbar from './rich/ui/RichEditorToolbar.vue';
 import type { RichToolbarCommand } from './rich/ui/RichEditorActions';
 import { RichFileLinkCandidateFactory } from './rich/ui/RichFileLinkCandidateFactory';
-import { RichLinkPopover } from './rich/ui/RichLinkPopover';
+import RichLinkPopover from './rich/ui/RichLinkPopover.vue';
 import type { RichLinkCandidate } from './rich/ui/RichLinkPopoverModel';
 import { RichLocalCollaboration } from './rich/ui/RichLocalCollaboration';
 import { RichDocumentSession, type RichDocumentSessionCallbacks, type RichEditorUiState, type RichLinkRequest } from './rich/ui/RichDocumentSession';

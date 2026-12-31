@@ -16,6 +16,7 @@ import { HttpError } from '../Http/HttpError.js';
 import type { RequestAuditLog } from '../Http/RequestAuditLog.js';
 import { loadFileContent } from '../preview.js';
 import type { AgentWriteRepository } from '../Repositories/AgentWriteRepository.js';
+import type { LiveTextCoordinator } from '../Services/LiveTextCoordinator.js';
 import type { VersionWriter } from '../Services/VersionWriter.js';
 import type { Store } from '../store.js';
 import { lockStoredNamespace } from '../storedNamespace.js';
@@ -36,6 +37,7 @@ export class AgentWriteRoutes {
     private readonly versions:VersionWriter,
     private readonly transactions:TransactionRunner,
     private readonly writes:AgentWriteRepository,
+    private readonly live:LiveTextCoordinator,
     private readonly audit:RequestAuditLog,
   ) {}
 
@@ -89,11 +91,12 @@ export class AgentWriteRoutes {
       if (expectedVersionId !== undefined && (!existing || existing.current_version_id !== expectedVersionId)) {
         throw new HttpError(409, `file version conflict; current version is ${ existing?.current_version_id ?? 'missing' }`);
       }
+      const baseVersionId=existing?.current_version_id;
       const file = await this.versions.insert(client, { collectionId: collection.id, fileId: existing?.id ?? requestedFileId, createFileId: Boolean(requestedFileId && !existing), versionId, path, mime, bytes, staged, actor, createdByType: 'agent-run', createdById: creatorId, message, reviveTrashed: request.body.reviveTrashed === true, baseVersionId: expectedVersionId });
       await this.writes.clearDerivedSources(client, file.id);
       for (const sourceId of derived) { const source = await this.access.fileRow(sourceId, client); await this.writes.addDerivedSource(client, file.id, source.id, actor.jobId ?? actor.agentId!) }
       await this.audit.record(request, 'put', file, { threadId: actor.threadId, agentRunId: actor.jobId }, client);
-      return { file };
+      return { file, baseVersionId };
       });
       if ('prior' in outcome && outcome.prior) {
         // Idempotent replay: compare content outside the transaction (it reads chunks through the pool).
@@ -101,14 +104,17 @@ export class AgentWriteRoutes {
         if (!content?.buffer.equals(bytes)) throw new HttpError(409, 'idempotencyKey was already used for different content');
         return response.status(200).json({ fileId: outcome.prior.fileId, versionId: outcome.prior.versionId, collectionId: collection.id, path });
       }
-      const file = (outcome as { file:any }).file;
+      const saved=outcome as {file:any;baseVersionId?:string};
+      const file = saved.file;
+      if(saved.baseVersionId)await this.live.adoptVersion(request,file.id,saved.baseVersionId,file.current_version_id,'agent');
       response.status(201).json({ fileId: file.id, versionId: file.current_version_id, collectionId: collection.id, path: file.path });
     } catch (error) { next(error) } });
     app.post('/v1/agent-files/:id/append', async(request:RequestWithIdentity, response, next) => { try {
       const text = request.body?.text;
       if (typeof text !== 'string' || !text.length || text.includes('\0')) throw new HttpError(400, 'Nonempty append text is required');
-      const file = await this.append(request, request.params.id, Buffer.from(text, 'utf8'));
-      response.status(201).json({ fileId: file.id, versionId: file.current_version_id, path: file.path });
+      const saved = await this.append(request, request.params.id, Buffer.from(text, 'utf8'));
+      await this.live.adoptVersion(request,saved.file.id,saved.baseVersionId,saved.file.current_version_id,'agent');
+      response.status(201).json({ fileId: saved.file.id, versionId: saved.file.current_version_id, path: saved.file.path });
     } catch (error) {
       if (error instanceof RetryableDatabaseError && error.commitOutcomeUnknown)
         return response.status(503).json({ code: 'APPEND_OUTCOME_UNKNOWN', error: 'Append may have committed. Check the current document before attempting another append; do not retry blindly.' });
@@ -120,7 +126,7 @@ export class AgentWriteRoutes {
     } catch (error) { next(error) } });
   }
 
-  private async append(request:RequestWithIdentity, fileId:string, suffix:Buffer) {
+  private async append(request:RequestWithIdentity, fileId:string, suffix:Buffer):Promise<{file:any;baseVersionId:string}> {
     const actor = this.access.identity(request);
     const limit = 12 * 1024 * 1024;
     let originalPath:string | undefined;
@@ -149,7 +155,7 @@ export class AgentWriteRoutes {
         await this.audit.record(request, 'put', written, { append: true }, client);
         return written;
       });
-      if (file) return file;
+      if (file) return {file,baseVersionId:base.current_version_id};
       // Re-read the winning version and reapply only the original suffix. Never
       // retry a stale materialized replacement with a refreshed token.
     }
