@@ -514,11 +514,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       || rowTotal * columnCount > 250_000 || edit.order.length !== rowTotal) {
       return this.block(edit, 'Sort must cover complete data rows below the header and stay within the safe 250,000-cell limit.', target.info.name);
     }
-    const structuralBlockReason = target.part.structuralEditBlockReason({ op:'insert-rows', index:startRow, count:1 });
-    const hasCellAnchoredStructure = structuralBlockReason !== null
-      && /contains (?:conditionalFormatting|dataValidations|dataValidation|hyperlinks|legacyDrawing)/u.test(structuralBlockReason);
-
-    if (hasCellAnchoredStructure || this.hasCellAnchoredFeatureRelationship(target.info.partName)) {
+    if (this.hasCellAnchoredWorksheetElement(target.info.partName) || this.hasCellAnchoredFeatureRelationship(target.info.partName)) {
       return this.block(edit, "Sorting this sheet would move notes, links or validation rules out of place, so it's blocked.", target.info.name);
     }
     if (target.part.hasUnsupportedMergeData) {
@@ -621,6 +617,19 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     target.overrides = nextOverrides;
 
     return { changed:true };
+  }
+
+  private hasCellAnchoredWorksheetElement(sheetPartName:string):boolean {
+    if (!this.zip.hasPart(sheetPartName)) return false;
+    const anchored = new Set(['conditionalFormatting', 'dataValidations', 'dataValidation', 'hyperlinks', 'hyperlink', 'legacyDrawing']);
+    const tokenizer = new StreamingXmlTokenizer(this.xmlTextCodec.decode(this.zip.readPart(sheetPartName)));
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && anchored.has(token.localName)) return true;
+    }
+
+    return false;
   }
 
   private hasCellAnchoredFeatureRelationship(sheetPartName:string):boolean {
