@@ -4,7 +4,7 @@
 
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
 import type { AgentStateService } from '../AgentStateService';
-import type { AgentJobRemoteLink, AgentJobRemoteLinkRepository } from './AgentJobRemoteLinkRepository';
+import type { AgentJobRemoteLink, AgentJobRemoteLinkRepository } from '../../Repositories/AgentJobRemoteLinkRepository';
 import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
 import type { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteParentThreadId } from './RemoteParentThreadId';

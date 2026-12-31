@@ -2,12 +2,12 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { AgentJobRemoteLinkRepository } from './AgentJobRemoteLinkRepository';
+import { AgentJobRemoteLinkRepository } from '../../Repositories/AgentJobRemoteLinkRepository';
 import type { AgentJobCheckinReceipt } from '../../../database/models/AgentJobMessagingModel';
 import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
 import { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteParentThreadId } from './RemoteParentThreadId';
-import { MacLinkError } from '../../../../main/macLink/MacLinkContract';
+import { MacLinkPort } from './MacLinkPort';
 
 /** Forwards durable E-side check-ins instead of trying to address a fake local parent thread. */
 export class RemoteCheckinForwarder {
@@ -44,7 +44,7 @@ export class RemoteCheckinForwarder {
   async forwardSafely(receipt: AgentJobCheckinReceipt): Promise<boolean> {
     try { return await this.forward(receipt) }
     catch (error) {
-      if (!(error instanceof MacLinkError) || error.code !== 'secret_detected') throw error;
+      if (!MacLinkPort.isErrorCode(error, 'secret_detected')) throw error;
       return this.forward({
         ...receipt,
         checkin: {

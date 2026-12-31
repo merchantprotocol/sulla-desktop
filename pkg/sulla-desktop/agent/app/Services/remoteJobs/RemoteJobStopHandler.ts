@@ -2,11 +2,11 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { AgentJobRemoteLink, AgentJobRemoteLinkRepository } from './AgentJobRemoteLinkRepository';
+import type { AgentJobRemoteLink, AgentJobRemoteLinkRepository } from '../../Repositories/AgentJobRemoteLinkRepository';
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
 import type { AgentJobService } from '../AgentJobService';
 import type { JobWrapUpService } from '../JobWrapUpService';
-import type { RemoteJobInboxRecord } from './RemoteJobInboxRepository';
+import type { RemoteJobInboxRecord } from '../../Repositories/RemoteJobInboxRepository';
 import type { RemoteJobStopBody, RemoteJobStoppedBody } from './RemoteJobProtocol';
 import { RemoteJobProtocol } from './RemoteJobProtocol';
 import type { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';

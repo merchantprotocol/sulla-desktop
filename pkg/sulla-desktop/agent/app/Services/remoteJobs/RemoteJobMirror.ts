@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import type { MacLink, MacLinkEvent } from '../../../../main/macLink/MacLinkContract';
 import { RemoteJobInbox } from './RemoteJobInbox';
 import { RemoteJobInboxProcessor, type RemoteJobInboxHandler } from './RemoteJobInboxProcessor';
-import type { RemoteJobInboxRecord } from './RemoteJobInboxRepository';
+import type { RemoteJobInboxRecord } from '../../Repositories/RemoteJobInboxRepository';
 import type { AgentJobRemoteLink, AgentJobRemoteLinkStore } from '../../Repositories/AgentJobRemoteLinkRepository';
 import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
 import {

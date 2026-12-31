@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { StopPrincipal, type StopPrincipalValue } from '../../ValueObjects/StopPrincipal';
-import type { AgentJobRemoteLink } from './AgentJobRemoteLinkRepository';
+import type { AgentJobRemoteLink } from '../../Repositories/AgentJobRemoteLinkRepository';
 
 /** Authenticated peer identity used only after matching an executor link to the envelope sender. */
 export class RemoteJobPrincipal {

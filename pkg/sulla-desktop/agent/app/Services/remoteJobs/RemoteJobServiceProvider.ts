@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import { MacLinkPort } from './MacLinkPort';
 import type { AgentJobService } from '../AgentJobService';
 import type { AgentStateService } from '../AgentStateService';
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
@@ -12,12 +12,12 @@ import type { AgentJobMessagingRepository } from '../../Repositories/AgentJobMes
 import type { AgentCompletionRecoveryService } from '../AgentCompletionRecoveryService';
 import type { JobWrapUpService } from '../JobWrapUpService';
 import type { JobCompletionDelivery } from '../../../tools/agents/jobDelivery';
-import { AgentJobRemoteLinkRepository } from './AgentJobRemoteLinkRepository';
+import { AgentJobRemoteLinkRepository } from '../../Repositories/AgentJobRemoteLinkRepository';
 import { RemoteCompletionForwarder } from './RemoteCompletionForwarder';
 import { RemoteCheckinForwarder } from './RemoteCheckinForwarder';
 import { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteJobExecutor } from './RemoteJobExecutor';
-import { RemoteJobExecutorRepository, type RemoteJobExecutorRepositoryPort } from './RemoteJobExecutorRepository';
+import { RemoteJobExecutorRepository, type RemoteJobExecutorRepositoryPort } from '../../Repositories/RemoteJobExecutorRepository';
 import type { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
 import { RemoteJobPeerLifecycleObserver } from './RemoteJobPeerLifecycleObserver';
 import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
@@ -62,7 +62,7 @@ export class RemoteJobServiceProvider {
   private started = false;
 
   constructor(private readonly dependencies: RemoteJobServiceDependencies) {
-    const link = dependencies.link ?? (() => MacLinkRegistry.instance());
+    const link = dependencies.link ?? (() => MacLinkPort.instance());
     this.link = link;
     const now = dependencies.now ?? Date.now;
     const authorization = new RemoteJobPeerAuthorization(link);
