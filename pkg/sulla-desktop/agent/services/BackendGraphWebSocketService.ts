@@ -16,8 +16,6 @@ import { InputProducerId } from '../types/InputProducerId';
 import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionHandoff';
 import { ActiveContainerRecoveryRegistry } from '../app/Services/ActiveContainerRecoveryRegistry';
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
-import { AgentCliSelfCheckError } from './AgentContainerCliSelfCheck';
-import { StalledWorkBlockerReporter } from './StalledWorkBlockerReporter';
 import { CapabilityRevocationDetector } from './CapabilityRevocationDetector';
 import { LifecycleReconnectLogger } from './AgentLifecycleLivenessVerifier';
 import { AmbientAgentScope } from './AmbientAgentScope';
@@ -5389,12 +5387,6 @@ export class BackendGraphWebSocketService {
         turnOutcome = 'error';
         turnTimingLifecycle?.setOutcome(turnOutcome);
         console.error(`[BackendGraphWS] Agent execution FAILED on ${ channelId }:`, err);
-        // A woken job with a broken container CLI goes back to parked below; tell its manager why it is blocked.
-        const selfCheck = wakeTurnToRepark ? AgentCliSelfCheckError.find(err) : undefined;
-        if (selfCheck) {
-          await new StalledWorkBlockerReporter().raise(threadId, 'Agent container CLI failed its startup check', selfCheck.message)
-            .catch(error => console.warn('[BackendGraphWS] Could not report the CLI self-check blocker:', error));
-        }
         // The turn is over even though it failed. Keep the graph's lifecycle
         // state accurate independently of execution ownership.
         if (state && isCurrentRun()) {

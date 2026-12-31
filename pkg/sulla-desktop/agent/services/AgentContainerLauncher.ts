@@ -15,8 +15,7 @@ import { AgentLifecycleLivenessVerifier, ContainerOwnershipReleasePolicy, type L
 import { CapabilityRevocationDetector, CapabilityRevocationStreamObserver } from './CapabilityRevocationDetector';
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
 import { AgentContainerEventStream, GuestDockerEventSource, type AgentContainerGoneDetail } from './AgentContainerEventStream';
-import { AgentContainerCliSelfCheck } from './AgentContainerCliSelfCheck';
-import { AgentContainerExecArgs, type AgentContainerExecTarget } from './AgentContainerExecTarget';
+import type { AgentContainerExecTarget } from './AgentContainerExecTarget';
 import { AgentSessionDirectory } from './AgentSessionDirectory';
 import { agentExecutionReadiness } from './AgentExecutionReadiness';
 import { AgentRuntimeWorkloads } from './AgentRuntimeWorkloads';
@@ -2453,12 +2452,6 @@ export async function createAgentContainerLifecycle(
     }
     firstRunTrace('chat', 'agent container started', { provider: run.provider, ...phaseMs, totalMs: Date.now() - launchStartedAt });
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
-    // Every launch, fresh or resumed: an agent whose every tool call would fail never gets a turn.
-    await phase('cliSelfCheck', () => new AgentContainerCliSelfCheck(preparation.guestExec)
-      .run(new AgentContainerExecArgs().dockerExecArgs(binding), [toolSession!.id], launchSignal)).catch(error => {
-      log.warn(`[AgentContainer] ${ containerName } job ${ run.jobId } task ${ run.taskIndex }: ${ (error as Error)?.message ?? String(error) }`);
-      throw error;
-    });
     const abortGraph = (reason: string) => {
       log.warn(`[AgentContainer] ${ containerName } failed: ${ reason }`);
       const graphAbort = run.state.metadata.options?.abort as { abort?: () => void } | undefined;
