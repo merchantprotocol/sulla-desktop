@@ -42,13 +42,22 @@ export class OoxmlSpreadsheetPackageSaver {
           sheet.freeze,
           sheet.columnWidths,
           sheet.mergeChanged ? sheet.mergeRanges : undefined,
+          sheet.columnHidden,
         );
         const original = this.zip.hasPart(sheet.info.partName) ? this.zip.readPart(sheet.info.partName) : null;
 
         if (!this.sameBytes(bytes, original)) changed.set(sheet.info.partName, bytes);
       }
-      if (state.styles?.changed && this.index.parts.stylesName) {
-        changed.set(this.index.parts.stylesName, state.styles.write());
+      if (state.styles?.changed) {
+        const stylesName = this.index.parts.stylesName ?? 'xl/styles.xml';
+
+        changed.set(stylesName, state.styles.write());
+        if (!this.index.parts.stylesName) {
+          const sheets = state.sheets.map(sheet => sheet.info);
+
+          changed.set(this.index.parts.relationshipsName, this.index.writeRelationships(sheets, true));
+          changed.set(this.index.parts.contentTypesName, this.index.writeContentTypes(sheets, true));
+        }
       }
       for (const initial of this.baseState.sheets) {
         if (currentIds.has(initial.info.id)) continue;
@@ -207,7 +216,8 @@ export class OoxmlSpreadsheetPackageSaver {
 
       return sheet.info.id !== original.info.id || sheet.info.name !== original.info.name
         || sheet.info.sheetId !== original.info.sheetId || sheet.info.relationshipId !== original.info.relationshipId
-        || sheet.info.partName !== original.info.partName || sheet.info.hidden !== original.info.hidden;
+        || sheet.info.partName !== original.info.partName || sheet.info.hidden !== original.info.hidden
+        || sheet.info.visibility !== original.info.visibility;
     });
   }
 

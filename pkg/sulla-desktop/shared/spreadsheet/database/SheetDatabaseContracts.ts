@@ -28,6 +28,7 @@ import type { CellValue, SpreadsheetDocument, SpreadsheetEdit } from '../Spreads
 export const SHEET_DB_SCHEMA_SHEET = '_sulla_db';
 export const SHEET_DB_ACTIVITY_SHEET = '_sulla_activity';
 export const SHEET_DB_ROW_ID_HEADER = '_sulla_row_id';
+export const SHEET_DB_LINK_COMPANION_PREFIX = '_sulla_link:';
 export const SHEET_DB_JSON_CHUNK = 30000;
 export const SHEET_DB_SCHEMA_VERSION = 1;
 
@@ -48,6 +49,10 @@ export interface SheetDbColumnOptions {
   /** link: target sheet and the paired back-link column on it (two-way, C2) */
   linkTargetSheetId?: string;
   linkPairColumnId?: string;
+  /** True only on the automatically-created inverse column; link data remains on its owner. */
+  linkBacklink?: boolean;
+  /** Hidden same-row cell containing this owning link column's durable row ids. */
+  linkCompanionColumnId?: string;
   allowMultiple?: boolean;
   /** rollup: link column on this sheet, column on the target sheet, aggregate */
   rollupLinkColumnId?: string;
@@ -66,6 +71,10 @@ export interface SheetDbColumn {
   options: SheetDbColumnOptions;
   /** The column whose text names a row (shown in link chips, cards, calendar). One per sheet. */
   primary?: boolean;
+  /** Last physical index matched against the header, used only after name matching. */
+  lastKnownIndex?: number;
+  /** True when no safe physical column mapping can be found in the current workbook. */
+  unmapped?: boolean;
 }
 
 export interface SheetDbTable {
@@ -107,6 +116,8 @@ export interface SheetDbView {
 /** C7/C8: what one connected HTML page may do with one sheet. Enforced by the bridge, not the page. */
 export interface SheetDbPageGrant {
   id: string;
+  /** Stable Sulla Files identity; pagePath is display-only and can change. */
+  pageFileId: string;
   /** Sulla Files path of the HTML page. */
   pagePath: string;
   sheetId: string;
@@ -132,6 +143,8 @@ export interface SheetDbSchema {
   links: SheetDbLink[];
   views: SheetDbView[];
   pages: SheetDbPageGrant[];
+  /** Recent add-row idempotency keys, retained in-file so submits survive reopen. */
+  recentRequests?: Array<{ requestId: string; rowId: string }>;
 }
 
 export interface SheetDbActor { kind: 'person' | 'agent'; id: string; name: string }
@@ -145,6 +158,8 @@ export interface SheetDbActivityEntry {
   columnId?: string;
   before?: string;
   after?: string;
+  /** C7/M9: idempotency key for the originating submission, when present. */
+  requestId?: string;
   /** Files version id produced by the save that contained this change, when known. */
   versionId?: string;
 }
@@ -223,4 +238,6 @@ export interface SheetDatabase {
 
 export interface SheetDatabaseOpener {
   open(document: SpreadsheetDocument): SheetDatabase;
+  /** Reapply stable row/column-id operations after the caller reopens a newer Files version. */
+  replay?(document: SpreadsheetDocument, operations: readonly SheetDbOperation[], actor: SheetDbActor): { database: SheetDatabase; results: SheetDbResult[] };
 }

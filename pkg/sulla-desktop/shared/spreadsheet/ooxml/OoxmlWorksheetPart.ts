@@ -22,7 +22,7 @@ export interface OoxmlCellNode {
 }
 
 interface OoxmlRowNode { index: number; start: number; closeStart: number; end: number; openingTag: string; closingName: string; selfClosing: boolean }
-interface OoxmlColumnNode { min: number; max: number; start: number; end: number; raw: string; selfClosing: boolean; width?: number }
+interface OoxmlColumnNode { min: number; max: number; start: number; end: number; raw: string; selfClosing: boolean; width?: number; hidden?: boolean }
 interface OoxmlElement { name: string; start: number; openEnd: number; closeStart: number; end: number; openTag: string; selfClosing: boolean }
 interface MutableCell {
   token: XmlToken;
@@ -44,6 +44,7 @@ export class OoxmlWorksheetPart {
   readonly cells = new Map<string, OoxmlCellNode>();
   readonly rows = new Map<number, OoxmlRowNode>();
   readonly columnWidths = new Map<number, number>();
+  readonly columnHidden = new Map<number, boolean>();
   readonly mergeRanges: CellRange[] = [];
   readonly frozen: { rows: number; cols: number };
   hasUnsupportedMergeData = false;
@@ -87,11 +88,12 @@ export class OoxmlWorksheetPart {
     freeze: { rows: number; cols: number } = this.frozen,
     columnWidthOverrides: ReadonlyMap<number, number> = new Map(),
     mergeRanges?: readonly CellRange[],
+    hiddenColumnOverrides: ReadonlyMap<number, boolean> = new Map(),
   ): Uint8Array {
     const freezeChanged = freeze.rows !== this.frozen.rows || freeze.cols !== this.frozen.cols;
     const mergeRangesChanged = mergeRanges !== undefined && !this.sameMergeRanges(mergeRanges, this.mergeRanges);
 
-    if (!overrides.size && !freezeChanged && !columnWidthOverrides.size && !mergeRangesChanged) return new Uint8Array(this.originalBytes);
+    if (!overrides.size && !freezeChanged && !columnWidthOverrides.size && !hiddenColumnOverrides.size && !mergeRangesChanged) return new Uint8Array(this.originalBytes);
     if (this.editSafetyReason) throw new Error(this.editSafetyReason);
     const patches: Array<{ start: number; end: number; replacement: string }> = [];
     const insertions = new Map<string, Array<{ address: CellAddress; cell: SpreadsheetCell }>>();
@@ -193,7 +195,7 @@ export class OoxmlWorksheetPart {
 
     if (mergeRangesChanged) result = this.writeMergedRanges(result, mergeRanges ?? []);
     if (freezeChanged) result = this.writeFreeze(result, freeze);
-    if (columnWidthOverrides.size) result = this.writeColumnWidths(result, columnWidthOverrides);
+    if (columnWidthOverrides.size || hiddenColumnOverrides.size) result = this.writeColumnProperties(result, columnWidthOverrides, hiddenColumnOverrides);
 
     return this.textCodec.encode(result, this.originalBytes);
   }
@@ -474,7 +476,7 @@ export class OoxmlWorksheetPart {
   private parse(): void {
     const tokenizer = new StreamingXmlTokenizer(this.xml);
     let currentRow: OoxmlRowNode | null = null;
-    let currentColumn: { token: XmlToken; min: number; max: number; width?: number } | null = null;
+    let currentColumn: { token: XmlToken; min: number; max: number; width?: number; hidden?: boolean } | null = null;
     let inCols = false;
     let currentCell: MutableCell | null = null;
     let previousRowIndex: number | null = 0;
@@ -496,7 +498,7 @@ export class OoxmlWorksheetPart {
         const width = Number(token.attributes.width);
 
         if (Number.isInteger(min) && Number.isInteger(max) && min > 0 && max >= min) {
-          currentColumn = { token, min, max, ...(Number.isFinite(width) && width > 0 ? { width } : {}) };
+          currentColumn = { token, min, max, ...(Number.isFinite(width) && width > 0 ? { width } : {}), ...(token.attributes.hidden === '1' || token.attributes.hidden === 'true' ? { hidden: true } : {}) };
           if (token.selfClosing) {
             this.addColumn(currentColumn, token.end);
             currentColumn = null;
@@ -746,17 +748,19 @@ export class OoxmlWorksheetPart {
     return name;
   }
 
-  private addColumn(column: { token: XmlToken; min: number; max: number; width?: number }, end: number): void {
+  private addColumn(column: { token: XmlToken; min: number; max: number; width?: number; hidden?: boolean }, end: number): void {
     const node: OoxmlColumnNode = {
       min: column.min, max: column.max, start: column.token.start, end,
       raw: this.xml.slice(column.token.start, end), selfClosing: column.token.selfClosing,
       ...(column.width ? { width: column.width } : {}),
+      ...(column.hidden ? { hidden: true } : {}),
     };
 
     this.columnNodes.push(node);
     if (node.width) {
       for (let index = node.min - 1; index < node.max; index++) this.columnWidths.set(index, this.toPixels(node.width));
     }
+    if (node.hidden) for (let index = node.min - 1; index < node.max; index++) this.columnHidden.set(index, true);
   }
 
   private readFreeze(): { rows: number; cols: number } {
@@ -902,33 +906,46 @@ export class OoxmlWorksheetPart {
     return this.replaceSpan(xml, sheetView.start, sheetView.end, viewXml);
   }
 
-  private writeColumnWidths(xml: string, overrides: ReadonlyMap<number, number>): string {
-    for (const col of overrides.keys()) if (!this.canSetColumnWidth(col)) throw new Error(`Column ${ col + 1 } has overlapping OOXML column definitions`);
-    const targets = [...overrides.entries()].sort((left, right) => left[0] - right[0]);
+  private writeColumnProperties(
+    xml: string,
+    widthOverrides: ReadonlyMap<number, number>,
+    hiddenOverrides: ReadonlyMap<number, boolean>,
+  ): string {
+    const targetColumns = [...new Set([...widthOverrides.keys(), ...hiddenOverrides.keys()])].sort((left, right) => left - right);
+
+    for (const col of targetColumns) if (!this.canSetColumnWidth(col)) throw new Error(`Column ${ col + 1 } has overlapping OOXML column definitions`);
     const consumed = new Set<number>();
     const records: Array<{ min: number; xml: string }> = [];
 
     for (const node of this.columnNodes) {
-      const edits = targets.filter(([col]) => col + 1 >= node.min && col + 1 <= node.max);
+      const edits = targetColumns.filter(col => col + 1 >= node.min && col + 1 <= node.max);
       let cursor = node.min;
 
-      for (const [col, width] of edits) {
+      for (const col of edits) {
         const oneBased = col + 1;
 
         if (cursor < oneBased) records.push({ min: cursor, xml: this.columnRange(node.raw, cursor, oneBased - 1) });
-        const updated = this.setAttribute(this.setAttribute(node.raw, 'min', String(oneBased)), 'max', String(oneBased));
+        let updated = this.setAttribute(this.setAttribute(node.raw, 'min', String(oneBased)), 'max', String(oneBased));
+        const width = widthOverrides.get(col);
 
-        records.push({ min: oneBased, xml: this.setAttribute(this.setAttribute(updated, 'width', this.toExcelWidth(width)), 'customWidth', '1') });
+        if (width !== undefined) updated = this.setAttribute(this.setAttribute(updated, 'width', this.toExcelWidth(width)), 'customWidth', '1');
+        const hidden = hiddenOverrides.get(col);
+
+        if (hidden !== undefined) updated = hidden ? this.setAttribute(updated, 'hidden', '1') : this.removeAttribute(updated, 'hidden');
+        records.push({ min: oneBased, xml: updated });
         consumed.add(col);
         cursor = oneBased + 1;
       }
       if (cursor <= node.max) records.push({ min: cursor, xml: this.columnRange(node.raw, cursor, node.max) });
     }
-    for (const [col, width] of targets) {
+    for (const col of targetColumns) {
       if (consumed.has(col)) continue;
       const oneBased = col + 1;
+      const width = widthOverrides.get(col);
+      const hidden = hiddenOverrides.get(col);
+      const attrs = `${ width !== undefined ? ` width="${ this.toExcelWidth(width) }" customWidth="1"` : '' }${ hidden ? ' hidden="1"' : '' }`;
 
-      records.push({ min: oneBased, xml: `<${ this.elementName('col') } min="${ oneBased }" max="${ oneBased }" width="${ this.toExcelWidth(width) }" customWidth="1"/>` });
+      if (attrs) records.push({ min: oneBased, xml: `<${ this.elementName('col') } min="${ oneBased }" max="${ oneBased }"${ attrs }/>` });
     }
     records.sort((left, right) => left.min - right.min);
     const columns = records.map(record => record.xml).join('');

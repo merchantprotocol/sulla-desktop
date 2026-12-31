@@ -27,6 +27,7 @@ export interface OoxmlSheetState {
   overrides: Map<string, SpreadsheetCell | null>;
   freeze: { rows: number; cols: number };
   columnWidths: Map<number, number>;
+  columnHidden: Map<number, boolean>;
   mergeRanges: CellRange[];
   mergeChanged: boolean;
 }
@@ -88,7 +89,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
       return {
         id: sheet.info.id, name: sheet.info.name, rowCount, colCount,
-        hidden: sheet.info.hidden, readOnly: sheet.info.readOnly,
+        hidden: sheet.info.hidden, visibility: sheet.info.visibility, readOnly: sheet.info.readOnly,
         ...(sheet.freeze.rows || sheet.freeze.cols ? { frozen: { ...sheet.freeze } } : {}),
       };
     });
@@ -194,7 +195,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
       return {
         info:{ ...info }, part, overrides:new Map<string, SpreadsheetCell | null>(),
-        freeze:{ rows:0, cols:0 }, columnWidths:new Map<number, number>(),
+        freeze:{ rows:0, cols:0 }, columnWidths:new Map<number, number>(), columnHidden:new Map<number, boolean>(),
         mergeRanges:part.mergeRanges.map(range => this.copyRange(range)), mergeChanged:false,
       };
     });
@@ -202,7 +203,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     for (const sheet of sheets) sheet.freeze = { ...sheet.part.frozen };
 
     return {
-      sheets, workbookChanged: false, structureChanged: false, styles: this.baseStyles?.clone() ?? null,
+      sheets, workbookChanged: false, structureChanged: false, styles: this.baseStyles?.clone() ?? OoxmlStylesPart.createDefault(),
       charts: this.chartPackage.readCharts(this.index.initialSheets), addedCharts: [],
     };
   }
@@ -224,7 +225,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     return {
       sheets: state.sheets.map(sheet => ({
         info: { ...sheet.info }, part: sheet.part, overrides: new Map(sheet.overrides),
-        freeze: { ...sheet.freeze }, columnWidths: new Map(sheet.columnWidths),
+        freeze: { ...sheet.freeze }, columnWidths: new Map(sheet.columnWidths), columnHidden: new Map(sheet.columnHidden),
         mergeRanges:sheet.mergeRanges.map(range => this.copyRange(range)), mergeChanged:sheet.mergeChanged,
       })),
       workbookChanged: state.workbookChanged,
@@ -259,6 +260,35 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
       return { changed: true };
     }
+    if (edit.op === 'set-cell-value') {
+      if (!this.validAddress(edit.address)) return this.block(edit, 'Cell address is outside Excel worksheet limits');
+      const current = this.readCellFromState(state, sheet, edit.address);
+      if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
+      const next: SpreadsheetCell = {
+        value: this.copyValue(edit.value),
+        ...(current.styleRef === undefined ? {} : { styleRef: current.styleRef }),
+        ...(current.style === undefined ? {} : { style: current.style }),
+      };
+      const key = sheet.part.cellKey(edit.address);
+      const base = sheet.part.cells.get(sheet.part.ref(edit.address))?.cell;
+      let changed = false;
+
+      if (!this.sameCell(next, current)) {
+        if (this.sameCell(next, base)) sheet.overrides.delete(key);
+        else sheet.overrides.set(key, next);
+        changed = true;
+      }
+      if (edit.numberFormat !== undefined) {
+        const styled = this.setStyle(state, sheet, {
+          op: 'set-style', sheetId: edit.sheetId, range: { start: edit.address, end: edit.address }, style: { numberFormat: edit.numberFormat },
+        });
+
+        if (styled.blocked) return styled;
+        changed = changed || styled.changed;
+      }
+
+      return { changed };
+    }
     if (edit.op === 'set-cell-result') {
       if (!this.validAddress(edit.address)) return this.block(edit, 'Cell address is outside Excel worksheet limits');
       const current = this.readCellFromState(state, sheet, edit.address);
@@ -285,6 +315,17 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       if (this.index.hasPackageReferenceToSheet(sheet.info.name)) return this.block(edit, 'This sheet is referenced by a chart or preserved workbook feature and cannot be renamed safely.', sheet.info.name);
       if (sheet.info.name === name) return { changed: false };
       sheet.info.name = name;
+      state.workbookChanged = true;
+
+      return { changed: true };
+    }
+    if (edit.op === 'set-sheet-visibility' || edit.op === 'set-sheet-state') {
+      const visibility = edit.op === 'set-sheet-visibility' ? edit.visibility : edit.state;
+
+      if (!['visible', 'hidden', 'veryHidden'].includes(visibility)) return this.block(edit, 'Sheet visibility must be visible, hidden, or veryHidden', sheet.info.name);
+      if (sheet.info.visibility === visibility) return { changed: false };
+      sheet.info.visibility = visibility;
+      sheet.info.hidden = visibility !== 'visible';
       state.workbookChanged = true;
 
       return { changed: true };
@@ -329,6 +370,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     }
     if (edit.op === 'set-style') return this.setStyle(state, sheet, edit);
     if (edit.op === 'set-col-width') return this.setColumnWidth(sheet, edit);
+    if (edit.op === 'set-col-hidden') return this.setColumnHidden(sheet, edit);
     if (edit.op === 'set-freeze') return this.setFreeze(sheet, edit);
     if (edit.op === 'merge' || edit.op === 'unmerge') return this.applyMergeEdit(state, sheet, edit);
     if (edit.op === 'add-chart') return this.addChart(state, sheet, edit);
@@ -422,12 +464,12 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     while (this.zip.hasPart(partName) || state.sheets.some(sheet => sheet.info.partName === partName)) partName = `xl/worksheets/sheet${ ++partNumber }.xml`;
     const info: OoxmlSheetInfo = {
       id: sheetId, name, sheetId, relationshipId: `rId${ relationshipNumber }`, partName,
-      hidden: false, readOnly: false, originalTag: '', isNew: true,
+      hidden: false, visibility: 'visible', readOnly: false, originalTag: '', isNew: true,
     };
     const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData></sheetData></worksheet>';
     const part = new OoxmlWorksheetPart(new TextEncoder().encode(xml), [], this.formulas);
     const newSheet: OoxmlSheetState = {
-      info, part, overrides: new Map(), freeze: { rows: 0, cols: 0 }, columnWidths: new Map(), mergeRanges:[], mergeChanged:false,
+      info, part, overrides: new Map(), freeze: { rows: 0, cols: 0 }, columnWidths: new Map(), columnHidden: new Map(), mergeRanges:[], mergeChanged:false,
     };
     const nextSheets = [...state.sheets];
 
@@ -466,7 +508,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
     try {
       for (const sheet of state.sheets) {
-        const materialized = sheet.part.write(sheet.overrides, sheet.freeze, sheet.columnWidths);
+        const materialized = sheet.part.write(sheet.overrides, sheet.freeze, sheet.columnWidths, undefined, sheet.columnHidden);
         const source = new OoxmlWorksheetPart(materialized, this.index.parts.sharedStrings, this.formulas);
 
         if (sheet !== target) {
@@ -488,6 +530,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
         sheet.overrides.clear();
         sheet.freeze = { ...sheet.part.frozen };
         sheet.columnWidths.clear();
+        sheet.columnHidden.clear();
         changed = true;
       }
     }
@@ -753,6 +796,20 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     if (currentWidth === edit.width) return { changed: false };
     if (edit.width === originalWidth) sheet.columnWidths.delete(edit.col);
     else sheet.columnWidths.set(edit.col, edit.width);
+
+    return { changed: true };
+  }
+
+  private setColumnHidden(
+    sheet: OoxmlSheetState,
+    edit: Extract<SpreadsheetEdit, { op: 'set-col-hidden' }>,
+  ): { changed: boolean; blocked?: SpreadsheetBlockedEdit } {
+    if (!Number.isInteger(edit.col) || edit.col < 0 || edit.col >= 16_384) return this.block(edit, 'Column is outside Excel worksheet limits');
+    const current = sheet.columnHidden.get(edit.col) ?? sheet.part.columnHidden.get(edit.col) ?? false;
+
+    if (current === edit.hidden) return { changed: false };
+    if (!sheet.part.canSetColumnWidth(edit.col)) return this.block(edit, 'Overlapping OOXML column definitions make this visibility edit ambiguous', sheet.info.name);
+    sheet.columnHidden.set(edit.col, edit.hidden);
 
     return { changed: true };
   }
