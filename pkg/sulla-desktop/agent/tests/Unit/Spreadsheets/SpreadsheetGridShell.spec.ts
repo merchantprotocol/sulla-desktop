@@ -86,3 +86,38 @@ describe('S4 · Shell shortcuts: Cmd-Z, Shift-Cmd-Z, Ctrl-Y, Cmd-S (whole Shell 
   });
 
 });
+
+describe('S4 · Backspace and Delete clear the selection and undo in one step (whole Shell mounted; the Shell binds the keys)', () => {
+  // risk: data loss / data accuracy — Backspace on a selected cell must clear the saved value the way
+  // Google Sheets does, and the clear must itself be undoable from the keyboard.
+  it('Backspace on a selected cell clears it in the document, Cmd-Z brings it back, and Cmd-S saves the clear', async() => {
+    const g = grid = await SpreadsheetGridHarness.csv('name,qty\nalpha,1\nbeta,2\n', ports).mountShell();
+
+    await g.select(1, 0);
+    await g.press('Backspace', {}, g.focusedGrid());
+    expect(g.stored(1, 0)).toBe('');
+    expect(g.stored(2, 0)).toBe('beta');
+
+    await g.undo();
+    expect(g.stored(1, 0)).toBe('alpha');
+    await g.redo();
+    expect(g.stored(1, 0)).toBe('');
+
+    await g.press('s', { meta: true }, g.focusedGrid());
+    await g.settle(300);
+    expect(new TextDecoder().decode(g.port.currentBytes)).toContain(',1');
+    expect(new TextDecoder().decode(g.port.currentBytes)).not.toContain('alpha');
+  });
+
+  // risk: data loss — one Delete is one user action, so one Cmd-Z must bring the value back
+  it('Delete on a selected cell clears it, and a single Cmd-Z brings it back', async() => {
+    const g = grid = await SpreadsheetGridHarness.csv('name,qty\nalpha,1\nbeta,2\n', ports).mountShell();
+
+    await g.select(1, 0);
+    await g.press('Delete', {}, g.focusedGrid());
+    expect(g.stored(1, 0)).toBe('');
+
+    await g.undo();
+    expect(g.stored(1, 0)).toBe('alpha');
+  });
+});

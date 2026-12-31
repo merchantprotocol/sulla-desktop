@@ -192,13 +192,8 @@ describe('S4 · Delete clears values not formatting; undo/redo every action (con
     expect(new TextDecoder().decode(g.port.currentBytes)).toContain('alpha,,\nbravo,,\ncharlie,2,4');
   });
 
-  it('Backspace clears the selected value too', async() => {
-    const g = await openCsv();
-
-    await g.select(1, 0);
-    await g.press('Backspace');
-    expect(g.stored(1, 0)).toBe('');
-  });
+  // Backspace is bound by SpreadsheetEditorShell.vue's window keydown listener (Univer has no
+  // Backspace-clears binding), so its test mounts the whole Shell: see SpreadsheetGridShell.spec.ts.
 
   // risk: data loss — undo must restore the document (and so the saved file), not just the pixels
   it('undo/redo replays a typed edit, a sort, a deleted column and bold, in order, into the saved document', async() => {
