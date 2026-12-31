@@ -80,6 +80,11 @@ export class FileContentWriteRoutes {
       const expectedContentHash = request.header('x-sulla-content-hash')?.toLowerCase();
       if (expectedContentHash !== undefined && !/^[a-f0-9]{64}$/.test(expectedContentHash)) throw new HttpError(400, 'valid x-sulla-content-hash is required');
       const baseVersionId = typeof request.query.baseVersionId === 'string' ? request.query.baseVersionId : undefined;
+      const requestedMessage = request.query.message;
+      if (requestedMessage !== undefined && (typeof requestedMessage !== 'string' || !requestedMessage.trim() || requestedMessage.length > 200 || /[\u0000-\u001f\u007f]/u.test(requestedMessage))) {
+        throw new HttpError(400, 'valid spreadsheet version message required');
+      }
+      const versionMessage = typeof requestedMessage === 'string' ? requestedMessage.trim() : 'Uploaded';
       const conflict = (current:any) => response.status(409).json({ code: 'VERSION_CONFLICT', error: 'The Files version this upload was based on is no longer current.', currentVersionId: current?.current_version_id ?? null });
       const authorize = async(row:any,client:pg.Pool|pg.PoolClient=this.db) => {
         if (row) { await assertUnprotectedFile(client, row); try { await this.access.requirePath(request, collectionId, path, 'edit',client) } catch (error:any) { if (error.status !== 403) throw error; await this.access.requireFile(request, row.id, 'edit',client) } }
@@ -101,7 +106,7 @@ export class FileContentWriteRoutes {
       const existing = await this.writes.lockFileAt(client, collectionId, path);
       if (existing?.id !== before?.id) await authorize(existing,client); else if (existing) await assertUnprotectedFile(client, existing);
       if (existing?.id !== before?.id || (existing && ((baseVersionId && existing.current_version_id !== baseVersionId) || existing.deleted_at))) { return {conflict:existing} }
-      const file = await commitStreamedUpload(client, { uploadId, collectionId, path, mime: request.header('content-type') ?? 'application/octet-stream', expectedBytes, actor, body: request, intentDb: this.db, existingFile: existing ? { id: existing.id, current_version_id: baseVersionId ?? existing.current_version_id } : undefined, message: 'Uploaded' }, streamed);
+      const file = await commitStreamedUpload(client, { uploadId, collectionId, path, mime: request.header('content-type') ?? 'application/octet-stream', expectedBytes, actor, body: request, intentDb: this.db, existingFile: existing ? { id: existing.id, current_version_id: baseVersionId ?? existing.current_version_id } : undefined, message: versionMessage }, streamed);
       await this.audit.record(request,'upload',file,{},client);
       return {file}; });
       if(!outcome.file)return conflict(outcome.conflict); const file=outcome.file;

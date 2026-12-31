@@ -21,7 +21,7 @@ export interface SpreadsheetFileRead {
 export interface SpreadsheetFileSaveRequest {
   fileRef:SpreadsheetFileRef;
   bytes:Uint8Array;
-  baseVersionId?:string;
+  baseVersionId:string;
   message?:string;
 }
 
@@ -41,7 +41,7 @@ export interface SpreadsheetFileWatchHandle {
 /** Adapter seam for Desktop now and a Files web implementation later. */
 export interface SpreadsheetFileIoPort {
   read(fileRef:SpreadsheetFileRef):Promise<SpreadsheetFileRead>;
-  save(fileRef:SpreadsheetFileRef, bytes:Uint8Array, baseVersion:string):Promise<SpreadsheetFileSaveResult>;
+  save(fileRef:SpreadsheetFileRef, bytes:Uint8Array, baseVersion:string, message?:string):Promise<SpreadsheetFileSaveResult>;
   watch(fileRef:SpreadsheetFileRef, baseVersion:string, onChange:(change:SpreadsheetFileChange)=>void):SpreadsheetFileWatchHandle;
 }
 
@@ -101,17 +101,18 @@ export class SpreadsheetFileGateway {
   }
 
   save(request:SpreadsheetFileSaveRequest):Promise<SpreadsheetFileSaveResult>;
-  save(fileRef:SpreadsheetFileRef, bytes:Uint8Array, baseVersion:string):Promise<SpreadsheetFileSaveResult>;
-  async save(fileRefOrRequest:SpreadsheetFileRef | SpreadsheetFileSaveRequest, bytes?:Uint8Array, baseVersion?:string):Promise<SpreadsheetFileSaveResult> {
+  save(fileRef:SpreadsheetFileRef, bytes:Uint8Array, baseVersion:string, message?:string):Promise<SpreadsheetFileSaveResult>;
+  async save(fileRefOrRequest:SpreadsheetFileRef | SpreadsheetFileSaveRequest, bytes?:Uint8Array, baseVersion?:string, message?:string):Promise<SpreadsheetFileSaveResult> {
     const request = 'bytes' in fileRefOrRequest ? fileRefOrRequest as SpreadsheetFileSaveRequest : undefined;
     const fileRef = request?.fileRef ?? fileRefOrRequest as SpreadsheetFileRef;
     const saveBytes = request?.bytes ?? bytes;
     const version = request?.baseVersionId ?? baseVersion;
-    if (!version) throw new Error('Spreadsheet saves require the version that was opened.');
+    const description = request?.message ?? message;
+    if (typeof version !== 'string' || !version.trim()) throw new Error('Spreadsheet saves require the version that was opened.');
     if (!(saveBytes instanceof Uint8Array)) throw new Error('Spreadsheet saves require binary bytes.');
     const key = this.key(fileRef);
     const resolvedMime = this.mimes.get(key) ?? fileRef.mime;
-    const result = await this.port.save(resolvedMime ? { ...fileRef, mime:resolvedMime } : fileRef, saveBytes, version);
+    const result = await this.port.save(resolvedMime ? { ...fileRef, mime:resolvedMime } : fileRef, saveBytes, version, description);
     if ('conflict' in result) return result;
     if (typeof result.version !== 'string' || !result.version) throw new Error('Files did not return the saved spreadsheet version.');
     this.versions.set(key, result.version);

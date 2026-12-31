@@ -17,6 +17,7 @@ interface SpreadsheetBytesSaveInput {
   path:string;
   mime?:string;
   baseVersionId:string;
+  message?:string;
   data:Uint8Array;
 }
 
@@ -73,6 +74,7 @@ export class SullaFilesIpcSpreadsheetHandlers {
       path:input.path,
       baseVersionId:input.baseVersionId,
     });
+    if (input.message) query.set('message', input.message);
     const response = await this.api.client.request(`/v1/files/upload?${ query }`, {
       method:'PUT',
       headers:{
@@ -209,7 +211,10 @@ export class SullaFilesIpcSpreadsheetHandlers {
   private validateSaveInput(input:SpreadsheetBytesSaveInput):void {
     if (!input || !SULLA_FILES_UUID.test(input.fileId) || !SULLA_FILES_UUID.test(input.collectionId)
       || !SULLA_FILES_UUID.test(input.baseVersionId) || typeof input.path !== 'string' || !input.path.trim()
-      || !(input.data instanceof Uint8Array)) throw new Error('Invalid spreadsheet save input.');
+      || !(input.data instanceof Uint8Array)
+      || (input.message !== undefined && (typeof input.message !== 'string' || !input.message.trim() || input.message.length > 160 || /[\u0000-\u001f\u007f]/u.test(input.message)))) {
+      throw new Error('Invalid spreadsheet save input.');
+    }
   }
 
   private validateWatchInput(input:SpreadsheetWatchInput):void {

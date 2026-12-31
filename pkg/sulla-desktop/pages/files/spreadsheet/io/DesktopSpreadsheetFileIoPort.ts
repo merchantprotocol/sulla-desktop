@@ -51,13 +51,14 @@ export class DesktopSpreadsheetFileIoPort implements SpreadsheetFileIoPort {
     };
   }
 
-  async save(fileRef:SpreadsheetFileRef, bytes:Uint8Array, baseVersion:string):Promise<SpreadsheetFileSaveResult> {
+  async save(fileRef:SpreadsheetFileRef, bytes:Uint8Array, baseVersion:string, message?:string):Promise<SpreadsheetFileSaveResult> {
     const result = await this.ipc.invoke('sulla-files:spreadsheet-save-bytes', {
       fileId:fileRef.fileId,
       collectionId:fileRef.collectionId,
       path:fileRef.path,
       mime:fileRef.mime ?? 'application/octet-stream',
       baseVersionId:baseVersion,
+      ...(message ? { message } : {}),
       data:bytes,
     }) as SpreadsheetSaveIpcResult;
     if (result.conflict) {

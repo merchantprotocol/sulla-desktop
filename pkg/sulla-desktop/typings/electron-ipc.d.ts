@@ -883,7 +883,7 @@ export interface IpcMainInvokeEvents {
   'sulla-files:live-sync': (input:{peerId:string;message:string}) => {message?:string|null;error?:string};
   'sulla-files:live-leave': (input:{peerId:string}) => {error?:string};
   'sulla-files:preview':         (input: { fileId: string; versionId?: string; thumbnail?: boolean }) => { mime: string; data: Uint8Array };
-  'sulla-files:spreadsheet-save-bytes': (input: { fileId:string; collectionId:string; path:string; mime?:string; baseVersionId:string; data:Uint8Array }) => { version:string } | { conflict:{ currentVersion:string | null } };
+  'sulla-files:spreadsheet-save-bytes': (input: { fileId:string; collectionId:string; path:string; mime?:string; baseVersionId:string; message?:string; data:Uint8Array }) => { version:string } | { conflict:{ currentVersion:string | null } };
   'sulla-files:spreadsheet-watch-start': (input: { watchId:string; fileId:string; collectionId:string; path:string; baseVersionId:string }) => { watchId:string };
   'sulla-files:spreadsheet-watch-stop': (input: { watchId:string }) => { stopped:boolean };
   'sulla-files:save-content':    (input: { fileId: string; baseVersionId: string; content: string }) => import('@pkg/sulla-desktop/pages/files/types').FilesSaveSuccess | { conflict: import('@pkg/sulla-desktop/pages/files/types').FilesSaveConflict };
