@@ -65,7 +65,7 @@ export class RemoteJobStateForwarder {
         console.warn(`[RemoteJobStateForwarder] job.state send failed for ${ next.jobId }#${ taskIndex }:`, error);
       }
       if (task.status === 'stopped' && oldTask?.status !== 'stopped') {
-        await this.sendStopReceipt(next, taskIndex, task.stoppedBy, link);
+        await this.sendStopReceipt(next, taskIndex, stoppedBy, link);
       }
     }
   }
@@ -92,7 +92,7 @@ export class RemoteJobStateForwarder {
     await this.sender.send(link.peerDeviceId, 'job.state', body, {
       id: this.ids.create(`${ job.jobId }:${ taskIndex }:sync-state:${ task.status }:${ job.status }:${ at }`),
     });
-    if (task.status === 'stopped') await this.sendStopReceipt(job, taskIndex, task.stoppedBy, link);
+    if (task.status === 'stopped') await this.sendStopReceipt(job, taskIndex, task.stoppedBy ?? job.stoppedBy, link);
   }
 
   private async sendStopReceipt(job: AgentJob, taskIndex: number, stoppedBy: AgentJob['stoppedBy'] | AgentJob['tasks'][number]['stoppedBy'], link: AgentJobRemoteLink): Promise<void> {
