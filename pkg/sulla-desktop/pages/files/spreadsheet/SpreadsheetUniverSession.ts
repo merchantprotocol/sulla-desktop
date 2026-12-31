@@ -58,7 +58,7 @@ export class SpreadsheetUniverSession {
     const created = createUniver({
       locale:LocaleType.EN_US,
       locales:{ [LocaleType.EN_US]:SheetsCoreEnUS },
-      presets:[UniverSheetsCorePreset({ container, header:false, toolbar:false, footer:false, formulaBar:false, contextMenu:false })],
+      presets:[UniverSheetsCorePreset({ container, header:true, toolbar:false, footer:false, formulaBar:true, contextMenu:false })],
     });
     this.univer = created.univer;
     this.univerAPI = created.univerAPI;
@@ -197,6 +197,14 @@ export class SpreadsheetUniverSession {
     }
   }
 
+  mergeSelection():boolean {
+    return this.changeMerge('merge');
+  }
+
+  unmergeSelection():boolean {
+    return this.changeMerge('unmerge');
+  }
+
   insertRows():boolean {
     return this.changeStructure('insert-rows');
   }
@@ -246,6 +254,10 @@ export class SpreadsheetUniverSession {
     const edit = this.sortFilter.createSortEdit(this.adapterDocument(), sheet.getSheetId(), sortColumn, direction);
 
     if (!edit) return true;
+    if (sheet.getMergedRanges().some(merged => this.rangesIntersect(merged.getRange(), edit.range))) {
+      this.reportError('Sorting rows that intersect a merged cell is blocked. Unmerge the cells before sorting.');
+      return false;
+    }
     const before = this.adapter.rangeData(edit.sheetId, edit.range);
 
     if (!this.applyEdits([edit])) return false;
@@ -451,6 +463,7 @@ export class SpreadsheetUniverSession {
     try {
       if (intent === 'undo') this.workbook.undo();
       else this.workbook.redo();
+      this.syncMergedRanges();
       return true;
     }
     catch (error) {
@@ -460,6 +473,83 @@ export class SpreadsheetUniverSession {
     finally {
       this.historyIntent = undefined;
     }
+  }
+
+  private changeMerge(operation:'merge' | 'unmerge'):boolean {
+    if (this.disposed) return false;
+    const sheet = this.workbook.getActiveSheet();
+    const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+    const bounds = selected?.getRange();
+
+    if (!selected || !bounds) {
+      this.reportError('Select a cell or range before changing merged cells.');
+      return false;
+    }
+    const edit = this.adapter.mergeEdit(sheet.getSheetId(), bounds, operation);
+    const refusal = this.document.check(edit);
+
+    if (refusal) {
+      this.reportError(refusal.reason);
+      return false;
+    }
+    try {
+      if (operation === 'merge') selected.merge({ defaultMerge:true });
+      else selected.breakApart();
+      if (operation === 'merge' && !selected.isMerged()) {
+        this.reportError('Univer did not apply the selected merge.');
+        return false;
+      }
+      return this.applyEdits([edit]);
+    }
+    catch (error) {
+      this.reportError(this.errorMessage(error));
+      return false;
+    }
+  }
+
+  private syncMergedRanges():void {
+    const edits:SpreadsheetEdit[] = [];
+
+    for (const summary of this.document.sheets) {
+      const sheet = this.workbook.getSheetBySheetId(summary.id);
+
+      if (!sheet) continue;
+      const sheetId = summary.id;
+      const current = this.document.getMergedRanges?.(sheetId) ?? [];
+      const actual = sheet.getMergedRanges().map(range => {
+        const bounds = range.getRange();
+
+        return {
+          start:{ row:bounds.startRow, col:bounds.startColumn },
+          end:{ row:bounds.endRow, col:bounds.endColumn },
+        };
+      });
+
+      edits.push(
+        ...current.filter(range => !actual.some(candidate => this.sameRange(range, candidate)))
+          .map(range => ({ op:'unmerge' as const, sheetId, range })),
+        ...actual.filter(range => !current.some(candidate => this.sameRange(range, candidate)))
+          .map(range => ({ op:'merge' as const, sheetId, range })),
+      );
+    }
+
+    if (edits.length) this.applyEdits(edits);
+  }
+
+  private rangesIntersect(
+    left:{ startRow:number; startColumn:number; endRow:number; endColumn:number },
+    right:{ start:{ row:number; col:number }; end:{ row:number; col:number } },
+  ):boolean {
+    return left.startRow <= right.end.row && left.endRow >= right.start.row
+      && left.startColumn <= right.end.col && left.endColumn >= right.start.col;
+  }
+
+  private sameRange(
+    left:{ start:{ row:number; col:number }; end:{ row:number; col:number } },
+    right:{ start:{ row:number; col:number }; end:{ row:number; col:number } },
+  ):boolean {
+    return left.start.row === right.start.row && left.start.col === right.start.col
+      && left.end.row === right.end.row && left.end.col === right.end.col;
   }
 
   private filterDisplayValues(sheetId:string):ReadonlyMap<number, readonly string[]> {

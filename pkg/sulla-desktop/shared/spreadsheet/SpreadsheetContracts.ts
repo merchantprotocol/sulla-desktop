@@ -88,6 +88,8 @@ export interface SpreadsheetWorkbookView {
   readonly preserved: readonly PreservedFeature[];
   /** Supported native charts attached to workbook sheets. */
   readonly charts?: readonly SpreadsheetChart[];
+  /** Native merged-cell ranges, when the file format can represent them. */
+  getMergedRanges?(sheetId: string): readonly CellRange[];
   /** Human-readable warnings, e.g. CSV encoding ambiguity (Latin-1 vs Windows-1252). */
   readonly warnings: readonly string[];
   readCell(sheetId: string, address: CellAddress): SpreadsheetCell;

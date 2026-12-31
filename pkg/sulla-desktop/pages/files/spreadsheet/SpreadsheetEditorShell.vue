@@ -48,6 +48,18 @@
       </label>
       <button type="button" @click="applyStyle({ wrap: true })">Wrap</button>
       <button type="button" @click="applyStyle({ wrap: false })">Unwrap</button>
+      <span class="spreadsheet-merge-actions" :title="mergeTooltip">
+        <button
+          type="button"
+          :disabled="state.loading || !supportsMerges || !activeSheet || activeSheetReadOnly"
+          @click="controller.mergeSelection()"
+        >Merge</button>
+        <button
+          type="button"
+          :disabled="state.loading || !supportsMerges || !activeSheet || activeSheetReadOnly"
+          @click="controller.unmergeSelection()"
+        >Unmerge</button>
+      </span>
       <label>Column px <input v-model.number="columnWidth" aria-label="Column width in pixels" type="number" min="6" max="1790" /></label>
       <button type="button" @click="applyColumnWidth">Set width</button>
       <label>Freeze rows <input v-model.number="freezeRows" aria-label="Frozen row count" type="number" min="0" max="1048575" /></label>
@@ -236,6 +248,8 @@ const activeSheet = computed(() => state.value.sheets.find(sheet => sheet.id ===
 const activeVisibleSheetIndex = computed(() => visibleSheets.value.findIndex(sheet => sheet.id === state.value.activeSheetId));
 const activeSheetReadOnly = computed(() => activeSheet.value?.readOnly ?? false);
 const supportsSheetStructure = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFile.path));
+const supportsMerges = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFile.path));
+const mergeTooltip = computed(() => supportsMerges.value ? 'Merge or unmerge selected cells' : 'Merging needs an Excel file');
 const fallbackName = computed(() => props.documentFile.path.split('/').at(-1) || 'Spreadsheet');
 onMounted(() => {
   window.addEventListener('keydown', onKeydown, true);
@@ -370,8 +384,15 @@ function runSort(direction:SpreadsheetSortDirection, column?:number):void {
   const name = column === undefined ? state.value.sortFilter.selectedColumnLabel
     : state.value.sortFilter.columns.find(item => item.index === column)?.label ?? `Column ${ column + 1 }`;
 
-  if (!controller.sortColumn(direction, column)) return;
-  toastMessage.value = `Sorted by ${ name }. Undo with ⌘Z.`;
+  if (!controller.sortColumn(direction, column)) {
+    if (state.value.error.toLocaleLowerCase('en-US').includes('merged')) showToast(state.value.error);
+    return;
+  }
+  showToast(`Sorted by ${ name }. Undo with ⌘Z.`);
+}
+
+function showToast(message:string):void {
+  toastMessage.value = message;
   if (toastTimer !== undefined) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => { toastMessage.value = ''; }, 2600);
 }
@@ -470,6 +491,12 @@ function onGridWheel(event:WheelEvent):void {
 
 .spreadsheet-format-toolbar input[type="number"] {
   width: 70px;
+}
+
+.spreadsheet-merge-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .spreadsheet-sort-toast {
