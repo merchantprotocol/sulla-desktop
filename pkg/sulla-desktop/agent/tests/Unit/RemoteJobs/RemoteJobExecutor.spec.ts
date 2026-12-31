@@ -104,14 +104,25 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     return { provider, shutdown, rebind };
   }
 
-  const spawn = (requestId: string, from = parent) => from.send('E', 'jobs', 'job.spawn', {
+  /**
+   * The stand-in link strands an envelope sent while the previous one is still being
+   * handled, so each send waits until the executor has saved and consumed it.
+   */
+  const consumed = async(from: LoopbackMacLink) => vi.waitFor(
+    async() => expect(await executor.pending(from.localDeviceId())).toBe(0), { interval: 5 });
+  const deliver = async(from: LoopbackMacLink, type: string, body: object, options: { id: string }) => {
+    await from.send('E', 'jobs', type, body, options);
+    await consumed(from);
+  };
+
+  const spawn = (requestId: string, from = parent) => deliver(from, 'job.spawn', {'E', 'jobs', 'job.spawn', {
     v: 1,
     requestId,
     parent: { deviceId: from.localDeviceId(), jobId: 'parent-job', taskIndex: 0, threadId: 'thread-p', depth: 0 },
     task: { taskIndex: 0, prompt: 'synthetic task' },
   }, { id: `spawn-${ from.localDeviceId() }-${ requestId }` });
 
-  const stop = (from: LoopbackMacLink, stopId: string, target: { remoteJobId?: string; requestId?: string }) => from.send('E', 'jobs', 'job.stop', {
+  const stop = (from: LoopbackMacLink, stopId: string, target: { remoteJobId?: string; requestId?: string }) => deliver(from, 'job.stop', {
     v: 1, stopId, ...target, parentDeviceId: from.localDeviceId(), mode: 'now', reason: 'test', sentAt: new Date().toISOString(),
   }, { id: stopId });
 
@@ -128,7 +139,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     return { peerDeviceId: 'P', peerEpoch: row.peer_epoch as string, peerKeyFingerprint: peer.keyFingerprint, peerPairedAt: peer.pairedAt };
   }
 
-  const message = (from: LoopbackMacLink, messageId: string, requestId: string, extra: object = {}) => from.send('E', 'jobs', 'job.message', {
+  const message = (from: LoopbackMacLink, messageId: string, requestId: string, extra: object = {}) => deliver(from, 'job.message', {
     v: 1, parentDeviceId: from.localDeviceId(), requestId, messageId, text: `synthetic ${ messageId }`, fromLabel: 'parent', ...extra,
   }, { id: messageId });
 
@@ -310,7 +321,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     await spawn('req-1');
     await vi.waitFor(() => expect(launched).toEqual(['exec-1']));
 
-    await parent.send('E', 'jobs', 'job.spawn', {
+    await deliver(parent, 'job.spawn', {
       v: 1,
       requestId: 'req-1',
       parent: { deviceId: 'P', jobId: 'parent-job', taskIndex: 0, threadId: 'thread-p', depth: 0 },

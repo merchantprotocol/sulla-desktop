@@ -7,7 +7,7 @@ import '../../Support/TestHomeEnv';
 import { describe, expect, it, vi } from 'vitest';
 
 import { RemoteJobInboxProcessor } from '../../../app/Services/remoteJobs/RemoteJobInboxProcessor';
-import type { RemoteJobInboxRecord } from '../../../app/Services/remoteJobs/RemoteJobInboxRepository';
+import type { RemoteJobInboxRecord } from '../../../app/Repositories/RemoteJobInboxRepository';
 
 vi.mock('electron', () => {
   const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false };
@@ -21,7 +21,8 @@ class MemoryInbox {
   private sequence = 0;
 
   add(envelopeId: string, type: string, peerDeviceId = 'E'): void {
-    this.rows.push({ envelopeId, type, peerDeviceId, sequence: ++this.sequence, body: {}, receivedAt: '', attempts: 0 });
+    this.rows.push({ envelopeId, type, peerDeviceId, sequence: ++this.sequence, body: {}, receivedAt: '', attempts: 0,
+      peerEpoch: null, peerKeyFingerprint: null, peerPairedAt: null });
   }
 
   async nextPerPeer(urgent: boolean, excluded: readonly string[] = []) {

@@ -86,7 +86,8 @@ dbDescribe('remote job persistence', () => {
     await vi.waitFor(async() => expect(await inbox.nextPerPeer(false)).toHaveLength(1));
     receiver.stop();
     // The sender never saw the ack and delivers the same envelope again.
-    expect(await inbox.insert({ envelopeId: 'envelope-1', peerDeviceId: 'E', sequence: 1, type: 'job.checkin', body: {}, receivedAt: 0 })).toBe(false);
+    expect(await inbox.insert({ envelopeId: 'envelope-1', peerDeviceId: 'E',
+      peerEpoch: 'epoch', peerKeyFingerprint: 'fp-E', peerPairedAt: 1, sequence: 1, type: 'job.checkin', body: {}, receivedAt: 0 })).toBe(false);
 
     const handled: string[] = [];
     const restarted = new RemoteJobInboxProcessor(inbox);

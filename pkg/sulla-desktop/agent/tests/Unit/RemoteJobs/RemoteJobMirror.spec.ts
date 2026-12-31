@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { JobWrapUpService } from '../../../app/Services/JobWrapUpService';
 import { RemoteJobInbox } from '../../../app/Services/remoteJobs/RemoteJobInbox';
 import { RemoteJobInboxProcessor } from '../../../app/Services/remoteJobs/RemoteJobInboxProcessor';
-import type { RemoteJobInboxRecord } from '../../../app/Services/remoteJobs/RemoteJobInboxRepository';
+import type { RemoteJobInboxRecord } from '../../../app/Repositories/RemoteJobInboxRepository';
 import { RemoteJobMirror } from '../../../app/Services/remoteJobs/RemoteJobMirror';
 import { RemoteMirrorAbortScope } from '../../../app/Services/remoteJobs/RemoteMirrorAbortScope';
 import { LoopbackMacLink } from '../../../../main/macLink/LoopbackMacLink';
@@ -91,7 +91,15 @@ function world(accepted = true) {
   let job: any = {
     jobId: 'mirror-job', status: 'running', createdAt: 0, parentChannel: 'sulla-desktop', parentThreadId: 'thread-p', results: [],
     tasks: [{ agentId: 'worker', label: 'Remote worker', prompt: 'synthetic brief', status: 'running', runLocation: 'remote', depth: 1,
-      remote: { deviceId: 'E', requestId: 'req-1' } }],
+      // The dispatcher saves the exact spawn it sent, so a restart can resend it unchanged.
+      remote: {
+        deviceId: 'E', requestId: 'req-1',
+        spawnBody: {
+          v: 1, requestId: 'req-1',
+          parent: { deviceId: 'P', jobId: 'mirror-job', taskIndex: 0, threadId: 'thread-p', depth: 0 },
+          task: { taskIndex: 0, prompt: 'synthetic brief' },
+        },
+      } }],
   };
   const patchTask = (patch: object) => { job = { ...job, tasks: [{ ...job.tasks[0], ...patch }] } };
   const jobs = {
@@ -245,7 +253,9 @@ describe('parent mirror of a job running on another Mac', () => {
     await w.fromExecutor('job.sync', unknown, 'unknown-1');
     await w.fromExecutor('job.sync', unknown, 'unknown-2');
 
-    expect(w.task().status).toBe('error');
+    expect(w.task().status).toBe('lost');
+    expect(w.job().status).toBe('failed');
+    expect(w.job().results[0]).toMatchObject({ status: 'error' });
     expect(w.delivery.deliver).toHaveBeenCalledTimes(1);
   });
 
