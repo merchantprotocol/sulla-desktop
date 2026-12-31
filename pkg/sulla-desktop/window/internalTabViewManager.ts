@@ -1044,6 +1044,11 @@ export class InternalTabViewManager {
     return false;
   }
 
+  isAgentFilesSurfaceTab(sender: Electron.WebContents, tabId: string): boolean {
+    const tab = this.tabs.get(tabId);
+    return Boolean(tab?.agentFilesSurface && tab.view?.webContents === sender);
+  }
+
   documentFileForAgentFilesSurface(tabId: string): { fileId: string; path: string; collectionId: string } | null {
     const tab = this.tabs.get(tabId);
     if (!tab?.agentFilesSurface) return null;

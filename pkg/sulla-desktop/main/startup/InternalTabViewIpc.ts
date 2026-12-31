@@ -23,20 +23,45 @@ export class InternalTabViewIpc implements MainProcessIpcStep {
       if (!win || win.isDestroyed()) throw new Error('Untrusted internal tab caller');
       return win;
     };
-    ipc.handle('internal-tab-view:activate', (event: Electron.IpcMainInvokeEvent, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown, shellStart?: number) => manager.activate(owner(event), tabId, windowKey, bounds, descriptor, shellStart));
+    const surfaceTargetAllowed = (sender: Electron.WebContents, tabId: string): boolean =>
+      !manager.isAgentFilesSurface(sender) || manager.isAgentFilesSurfaceTab(sender, tabId);
+    ipc.handle('internal-tab-view:activate', (event: Electron.IpcMainInvokeEvent, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown, shellStart?: number) => {
+      if (!surfaceTargetAllowed(event.sender, tabId)) return false;
+      manager.activate(owner(event), tabId, windowKey, bounds, descriptor, shellStart);
+      return true;
+    });
     ipc.handle('internal-tab-view:chrome-ready', (event: Electron.IpcMainInvokeEvent) => {
       if (manager.isAgentFilesSurface(event.sender)) return false;
       manager.markChromeReady(owner(event));
       return true;
     });
-    ipc.handle('internal-tab-view:bounds', (event: Electron.IpcMainInvokeEvent, tabId: string, bounds: Electron.Rectangle) => manager.setBounds(owner(event), tabId, bounds));
-    ipc.handle('internal-tab-view:visible', (event: Electron.IpcMainInvokeEvent, tabId: string, visible: boolean) => manager.setVisible(owner(event), tabId, visible));
-    ipc.handle('internal-tab-view:close', (event: Electron.IpcMainInvokeEvent, tabId: string) => manager.destroy(owner(event), tabId));
-    ipc.handle('internal-tab-view:reload', (event: Electron.IpcMainInvokeEvent, tabId: string) => manager.reload(owner(event), tabId));
+    ipc.handle('internal-tab-view:bounds', (event: Electron.IpcMainInvokeEvent, tabId: string, bounds: Electron.Rectangle) => {
+      if (!surfaceTargetAllowed(event.sender, tabId)) return false;
+      manager.setBounds(owner(event), tabId, bounds);
+      return true;
+    });
+    ipc.handle('internal-tab-view:visible', (event: Electron.IpcMainInvokeEvent, tabId: string, visible: boolean) => {
+      if (!surfaceTargetAllowed(event.sender, tabId)) return false;
+      manager.setVisible(owner(event), tabId, visible);
+      return true;
+    });
+    ipc.handle('internal-tab-view:close', (event: Electron.IpcMainInvokeEvent, tabId: string) => {
+      if (!surfaceTargetAllowed(event.sender, tabId)) return false;
+      manager.destroy(owner(event), tabId);
+      return true;
+    });
+    ipc.handle('internal-tab-view:reload', (event: Electron.IpcMainInvokeEvent, tabId: string) => {
+      if (!surfaceTargetAllowed(event.sender, tabId)) return false;
+      manager.reload(owner(event), tabId);
+      return true;
+    });
     ipc.handle('internal-tab-view:reload-document', (event: Electron.IpcMainInvokeEvent, tabId: string, documentFile: unknown) => {
+      if (!surfaceTargetAllowed(event.sender, tabId)) return false;
       manager.reloadDocument(owner(event), tabId, documentFile);
+      return true;
     });
     ipc.handle('internal-tab-view:rename', (event: Electron.IpcMainInvokeEvent, tabId: string, title: string, conversationId?: unknown) => {
+      if (!surfaceTargetAllowed(event.sender, tabId)) return false;
       const result = manager.renameTab(owner(event), tabId, title, conversationId);
 
       if (!result) return false;
