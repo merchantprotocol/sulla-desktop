@@ -18,6 +18,10 @@ export class RichTableNodeView implements NodeView {
   readonly dom:HTMLElement;
   readonly contentDOM:HTMLTableElement;
   private readonly controlsHost:HTMLElement;
+  private readonly affordancesHost:HTMLElement;
+  private readonly addRowButton:HTMLButtonElement;
+  private readonly addColumnButton:HTMLButtonElement;
+  private readonly tabHint:HTMLElement;
   private controlsApp?:App;
   private currentNode:ProseMirrorNode;
   private focusedRow=0;
@@ -42,10 +46,36 @@ export class RichTableNodeView implements NodeView {
     this.controlsHost.className='rich-table-controls-host';
     this.contentDOM=document.createElement('table');
     this.contentDOM.className='rich-table';
-    this.dom.append(this.controlsHost,this.contentDOM);
+    this.affordancesHost=document.createElement('div');
+    this.affordancesHost.className='rich-table-affordances-host';
+    this.addRowButton=document.createElement('button');
+    this.addRowButton.type='button';
+    this.addRowButton.className='rich-table-add-row';
+    this.addRowButton.setAttribute('aria-label','Add row below');
+    this.addRowButton.title='Add row below';
+    this.addRowButton.textContent='＋';
+    this.addColumnButton=document.createElement('button');
+    this.addColumnButton.type='button';
+    this.addColumnButton.className='rich-table-add-column';
+    this.addColumnButton.setAttribute('aria-label','Add column right');
+    this.addColumnButton.title='Add column right';
+    this.addColumnButton.textContent='＋';
+    this.addRowButton.disabled=readOnly;
+    this.addColumnButton.disabled=readOnly;
+    this.tabHint=document.createElement('div');
+    this.tabHint.className='rich-table-tab-hint';
+    this.tabHint.innerHTML='<kbd>Tab</kbd> next cell <kbd>⇧Tab</kbd> back';
+    this.affordancesHost.append(this.addColumnButton,this.addRowButton,this.tabHint);
+    this.dom.append(this.controlsHost,this.contentDOM,this.affordancesHost);
+    this.addRowButton.addEventListener('mousedown',this.preventAffordanceFocus);
+    this.addColumnButton.addEventListener('mousedown',this.preventAffordanceFocus);
+    this.addRowButton.addEventListener('click',this.addRowFromAffordance);
+    this.addColumnButton.addEventListener('click',this.addColumnFromAffordance);
     this.recordShape(node);
     if(!readOnly)this.mountControls();
     this.dom.addEventListener('focusin',this.handleFocusIn);
+    this.dom.addEventListener('click',this.handleInteraction);
+    this.view.dom.addEventListener('keyup',this.handleInteraction);
   }
 
   update(node:ProseMirrorNode):boolean{
@@ -55,6 +85,7 @@ export class RichTableNodeView implements NodeView {
     this.currentNode=node;
     this.recordShape(node);
     if(shapeChanged&&!this.readOnly)this.mountControls();
+    this.syncCellAffordances();
     return true;
   }
 
@@ -63,13 +94,25 @@ export class RichTableNodeView implements NodeView {
     this.readOnly=readOnly;
     if(readOnly){this.controlsApp?.unmount();this.controlsApp=undefined}
     else this.mountControls();
+    this.addRowButton.disabled=readOnly;
+    this.addColumnButton.disabled=readOnly;
   }
 
-  stopEvent(event:Event):boolean{return this.controlsHost.contains(event.target as Node)}
-  ignoreMutation(mutation:ViewMutationRecord):boolean{return mutation.target instanceof Node&&this.controlsHost.contains(mutation.target)}
+  stopEvent(event:Event):boolean{return this.controlsHost.contains(event.target as Node)||this.affordancesHost.contains(event.target as Node)}
+  ignoreMutation(mutation:ViewMutationRecord):boolean{
+    if(!(mutation.target instanceof Node))return false;
+    if(this.controlsHost.contains(mutation.target)||this.affordancesHost.contains(mutation.target))return true;
+    return mutation.type==='attributes'&&mutation.attributeName==='class'&&mutation.target instanceof Element&&Boolean(mutation.target.closest('th,td'));
+  }
 
   destroy():void{
     this.dom.removeEventListener('focusin',this.handleFocusIn);
+    this.dom.removeEventListener('click',this.handleInteraction);
+    this.view.dom.removeEventListener('keyup',this.handleInteraction);
+    this.addRowButton.removeEventListener('mousedown',this.preventAffordanceFocus);
+    this.addColumnButton.removeEventListener('mousedown',this.preventAffordanceFocus);
+    this.addRowButton.removeEventListener('click',this.addRowFromAffordance);
+    this.addColumnButton.removeEventListener('click',this.addColumnFromAffordance);
     this.controlsApp?.unmount();
     this.controlsApp=undefined;
     this.onDestroy();
@@ -84,7 +127,33 @@ export class RichTableNodeView implements NodeView {
     const index=Array.from(this.contentDOM.rows).indexOf(row as HTMLTableRowElement);
     if(index>=0)this.focusedRow=index;
     this.focusedColumn=Array.from(row.children).indexOf(cell);
+    this.syncCellAffordances();
   };
+
+  private readonly handleInteraction=():void=>this.syncCellAffordances();
+  private readonly preventAffordanceFocus=(event:MouseEvent):void=>event.preventDefault();
+  private readonly addRowFromAffordance=(event:MouseEvent):void=>{event.preventDefault();this.insertRow('below')};
+  private readonly addColumnFromAffordance=(event:MouseEvent):void=>{event.preventDefault();this.insertColumn('right')};
+
+  private syncCellAffordances():void{
+    const active=this.selectionIsInsideTable()?this.activeCellIndices():undefined;
+    Array.from(this.contentDOM.rows).forEach((row,rowIndex)=>{
+      Array.from(row.cells).forEach((cell,columnIndex)=>{
+        cell.classList.toggle('rich-cell-focused',active?.row===rowIndex&&active.column===columnIndex);
+        cell.classList.toggle('rich-cell-column-selected',active?.column===columnIndex);
+      });
+    });
+  }
+
+  private selectionIsInsideTable():boolean{
+    const position=this.tablePosition();
+    if(position===undefined)return false;
+    const {$head}=this.view.state.selection;
+    for(let depth=$head.depth;depth>0;depth--){
+      if($head.before(depth)===position&&$head.node(depth).type===this.currentNode.type)return true;
+    }
+    return false;
+  }
 
   private mountControls():void{
     this.controlsApp?.unmount();
@@ -330,6 +399,7 @@ export class RichTableNodeView implements NodeView {
     const tablePos=this.tablePosition();
     if(tablePos!==undefined)this.markDirty(tablePos+1,tablePos+Math.max(1,this.currentNode.nodeSize-1));
     this.view.focus();
+    this.syncCellAffordances();
   }
 
   private focusCell(columnIndex:number):void{
@@ -343,5 +413,6 @@ export class RichTableNodeView implements NodeView {
     const selection=TextSelection.near(this.view.state.doc.resolve(Math.min(cellPosition+innerOffset,this.view.state.doc.content.size)));
     this.view.dispatch(this.view.state.tr.setSelection(selection).scrollIntoView());
     this.view.focus();
+    this.syncCellAffordances();
   }
 }
