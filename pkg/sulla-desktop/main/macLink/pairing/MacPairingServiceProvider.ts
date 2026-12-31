@@ -19,6 +19,7 @@ import { MacPairingService } from './MacPairingService';
 import { MacPairingHttpClient } from './MacPairingHttpClient';
 import { TailnetMacDiscovery } from './TailnetMacDiscovery';
 import { RegisteredTailnetProvider, SystemCliTailnetProvider, TailnetProviderRegistry } from './TailnetProvider';
+import { RemoteAccessMacLinkEndpointHost } from '../link/RemoteAccessMacLinkEndpointHost';
 
 /** Composition root for durable peer trust, pairing routes and renderer IPC. */
 export class MacPairingServiceProvider {
@@ -52,7 +53,8 @@ export class MacPairingServiceProvider {
       identity,
     );
 
-    MacLinkServices.install(new MacLinkServices(directory, authenticator, pairing, tailnetProvider, tailnetRegistry));
+    const endpointHost = new RemoteAccessMacLinkEndpointHost(remoteAccessProvider.getCoordinator());
+    MacLinkServices.install(new MacLinkServices(directory, authenticator, pairing, tailnetProvider, tailnetRegistry, endpointHost));
     void pairing.initialize().catch(error => console.error('[MacPairingService] Could not restore the restricted LAN listener.', error));
     new MacPairingIpcController(directory, pairing).register();
   }
