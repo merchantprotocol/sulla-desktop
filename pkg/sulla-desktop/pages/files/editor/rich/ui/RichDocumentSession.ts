@@ -14,6 +14,7 @@ import { LOCAL_ORIGIN } from '../../automergeYjsBridge';
 import type { RichDocumentEngine } from '../engine/RichDocumentEngine';
 import type { RichToolbarCommand } from './RichEditorActions';
 import { RichTableNodeView } from './RichTableNodeView';
+import { ActiveTableTracker } from './ActiveTableTracker';
 import { RichTaskItemNodeView } from './RichTaskItemNodeView';
 import { RichMarkdownNodeView, type RichSourceRange } from './RichMarkdownNodeView';
 import { RichPastePolicy } from './RichPastePolicy';
@@ -139,6 +140,7 @@ export class RichDocumentSession {
       selection:Selection.findFrom(loaded.doc.resolve(0),1,true)??undefined,
       plugins:[
         this.engine.dirtyTrackingPlugin(),
+        new ActiveTableTracker(()=>!this.readOnly).plugin(),
         keymap(this.createKeymap()),
         keymap(baseKeymap),
       ],
