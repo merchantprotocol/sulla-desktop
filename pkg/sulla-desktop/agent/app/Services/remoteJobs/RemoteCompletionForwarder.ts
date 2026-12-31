@@ -35,6 +35,13 @@ export class RemoteCompletionForwarder {
 
     const task = job.tasks[taskIndex];
     const output = result?.output ?? task.acceptedResult?.output ?? task.completion?.output ?? failureReason;
+    const structuredResult = result?.result !== undefined
+      ? result.result
+      : task.acceptedResult?.result !== undefined
+        ? task.acceptedResult.result
+        : task.completion?.result !== undefined
+          ? task.completion.result
+          : task.result;
     const status = result?.status ?? task.acceptedResult?.status ?? task.completion?.status ?? (failureReason ? 'error' : task.status);
     const returnedAt = task.returnedAt ?? task.finishedAt ?? this.now();
     const body = {
@@ -42,8 +49,10 @@ export class RemoteCompletionForwarder {
       remoteJobId: job.jobId,
       taskIndex,
       status: this.resultStatus(status),
-      summary: task.summary?.trim() || output || '',
-      ...(task.result !== undefined ? { result: task.result } : output !== undefined ? { output } : {}),
+      summary: (task.summary?.trim() || output || '').slice(0, 8_000),
+      // The wire codec chunks one payload field at a time; send either the structured
+      // contract result or rendered output, never both, so large results stay lossless.
+      ...(structuredResult !== undefined ? { result: structuredResult } : output !== undefined ? { output } : {}),
       returnedAt: new Date(returnedAt).toISOString(),
     };
     const envelopeId = this.ids.result(job.jobId, taskIndex);
