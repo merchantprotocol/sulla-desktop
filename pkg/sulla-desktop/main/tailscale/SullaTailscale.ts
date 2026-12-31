@@ -419,7 +419,7 @@ export class SullaTailscale {
       const dnsName = typeof status.Self?.DNSName === 'string'
         ? status.Self.DNSName.trim().toLowerCase().replace(/\.$/, '')
         : '';
-      const prefs = await target.client.prefs().catch(() => ({}));
+      const prefs = await target.client.prefs().catch((): { ControlURL?: string } => ({}));
       const wrongControlUrl = Boolean(controlURL && prefs.ControlURL && prefs.ControlURL !== controlURL);
       const wrongDomain = Boolean(dnsName && !dnsName.endsWith('.n.sulladesktop.com'));
       if (!wrongControlUrl && !wrongDomain) return;

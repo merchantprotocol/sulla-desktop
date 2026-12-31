@@ -474,7 +474,7 @@ func (c *cloudClient) applyRegistration(reg cloudRegistration, req deviceRegiste
 	if certDomain == "" {
 		certDomain = dnsName
 	}
-	next := mapSnapshot{Revision: reg.Revision, Self: self, Peers: approvedPeers(reg.Peers), ApprovalState: reg.ApprovalState, AccountLabel: reg.AccountLabel, DNSName: dnsName, CertDomain: certDomain, UserLogin: login, CloudReachable: true, UpdatedAt: time.Now()}
+	next := mapSnapshot{Revision: reg.Revision, EventSeq: c.store.snapshot().EventSeq + 1, Self: self, Peers: approvedPeers(reg.Peers), ApprovalState: reg.ApprovalState, AccountLabel: reg.AccountLabel, DNSName: dnsName, CertDomain: certDomain, UserLogin: login, CloudReachable: true, UpdatedAt: time.Now()}
 	c.publish(next)
 	return nil
 }
