@@ -66,12 +66,25 @@ export class SheetViewsLocator {
     return new (this.require('SheetDatabaseViewDataSource'))(database, view);
   }
 
-  component(fileName: string): unknown {
-    const entry = Object.entries(this.modules).find(([path]) => path.endsWith(`/${ fileName }.vue`));
+  /** True when every named class is exported by a views/*.ts file (later sub-PRs land S5 etc.). */
+  has(...names: string[]): boolean {
+    return names.every(name => this.find(name) !== undefined);
+  }
 
-    if (!entry) throw new Error(`No ${ fileName }.vue under pages/files/spreadsheet/views`);
+  /** Builds any views-layer class by name, for layers whose shape the specs pin per call. */
+  make<T = any>(name: string, ...args: unknown[]): T {
+    return new (this.require(name))(...args) as T;
+  }
 
-    return entry[1].default;
+  /** First component found under any of the given file names (components move between folders). */
+  component(...fileNames: string[]): unknown {
+    for (const fileName of fileNames) {
+      const entry = Object.entries(this.modules).find(([path]) => path.endsWith(`/${ fileName }.vue`));
+
+      if (entry) return entry[1].default;
+    }
+
+    throw new Error(`No ${ fileNames.join(' / ') }.vue under pages/files/spreadsheet`);
   }
 
   private find(name: string): Constructor | undefined {

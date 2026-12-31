@@ -9,7 +9,11 @@ import { SheetViewsLocator } from '../../../Support/Spreadsheets/Database/SheetV
 import type { SheetDbActor, SheetDbOperation, SheetDbView } from '../../../../../shared/spreadsheet/database/SheetDatabaseContracts';
 
 // @ts-ignore -- import.meta.glob is provided by Vitest
-const views = new SheetViewsLocator(import.meta.glob('../../../../../pages/files/spreadsheet/views/*.{ts,vue}', { eager: true }));
+const views = new SheetViewsLocator(import.meta.glob([
+  '../../../../../pages/files/spreadsheet/views/*.{ts,vue}',
+  // S4 row-card extraction moves the row card next to the typed grid
+  '../../../../../pages/files/spreadsheet/database/SheetDatabaseRowCard.vue',
+], { eager: true }));
 
 const PERSON: SheetDbActor = { kind: 'person', id: 'jonathon', name: 'Jonathon' };
 const INTERNAL = /_sulla_/i;
@@ -288,7 +292,7 @@ describe.skipIf(!views.built)('Internal _sulla_ columns never reach the user (C3
   });
 
   it('keeps them out of the row card', () => {
-    const wrapper = mount(views.component('SheetDatabaseViewRowCard') as any, {
+    const wrapper = mount(views.component('SheetDatabaseRowCard', 'SheetDatabaseViewRowCard') as any, {
       props: { database: jobsDatabase(), sheetId: JOBS, rowId: 'r-gutter', sheets: [{ id: JOBS, name: 'Jobs' }], actor: PERSON, revision: 0, applyOperations: () => true },
     });
 
