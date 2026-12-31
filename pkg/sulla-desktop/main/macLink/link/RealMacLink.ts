@@ -339,7 +339,10 @@ export class RealMacLink implements MacLink {
     if (event.connected && event.incarnation) {
       const previousIncarnation = this.journal.peerIncarnation(event.peerId);
       const changed = await this.journal.observePeerIncarnation(event.peerId, event.incarnation);
-      if (changed && previousIncarnation) this.clearPeerTimers(event.peerId);
+      if (changed && previousIncarnation) {
+        this.clearPeerTimers(event.peerId);
+        this.clearPeerInFlight(event.peerId, true);
+      }
     }
     const states = this.connected.get(event.peerId) ?? new Map<LinkRoute, boolean>();
     states.set(route, event.connected);
@@ -449,6 +452,7 @@ export class RealMacLink implements MacLink {
       if (knownIncarnation && knownIncarnation !== frame.senderIncarnation) return;
       if (await this.journal.observePeerIncarnation(peerId, frame.senderIncarnation)) {
         this.clearPeerTimers(peerId);
+        this.clearPeerInFlight(peerId, true);
       }
       try { this.bodyGuard.encode(envelope.body) } catch { return }
       let stored: 'stored' | 'duplicate';
@@ -524,11 +528,9 @@ export class RealMacLink implements MacLink {
     }
     if (frame.kind === 'resume') {
       if (route !== this.selectedRoute(peerId)) return;
-      const knownIncarnation = this.journal.peerIncarnation(peerId);
-      if (!knownIncarnation || knownIncarnation !== frame.incarnation) {
-        if (await this.journal.observePeerIncarnation(peerId, frame.incarnation)) {
-          this.clearPeerTimers(peerId);
-        }
+      if (await this.journal.observePeerIncarnation(peerId, frame.incarnation)) {
+        this.clearPeerTimers(peerId);
+        this.clearPeerInFlight(peerId, frame.replyTo !== undefined);
       }
       if (frame.replyTo) {
         const request = this.pendingResumes.get(peerId);
@@ -761,8 +763,8 @@ export class RealMacLink implements MacLink {
     this.retransmitTimers.set(key, timer);
   }
 
-  private clearPeerInFlight(peerId: PeerDeviceId): void {
-    this.pendingResumes.delete(peerId);
+  private clearPeerInFlight(peerId: PeerDeviceId, preservePendingResume = false): void {
+    if (!preservePendingResume) this.pendingResumes.delete(peerId);
     const prefix = `${ peerId }\u0000`;
     for (const [key, timer] of this.retransmitTimers) {
       if (!key.startsWith(prefix)) continue;
