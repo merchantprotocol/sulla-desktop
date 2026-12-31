@@ -66,7 +66,7 @@ export class SheetFormController {
       else if (column.type === 'date') {
         const date = typeof value === 'string' ? (column.options.withTime ? new Date(value) : new Date(`${value}T00:00:00.000Z`)) : new Date(Number.NaN);
         if (Number.isNaN(date.getTime())) errors[column.id] = 'Choose a valid date.';
-        else values[column.id] = date.toISOString();
+        else values[column.id] = column.options.withTime ? date.toISOString() : value;
       }
       else if (column.type === 'status') {
         const option = column.options.statusOptions?.find(candidate => candidate.id === value);

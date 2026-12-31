@@ -72,6 +72,9 @@ export class SheetDbValueCodec {
   }
 
   write(column: SheetDbColumn, input: unknown): SheetDbWriteValue {
+    if (column.type === 'link' && this.emptyLinkInput(input)) {
+      return { ok: true, typed: { type: 'empty' }, cell: { kind: 'empty' } };
+    }
     if (input === null || input === undefined || input === '' || (this.isRecord(input) && input.type === 'empty')) {
       return { ok: true, typed: { type: 'empty' }, cell: { kind: 'empty' } };
     }
@@ -333,5 +336,11 @@ export class SheetDbValueCodec {
 
   private isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+  }
+
+  private emptyLinkInput(value:unknown):boolean {
+    if (Array.isArray(value)) return value.every(item => typeof item === 'string' && !item.trim());
+    if (!this.isRecord(value) || value.type !== 'link' || !Array.isArray(value.rowIds)) return false;
+    return value.rowIds.every(item => typeof item === 'string' && !item.trim());
   }
 }

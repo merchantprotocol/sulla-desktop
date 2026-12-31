@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { SpreadsheetFileGateway, type SpreadsheetFileRef, type SpreadsheetFileSaveResult } from './SpreadsheetFileGateway';
+import { SpreadsheetFileGateway, type SpreadsheetFileRef, type SpreadsheetFileSaveResult, type SpreadsheetSaveConflictResolver } from './SpreadsheetFileGateway';
 
 export type SpreadsheetSaveStatus = 'saved' | 'saving' | 'conflict' | 'error';
 
@@ -37,6 +37,7 @@ export class SpreadsheetSaveScheduler {
     private readonly fileRef:SpreadsheetFileRef,
     baseVersionId:string,
     private readonly debounceMs = 650,
+    private readonly conflictResolver?:SpreadsheetSaveConflictResolver,
   ) {
     if (typeof baseVersionId !== 'string' || !baseVersionId.trim()) throw new Error('Spreadsheet autosave requires the opened Files version.');
     if (!Number.isFinite(debounceMs) || debounceMs < 0) throw new Error('Spreadsheet autosave delay must be a non-negative number.');
@@ -93,11 +94,14 @@ export class SpreadsheetSaveScheduler {
     this.pending = undefined;
     const operation = this.save(pending);
     this.inFlight = operation;
+    let result:SpreadsheetFileSaveResult;
     try {
-      return await operation;
+      result = await operation;
     } finally {
       if (this.inFlight === operation) this.inFlight = undefined;
     }
+    if ('conflict' in result && this.conflictResolver) return this.conflictResolver(result.conflict, pending.message);
+    return result;
   }
 
   /** Replace the conflicted bytes only after the caller has reconciled them with this Files version. */

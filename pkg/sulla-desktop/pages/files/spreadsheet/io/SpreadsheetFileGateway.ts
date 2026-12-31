@@ -27,6 +27,11 @@ export interface SpreadsheetFileSaveRequest {
   message?:string;
 }
 
+export type SpreadsheetSaveConflictResolver = (
+  conflict:{ currentVersion:string | null },
+  description:string,
+) => Promise<SpreadsheetFileSaveResult | undefined>;
+
 export type SpreadsheetFileSaveResult =
   | { version:string }
   | { conflict:{ currentVersion:string | null } };
@@ -101,6 +106,7 @@ export class SpreadsheetFileGateway {
   private readonly versions = new Map<string, string>();
   private readonly mimes = new Map<string, string>();
   private readonly watches = new Map<string, Set<SpreadsheetFileWatchSession>>();
+  private readonly saveQueues = new Map<string, Promise<void>>();
 
   constructor(private readonly port:SpreadsheetFileIoPort) {}
 
@@ -124,7 +130,7 @@ export class SpreadsheetFileGateway {
     if (!(saveBytes instanceof Uint8Array)) throw new Error('Spreadsheet saves require binary bytes.');
     const key = this.key(fileRef);
     const resolvedMime = this.mimes.get(key) ?? fileRef.mime;
-    const result = await this.port.save(resolvedMime ? { ...fileRef, mime:resolvedMime } : fileRef, saveBytes, version, description);
+    const result = await this.saveInFileQueue(key, resolvedMime ? { ...fileRef, mime:resolvedMime } : fileRef, saveBytes, version, description);
     if ('conflict' in result) return result;
     if (typeof result.version !== 'string' || !result.version) throw new Error('Files did not return the saved spreadsheet version.');
     this.versions.set(key, result.version);
@@ -165,6 +171,28 @@ export class SpreadsheetFileGateway {
 
   private key(fileRef:SpreadsheetFileRef):string {
     return `${ fileRef.collectionId }:${ fileRef.fileId }`;
+  }
+
+  private async saveInFileQueue(
+    key:string,
+    fileRef:SpreadsheetFileRef,
+    bytes:Uint8Array,
+    baseVersionId:string,
+    message?:string,
+  ):Promise<SpreadsheetFileSaveResult> {
+    const previous = this.saveQueues.get(key) ?? Promise.resolve();
+    let release = ():void => undefined;
+    const current = new Promise<void>(resolve => { release = resolve; });
+    const tail = previous.then(() => current);
+    this.saveQueues.set(key, tail);
+    await previous;
+    try {
+      return await this.port.save(fileRef, bytes, baseVersionId, message);
+    }
+    finally {
+      release();
+      if (this.saveQueues.get(key) === tail) this.saveQueues.delete(key);
+    }
   }
 
   private advanceWatches(fileRef:SpreadsheetFileRef, version:string):void {

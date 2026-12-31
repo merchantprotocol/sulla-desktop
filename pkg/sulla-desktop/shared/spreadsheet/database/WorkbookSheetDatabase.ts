@@ -858,14 +858,15 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const checked = this.checkGrant(grant);
 
     if (!checked.ok) return { result: checked, changed: false };
-    const index = this.schemaValue.pages.findIndex(item => item.id === grant.id);
+    const index = this.schemaValue.pages.findIndex(item => item.pageFileId === grant.pageFileId);
     const before = index < 0 ? undefined : this.schemaValue.pages[index];
+    const savedGrant = before ? { ...grant, id:before.id } : grant;
 
-    if (before && JSON.stringify(before) === JSON.stringify(grant)) return { result: { ok: true, activity: [] }, changed: false };
-    if (index < 0) this.schemaValue.pages.push(this.clone(grant));
-    else this.schemaValue.pages[index] = this.clone(grant);
-    const entry = this.activityFactory.create(actor, grant.sheetId, '', 'schema', {
-      before: before ? JSON.stringify(before) : '', after: `save-page-grant:${ grant.id }`,
+    if (before && JSON.stringify(before) === JSON.stringify(savedGrant)) return { result: { ok: true, activity: [] }, changed: false };
+    if (index < 0) this.schemaValue.pages.push(this.clone(savedGrant));
+    else this.schemaValue.pages[index] = this.clone(savedGrant);
+    const entry = this.activityFactory.create(actor, savedGrant.sheetId, '', 'schema', {
+      before: before ? JSON.stringify(before) : '', after: `save-page-grant:${ savedGrant.id }`,
     });
 
     return this.changed([entry]);
@@ -1688,11 +1689,11 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
   private linkIdsFromInput(input: unknown): string[] | null {
     if (input === null || input === undefined || input === '') return [];
-    if (Array.isArray(input)) return input.every((item): item is string => typeof item === 'string') ? input : null;
+    if (Array.isArray(input)) return input.every((item): item is string => typeof item === 'string') ? input.filter(item => item.trim().length > 0) : null;
     if (input && typeof input === 'object' && 'rowIds' in input && Array.isArray((input as { rowIds: unknown }).rowIds)) {
       const ids = (input as { rowIds: unknown[] }).rowIds;
 
-      return ids.every((item): item is string => typeof item === 'string') ? ids : null;
+      return ids.every((item): item is string => typeof item === 'string') ? ids.filter(item => item.trim().length > 0) : null;
     }
 
     return null;

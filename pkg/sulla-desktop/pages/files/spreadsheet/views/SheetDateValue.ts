@@ -15,7 +15,8 @@ export class SheetDateValue {
   isoOnDay(dayKey:string, currentIso:string, withTime = false):string | undefined {
     const [year, month, day] = this.parts(dayKey);
     if (year === undefined || month === undefined || day === undefined) return undefined;
-    if (!withTime) return `${dayKey}T00:00:00.000Z`;
+    // SheetDbValueCodec's date-only contract is YYYY-MM-DD, not a midnight timestamp.
+    if (!withTime) return dayKey;
     const current = new Date(currentIso);
     const target = new Date(year, month - 1, day);
     if (!Number.isNaN(current.getTime())) target.setHours(current.getHours(), current.getMinutes(), current.getSeconds(), current.getMilliseconds());

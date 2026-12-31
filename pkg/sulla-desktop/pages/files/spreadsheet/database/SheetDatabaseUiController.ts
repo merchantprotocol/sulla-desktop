@@ -11,11 +11,14 @@ import type {
   SheetDbOperation,
   SheetDbRow,
 } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
+import { SheetViewColumnPolicy } from '../views/SheetViewColumnPolicy';
 
 export type SheetDatabaseOperationRunner = (operations:readonly SheetDbOperation[]) => boolean;
 
 /** Builds and applies UI database actions; persistence remains in SpreadsheetEditorController. */
 export class SheetDatabaseUiController {
+  private readonly columnPolicy = new SheetViewColumnPolicy();
+
   constructor(
     private readonly database:SheetDatabase,
     private readonly sheetId:string,
@@ -24,7 +27,7 @@ export class SheetDatabaseUiController {
   ) {}
 
   columns():readonly SheetDbColumn[] {
-    return this.database.schema().tables.find(table => table.sheetId === this.sheetId)?.columns ?? [];
+    return this.columnPolicy.visible(this.database.schema().tables.find(table => table.sheetId === this.sheetId)?.columns ?? []);
   }
 
   rows():readonly SheetDbRow[] {
