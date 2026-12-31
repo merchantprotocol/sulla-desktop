@@ -94,6 +94,14 @@ describe('PluginIntegrationPanelFrame', () => {
     expect(invoke).toHaveBeenCalledWith('extensions-ui:panel-settings-set', ref, { channel: 'general' });
     expect(invoke).toHaveBeenCalledWith('extensions-ui:panel-settings-get', ref);
     expect(received).toHaveBeenCalledWith({ type: 'sulla-integration-panel:settings', values: { channel: 'general' } }, '*');
+
+    // A blocked navigation (Electron reports it as aborted, -3) must not leave the panel deaf.
+    element.dispatchEvent(Object.assign(new Event('did-start-navigation'), { isMainFrame: true, isInPlace: false }));
+    element.dispatchEvent(Object.assign(new Event('did-fail-load'), { isMainFrame: true, errorCode: -3 }));
+    say({ type: 'sulla-integration-panel:resize', height: 640 });
+    await vi.advanceTimersByTimeAsync(150);
+    await flushPromises();
+    expect(wrapper.get('webview').attributes('style')).toContain('height: 640px');
     wrapper.unmount();
     dom.window.close();
   });

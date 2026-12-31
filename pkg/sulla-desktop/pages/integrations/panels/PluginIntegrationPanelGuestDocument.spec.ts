@@ -126,4 +126,39 @@ describe('PluginIntegrationPanelGuestDocument', () => {
     expect(drained.length).toBeLessThanOrEqual(10);
     expect(drained).not.toContainEqual(huge);
   });
+
+  // Story: a plugin panel cannot push huge multi-byte data through Sulla's bridge in either direction
+  // Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+  // Catches: a message that is short in characters but over 64 KiB getting through
+  it('drops messages over the byte cap in both directions', async() => {
+    const { dom, received, transport, say, load } = openGuest('<p>panel</p>');
+    load();
+    const values = { a: '\u00e9'.repeat(40_000) };
+    say({ type: 'sulla-integration-panel:set-settings', values });
+    const bridge = (dom.window as any)[PluginIntegrationPanelGuestDocument.BRIDGE_GLOBAL];
+    expect(bridge.drain()).toHaveLength(0);
+
+    bridge.receive({ type: 'sulla-integration-panel:settings', values });
+    transport.postMessage({ type: 'sulla-integration-panel:settings', values }, '*');
+    await Promise.resolve();
+    expect(received).not.toHaveBeenCalled();
+    dom.window.close();
+  });
+
+  // Story: a plugin panel only receives the messages Sulla means to send it, and cannot be buried in a backlog
+  // Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+  // Catches: an unknown host message type reaching the panel, or the pre-load queue growing without limit
+  it('drops unknown host message types and caps the pre-load queue', () => {
+    const { dom, received, load } = openGuest('<p>panel</p>');
+    const bridge = (dom.window as any)[PluginIntegrationPanelGuestDocument.BRIDGE_GLOBAL];
+    bridge.receive({ type: 'sulla-integration-panel:vault-secret' });
+    for (let index = 0; index < 150; index++) bridge.receive({ type: 'sulla-integration-panel:settings', values: { index } });
+    load();
+    expect(received).toHaveBeenCalledTimes(100);
+    bridge.receive({ type: 'sulla-integration-panel:vault-secret' });
+    expect(received).toHaveBeenCalledTimes(100);
+    bridge.receive({ type: 'sulla-integration-panel:settings-error', error: 'no' });
+    expect(received).toHaveBeenLastCalledWith({ type: 'sulla-integration-panel:settings-error', error: 'no' }, '*');
+    dom.window.close();
+  });
 });
