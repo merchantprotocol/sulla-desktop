@@ -261,7 +261,7 @@ export class SharedPackageStore {
     // Both shared locks are taken inside the container, so they last as long as the test process itself.
     const wait = Math.min(this.runWaitSeconds, Math.max(0, this.shell.deadlineSeconds(timeoutMs) - 1));
     const command = ['sh', '-c',
-      'w="$1"; gate="$2"; lock="$3"; gid="$4"; shift 4; exec flock -s -w "$w" -E 75 "$gate" sh -c '\''w="$1"; lock="$2"; gid="$3"; shift 3; exec flock -s -w "$w" -E 75 "$lock" env HOME=/tmp TMPDIR=/tmp GIT_OPTIONAL_LOCKS=0 setpriv --reuid=65534 --regid="$gid" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- "$@"'\'' sulla-ws-inner-lock "$w" "$lock" "$gid" "$@"',
+      'w="$1"; gate="$2"; lock="$3"; gid="$4"; shift 4; exec flock -s -w "$w" -E 75 "$gate" sh -c \'w="$1"; lock="$2"; gid="$3"; shift 3; exec flock -s -w "$w" -E 75 "$lock" env HOME=/tmp TMPDIR=/tmp GIT_OPTIONAL_LOCKS=0 setpriv --reuid=65534 --regid="$gid" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- "$@"\' sulla-ws-inner-lock "$w" "$lock" "$gid" "$@"',
       'sulla-ws-shared-lock', String(wait), layout.packagesGateLock, layout.packagesLock, String(gid),
       'sh', '-c', script, 'sulla-ws-run', ...args];
     try {
