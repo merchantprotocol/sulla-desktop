@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 module github.com/praxeic/sulla-desktop/packages/sulla-netshim
 
 go 1.27.4
