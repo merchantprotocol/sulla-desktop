@@ -324,7 +324,10 @@ describe('RemoteChatSession persisted device inventory cache', () => {
       transport.emit({ type: 'relay_inventory_complete', requestId: req2, offline: [] });
       expect(session.pickerDevices.value).toEqual([]);
       expect(cache.read(transport.scope)).toEqual([]);
-      expect(storage.length).toBe(0);
+      // The attested-device key is removed; nothing about a pruned host stays in storage.
+      const stored = Array.from({ length: storage.length }, (_, i) => storage.key(i) as string)
+        .map(key => `${ key }=${ storage.getItem(key) }`);
+      expect(stored.filter(entry => /attestedDevices|host-kept|host-revoked/.test(entry))).toEqual([]);
     } finally {
       session.dispose();
       chat.dispose();

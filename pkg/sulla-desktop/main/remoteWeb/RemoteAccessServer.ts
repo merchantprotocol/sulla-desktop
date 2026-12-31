@@ -4,9 +4,11 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import http from 'node:http';
+import net from 'node:net';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import path from 'node:path';
+import os from 'node:os';
 
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -52,11 +54,12 @@ export interface RemoteAccessServerOptions {
   onClientsChanged?:  (count: number) => void;
 }
 
+export type RemoteAccessMacLinkUpgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
 const DEFAULT_SULLA_NETWORK_DNS_DOMAIN = 'n.sulladesktop.com';
 
 /**
- * Loopback-only HTTP + WebSocket server (127.0.0.1) serving the installable
- * mobile PWA and authenticated chat/tab APIs for Tailscale Serve.
+ * HTTP + WebSocket server for the loopback PWA. Mac pairing uses a separate,
+ * restricted LAN listener so it never widens this server's bind address.
  */
 export class RemoteAccessServer {
   private readonly app: Express;
@@ -64,7 +67,18 @@ export class RemoteAccessServer {
   private readonly clients = new Set<ConnectedClient>();
   private readonly cloudDeviceInfo = new RemoteCloudDeviceInfoService();
   private server: http.Server | null = null;
+  private macPairingServer: http.Server | null = null;
+  private readonly macPairingServers: http.Server[] = [];
+  private macPairingBoundHosts: string[] = [];
+  private readonly macPairingUpgradeSockets = new Map<http.Server, Set<Duplex>>();
+  private macPairingPort: number | null = null;
+  private macPairingIncludesTailnetInterfaces: boolean | null = null;
+  private macPairingIncludesLanInterfaces: boolean | null = null;
+  private readonly routes: RemoteAccessRoutes;
+  /** Upgrade handler installed only on macPairingServers, never the PWA server. */
+  private macPairingLinkUpgradeHandler: RemoteAccessMacLinkUpgradeHandler | null = null;
   private listeningPort: number | null = null;
+  private listeningHost: string | null = null;
   private unsubTabs: (() => void) | null = null;
   private unsubChat: (() => void) | null = null;
   private activityTimer: ReturnType<typeof setInterval> | null = null;
@@ -77,7 +91,7 @@ export class RemoteAccessServer {
     );
     this.app = express();
     this.setupMiddleware();
-    new RemoteAccessRoutes({
+    this.routes = new RemoteAccessRoutes({
       auth:               options.auth,
       tabs:               options.tabs,
       chat:               options.chat,
@@ -88,7 +102,8 @@ export class RemoteAccessServer {
       disconnectSession:  sessionId => this.disconnectSession(sessionId),
       notifyTabsChanged:  () => { void this.broadcastTabs(); },
       getCloudDeviceInfo: () => this.cloudDeviceInfo.get(),
-    }).mount(this.app);
+    });
+    this.routes.mount(this.app);
     this.setupStaticPwa();
   }
 
@@ -100,12 +115,84 @@ export class RemoteAccessServer {
     return this.listeningPort;
   }
 
+  async startMacPairingListener(port: number, includeTailnetInterfaces = true, includeLanInterfaces = false): Promise<number> {
+    if (this.macPairingServer && this.macPairingPort === port &&
+        this.macPairingIncludesTailnetInterfaces === includeTailnetInterfaces &&
+        this.macPairingIncludesLanInterfaces === includeLanInterfaces) return this.macPairingPort;
+    if (this.macPairingServer) await this.stopMacPairingListener();
+    const lanHosts = includeLanInterfaces ? this.selectLanHosts() : [];
+    const tailnetHosts = this.selectTailnetHosts(includeTailnetInterfaces);
+    const app = express();
+    app.disable('x-powered-by');
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (!this.isAllowedLanHost(req.headers.host, port)) {
+        res.status(403).json({ ok: false, error: 'Invalid LAN Host header.' });
+        return;
+      }
+      next();
+    });
+    app.use(express.json({ limit: '256kb' }));
+    this.routes.mountMacPairingRoutes(app);
+    app.use((_req: Request, res: Response) => { res.status(404).json({ ok: false, error: 'Not found' }); });
+    const hosts = ['127.0.0.1', ...lanHosts, ...tailnetHosts];
+    const listening: http.Server[] = [];
+    const boundHosts: string[] = [];
+    for (const host of hosts) {
+      const listener = this.createMacPairingHostListener(app, port);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          listener.once('error', reject);
+          listener.listen(port, host, () => {
+            listener.removeListener('error', reject);
+            resolve();
+          });
+        });
+        listening.push(listener);
+        boundHosts.push(host);
+      } catch {
+        this.macPairingUpgradeSockets.delete(listener);
+        await new Promise<void>(resolve => listener.close(() => resolve()));
+      }
+    }
+    if (listening.length === 0) throw new Error('Could not bind the Mac pairing listener to a LAN or Tailscale interface.');
+    const address = listening[0].address();
+    this.macPairingServers.push(...listening);
+    this.macPairingServer = listening[0];
+    this.macPairingBoundHosts = boundHosts;
+    this.macPairingPort = typeof address === 'object' && address ? address.port : port;
+    this.macPairingIncludesTailnetInterfaces = includeTailnetInterfaces;
+    this.macPairingIncludesLanInterfaces = includeLanInterfaces;
+    return this.macPairingPort;
+  }
+
+  getMacPairingAddresses(): string[] {
+    if (this.macPairingPort === null) return [];
+    return this.macPairingBoundHosts
+      .filter(host => this.isPrivateLanAddress(host))
+      .map(host => `http://${net.isIP(host) === 6 ? `[${host}]` : host}:${this.macPairingPort}`);
+  }
+
+  async stopMacPairingListener(): Promise<void> {
+    const servers = this.macPairingServers.splice(0);
+    this.macPairingServer = null;
+    this.macPairingPort = null;
+    this.macPairingBoundHosts = [];
+    this.macPairingIncludesTailnetInterfaces = null;
+    this.macPairingIncludesLanInterfaces = null;
+    if (!servers.length) return;
+    await Promise.all(servers.map(server => this.closeMacPairingHostListener(server)));
+  }
+
   getConnectedClientCount(): number {
     return this.clients.size;
   }
 
-  async start(port: number): Promise<number> {
-    if (this.server && this.listeningPort === port) return port;
+  setMacLinkUpgradeHandler(handler: RemoteAccessMacLinkUpgradeHandler | null): void {
+    this.macPairingLinkUpgradeHandler = handler;
+  }
+
+  async start(port: number, host = '127.0.0.1'): Promise<number> {
+    if (this.server && this.listeningPort === port && this.listeningHost === host) return port;
     if (this.server) await this.stop();
 
     this.options.chat.ensureStarted();
@@ -126,7 +213,7 @@ export class RemoteAccessServer {
 
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
-      server.listen(port, '127.0.0.1', () => {
+      server.listen(port, host, () => {
         server.removeListener('error', reject);
         resolve();
       });
@@ -136,6 +223,7 @@ export class RemoteAccessServer {
     const resolvedPort = typeof addr === 'object' && addr ? addr.port : port;
     this.server = server;
     this.listeningPort = resolvedPort;
+    this.listeningHost = host;
     return resolvedPort;
   }
 
@@ -159,6 +247,7 @@ export class RemoteAccessServer {
     const server = this.server;
     this.server = null;
     this.listeningPort = null;
+    this.listeningHost = null;
     if (!server) return;
 
     await new Promise<void>((resolve) => {
@@ -196,6 +285,13 @@ export class RemoteAccessServer {
       res.setHeader('X-Frame-Options', 'DENY');
       const isApi = req.path.startsWith('/api/');
       if (isApi) res.setHeader('Cache-Control', 'no-store');
+      const isMacPairingRequest = (req.method === 'GET' && req.path === '/api/remote/v1/mac-pair/challenge')
+        || (req.method === 'POST' && (req.path === '/api/remote/v1/mac-pair' || req.path === '/api/remote/v1/mac-unpair'))
+        || (req.method === 'GET' && req.path === '/api/remote/v1/mac-access/challenge')
+        || (req.method === 'POST' && (req.path === '/api/remote/v1/mac-access/request' || req.path === '/api/remote/v1/mac-access/status'));
+      // The separate LAN listener performs its own exact Host check; these machine routes on this
+      // loopback listener are code/nonce-gated or device-key-signed and have no PWA session.
+      if (isMacPairingRequest) { next(); return }
       // State-changing API calls must prove they come from the PWA's own origin.
       const method = req.method.toUpperCase();
       const hostCheck = this.options.auth.verifyHostAndOrigin(req.headers, {
@@ -254,6 +350,12 @@ export class RemoteAccessServer {
 
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const pathname = (req.url ?? '').split('?')[0];
+    if (pathname === '/api/remote/v1/link') {
+      // This listener is loopback-only and is never a MacLink endpoint.
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     if (pathname !== '/ws/remote/v1') {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
       socket.destroy();
@@ -309,6 +411,120 @@ export class RemoteAccessServer {
         this.options.onClientsChanged?.(this.clients.size);
       });
     });
+  }
+
+  private createMacPairingHostListener(app: Express, port: number): http.Server {
+    const listener = http.createServer(app);
+    const upgradedSockets = new Set<Duplex>();
+    this.macPairingUpgradeSockets.set(listener, upgradedSockets);
+    listener.on('upgrade', (req, socket, head) => {
+      if (!this.isAllowedLanHost(req.headers.host, port)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const pathname = (req.url ?? '').split('?')[0];
+      if (pathname !== '/api/remote/v1/link') {
+        socket.write('HTTP/1.1 404 Not Found\r\n');
+        socket.destroy();
+        return;
+      }
+      const handler = this.macPairingLinkUpgradeHandler;
+      if (!handler) {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      upgradedSockets.add(socket);
+      socket.once('close', () => upgradedSockets.delete(socket));
+      handler(req, socket, head);
+    });
+    return listener;
+  }
+
+  private closeMacPairingHostListener(server: http.Server): Promise<void> {
+    const sockets = this.macPairingUpgradeSockets.get(server);
+    this.macPairingUpgradeSockets.delete(server);
+    for (const socket of sockets ?? []) socket.destroy();
+    return new Promise<void>(resolve => {
+      server.close(() => resolve());
+      (server as any).closeAllConnections?.();
+    });
+  }
+
+  private selectLanHosts(): string[] {
+    const addresses = new Set<string>();
+    for (const values of Object.values(os.networkInterfaces())) {
+      for (const value of values ?? []) {
+        if (value.internal) continue;
+        const family = String(value.family);
+        if (family === 'IPv6' || family === '6') {
+          const address = value.address.toLowerCase();
+          if (/^(?:fc|fd)/.test(address) && !address.startsWith('fd7a:115c:a1e0:')) addresses.add(address);
+          continue;
+        }
+        if (family !== 'IPv4' && family !== '4') continue;
+        const octets = value.address.split('.').map(Number);
+        const privateAddress = octets.length === 4 && (octets[0] === 10
+          || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)
+          || (octets[0] === 192 && octets[1] === 168));
+        if (privateAddress) addresses.add(value.address);
+      }
+    }
+    return [...addresses].sort();
+  }
+
+  private selectTailnetHosts(includeTailnetInterfaces: boolean): string[] {
+    if (!includeTailnetInterfaces) return [];
+    const addresses = new Set<string>();
+    for (const values of Object.values(os.networkInterfaces())) {
+      for (const value of values ?? []) {
+        if (value.internal) continue;
+        const family = String(value.family);
+        if ((family === 'IPv6' || family === '6') && value.address.toLowerCase().startsWith('fd7a:115c:a1e0:')) {
+          addresses.add(value.address);
+          continue;
+        }
+        if (family !== 'IPv4' && family !== '4') continue;
+        const octets = value.address.split('.').map(Number);
+        if (octets.length === 4 && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127) addresses.add(value.address);
+      }
+    }
+    return [...addresses].sort();
+  }
+
+  private isPrivateLanAddress(address: string): boolean {
+    const normalized = address.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/^::ffff:/, '');
+    if (net.isIP(normalized) === 6) return /^(?:fc|fd)/.test(normalized) && !normalized.startsWith('fd7a:115c:a1e0:');
+    const octets = normalized.split('.').map(Number);
+    return octets.length === 4 && octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255) &&
+      (octets[0] === 10 || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] === 192 && octets[1] === 168));
+  }
+
+  private isTailnetAddress(address: string): boolean {
+    const normalized = address.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/^::ffff:/, '');
+    if (normalized.startsWith('fd7a:115c:a1e0:')) return true;
+    const octets = normalized.split('.').map(Number);
+    return octets.length === 4 && octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255) &&
+      octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+  }
+
+  private isAllowedLanHost(header: string | undefined, port: number): boolean {
+    if (!header || header.includes('@') || /[\s/\\]/.test(header)) return false;
+    let host: string;
+    let hostPort: number | null = null;
+    try {
+      const parsed = new URL(`http://${header}`);
+      host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      hostPort = parsed.port ? Number(parsed.port) : null;
+      if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) return false;
+    } catch { return false }
+    if (hostPort !== null && hostPort !== port) return false;
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+    if (this.isTailnetAddress(host)) return true;
+    const localName = os.hostname().trim().toLowerCase().replace(/\.$/, '');
+    if (host === localName || host === `${localName}.local`) return true;
+    return this.selectLanHosts().includes(host);
   }
 
   private async broadcastTabs(): Promise<void> {

@@ -15,6 +15,8 @@ vi.mock('@pkg/agent/services/BackendGraphWebSocketService', () => ({ getBackendG
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { waitForReady: vi.fn(), end: vi.fn() } }));
 vi.mock('@pkg/agent/database/RedisClient', () => ({ redisClient: { waitForReady: vi.fn(), close: vi.fn() } }));
 vi.mock('@pkg/agent/database/DatabaseManager', () => ({ getDatabaseManager: vi.fn() }));
+// Mac Link's cloud route imports the whole cloud/window graph; registration never calls it.
+vi.mock('@pkg/main/cloud/cloudLifecycle', () => ({}));
 vi.mock('@pkg/agent/services/SchedulerService', () => ({ getSchedulerService: vi.fn() }));
 vi.mock('@pkg/agent/services/HeartbeatService', () => ({ getHeartbeatService: vi.fn() }));
 vi.mock('@pkg/agent/services/WorkflowSchedulerService', () => ({ getWorkflowSchedulerService: vi.fn() }));
@@ -92,6 +94,8 @@ const EXPECTED: [string, string[]][] = [
   ['headless-browser-reaper', []],
   ['accounts', []],
   ['remote-web', ['database-manager']],
+  // Mac to Mac: the other Mac hosts chats after boot, even with no window open.
+  ['mac-link-chat-host', ['remote-web']],
   ['vault', ['database-manager']],
   ['sulla-files-runtime', ['vault']],
   ['model-provider', ['database-manager', 'redis']],

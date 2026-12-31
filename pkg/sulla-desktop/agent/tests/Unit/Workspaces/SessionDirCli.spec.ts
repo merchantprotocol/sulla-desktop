@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -23,10 +23,10 @@ function lease(containerPath: string, owner: string) {
 }
 
 /** `claude`: the variable is in the CLI's own env. `codex`: the shell scrubbed it and only an ancestor process has it. */
-function call(shell: 'claude' | 'codex', env: Record<string, string>) {
+function call(shell: 'claude' | 'codex', env: Record<string, string>, extra: Record<string, string> = {}) {
   const base = {
     PATH: `${ path.join(root, 'bin') }:${ process.env.PATH }`, HOME: root, ROOT: root, CLI: cli,
-    SULLA_CONTAINER_CLI: '1', SULLA_TOOL_API_URL: 'http://tools.fixture',
+    SULLA_CONTAINER_CLI: '1', SULLA_TOOL_API_URL: 'http://tools.fixture', ...extra,
   };
   const setting = env[ENV] === undefined ? undefined : local(env[ENV]);
   const inner = 'mkdir -p "$ROOT/proc/$$"; : > "$ROOT/proc/$$/status"; exec sh "$CLI" files/collections "{}"';
@@ -71,7 +71,12 @@ describe('sulla CLI session directory', () => {
     ['single, resumed with the default named in its container env', { [ENV]: AgentSessionDirectory.DEFAULT }, 'single'],
     ['shared, fresh', AgentSessionDirectory.environment(shared('job1.jti')), 'job1'],
     ['shared, resumed under a new lease dir', AgentSessionDirectory.environment(shared('job2.jti')), 'job2'],
-  ] as const)('%s: Claude and Codex shells both use their own lease', (_name, env, owner) => {
+  ] as const)('%s: Claude and Codex shells both use their own lease', (name, env, owner) => {
+    // A single-agent container has no shared-session root at all.
+    const sharedRoot = local(AgentSessionDirectory.SHARED_ROOT);
+    const hidden = `${ sharedRoot }.hidden`;
+    if (name.startsWith('single')) renameSync(sharedRoot, hidden);
+    try {
     for (const shell of ['claude', 'codex'] as const) {
       rmSync(path.join(root, 'curl-args'), { force: true });
       const result = call(shell, env);
@@ -80,7 +85,48 @@ describe('sulla CLI session directory', () => {
       expect(args).toContain(`Authorization: Bearer token-${ owner }`);
       expect(args).toContain(`X-Sulla-Tool-Session: session-${ owner }`);
     }
+    } finally {
+      if (name.startsWith('single')) renameSync(hidden, sharedRoot);
+    }
   });
+
+  // Story: one agent can never use another agent's identity in a shared workspace
+  // Asked: 2026-12-30 · Source: Jonathon, agent-container CLI fix brief (PR #4922)
+  // Catches: a shared-workspace shell that lost its session dir falling back to the default or ambient identity
+  it.each([
+    ['names no session dir', {}],
+    ['names the default dir', { [ENV]: AgentSessionDirectory.DEFAULT }],
+  ] as const)('refuses a shared-workspace shell that %s, even with a forged tool session', (_name, env) => {
+    for (const shell of ['claude', 'codex'] as const) {
+      rmSync(path.join(root, 'curl-args'), { force: true });
+      const result = call(shell, env, { SULLA_TOOL_SESSION: 'session-job2' });
+      expect(result.status).toBe(77);
+      expect(result.stderr).toContain('No current lease');
+      expect(() => readFileSync(path.join(root, 'curl-args'))).toThrow();
+    }
+  });
+
+  // Story: one agent can never use another agent's identity in a shared workspace
+  // Asked: 2026-12-30 · Source: Jonathon, agent-container CLI fix brief (PR #4922)
+  // Catches: pointing at a sibling's owner-only session dir and riding on an inherited or forged token
+  it.skipIf(process.getuid?.() === 0).each(['SULLA_TOOL_SESSION', 'SULLA_API_TOKEN'])(
+    'refuses a sibling session whose %s this user cannot read', (file) => {
+      const protectedFile = path.join(local(shared('job2.jti')), file);
+      chmodSync(protectedFile, 0o000);
+      try {
+        for (const shell of ['claude', 'codex'] as const) {
+          const attempts: Array<Record<string, string>> = [{}, { SULLA_TOOL_SESSION: 'session-job2', SULLA_API_TOKEN: 'token-job1' }];
+          for (const forged of attempts) {
+            rmSync(path.join(root, 'curl-args'), { force: true });
+            const result = call(shell, { [ENV]: shared('job2.jti') }, forged);
+            expect(result.status, result.stderr).toBe(77);
+            expect(() => readFileSync(path.join(root, 'curl-args'))).toThrow();
+          }
+        }
+      } finally {
+        chmodSync(protectedFile, 0o644);
+      }
+    });
 
   // Story: one agent can never use another agent's identity
   // Asked: 2026-12-30 · Source: Jonathon, agent-container CLI fix brief

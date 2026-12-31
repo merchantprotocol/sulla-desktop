@@ -81,6 +81,9 @@ if [ "$WORKFLOW_RUN" != 1 ] && [ "${SULLA_CONTAINER_CLI:-}" = 1 ]; then
   # per-container default. Set, it must be exactly that default or a direct
   # child of the shared root, and a real directory. Anything else, empty
   # included, fails loudly: never fall back to another identity.
+  # This validates path shape only. Shared-workspace isolation is enforced by
+  # distinct per-session kernel uids and owner-only lease dirs; neither this
+  # check nor SULLA_TOOL_SESSION is an access-control boundary.
   # Same rules as AgentSessionDirectory.ts; SessionDirCli.spec.ts checks both.
   _default_dir=/run/secrets/sulla-agent
   _shared_root=/run/secrets/sulla-ws
@@ -112,6 +115,20 @@ if [ "$WORKFLOW_RUN" != 1 ] && [ "${SULLA_CONTAINER_CLI:-}" = 1 ]; then
     _secret_dir=$SULLA_AGENT_SESSION_DIR
     unset _valid
   fi
+  if [ "$_secret_dir" = "$_default_dir" ] && [ -d "$_shared_root" ]; then
+    printf '%s\n' 'No current lease for this tool session' >&2
+    exit 77
+  fi
+  case "$_secret_dir" in
+    "$_shared_root"/*)
+      # Shared sessions always publish both files. A sibling directory may
+      # pass the shape check, but its owner-only files must be unreadable here.
+      if [ ! -r "$_secret_dir/SULLA_TOOL_SESSION" ] || [ ! -r "$_secret_dir/SULLA_API_TOKEN" ]; then
+        printf '%s\n' 'No current lease for this tool session' >&2
+        exit 77
+      fi
+      ;;
+  esac
   load_sulla_tool_session "$_secret_dir" &&
     load_sulla_api_token "$_secret_dir" || { echo "No current lease for this tool session" >&2; exit 77; }
   unset _secret_dir _default_dir _shared_root

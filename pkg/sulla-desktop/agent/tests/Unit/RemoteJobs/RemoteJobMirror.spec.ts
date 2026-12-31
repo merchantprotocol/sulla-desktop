@@ -167,7 +167,7 @@ function world(accepted = true) {
     return mirror;
   };
   const fromExecutor = async(type: string, body: object, id?: string, from = executor) => {
-    await from.send('P', 'jobs', type, { v: 1, ...body }, { ...(id ? { id } : {}), urgent: type === 'job.stopped' });
+    await from.send('P', 'jobs.reply', type, { v: 1, ...body }, { ...(id ? { id } : {}), urgent: type === 'job.stopped' });
     await settle();
   };
   const sent = (type: string) => atExecutor.filter(envelope => envelope.type === type);

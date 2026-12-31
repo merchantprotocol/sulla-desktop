@@ -50,7 +50,15 @@ export class WorkspaceOriginRefresher {
     await this.flights.run(layout.repo, async() => {
       await this.mirror.ensure(layout.owner, layout.name);
       await this.shell.script(workspace.containerName, 'sulla-ws-fetch',
-        'git -C "$1" fetch --quiet mirror || true', [workspace.checkoutPath], { timeoutMs: this.fetchTimeoutMs });
+        [
+          'set -eu',
+          'main="$1"; git_dir="$main/.git"',
+          'env -i HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -c safe.directory="$main" -c safe.directory="$main/.git" -c core.excludesFile=/dev/null -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" fetch --prune --quiet mirror || true',
+          'env -i HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -c safe.directory="$main" -c safe.directory="$main/.git" -c core.excludesFile=/dev/null -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" pack-refs --all --prune || true',
+          '[ -d "$git_dir" ] && [ ! -L "$git_dir" ] && [ -f "$git_dir/config" ] && [ ! -L "$git_dir/config" ] || exit 73',
+          'chown 0:0 "$git_dir/config"; chmod 0644 "$git_dir/config"',
+          'if [ -e "$git_dir/packed-refs" ] || [ -L "$git_dir/packed-refs" ]; then [ -f "$git_dir/packed-refs" ] && [ ! -L "$git_dir/packed-refs" ] || exit 73; chown 0:0 "$git_dir/packed-refs"; chmod 0644 "$git_dir/packed-refs"; fi',
+        ].join('\n'), [workspace.checkoutPath], { timeoutMs: this.fetchTimeoutMs, asRoot: true });
       this.refreshedAt.set(layout.repo, this.now());
     });
   }

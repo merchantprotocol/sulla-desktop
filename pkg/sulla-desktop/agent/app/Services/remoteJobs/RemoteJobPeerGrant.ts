@@ -2,16 +2,20 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { LinkPeer, MacLink } from '../../../../main/macLink/MacLinkContract';
+import type { MacLink } from '../../../../main/macLink/MacLinkContract';
 import { MacLinkPort } from './MacLinkPort';
 
-/** Reads the receiving Mac's explicit, per-peer permission for remote job control. */
+/** Checks explicit per-peer grants for inbound jobs and outbound job requests. */
 export class RemoteJobPeerGrant {
   constructor(private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkPort.instance()) {}
 
   allowsJobs(deviceId: string): boolean {
-    const peer = this.link().peer(deviceId);
-    return (peer as (LinkPeer & { grants?: { useThisMac?: unknown } }) | undefined)?.grants?.useThisMac === true;
+    return this.link().peer(deviceId)?.grants.useThisMac === true;
+  }
+
+  /** Requires this Mac's explicit grant to initiate jobs on the paired peer. */
+  allowsOutboundJobs(deviceId: string): boolean {
+    return this.link().peer(deviceId)?.grants.thisMacCanUse === true;
   }
 
   private link(): MacLink {

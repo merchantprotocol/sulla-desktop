@@ -14,6 +14,8 @@ import { AgentSessionDirectory } from './AgentSessionDirectory';
 export interface AgentContainerExecTarget {
   container: string;
   workdir:   string;
+  /** Kernel identity for this shared-workspace session; unset for legacy bindings. */
+  user?:     string;
   /** Non-secret values only (tokens stay in files); they appear on the `docker exec` command line. */
   env:       Readonly<Record<string, string>>;
 }
@@ -21,7 +23,7 @@ export interface AgentContainerExecTarget {
 /**
  * Builds the `docker exec` prefix for a runtime binding. Without an exec
  * target it is exactly `docker exec -i <podId>` (sandboxed, unchanged).
- * With one it adds `--workdir <worktree>` and one `--env K=V` per session
+ * With one it adds `--user`, `--workdir <worktree>` and one `--env K=V` per session
  * variable, and targets the physical container: without them an agent-local
  * shell would run in the workspace's shared main checkout under the
  * container's HOME (S2 plan §0.6).
@@ -36,12 +38,13 @@ export class AgentContainerExecArgs {
     if (!exec) return ['-i', binding.podId, ...(binding.dropSessionDirEnv ? AgentSessionDirectory.DROP_ENV : [])];
     if (!AgentContainerExecArgs.CONTAINER.test(exec.container)) throw new Error(`Invalid exec container ${ exec.container }`);
     if (!exec.workdir.startsWith('/') || /[\0\r\n]/.test(exec.workdir)) throw new Error('Invalid exec workdir');
+    if (exec.user !== undefined && !/^[1-9][0-9]{0,9}:[0-9]{1,10}$/.test(exec.user)) throw new Error('Invalid exec user');
     const env = Object.entries(exec.env).flatMap(([key, value]) => {
       if (!AgentContainerExecArgs.ENV_NAME.test(key) || typeof value !== 'string' || /[\0\r\n]/.test(value)) {
         throw new Error(`Invalid exec env ${ key }`);
       }
       return ['--env', `${ key }=${ value }`];
     });
-    return ['-i', '--workdir', exec.workdir, ...env, exec.container];
+    return ['-i', ...(exec.user ? ['--user', exec.user] : []), '--workdir', exec.workdir, ...env, exec.container];
   }
 }

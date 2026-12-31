@@ -20,6 +20,7 @@ export class TailnetPeerDirectory {
         online: node.Online === true,
         lastSeen: this.string(node.LastSeen) || null,
         userLogin: this.userLogin(status, node),
+        ownerStatus: this.ownerStatus(status, node),
       });
     }
     return peers.sort((left, right) => left.hostName.localeCompare(right.hostName) || left.nodeId.localeCompare(right.nodeId));
@@ -37,6 +38,7 @@ export class TailnetPeerDirectory {
       online: node.Online === true,
       lastSeen: this.string(node.LastSeen) || null,
       userLogin: this.userLogin(status, node),
+      ownerStatus: this.ownerStatus(status, node),
     };
   }
 
@@ -44,6 +46,12 @@ export class TailnetPeerDirectory {
     const userId = this.string(node.UserID);
     const loginName = userId ? status.Users?.[userId]?.LoginName : null;
     return this.string(loginName) || null;
+  }
+
+  private ownerStatus(status: TailscaleStatusResponse, node: TailscaleNodeResponse): 'confirmed' | 'tagged' | 'unavailable' {
+    if (Array.isArray(node.Tags) && node.Tags.some(tag => typeof tag === 'string' && tag.startsWith('tag:'))) return 'tagged';
+    if (this.userLogin(status, node)) return 'confirmed';
+    return 'unavailable';
   }
 
   private dnsName(value: unknown): string {

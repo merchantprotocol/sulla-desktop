@@ -94,6 +94,7 @@ export class SullaTailscale {
   private readonly hostName: TailscaleHostNameProvider;
   private readonly peerDirectory = new TailnetPeerDirectory();
   private readonly listeners = new Set<SullaTailscaleListener>();
+  private readonly beforeDaemonStopListeners = new Set<() => void | Promise<void>>();
   private readonly dialer: TailnetDialer;
   private readonly setInterval: typeof setInterval;
   private readonly clearInterval: typeof clearInterval;
@@ -162,6 +163,7 @@ export class SullaTailscale {
       this.startMonitor();
       await this.refreshAndPublish();
     } catch (error) {
+      await this.notifyBeforeDaemonStop();
       await this.stopNetd().catch(() => undefined);
       await this.daemon.stop().catch(() => undefined);
       this.activeRoute = null;
@@ -174,6 +176,7 @@ export class SullaTailscale {
 
   /** Stops the monitor, proof endpoint, netd, and private daemon. */
   async stop(): Promise<void> {
+    await this.notifyBeforeDaemonStop();
     this.stopMonitor();
     this.activeRoute = null;
     this.activeCli = null;
@@ -208,6 +211,7 @@ export class SullaTailscale {
   /** Enables the Sulla-only runtime or fully tears it down when disabled. */
   async setEnabled(on: boolean): Promise<TailnetStatus> {
     if (!on) {
+      await this.notifyBeforeDaemonStop();
       let failure: unknown;
       try { await this.enabledStore.setEnabled(false) } catch (error) { failure = error }
       this.stopMonitor();
@@ -228,6 +232,7 @@ export class SullaTailscale {
       this.startMonitor();
       return await this.status();
     } catch (error) {
+      await this.notifyBeforeDaemonStop();
       await this.stopNetd().catch(() => undefined);
       await this.daemon.stop().catch(() => undefined);
       if (error instanceof TailscaleError) throw error;
@@ -257,7 +262,10 @@ export class SullaTailscale {
     try {
       if (await this.enabledStore.getEnabled()) {
         const target = await this.resolveTarget(false);
-        if (target) await target.client.logout();
+        if (target) {
+          await this.notifyBeforeDaemonStop();
+          await target.client.logout();
+        }
       }
     } catch (error) { failure = error }
     try { await this.enabledStore.setEnabled(false) } catch (error) { failure ??= error }
@@ -356,6 +364,18 @@ export class SullaTailscale {
     return this.activeCli ? { binary: this.activeCli.binary, baseArgs: [...this.activeCli.baseArgs] } : null;
   }
 
+  /** Configures a node-local TCP forward on the bundled Sulla network runtime. */
+  async configureTcpForward(port: number, targetPort: number | null): Promise<void> {
+    const target = await this.requireRunningRoute();
+    await target.client.configureTcpForward(port, targetPort);
+  }
+
+  /** Runs registered cleanup handlers before Sulla's embedded daemon is stopped or logged out. */
+  onBeforeDaemonStop(listener: () => void | Promise<void>): () => void {
+    this.beforeDaemonStopListeners.add(listener);
+    return () => this.beforeDaemonStopListeners.delete(listener);
+  }
+
   on(listener: SullaTailscaleListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -438,6 +458,8 @@ export class SullaTailscale {
       this.runtimeError = this.safeError(error);
       return this.currentNetdState;
     }
+    // Run Mac-link pre-stop cleanup while the route and Cloud session still resolve.
+    if (!signedIn && wasSignedIn && this.daemon.isRunning) await this.notifyBeforeDaemonStop();
     this.signedIn = signedIn;
     if (!signedIn) {
       this.accessToken = '';
@@ -732,5 +754,26 @@ export class SullaTailscale {
       if (needsDeviceSync) await this.devices();
       this.publishStatus({ ...status, pendingCount: this.accountPendingCount() });
     } finally { this.monitorRunning = false }
+  }
+
+  private static readonly BEFORE_STOP_LISTENER_TIMEOUT_MS = 5_000;
+
+  /** Best-effort, time-bounded: a stalled listener must never keep the daemon from stopping. */
+  private async notifyBeforeDaemonStop(): Promise<void> {
+    for (const listener of [...this.beforeDaemonStopListeners]) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => listener()),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('pre-stop cleanup timed out')), SullaTailscale.BEFORE_STOP_LISTENER_TIMEOUT_MS);
+          }),
+        ]);
+      } catch (error) {
+        console.warn('[Tailscale] Pre-stop cleanup did not complete:', error instanceof Error ? error.message : 'unknown error');
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
   }
 }

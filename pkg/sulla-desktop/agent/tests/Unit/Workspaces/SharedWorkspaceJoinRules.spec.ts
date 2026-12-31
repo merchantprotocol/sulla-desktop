@@ -71,12 +71,12 @@ describe('SharedWorkspaceLaunch.join', () => {
       services: {
         gate: { isResetting: () => false }, registry: { ensure: async() => workspace, recycleContainer },
         worktrees: { attach, detach, localState: async() => ({ branch: 'b', path: 'p', unpushedCommits: 0, dirty: false, condition: 'inspected' }) },
-        store: { environment: () => ({}) },
+        store: { environment: () => ({}), prepareSharedSessionAccess: async() => {} },
       } as any,
       labelledImage: { image: async() => 'img' },
       guest: fitnessGuest,
       identity: { identity: async() => ({ uid: 1, gid: 1 }) } as any,
-      directories: { prepare: async() => ({ homeIsNew: true }) } as any,
+      directories: { prepare: async() => ({ homeIsNew: true, identity: { uid: 10_000, gid: 1000 } }) } as any,
       release: { release: async() => ({ action: 'keep', reports: [], summary: 's' }) } as any,
       live,
     });

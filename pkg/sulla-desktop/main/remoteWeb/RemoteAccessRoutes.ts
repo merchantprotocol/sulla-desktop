@@ -13,6 +13,7 @@ import type { AuthVerificationResult, RemoteAccessAuth } from './RemoteAccessAut
 import type { RemoteHeartbeatController } from './RemoteHeartbeatAdapter';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
+import { MacLinkServices } from '../macLink/pairing/MacLinkServices';
 import { RemoteIdempotencyStore } from './RemoteIdempotencyStore';
 
 interface RemoteHttpResult {
@@ -40,12 +41,16 @@ export interface RemoteAccessRoutesDeps {
  * pairing, 4-point Tailscale diagnostics, open chat tabs, messages, and approvals.
  */
 export class RemoteAccessRoutes {
+  private readonly macPairRateBuckets = new Map<string, { startedAt: number; count: number }>();
+  private readonly macAccessRateBuckets = new Map<string, { startedAt: number; count: number }>();
+
   constructor(
     private readonly deps: RemoteAccessRoutesDeps,
     private readonly idempotency = new RemoteIdempotencyStore(),
   ) {}
 
   mount(app: Express): void {
+    this.mountMacPairingRoutes(app);
     const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
       const verification = this.deps.auth.verifyRequest(req.headers);
       if (!verification.ok) {
@@ -90,6 +95,7 @@ export class RemoteAccessRoutes {
       res.json({ ok: true, session: result.session });
     });
 
+    /* Mac pairing routes are mounted above for both the loopback PWA listener and the restricted LAN listener. */
     app.post('/api/remote/v1/auth/logout', requireAuth, async(req: AuthenticatedRequest, res: Response) => {
       const sessionId = req.remoteAuth?.session?.sessionId;
       if (sessionId) {
@@ -174,6 +180,90 @@ export class RemoteAccessRoutes {
     });
 
     this.mountTabAndChatRoutes(app, requireAuth);
+  }
+
+  /** Sessionless S1 routes shared by the loopback PWA and the narrow LAN listener. */
+  mountMacPairingRoutes(app: Express): void {
+    app.get('/api/remote/v1/mac-pair/health', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, service: 'sulla-mac-link' });
+    });
+    app.get('/api/remote/v1/mac-pair/challenge', (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!this.allowMacPairRequest(req)) { res.status(429).json({ ok: false, reason: 'error', message: 'Too many pairing requests. Wait one minute and retry.' }); return; }
+      const services = MacLinkServices.current();
+      if (!services) { res.status(503).json({ ok: false, reason: 'error', message: 'Mac pairing is not initialized on this Mac.' }); return; }
+      res.once('finish', () => { void services.pairing.stopPairingListenerIfInactive() });
+      const nonce = services.pairing.createPairingChallenge();
+      if (!nonce) { res.status(410).json({ ok: false, reason: 'expired', message: 'This Mac is not accepting a pairing code right now.' }); return; }
+      res.json({ ok: true, nonce });
+    });
+
+    app.post('/api/remote/v1/mac-pair', async(req: Request, res: Response) => {
+      if (!this.allowMacPairRequest(req)) { res.status(429).json({ ok: false, reason: 'error', message: 'Too many pairing attempts. Wait one minute and retry.' }); return; }
+      const services = MacLinkServices.current();
+      if (!services) { res.status(503).json({ ok: false, reason: 'error', message: 'Mac pairing is not initialized on this Mac.' }); return; }
+      res.once('finish', () => { void services.pairing.stopPairingListenerIfInactive() });
+      try {
+        const result = await services.pairing.acceptIncomingPair(req.body, this.trustedMacPairingHeaders(req), this.macPairingSource(req), req.socket.remoteAddress ?? 'unknown-address');
+        if (!result.ok) {
+          const status = result.reason === 'bad-code' ? 401 : result.reason === 'expired' ? 410 : result.reason === 'locked' ? 429 : result.reason === 'different-login' ? 403 : result.reason === 'already-paired' ? 409 : 400;
+          res.status(status).json(result);
+          return;
+        }
+        res.json({ ok: true, ...result.peer });
+      } catch (error) {
+        res.status(500).json({ ok: false, reason: 'error', message: error instanceof Error ? error.message : 'Mac pairing failed.' });
+      }
+    });
+
+    app.post('/api/remote/v1/mac-unpair', async(req: Request, res: Response) => {
+      if (!this.allowMacPairRequest(req)) { res.status(429).json({ ok: false, error: 'Too many requests' }); return; }
+      const services = MacLinkServices.current();
+      if (!services) { res.status(503).json({ ok: false, error: 'Mac pairing is not initialized on this Mac.' }); return; }
+      res.once('finish', () => { void services.pairing.stopPairingListenerIfInactive() });
+      try {
+        const accepted = await services.pairing.acceptUnpair(req.body, this.trustedMacPairingHeaders(req), req.socket.remoteAddress ?? 'unknown-address');
+        res.status(accepted ? 200 : 403).json({ ok: accepted });
+      } catch {
+        res.status(403).json({ ok: false });
+      }
+    });
+
+    app.get('/api/remote/v1/mac-access/challenge', async(req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!this.allowMacAccessRequest(req, 10)) { res.status(429).json({ ok: false, message: 'Too many Mac access challenges. Wait and retry.' }); return; }
+      const access = MacLinkServices.current()?.access;
+      if (!access) { res.status(503).json({ ok: false, message: 'Mac access is not initialized on this Mac.' }); return; }
+      const challenge = await access.challenge(req.socket.remoteAddress ?? 'unknown-address');
+      if (!challenge) { res.status(429).json({ ok: false, message: 'Mac access is unavailable from this network address.' }); return; }
+      res.json({ ok: true, ...challenge });
+    });
+
+    app.post('/api/remote/v1/mac-access/request', async(req: Request, res: Response) => {
+      if (!this.allowMacAccessRequest(req, 10)) { res.status(429).json({ ok: false, reason: 'rate-limited', message: 'Too many Mac access requests. Wait and retry.' }); return; }
+      const access = MacLinkServices.current()?.access;
+      if (!access) { res.status(503).json({ ok: false, reason: 'error', message: 'Mac access is not initialized on this Mac.' }); return; }
+      try {
+        const result = await access.acceptRequest(req.body, req.socket.remoteAddress ?? 'unknown-address');
+        const status = result.ok ? 200 : result.reason === 'rate-limited' ? 429 : result.reason === 'key-mismatch' ? 409 : result.reason === 'rejected' ? 403 : 400;
+        res.status(status).json(result);
+      } catch (error) {
+        res.status(500).json({ ok: false, reason: 'error', message: error instanceof Error ? error.message : 'Mac access request failed.' });
+      }
+    });
+
+    app.post('/api/remote/v1/mac-access/status', async(req: Request, res: Response) => {
+      if (!this.allowMacAccessRequest(req, 25)) { res.status(429).json({ ok: false, message: 'Too many Mac access status checks.' }); return; }
+      const access = MacLinkServices.current()?.access;
+      if (!access) { res.status(503).json({ ok: false, message: 'Mac access is not initialized on this Mac.' }); return; }
+      try {
+        const result = await access.status(req.body, req.socket.remoteAddress ?? 'unknown-address');
+        res.status(result.ok ? 200 : 403).json(result);
+      } catch {
+        res.status(403).json({ ok: false });
+      }
+    });
   }
 
   private mountTabAndChatRoutes(
@@ -384,5 +474,50 @@ export class RemoteAccessRoutes {
       callerLogin:  loginCheck.tailscaleLogin,
       loginMatched: loginCheck.ok,
     };
+  }
+
+  private allowMacPairRequest(req: Request): boolean {
+    const login = this.deps.auth.getTailscaleLoginHeader(this.trustedMacPairingHeaders(req)) ?? 'missing-login';
+    const address = req.socket.remoteAddress ?? 'unknown-address';
+    const key = `${login}:${address}`;
+    const now = Date.now();
+    const existing = this.macPairRateBuckets.get(key);
+    if (existing && now - existing.startedAt < 60_000) {
+      if (existing.count >= 10) return false;
+      existing.count++;
+      return true;
+    }
+    if (this.macPairRateBuckets.size > 256) {
+      for (const [bucketKey, bucket] of this.macPairRateBuckets) if (now - bucket.startedAt >= 60_000) this.macPairRateBuckets.delete(bucketKey);
+    }
+    this.macPairRateBuckets.set(key, { startedAt: now, count: 1 });
+    return true;
+  }
+
+  private allowMacAccessRequest(req: Request, limit: number): boolean {
+    const address = req.socket.remoteAddress ?? 'unknown-address';
+    const now = Date.now();
+    const existing = this.macAccessRateBuckets.get(address);
+    if (existing && now - existing.startedAt < 60_000) {
+      if (existing.count >= limit) return false;
+      existing.count++;
+      return true;
+    }
+    this.macAccessRateBuckets.delete(address);
+    if (this.macAccessRateBuckets.size >= 512) {
+      for (const [key, bucket] of this.macAccessRateBuckets) if (now - bucket.startedAt >= 60_000) this.macAccessRateBuckets.delete(key);
+    }
+    if (this.macAccessRateBuckets.size >= 512) return false;
+    this.macAccessRateBuckets.set(address, { startedAt: now, count: 1 });
+    return true;
+  }
+
+  private macPairingSource(req: Request): string {
+    const login = this.deps.auth.getTailscaleLoginHeader(this.trustedMacPairingHeaders(req)) ?? 'no-tailnet-login';
+    return `${login}:${req.socket.remoteAddress ?? 'unknown-address'}`;
+  }
+
+  private trustedMacPairingHeaders(req: Request): Record<string, string | string[] | undefined> {
+    return Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== 'tailscale-user-login'));
   }
 }

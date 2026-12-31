@@ -171,7 +171,7 @@ function fakeSharedPort(opts: { outcome?: 'joined' | 'sandboxed' | 'throw'; erro
   const session = SharedWorkspaceSession.for(layout, opts.jobId ?? 'job1', 0);
   const workspace = { repo: layout.repo, containerName: layout.containerName, checkoutPath: layout.root, storeVolume: 'v' };
   const worktree = { workspace, branch: 'sulla/job1-t0', path: `${ layout.root }/wt/sulla-job1-t0`, readOnly: false };
-  const join = { session, workspace, worktree, caPresent: false, homeIsNew: true, storeEnv: {}, decision: sharedDecision,
+  const join = { session, workspace, worktree, identity: { uid: 10_001, gid: 1000 }, caPresent: false, homeIsNew: true, storeEnv: {}, decision: sharedDecision,
     timings: { imageMs: 0, ensureMs: 0, checkMs: 0, attachMs: 0, dirsMs: 0 } };
   const port = {
     join: vi.fn(async() => {
@@ -247,6 +247,9 @@ describe('sandboxed launches are unchanged by shared workspaces', () => {
 });
 
 describe('shared workspace join', () => {
+  // Story: one agent can never use another agent's identity: everything a shared session runs or owns is its own kernel user
+  // Asked: 2026-12-30 · Source: Jonathon, agent-container CLI fix brief (PR #4922)
+  // Catches: an exec, probe, lease file or provider-file dir left on the shared workspace user
   // Story: Agents that share a repo run inside the repo's one workspace container, each in its own worktree, and closing never stops that container
   // Asked: 2026-12-24 · Source: Coding Manager brief, shared-workspaces S2-c
   // Catches: wrong container/pod id, exec missing --workdir/--env, a per-agent container created beside the workspace, close stopping the shared container
@@ -264,13 +267,15 @@ describe('shared workspace join', () => {
         expect(guest.created()).toBeUndefined();
         expect(shared.port.join).toHaveBeenCalledWith(expect.objectContaining({ jobId: 'job1', taskIndex: 0, decision: sharedDecision }));
         // The first exec of the session is the MCP probe, in its worktree.
-        expect(prep.probes.some(a => a.join(' ').startsWith(`docker exec --workdir ${ shared.worktree.path } sulla-ws-acme--widgets curl`))).toBe(true);
+        expect(prep.probes.some(a => a.join(' ').startsWith(`docker exec --user 10001:1000 --workdir ${ shared.worktree.path } sulla-ws-acme--widgets curl`))).toBe(true);
 
         // Agent commands target the physical container with the session's worktree and env.
         await lifecycle.execute(() => runCommand('pwd', []));
         const exec = guest.guestArgs().find(a => a[0] === 'docker' && a[1] === 'exec' && a.includes('/bin/bash'))!;
-        expect(exec.slice(0, 4)).toEqual(['docker', 'exec', '-i', '--workdir']);
-        expect(exec[4]).toBe(shared.worktree.path);
+        expect(exec.slice(0, 7)).toEqual(['docker', 'exec', '-i', '--user', '10001:1000', '--workdir', shared.worktree.path]);
+        const secrets = guest.guestArgs().find(a => a.includes('sulla-container-secrets'))!;
+        expect(secrets.slice(-2)).toEqual(['10001', '1000']);
+        expect(edges.createProviderFiles).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ owner: { uid: 10_001, gid: 1000 } }));
         expect(exec).toContain('--env');
         expect(exec.some(a => a.startsWith('HOME='))).toBe(true);
         expect(exec.some(a => a.startsWith('SULLA_AGENT_SESSION_DIR=/run/secrets/sulla-ws/sulla-wss-job1-0.'))).toBe(true);

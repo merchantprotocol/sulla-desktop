@@ -7,6 +7,7 @@ import * as path from 'node:path';
 
 import { AgentSessionDirectory } from '../AgentSessionDirectory';
 import { GUEST_PROVIDER_FILES_ROOT } from '../GuestRuntimeTransport';
+import { CONTAINER_GIT_CACHE_ROOT } from '../gitCache/GitCachePaths';
 
 import type { SharedWorkspaceLayout } from './SharedWorkspaceLayout';
 import type { GuestIdentityProvider, WorkspaceGuestCommands } from './SharedWorkspaceTypes';
@@ -19,6 +20,94 @@ export const SHARED_WORKSPACE_SECRETS_MOUNT = AgentSessionDirectory.SHARED_ROOT;
 export const SHARED_WORKSPACE_PROVIDER_FILES_MOUNT = '/run/sulla-provider-files-ws';
 /** Virtual per-session pod id prefix. Never `sulla-agent-`: per-agent cleanup paths match that. */
 export const SHARED_WORKSPACE_SESSION_PREFIX = 'sulla-wss-';
+
+/** Bounded, nonblocking read of one regular Git pointer file without following a symlink. */
+export const WORKTREE_GIT_METADATA_READ = 'const fs=require("node:fs"),c=fs.constants,fd=fs.openSync(process.argv[1],c.O_RDONLY|c.O_NOFOLLOW|c.O_NONBLOCK);try{const s=fs.fstatSync(fd);if(!s.isFile()||s.nlink!==1)process.exit(73);const b=Buffer.alloc(4097);let n=0,total=0;while(total<b.length&&(n=fs.readSync(fd,b,total,b.length-total,total))!==0)total+=n;if(total===b.length)process.exit(73);const text=b.subarray(0,total).toString("utf8");if(text.includes("\\n")&&(!text.endsWith("\\n")||text.indexOf("\\n")!==text.length-1))process.exit(73);process.stdout.write(text);}finally{fs.closeSync(fd);}';
+
+/** Resolve and use a worktree Git directory only after validating its Git file and metadata pointers. */
+export const WORKTREE_GIT_SECURITY = [
+  'read_git_metadata() {',
+  "  node -e 'const fs=require(\"node:fs\"),c=fs.constants,fd=fs.openSync(process.argv[1],c.O_RDONLY|c.O_NOFOLLOW|c.O_NONBLOCK);try{const s=fs.fstatSync(fd);if(!s.isFile()||s.nlink!==1)process.exit(73);const b=Buffer.alloc(4097);let n=0,total=0;while(total<b.length&&(n=fs.readSync(fd,b,total,b.length-total,total))!==0)total+=n;if(total===b.length)process.exit(73);const text=b.subarray(0,total).toString(\"utf8\");if(text.includes(\"\\n\")&&(!text.endsWith(\"\\n\")||text.indexOf(\"\\n\")!==text.length-1))process.exit(73);process.stdout.write(text);}finally{fs.closeSync(fd);}' \"$1\"",
+  '}',
+  'resolve_admin() {',
+  '  [ ! -L "$wt" ] && [ -d "$wt" ] || return 1',
+  '  main=$(realpath -e -- "$main") || return 1',
+  '  wt=$(realpath -e -- "$wt") || return 1',
+  '  [ -d "$main/.git" ] && [ ! -L "$main/.git" ] && [ -f "$wt/.git" ] && [ ! -L "$wt/.git" ] || return 1',
+  '  gitfile=$(read_git_metadata "$wt/.git") || return 1',
+  '  case "$gitfile" in "gitdir: "*) gitdir=${gitfile#gitdir: };; *) return 1;; esac',
+  '  [ -n "$gitdir" ] || return 1',
+  '  case "/$gitdir/" in */../*) return 1;; esac',
+  '  case "$gitdir" in /*) candidate="$gitdir";; *) candidate="$wt/$gitdir";; esac',
+  '  [ -d "$main/.git/worktrees" ] && [ ! -L "$main/.git/worktrees" ] || return 1',
+  '  root=$(realpath -e -- "$main/.git/worktrees") || return 1',
+  '  gd=$(realpath -e -- "$candidate") || return 1',
+  '  case "$gd" in "$root"/*) ;; *) return 1;; esac',
+  '  [ ! -L "$gd" ] && [ -d "$gd" ] || return 1',
+  '  gitdir="$gd/gitdir"; [ -f "$gitdir" ] && [ ! -L "$gitdir" ] || return 1',
+  '  back=$(read_git_metadata "$gitdir") || return 1; [ -n "$back" ] || return 1',
+  '  case "$back" in /*) backpath="$back";; *) backpath="$gd/$back";; esac',
+  '  expected=$(realpath -m -- "$wt/.git") || return 1',
+  '  actual=$(realpath -m -- "$backpath") || return 1',
+  '  [ "$actual" = "$expected" ] || return 1',
+  '  commondir="$gd/commondir"; [ -f "$commondir" ] && [ ! -L "$commondir" ] || return 1',
+  '  common=$(read_git_metadata "$commondir") || return 1; [ "$common" = ../.. ] || return 1',
+  '  main_git=$(realpath -e -- "$main/.git") || return 1',
+  '  resolved_common=$(realpath -e -- "$gd/$common") || return 1',
+  '  [ "$resolved_common" = "$main_git" ] || return 1',
+  '  owner_uid=$(stat -c %u -- "$wt") || return 1',
+  '  owner_gid=$(stat -c %g -- "$wt") || return 1',
+  '  case "$owner_uid" in ""|*[!0-9]*) return 1;; esac',
+  '  case "$owner_gid" in ""|*[!0-9]*) return 1;; esac',
+  '  [ "$owner_uid" != 0 ] || [ "${allow_root_owner:-no}" = yes ] || return 1',
+  '}',
+  'git_worktree() {',
+  '  [ "${owner_uid:-0}" -gt 0 ] || { echo "Refusing to run git_worktree as uid 0" >&2; return 1; }',
+  '  setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- env -i HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin GIT_COMMON_DIR="$main/.git" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_OPTIONAL_LOCKS="${git_optional_locks:-0}" GIT_TERMINAL_PROMPT=0 git -c safe.directory="$main" -c safe.directory="$main/.git" -c safe.directory="$wt" -c safe.directory="$gd" -c core.excludesFile=/dev/null -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null --git-dir="$gd" --work-tree="$wt" "$@"',
+  '}',
+].join('\n');
+
+/** Fix Git config ownership through an O_NOFOLLOW descriptor after validating its parent directory. */
+export const WORKTREE_GIT_CONFIG_SECURITY = [
+  'secure_git_config() {',
+  "  node -e 'const fs=require(\"node:fs\"),p=require(\"node:path\"),c=fs.constants,[file,dir,expected,optional]=process.argv.slice(1),dfd=fs.openSync(dir,c.O_RDONLY|c.O_DIRECTORY|c.O_NOFOLLOW|c.O_NONBLOCK);try{if(fs.realpathSync(dir)!==expected||fs.realpathSync(\"/proc/self/fd/\"+dfd)!==expected||p.dirname(file)!==dir)process.exit(73);let fd;try{fd=fs.openSync(\"/proc/self/fd/\"+dfd+\"/\"+p.basename(file),c.O_RDONLY|c.O_NOFOLLOW|c.O_NONBLOCK);}catch(error){if(optional===\"yes\"&&error.code===\"ENOENT\")process.exit(0);throw error;}try{const stat=fs.fstatSync(fd);if(!stat.isFile()||stat.nlink!==1)process.exit(73);fs.fchownSync(fd,0,0);fs.fchmodSync(fd,0o644);}finally{fs.closeSync(fd);}}finally{fs.closeSync(dfd);}' \"$1\" \"$2\" \"$3\" \"${4:-no}\"",
+  '}',
+].join('\n');
+
+/** Apply ownership/modes through opened file descriptors so a session cannot swap a symlink under a root walk. */
+export const SESSION_WORKTREE_PERMISSIONS = [
+  "const fs=require('node:fs'),c=fs.constants;",
+  "const [root,uidText,gidText,access]=process.argv.slice(1),uid=Number(uidText),gid=Number(gidText),privateMode=access==='private';",
+  "if(!Number.isSafeInteger(uid)||!Number.isSafeInteger(gid)||uid<0||gid<0)process.exit(73);",
+  "if(access!=='private'&&access!=='shared')process.exit(73);",
+  "const dirFlags=c.O_RDONLY|c.O_DIRECTORY|c.O_NOFOLLOW;",
+  "function opened(path,flags){return fs.openSync(path,flags|c.O_NOFOLLOW|c.O_NONBLOCK);}",
+  "function visit(fd){",
+  " const stat=fs.fstatSync(fd); if(!stat.isDirectory()&&!stat.isFile())return;",
+  " if(stat.isDirectory()){fs.fchownSync(fd,uid,gid);fs.fchmodSync(fd,privateMode?0o700:0o750);for(const name of fs.readdirSync('/proc/self/fd/'+fd)){let child;try{child=opened('/proc/self/fd/'+fd+'/'+name,dirFlags);}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')continue;try{child=opened('/proc/self/fd/'+fd+'/'+name,c.O_RDONLY);}catch(next){if(next.code==='ELOOP'||next.code==='ENOENT')continue;throw next;}}try{const childStat=fs.fstatSync(child);if(childStat.isDirectory())visit(child);else if(childStat.isFile()){if(childStat.nlink>1)continue;const owner=childStat.mode&0o700;fs.fchownSync(child,uid,gid);fs.fchmodSync(child,owner|(privateMode?0:((owner&0o100)?0o050:0o040)));}}finally{fs.closeSync(child);}}",
+  " }else{if(stat.nlink>1)return;fs.fchownSync(fd,uid,gid);const owner=stat.mode&0o700;fs.fchmodSync(fd,owner|(privateMode?0:((owner&0o100)?0o050:0o040)));}",
+  "}",
+  "if(fs.realpathSync(root)!==root)process.exit(73);const fd=opened(root,dirFlags);try{visit(fd);}finally{fs.closeSync(fd);}",
+].join('\n');
+
+/** Root-owned shared Git metadata. User-writable worktree content is never followed during permission updates. */
+export const SHARED_GIT_PERMISSIONS = [
+  "const fs=require('node:fs'),c=fs.constants;",
+  "const [mode,root,baseText,sessionText,gidText,worktree]=process.argv.slice(1),base=Number(baseText),session=Number(sessionText),gid=Number(gidText);",
+  "if(!Number.isSafeInteger(base)||!Number.isSafeInteger(session)||!Number.isSafeInteger(gid)||base<0||session<0||gid<0)process.exit(73);",
+  "const nofollow=c.O_RDONLY|c.O_NOFOLLOW|c.O_NONBLOCK,dirFlags=nofollow|c.O_DIRECTORY;",
+  "function open(path,flags){return fs.openSync(path,flags|c.O_NOFOLLOW|c.O_NONBLOCK);}",
+  "function secureTree(path,owner,group,dirMode,fileMode,skipName){const fd=open(path,dirFlags);try{const stat=fs.fstatSync(fd);if(!stat.isDirectory())process.exit(73);fs.fchownSync(fd,owner,group);fs.fchmodSync(fd,dirMode);for(const name of fs.readdirSync('/proc/self/fd/'+fd)){if(name===skipName)continue;let child;try{child=open('/proc/self/fd/'+fd+'/'+name,dirFlags);}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')continue;if(error.code==='ENOTDIR'){try{child=open('/proc/self/fd/'+fd+'/'+name,nofollow);}catch(next){if(next.code==='ELOOP'||next.code==='ENOENT')continue;throw next;}}else throw error;}try{const s=fs.fstatSync(child);if(s.isDirectory()){fs.closeSync(child);child=undefined;secureTree('/proc/self/fd/'+fd+'/'+name,owner,group,dirMode,fileMode);}else if(s.isFile()){if(s.nlink>1)continue;fs.fchownSync(child,owner,group);fs.fchmodSync(child,fileMode(s));}}finally{if(child!==undefined)fs.closeSync(child);}}}finally{fs.closeSync(fd);}}",
+  "function secureFile(path,owner,group,mode){let fd;try{fd=open(path,nofollow);}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')return false;throw error;}try{const s=fs.fstatSync(fd);if(!s.isFile())process.exit(73);if(s.nlink>1)return false;fs.fchownSync(fd,owner,group);fs.fchmodSync(fd,typeof mode==='function'?mode(s):mode);return true;}finally{fs.closeSync(fd);}}",
+  "function readSmallFile(path){const fd=open(path,nofollow);try{const s=fs.fstatSync(fd);if(!s.isFile()||s.nlink!==1)process.exit(73);const b=Buffer.alloc(4097);let total=0,n=0;while(total<b.length&&(n=fs.readSync(fd,b,total,b.length-total,total))!==0)total+=n;if(total===b.length)process.exit(73);return b.subarray(0,total).toString('utf8');}finally{fs.closeSync(fd);}}",
+  "function resolveAdmin(){const p=require('node:path'),gitFile=worktree+'/.git';if(fs.realpathSync(worktree)!==worktree)process.exit(73);const gitText=readSmallFile(gitFile),gitLine=gitText.split(/\\r?\\n/,1)[0],match=/^gitdir: (.+)$/.exec(gitLine);if(gitText.slice(gitLine.length).trim()||!match||match[1].split('/').includes('..'))process.exit(73);const candidate=p.isAbsolute(match[1])?match[1]:p.resolve(worktree,match[1]),admin=fs.realpathSync(candidate),realWorktrees=fs.realpathSync(wtDir);if(admin===realWorktrees||!admin.startsWith(realWorktrees+p.sep))process.exit(73);const adminFd=open(admin,dirFlags);fs.closeSync(adminFd);const back=readSmallFile(admin+'/gitdir').trim();if(!back)process.exit(73);const backPath=p.isAbsolute(back)?back:p.resolve(admin,back);if(fs.realpathSync(backPath)!==fs.realpathSync(gitFile))process.exit(73);const common=readSmallFile(admin+'/commondir').trim();if(!common)process.exit(73);const commonPath=p.isAbsolute(common)?common:p.resolve(admin,common);if(fs.realpathSync(commonPath)!==fs.realpathSync(root))process.exit(73);return admin;}",
+  "if(fs.realpathSync(root)!==root)process.exit(73);",
+  "const config=root+'/config',wtDir=root+'/worktrees';",
+  "if(mode==='common'){const top=open(root,dirFlags);try{fs.fchownSync(top,0,gid);fs.fchmodSync(top,0o750);}finally{fs.closeSync(top);}if(!secureFile(config,0,0,0o644))process.exit(73);for(const name of ['hooks','info']){const p=root+'/'+name;try{secureTree(p,0,0,0o755,s=>0o644);}catch(error){if(error.code!=='ENOENT')throw error;}}for(const name of ['objects','refs','logs']){const p=root+'/'+name;try{secureTree(p,base,gid,0o2770,s=>0o660);}catch(error){if(error.code!=='ENOENT')throw error;}}if(fs.existsSync(root+'/packed-refs')&&!secureFile(root+'/packed-refs',0,0,0o644))process.exit(73);const wd=open(wtDir,dirFlags);try{fs.fchownSync(wd,base,gid);fs.fchmodSync(wd,0o2750);for(const name of fs.readdirSync('/proc/self/fd/'+wd)){let child;try{child=open('/proc/self/fd/'+wd+'/'+name,dirFlags);}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')continue;throw error;}try{const st=fs.fstatSync(child);if(st.isDirectory()){fs.closeSync(child);child=undefined;const admin=wtDir+'/'+name;secureTree(admin,st.uid,gid,0o2750,s=>{const owner=s.mode&0o700;return owner|((owner&0o100)?0o050:0o040);});if(fs.existsSync(admin+'/config.worktree')&&!secureFile(admin+'/config.worktree',0,0,0o644))process.exit(73);}}finally{if(child!==undefined)fs.closeSync(child);}}}finally{fs.closeSync(wd);}for(const name of fs.readdirSync(root)){if(['config','hooks','info','objects','refs','logs','packed-refs','worktrees'].includes(name))continue;const p=root+'/'+name;try{const fd=open(p,dirFlags);try{fs.fchownSync(fd,base,gid);fs.fchmodSync(fd,0o2750);}finally{fs.closeSync(fd);}secureTree(p,base,gid,0o2750,s=>{const owner=s.mode&0o700;return owner|0o040;});}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')continue;try{secureFile(p,base,gid,s=>{const owner=s.mode&0o700;return owner|0o040;});}catch(next){if(next.code!=='ELOOP'&&next.code!=='ENOENT')throw next;}}}}",
+  "else if(mode==='common-root'){const top=open(root,dirFlags);try{fs.fchownSync(top,0,gid);fs.fchmodSync(top,0o750);}finally{fs.closeSync(top);}if(!secureFile(config,0,0,0o644))process.exit(73);if(fs.existsSync(root+'/packed-refs')&&!secureFile(root+'/packed-refs',0,0,0o644))process.exit(73);const exclude=root+'/info/exclude';if(fs.existsSync(exclude)&&!secureFile(exclude,0,0,0o644))process.exit(73);}",
+  "else if(mode==='base'){const admin=resolveAdmin(),adminFd=open(admin,dirFlags),adminStat=fs.fstatSync(adminFd);fs.closeSync(adminFd);if(adminStat.uid!==0&&adminStat.uid!==base)process.exit(73);secureTree(admin,base,gid,0o2750,s=>{const owner=s.mode&0o700;return owner|((owner&0o100)?0o050:0o040);});}",
+  "else if(mode==='session'){const admin=resolveAdmin(),configWorktree=admin+'/config.worktree';let configStat;try{configStat=fs.lstatSync(configWorktree);}catch(error){if(error.code!=='ENOENT')throw error;}if(configStat&&!configStat.isFile())process.exit(73);secureTree(admin,session,gid,0o2750,s=>{const owner=s.mode&0o700;return owner|((owner&0o100)?0o050:0o040);},'config.worktree');if(configStat&&!secureFile(configWorktree,0,0,0o644))process.exit(73);}else process.exit(73);",
+].join('\n');
 
 /**
  * The per-workspace parents that hold every session's secrets, provider files
@@ -207,30 +296,100 @@ export class SharedWorkspaceSessionEnvironment {
 }
 
 /**
- * Creates and removes one session's home and tmp dirs in the guest, owned by
- * the workspace user. Paths are re-derived from the session, never taken
- * from input, and every removal is confined to `<state>/agents/sulla-wss-*`.
+ * Creates and removes one session's home and tmp dirs in the guest. Each
+ * session gets a stable uid; only its own home and lease dirs are owner-only.
+ * Paths are re-derived from the session, never taken from input, and every
+ * removal is confined to `<state>/agents/sulla-wss-*`.
  */
 export class SharedWorkspaceSessionDirectories {
+  private static readonly SESSION_UID_MIN = 10_000;
+  private static readonly SESSION_UID_MAX = 59_999;
+
   constructor(
     private readonly guest: WorkspaceGuestCommands,
     private readonly identity: GuestIdentityProvider,
   ) {}
 
-  /** Idempotent. `homeIsNew` tells the launcher whether provider homes must be reset (S2 plan §1, seam 1775). */
-  async prepare(session: SharedWorkspaceSession): Promise<{ homeIsNew: boolean }> {
-    const { uid, gid } = await this.identity.identity();
-    const out = await this.guest.run(['sh', '-c', [
+  /** Idempotent: each session gets a stable, distinct kernel uid across wakes. */
+  async prepare(session: SharedWorkspaceSession, worktreePath: string): Promise<{ homeIsNew: boolean; identity: { uid: number; gid: number } }> {
+    const base = await this.identity.identity();
+    const worktree = path.posix.resolve(worktreePath);
+    if (path.posix.dirname(worktree) !== session.layout.worktreesDir || !/^[A-Za-z0-9_.-]+$/.test(path.posix.basename(worktree))) {
+      throw new Error('Invalid shared-workspace session worktree');
+    }
+
+    const script = [
       'set -eu', 'umask 077',
-      'uid="$1"; gid="$2"; home="$5"',
+      'base_uid="$1"; gid="$2"; session_id="$3"; sessions="$4"; secrets="$5"; provider_files="$6"',
+      'workspace_root="$7"; state="$8"; worktrees="$9"; worktree="${10}"; container="${11}"; tree_permissions="${12}"; git_permissions="${13}"; metadata_reader="${14}"; mirror="${15}"',
+      'case "$session_id" in sulla-wss-[A-Za-z0-9_-]*) ;; *) exit 73 ;; esac',
+      '[ ! -L "$workspace_root" ] && [ ! -L "$state" ] && [ ! -L "$worktree" ] && [ ! -L "$sessions" ] && [ ! -L "$secrets" ] && [ ! -L "$provider_files" ] && [ -d "$worktree" ]',
+      'session_dir="$sessions/$session_id"; home="$session_dir/home"',
+      '[ ! -L "$session_dir" ] && [ ! -L "$home" ] && [ ! -L "$home/.claude" ] && [ ! -L "$home/.codex" ] && [ ! -L "$home/.gemini" ] && [ ! -L "$session_dir/tmp" ]',
       'new=no; [ -d "$home" ] || new=yes',
-      'shift 2',
-      'for d in "$@"; do [ ! -L "$d" ]; sudo install -d -m 0700 -o "$uid" -g "$gid" "$d"; done',
-      'echo "$new"',
-    ].join('\n'), 'sulla-wss-dirs', String(uid), String(gid),
-    // The parent first: a missing one would otherwise be created root-owned by `install -d`.
-    session.roots.sessionsDir, session.sessionDir, session.homeDir, `${ session.homeDir }/.claude`, `${ session.homeDir }/.codex`, session.tmpDir]);
-    return { homeIsNew: out.trim().split('\n').pop() === 'yes' };
+      // The parent is deliberately not listable or writable by a session. It can traverse only to its own 0700 child.
+      'install -d -m 0711 -o 0 -g 0 "$secrets" "$sessions"',
+      'chown 0:0 "$secrets" "$sessions"; chmod 0711 "$secrets" "$sessions"',
+      // The trusted guest publisher creates provider files as the base uid;
+      // keep that parent writable by it but traversable by session uids.
+      'install -d -m 0711 -o "$base_uid" -g "$gid" "$provider_files"',
+      'chown "$base_uid:$gid" "$provider_files"; chmod 0711 "$provider_files"',
+      'install -d -m 0710 -o "$base_uid" -g "$gid" "$workspace_root" "$state"',
+      'chown "$base_uid:$gid" "$workspace_root" "$state"',
+      'chmod 0710 "$workspace_root" "$state"',
+      'chmod 0710 "$worktrees"',
+      'container_passwd=$(docker exec "$container" cat /etc/passwd)',
+      'active_uids=$(docker exec "$container" sh -c \'for status in /proc/[0-9]*/status; do [ -r "$status" ] || continue; sed -n "s/^Uid:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p" "$status"; done\')',
+      'exec 9>>"$secrets/.session-uid-lock"; chmod 0600 "$secrets/.session-uid-lock"; flock -x 9',
+      'uid_taken() {',
+      '  candidate="$1"; allow_current="${2:-no}"',
+      '  [ "$candidate" != "$base_uid" ] || return 0',
+      '  if printf "%s\\n" "$container_passwd" | awk -F: -v uid="$candidate" \'$3 == uid { found=1 } END { exit !found }\'; then return 0; fi',
+      '  if awk -F: -v uid="$candidate" \'$3 == uid { found=1 } END { exit !found }\' /etc/passwd; then return 0; fi',
+      '  if [ "$allow_current" != yes ] && printf "%s\\n" "$active_uids" | grep -qx "$candidate"; then return 0; fi',
+      '  for entry in "$sessions"/sulla-wss-* "$secrets"/*; do',
+      '    [ -e "$entry" ] || continue',
+      '    [ "$entry" = "$session_dir" ] && continue',
+      '    case "$entry" in "$secrets/$session_id".*) continue ;; esac',
+      '    [ "$(stat -c %u "$entry")" = "$candidate" ] && return 0',
+      '  done',
+      '  return 1',
+      '}',
+      'session_uid=""',
+      'if [ -d "$session_dir" ]; then',
+      '  existing_uid=$(stat -c %u "$session_dir")',
+      `  if [ "$existing_uid" -ge "${ SharedWorkspaceSessionDirectories.SESSION_UID_MIN }" ] && [ "$existing_uid" -le "${ SharedWorkspaceSessionDirectories.SESSION_UID_MAX }" ] && ! uid_taken "$existing_uid" yes; then session_uid="$existing_uid"; fi`,
+      'fi',
+      'candidate=' + SharedWorkspaceSessionDirectories.SESSION_UID_MIN,
+      `while [ -z "$session_uid" ] && [ "$candidate" -le "${ SharedWorkspaceSessionDirectories.SESSION_UID_MAX }" ]; do`,
+      '  if ! uid_taken "$candidate"; then session_uid="$candidate"; fi',
+      '  candidate=$((candidate + 1))',
+      'done',
+      '[ -n "$session_uid" ] || { echo "No shared-workspace session uid is available" >&2; exit 73; }',
+      // Probe the exact Docker exec identity before assigning any lease to it; unsupported user namespaces fail closed.
+      'docker exec --user "$session_uid:$gid" "$container" /bin/true',
+      // Only the private session root is created by the guest root. All nested session directories are made by their owner.
+      'install -d -m 0700 -o "$session_uid" -g "$gid" "$session_dir"',
+      'chown -h "$session_uid:$gid" "$session_dir"; chmod 0700 "$session_dir"',
+      'docker exec --user 0:0 "$container" node -e "$tree_permissions" "$session_dir" "$session_uid" "$gid" private',
+      'docker exec --user "$session_uid:$gid" "$container" sh -c \'set -eu; umask 077; home="$1"; mkdir -p "$home/.claude" "$home/.codex" "$home/.gemini" "$home/../tmp"; chmod 0700 "$home" "$home/.claude" "$home/.codex" "$home/.gemini" "$home/../tmp"\' sulla-wss-session-home "$home"',
+      // Keep common config, hooks, info and packed refs root-owned/read-only; sessions only share loose objects/refs/logs.
+      'docker exec --user 0:0 "$container" sh -c \'set -eu; main="$1"; base_uid="$2"; session_uid="$3"; gid="$4"; wt="$5"; lock="$6"; tree_permissions="$7"; git_permissions="$8"; metadata_reader="$9"; mirror="${10}"; exec 9>"$lock"; flock -x 9; [ ! -L "$main" ] && [ ! -L "$wt" ] && [ -d "$wt" ] || exit 73; main=$(realpath -e -- "$main"); [ -d "$main/.git" ] && [ ! -L "$main/.git" ]; git_dir=$(realpath -e -- "$main/.git"); [ -d "$git_dir/worktrees" ] && [ ! -L "$git_dir/worktrees" ] || exit 73; wt=$(realpath -e -- "$wt"); [ -f "$wt/.git" ] && [ ! -L "$wt/.git" ]; gitfile=$(node -e "$metadata_reader" "$wt/.git") || exit 73; case "$gitfile" in "gitdir: "*) admin_ref=${gitfile#gitdir: };; *) exit 73;; esac; [ -n "$admin_ref" ] || exit 73; case "/$admin_ref/" in */../*) exit 73;; esac; case "$admin_ref" in /*) admin_candidate="$admin_ref";; *) admin_candidate="$wt/$admin_ref";; esac; worktrees=$(realpath -e -- "$git_dir/worktrees"); gd=$(realpath -e -- "$admin_candidate"); case "$gd" in "$worktrees"/*) ;; *) exit 73;; esac; [ ! -L "$gd" ] && [ -d "$gd" ] && [ -f "$gd/gitdir" ] && [ ! -L "$gd/gitdir" ] || exit 73; back=$(node -e "$metadata_reader" "$gd/gitdir") || exit 73; expected=$(realpath -m -- "$wt/.git"); case "$back" in /*) back_path="$back";; *) back_path="$gd/$back";; esac; actual=$(realpath -m -- "$back_path"); [ "$actual" = "$expected" ] || exit 73; [ -f "$gd/commondir" ] && [ ! -L "$gd/commondir" ] || exit 73; common=$(node -e "$metadata_reader" "$gd/commondir") || exit 73; [ "$common" = ../.. ] && [ "$(realpath -e -- "$gd/$common")" = "$git_dir" ] || exit 73; [ ! -L /etc/gitconfig ]; [ -e /etc/gitconfig ] || install -m 0644 -o 0 -g 0 /dev/null /etc/gitconfig; chown 0:0 /etc/gitconfig; chmod 0644 /etc/gitconfig; for safe in "$mirror" "$main" "$main/.git" "$wt" "$gd"; do if ! git config --system --get-all safe.directory 2>/dev/null | grep -Fqx "$safe"; then git config --system --add safe.directory "$safe"; fi; done; marker="$(dirname "$lock")/.session-uid-git-permissions-v2"; if [ ! -e "$marker" ]; then node -e "$git_permissions" common "$git_dir" "$base_uid" "$session_uid" "$gid" "$wt"; [ -f "$git_dir/config" ] && [ ! -L "$git_dir/config" ]; git config --file "$git_dir/config" core.sharedRepository group; chown 0:0 "$git_dir/config"; chmod 0644 "$git_dir/config"; install -m 0600 -o 0 -g 0 /dev/null "$marker"; fi; node -e "$git_permissions" common-root "$git_dir" "$base_uid" "$session_uid" "$gid" "$wt"; [ -f "$git_dir/config" ] && [ ! -L "$git_dir/config" ]; git config --file "$git_dir/config" push.default current; git config --file "$git_dir/config" push.autoSetupRemote false; if git config --file "$git_dir/config" --get-all fetch.prune >/dev/null 2>&1; then git config --file "$git_dir/config" --unset-all fetch.prune; else config_status=$?; [ "$config_status" -eq 1 ] || exit "$config_status"; fi; chown 0:0 "$git_dir/config"; chmod 0644 "$git_dir/config"; node -e "$git_permissions" session "$git_dir" "$base_uid" "$session_uid" "$gid" "$wt"; node -e "$tree_permissions" "$wt" "$session_uid" "$gid" shared\' sulla-wss-git-permissions "$workspace_root/main" "$base_uid" "$session_uid" "$gid" "$worktree" "$state/git.lock" "$tree_permissions" "$git_permissions" "$metadata_reader" "$mirror"',
+      'printf "%s %s\\n" "$new" "$session_uid"',
+    ].join('\n');
+    const out = await this.guest.run([
+      'sudo', 'sh', '-c', script, 'sulla-wss-dirs', String(base.uid), String(base.gid), session.sessionId,
+      session.roots.sessionsDir, session.roots.secretsParent, session.roots.providerFilesParent,
+      session.layout.root, session.layout.stateDir, session.layout.worktreesDir, worktree, session.containerName,
+      SESSION_WORKTREE_PERMISSIONS, SHARED_GIT_PERMISSIONS, WORKTREE_GIT_METADATA_READ,
+      `${ CONTAINER_GIT_CACHE_ROOT }/${ session.layout.owner }/${ session.layout.name }.git`,
+    ], undefined, 5 * 60_000);
+    const result = /^(yes|no) ([0-9]+)$/.exec(out.trim().split('\n').pop() ?? '');
+    const uid = Number(result?.[2]);
+    if (!result || !Number.isSafeInteger(uid) || uid < SharedWorkspaceSessionDirectories.SESSION_UID_MIN || uid > SharedWorkspaceSessionDirectories.SESSION_UID_MAX) {
+      throw new Error('Shared-workspace session uid allocation returned an invalid result');
+    }
+    return { homeIsNew: result[1] === 'yes', identity: { uid, gid: base.gid } };
   }
 
   async remove(session: SharedWorkspaceSession): Promise<void> {

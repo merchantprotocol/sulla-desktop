@@ -27,6 +27,10 @@
     <status-bar class="status-bar" />
     <DebugErrorOverlay />
     <NetworkDeviceApprovalToast />
+    <div class="mac-link-global-prompts">
+      <MacLinkNetworkTrustPrompt />
+      <MacLinkAccessPrompt />
+    </div>
     <!-- The ActionMenu is used by SortableTable for per-row actions. -->
     <ActionMenu data-testid="actionmenu" />
   </div>
@@ -44,6 +48,8 @@ import SupportConnectedBanner from '@pkg/components/SupportConnectedBanner.vue';
 import TheTitle from '@pkg/components/TheTitle.vue';
 import DebugErrorOverlay from '@pkg/components/DebugErrorOverlay.vue';
 import NetworkDeviceApprovalToast from '@pkg/components/settings/sections/NetworkDeviceApprovalToast.vue';
+import MacLinkNetworkTrustPrompt from '@pkg/components/MacLinkNetworkTrustPrompt.vue';
+import MacLinkAccessPrompt from '@pkg/components/MacLinkAccessPrompt.vue';
 import { useTheme } from '@pkg/composables/useTheme';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
@@ -57,6 +63,8 @@ export default {
     SupportConnectedBanner,
     DebugErrorOverlay,
     NetworkDeviceApprovalToast,
+    MacLinkNetworkTrustPrompt,
+    MacLinkAccessPrompt,
   },
 
   setup() {
@@ -194,5 +202,20 @@ export default {
     border-top: 1px solid var(--header-border);
     background: var(--status-bar-bg, var(--body-bg));
   }
+}
+
+.mac-link-global-prompts {
+  position: fixed;
+  right: 20px;
+  bottom: 54px;
+  z-index: 10000;
+  display: grid;
+  gap: 12px;
+  width: min(390px, calc(100vw - 40px));
+  pointer-events: none;
+}
+
+.mac-link-global-prompts > * {
+  pointer-events: auto;
 }
 </style>

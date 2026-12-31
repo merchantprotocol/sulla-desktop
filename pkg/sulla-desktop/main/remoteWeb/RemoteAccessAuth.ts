@@ -9,9 +9,12 @@ import type { PairedDeviceSummary, RemoteAccessConfig } from '@pkg/shared/remote
 
 export const REMOTE_SESSION_COOKIE = 'sulla_remote_session';
 export const DEFAULT_REMOTE_LOCAL_PORT = 6125;
+export const DEFAULT_MAC_LINK_LOCAL_PORT = DEFAULT_REMOTE_LOCAL_PORT + 1;
 export const DEFAULT_REMOTE_HTTPS_PORT = 8443;
 /** A pairing code is single-use and only valid for this long after it was minted. */
 export const PAIRING_TOKEN_TTL_MS = 10 * 60 * 1000;
+export const MAC_PAIRING_LOCKOUT_MS = 15 * 60 * 1000;
+const MAC_PAIRING_CHALLENGE_TTL_MS = 60_000;
 
 export interface RemoteSessionRecord {
   sessionId:      string;
@@ -27,6 +30,8 @@ export interface RemoteAuthState {
   pairingToken:     string;
   /** ISO time the current pairing token was minted; tokens expire PAIRING_TOKEN_TTL_MS later. */
   pairingIssuedAt?: string | null;
+  pairingKind?: 'remote' | 'mac-link';
+  pairingAttempts?: number;
   sessions:         RemoteSessionRecord[];
 }
 
@@ -57,6 +62,7 @@ const DEFAULT_CONFIG: RemoteAccessConfig = {
   enabled:               false,
   httpsPort:             DEFAULT_REMOTE_HTTPS_PORT,
   localPort:             DEFAULT_REMOTE_LOCAL_PORT,
+  macLinkPort:           DEFAULT_MAC_LINK_LOCAL_PORT,
   requireTailscaleLogin: true,
   allowedLogins:         [],
   defaultAgentId:        'sulla-desktop',
@@ -76,10 +82,14 @@ export class RemoteAccessAuth {
     config:          { ...DEFAULT_CONFIG },
     pairingToken:    '',
     pairingIssuedAt: null,
+    pairingKind:     'remote',
+    pairingAttempts: 0,
     sessions:        [],
   };
   private initialized = false;
   private readonly pairedListeners = new Set<(session: PairedDeviceSummary) => void>();
+  private readonly macPairingFailures = new Map<string, { count: number; lockedUntil: number; updatedAt: number }>();
+  private readonly macPairingChallenges = new Map<string, number>();
   private ownerTailscaleLogin: string | null = null;
   private allowedDnsName: string | null = null;
   private readonly networkDnsDomain: string;
@@ -95,11 +105,13 @@ export class RemoteAccessAuth {
   async initialize(): Promise<void> {
     if (this.initialized) return;
     const loaded = await this.storage.load();
+    const localPort = this.sanitizePort(loaded?.config?.localPort, DEFAULT_REMOTE_LOCAL_PORT);
     const config: RemoteAccessConfig = {
       ...DEFAULT_CONFIG,
       ...(loaded?.config ?? {}),
       httpsPort:     this.sanitizePort(loaded?.config?.httpsPort, DEFAULT_REMOTE_HTTPS_PORT),
-      localPort:     this.sanitizePort(loaded?.config?.localPort, DEFAULT_REMOTE_LOCAL_PORT),
+      localPort,
+      macLinkPort:   this.distinctMacLinkPort(this.sanitizePort(loaded?.config?.macLinkPort, DEFAULT_MAC_LINK_LOCAL_PORT), localPort),
       allowedLogins: Array.isArray(loaded?.config?.allowedLogins)
         ? loaded!.config!.allowedLogins.map(v => String(v).trim().toLowerCase()).filter(Boolean)
         : [],
@@ -112,6 +124,8 @@ export class RemoteAccessAuth {
       config,
       pairingToken:    this.generateToken(24),
       pairingIssuedAt: this.now().toISOString(),
+      pairingKind:     'remote',
+      pairingAttempts: 0,
       sessions,
     };
     this.initialized = true;
@@ -143,6 +157,10 @@ export class RemoteAccessAuth {
     return { token: this.state.pairingToken, issuedAt, expiresAt: new Date(expiresMs).toISOString() };
   }
 
+  hasActiveMacPairing(): boolean {
+    return this.state.pairingKind === 'mac-link' && this.getActivePairing() !== null;
+  }
+
   /** Subscribe to successful pairings (used to surface a desktop notification). */
   onDevicePaired(listener: (session: PairedDeviceSummary) => void): () => void {
     this.pairedListeners.add(listener);
@@ -160,11 +178,16 @@ export class RemoteAccessAuth {
   }
 
   async updateConfig(patch: Partial<RemoteAccessConfig>): Promise<RemoteAccessConfig> {
+    const localPort = patch.localPort !== undefined ? this.sanitizePort(patch.localPort, this.state.config.localPort) : this.state.config.localPort;
+    const macLinkPort = patch.macLinkPort !== undefined
+      ? this.sanitizePort(patch.macLinkPort, this.state.config.macLinkPort ?? DEFAULT_MAC_LINK_LOCAL_PORT)
+      : this.state.config.macLinkPort ?? DEFAULT_MAC_LINK_LOCAL_PORT;
     const next: RemoteAccessConfig = {
       ...this.state.config,
       ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
       ...(patch.httpsPort !== undefined ? { httpsPort: this.sanitizePort(patch.httpsPort, this.state.config.httpsPort) } : {}),
-      ...(patch.localPort !== undefined ? { localPort: this.sanitizePort(patch.localPort, this.state.config.localPort) } : {}),
+      localPort,
+      macLinkPort: this.distinctMacLinkPort(macLinkPort, localPort),
       ...(typeof patch.requireTailscaleLogin === 'boolean' ? { requireTailscaleLogin: patch.requireTailscaleLogin } : {}),
       ...(Array.isArray(patch.allowedLogins)
         ? { allowedLogins: [...new Set(patch.allowedLogins.map(v => String(v).trim().toLowerCase()).filter(Boolean))] }
@@ -190,6 +213,111 @@ export class RemoteAccessAuth {
     return this.getActivePairing()!;
   }
 
+  /** Mint an eight-character Crockford base32 Mac-to-Mac code using this one-time pairing state. */
+  async startMacPairing(): Promise<ActivePairing> {
+    this.macPairingChallenges.clear();
+    const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+    this.state.pairingToken = Array.from({ length: 8 }, () => alphabet[crypto.randomInt(alphabet.length)]).join('');
+    this.state.pairingIssuedAt = this.now().toISOString();
+    this.state.pairingKind = 'mac-link';
+    this.state.pairingAttempts = 0;
+    await this.persist();
+    return this.getActivePairing()!;
+  }
+
+  /** Cancels the currently displayed Mac code without retaining a usable token. */
+  async cancelMacPairing(): Promise<void> {
+    this.macPairingChallenges.clear();
+    if (this.state.pairingKind !== 'mac-link') return;
+    this.clearPairingToken();
+    await this.persist();
+  }
+
+  /** Normalize the displayed Crockford code, accepting its common ambiguous glyphs. */
+  normalizeMacPairingCode(value: string): string | null {
+    const input = value.trim().toUpperCase();
+    if (!/^(?:[0-9A-Z]{8}|[0-9A-Z]{4}-[0-9A-Z]{4})$/.test(input)) return null;
+    const code = input.replace('-', '').replace(/O/g, '0').replace(/[IL]/g, '1');
+    return /^[0-9A-HJKMNP-TV-Z]{8}$/.test(code) ? code : null;
+  }
+
+  /** Issue a one-use host challenge so request proofs cannot be replayed on the LAN. */
+  issueMacPairingChallenge(): string | null {
+    if (this.state.pairingKind !== 'mac-link' || !this.getActivePairing()) return null;
+    const now = this.now().getTime();
+    for (const [nonce, expiresAt] of this.macPairingChallenges) {
+      if (expiresAt <= now) this.macPairingChallenges.delete(nonce);
+    }
+    while (this.macPairingChallenges.size >= 512) {
+      const oldest = this.macPairingChallenges.keys().next().value;
+      if (oldest === undefined) break;
+      this.macPairingChallenges.delete(oldest);
+    }
+    const nonce = crypto.randomBytes(32).toString('base64url');
+    this.macPairingChallenges.set(nonce, now + MAC_PAIRING_CHALLENGE_TTL_MS);
+    return nonce;
+  }
+
+  /** Create a request proof; the normalized short code is never sent over the network. */
+  createMacPairingCodeProof(code: string, deviceId: string, publicKey: string, initiatorNonce: string, hostNonce: string): string | null {
+    const normalized = this.normalizeMacPairingCode(code);
+    if (!normalized || !deviceId || !publicKey || !initiatorNonce || !hostNonce) return null;
+    return this.macPairingRequestProof(normalized, deviceId, publicKey, initiatorNonce, hostNonce);
+  }
+
+  /** B's code-keyed HMAC is checked by A before A pins B's device key. */
+  createMacPairingResponseProof(code: string, input: {
+    joinerDeviceId: string;
+    hostDeviceId: string;
+    joinerPublicKey: string;
+    hostPublicKey: string;
+    initiatorNonce: string;
+    hostNonce: string;
+    epoch: string;
+  }): string | null {
+    const normalized = this.normalizeMacPairingCode(code);
+    if (!normalized) return null;
+    return this.macPairingResponseProof(normalized, input);
+  }
+
+  verifyMacPairingResponseProof(code: string, proof: string, input: {
+    joinerDeviceId: string;
+    hostDeviceId: string;
+    joinerPublicKey: string;
+    hostPublicKey: string;
+    initiatorNonce: string;
+    hostNonce: string;
+    epoch: string;
+  }): boolean {
+    const expected = this.createMacPairingResponseProof(code, input);
+    const candidate = /^[A-Za-z0-9_-]{43}$/.test(proof) ? proof : '0'.repeat(43);
+    return !!expected && this.timingSafeEquals(candidate, expected) && /^[A-Za-z0-9_-]{43}$/.test(proof);
+  }
+
+  /** Verify and consume the one-use host nonce plus HMAC proof received over a pairing route. */
+  async consumeMacPairingCodeProof(proof: string, initiatorNonce: string, hostNonce: string, deviceId: string, publicKey: string, sourceKey = 'unknown'): Promise<'accepted' | 'bad-code' | 'expired' | 'locked'> {
+    const challengeExpiresAt = this.macPairingChallenges.get(hostNonce);
+    this.macPairingChallenges.delete(hostNonce);
+    if (typeof challengeExpiresAt !== 'number' || challengeExpiresAt <= this.now().getTime()) return 'expired';
+    const active = this.getActivePairing();
+    if (this.state.pairingKind !== 'mac-link' || !active) return 'expired';
+    const validFormat = /^[A-Za-z0-9_-]{43}$/.test(proof);
+    const candidate = validFormat ? proof : '0'.repeat(43);
+    const expected = this.macPairingRequestProof(active.token, deviceId, publicKey, initiatorNonce, hostNonce);
+    const matches = this.timingSafeEquals(candidate, expected);
+    return this.consumeMacPairingAttempt(sourceKey, validFormat && matches);
+  }
+
+  getTailscaleLoginHeader(headers: Record<string, string | string[] | undefined>): string | null {
+    const raw = this.headerValue(headers, 'tailscale-user-login');
+    const login = raw?.trim().toLowerCase();
+    return login || null;
+  }
+
+  getOwnerTailscaleLogin(): string | null {
+    return this.ownerTailscaleLogin;
+  }
+
   async pairDevice(
     token: string,
     deviceName: string,
@@ -200,7 +328,7 @@ export class RemoteAccessAuth {
       return { ok: false, reason: loginCheck.reason ?? 'Tailscale user not permitted', status: 403 };
     }
     const active = this.getActivePairing();
-    if (!active || !this.timingSafeEquals(token.trim(), active.token)) {
+    if (this.state.pairingKind === 'mac-link' || !active || !this.timingSafeEquals(token.trim(), active.token)) {
       return { ok: false, reason: active ? 'Invalid pairing code' : 'Pairing code expired', status: 401 };
     }
     // Single use: rotate synchronously, before any await, so a concurrent request
@@ -438,6 +566,75 @@ export class RemoteAccessAuth {
   private mintPairingToken(): void {
     this.state.pairingToken = this.generateToken(24);
     this.state.pairingIssuedAt = this.now().toISOString();
+    this.state.pairingKind = 'remote';
+    this.state.pairingAttempts = 0;
+  }
+
+  private clearPairingToken(): void {
+    this.state.pairingToken = '';
+    this.state.pairingIssuedAt = null;
+    this.state.pairingKind = 'remote';
+    this.state.pairingAttempts = 0;
+  }
+
+  private async consumeMacPairingAttempt(sourceKey: string, matches: boolean): Promise<'accepted' | 'bad-code' | 'expired' | 'locked'> {
+    const now = this.now().getTime();
+    const source = sourceKey.trim().slice(0, 200) || 'unknown';
+    for (const [key, entry] of this.macPairingFailures) {
+      const expired = entry.lockedUntil > 0 ? entry.lockedUntil <= now : now - entry.updatedAt > PAIRING_TOKEN_TTL_MS;
+      if (expired) this.macPairingFailures.delete(key);
+    }
+    let prior = this.macPairingFailures.get(source);
+    if (prior && prior.lockedUntil > now) return 'locked';
+    if (prior && prior.lockedUntil > 0 && prior.lockedUntil <= now) {
+      this.macPairingFailures.delete(source);
+      prior = undefined;
+    }
+
+    const active = this.getActivePairing();
+    if (this.state.pairingKind !== 'mac-link' || !active) return 'expired';
+    if (!matches) {
+      const sourceAttempts = (prior?.count ?? 0) + 1;
+      const totalAttempts = (this.state.pairingAttempts ?? 0) + 1;
+      const sourceLocked = sourceAttempts >= 5;
+      this.state.pairingAttempts = totalAttempts;
+      this.macPairingFailures.set(source, {
+        count: sourceAttempts,
+        lockedUntil: sourceLocked ? now + MAC_PAIRING_LOCKOUT_MS : 0,
+        updatedAt: now,
+      });
+      if (totalAttempts >= 5) this.clearPairingToken();
+      await this.persist();
+      if (sourceLocked) return 'locked';
+      return totalAttempts >= 5 ? 'expired' : 'bad-code';
+    }
+
+    this.macPairingFailures.delete(source);
+    this.clearPairingToken();
+    await this.persist();
+    return 'accepted';
+  }
+
+  private macPairingRequestProof(code: string, deviceId: string, publicKey: string, initiatorNonce: string, hostNonce: string): string {
+    const message = ['mac-pair-req-v1', deviceId, publicKey, initiatorNonce, hostNonce].join('\n');
+    return crypto.createHmac('sha256', code).update(message, 'utf8').digest('base64url');
+  }
+
+  private macPairingResponseProof(code: string, input: {
+    joinerDeviceId: string;
+    hostDeviceId: string;
+    joinerPublicKey: string;
+    hostPublicKey: string;
+    initiatorNonce: string;
+    hostNonce: string;
+    epoch: string;
+  }): string {
+    const message = [
+      'mac-pair-resp-v1', input.joinerDeviceId, input.hostDeviceId,
+      input.joinerPublicKey, input.hostPublicKey, input.initiatorNonce,
+      input.hostNonce, input.epoch,
+    ].join('\n');
+    return crypto.createHmac('sha256', code).update(message, 'utf8').digest('base64url');
   }
 
   private stripPort(host: string): string {
@@ -457,6 +654,11 @@ export class RemoteAccessAuth {
   private sanitizePort(value: unknown, fallback: number): number {
     const n = Number(value);
     return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
+  }
+
+  private distinctMacLinkPort(port: number, remoteAccessPort: number): number {
+    if (port !== remoteAccessPort) return port;
+    return remoteAccessPort < 65535 ? remoteAccessPort + 1 : remoteAccessPort - 1;
   }
 
   private generateToken(bytes: number): string {
@@ -479,6 +681,8 @@ export class RemoteAccessAuth {
       config:          this.getConfig(),
       pairingToken:    this.state.pairingToken,
       pairingIssuedAt: this.state.pairingIssuedAt ?? null,
+      pairingKind:     this.state.pairingKind ?? 'remote',
+      pairingAttempts: this.state.pairingAttempts ?? 0,
       sessions:        this.state.sessions.map(s => ({ ...s })),
     });
   }

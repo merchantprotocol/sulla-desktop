@@ -48,6 +48,7 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
       reason: 'parent requested stop',
       sentAt: linkRow.stopSentAt,
     })[0];
+    this.requireOutboundGrant(linkRow.peerDeviceId);
     await this.link().send(linkRow.peerDeviceId, 'jobs', payload.type, payload.body, { id: linkRow.stopId, urgent: true });
     return true;
   }
@@ -74,6 +75,7 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
     const sentAt = new Date(this.now()).toISOString();
     const linkRow = await this.links.findByLocalTask(this.localJobId, this.localTaskIndex);
     if (!linkRow) throw new Error(`Remote link for ${this.localJobId}#${this.localTaskIndex} was not found.`);
+    this.requireOutboundGrant(linkRow.peerDeviceId);
     await this.links.recordStopSent(this.localJobId, this.localTaskIndex, stopId, sentAt);
     const payload = this.codec.encode('job.stop', {
       v: 1,
@@ -88,6 +90,12 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
     })[0];
     await this.link().send(linkRow.peerDeviceId, 'jobs', payload.type, payload.body, { id: stopId, urgent: true });
     return stopId;
+  }
+
+  private requireOutboundGrant(peerDeviceId: string): void {
+    if (this.link().peer(peerDeviceId)?.grants.thisMacCanUse !== true) {
+      throw new Error(`This Mac has not been granted permission to use paired device ${ peerDeviceId } for remote jobs.`);
+    }
   }
 
   private link(): MacLink {

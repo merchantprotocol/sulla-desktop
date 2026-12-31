@@ -342,6 +342,10 @@ export interface ErrorMessage extends MessageBase {
 export interface NoticeMessage extends MessageBase {
   kind:    'notice';
   text:    string;
+  /** Safe, non-actionable run outcome cards reconciled from paired-Mac history. */
+  remoteRunOutcome?: { runId: string; outcome: 'completed' | 'failed' | 'stopped' };
+  /** Versioned, redacted tool-card summary from paired-Mac history. */
+  remoteToolCard?: { cardKind: string; title: string; summary: string; status?: 'running' | 'success' | 'failed' };
   /** Transient memory-admission state; omitted from both transcript persistence paths. */
   memoryWait?: true;
   title?:  string;

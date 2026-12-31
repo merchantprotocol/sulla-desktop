@@ -4,15 +4,17 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { LinkEnvelope, MacLink } from '../../../../main/macLink/MacLinkContract';
+import { MAC_LINK_JOBS_REPLY_CHANNEL } from '../../../../main/macLink/MacLinkChannelNames';
 import { MacLinkPort } from './MacLinkPort';
 import { RemoteJobInboxRepository } from '../../Repositories/RemoteJobInboxRepository';
 import { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
 import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
+import { RemoteJobChannelPolicy } from './RemoteJobChannelPolicy';
 
-/** Fast durable jobs-channel adapter: persist idempotently, schedule work, then ack the link. */
+/** Persists durable jobs and jobs.reply envelopes before acknowledging the link. */
 export class RemoteJobInbox {
   private static readonly ACK_BUDGET_MS = 180;
-  private unsubscribe?: () => void;
+  private readonly unsubscribes: Array<() => void> = [];
   private activeLink?: MacLink;
 
   constructor(
@@ -20,26 +22,33 @@ export class RemoteJobInbox {
     private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkPort.instance(),
     private readonly now: () => number = Date.now,
     private readonly authorization = new RemoteJobPeerAuthorization(linkSource),
+    private readonly channelPolicy: RemoteJobChannelPolicy = new RemoteJobChannelPolicy(),
   ) {}
 
   start(processor: RemoteJobInboxProcessor): void {
     const link = this.link();
     if (this.activeLink !== link) {
-      this.unsubscribe?.();
+      for (const unsubscribe of this.unsubscribes.splice(0)) unsubscribe();
       this.activeLink = link;
-      this.unsubscribe = link.handle('jobs', async(envelope: LinkEnvelope) => {
+      const persist = async(envelope: LinkEnvelope): Promise<void> => {
+        if (!this.channelPolicy.allows(envelope)) {
+          // Acknowledge and drop: retrying a type on the wrong channel can never become valid.
+          console.warn(`[RemoteJobInbox] dropped ${ envelope.type } that arrived on ${ envelope.channel }; that type is not allowed on this channel.`);
+          return;
+        }
         const binding = this.authorization.capture(envelope);
         if (!binding) throw new Error('Jobs-channel envelope no longer belongs to a currently paired Mac.');
         await this.persistBeforeAck(envelope, binding);
         processor.wake();
-      });
+      };
+      this.unsubscribes.push(link.handle('jobs', persist));
+      this.unsubscribes.push(link.handle(MAC_LINK_JOBS_REPLY_CHANNEL, persist));
     }
     processor.start();
   }
 
   stop(): void {
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
+    for (const unsubscribe of this.unsubscribes.splice(0)) unsubscribe();
     this.activeLink = undefined;
   }
 

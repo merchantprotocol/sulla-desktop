@@ -21,6 +21,12 @@ export type { TailscaleCli, TailscaleCliProvider, TailscaleCliProviderStatus } f
 export type ExecCommandResult = { stdout: string; stderr: string };
 export type ExecCommandFn = (binary: string, args: string[], timeoutMs: number) => Promise<ExecCommandResult>;
 export type PathExistsFn = (candidate: string) => Promise<boolean>;
+
+export interface TailscaleStatusJsonResult {
+  installed: boolean;
+  status: Record<string, any> | null;
+  error?: string;
+}
 export type ProbeUrlFn = (url: string, timeoutMs: number, options?: { agent: import('http').Agent; servername: string }) => Promise<{ ok: boolean; status?: number; error?: string }>;
 
 const DEFAULT_SULLA_NETWORK_DNS_DOMAIN = 'n.sulladesktop.com';
@@ -111,6 +117,21 @@ export class TailscaleServeService {
 
   async findBinary(): Promise<string | null> {
     return (await this.cliResolver.resolve()).cli?.binary ?? null;
+  }
+
+  /** Reads the currently selected tailnet node status without bypassing its CLI provider. */
+  async readStatusJson(): Promise<TailscaleStatusJsonResult> {
+    const cli = (await this.cliResolver.resolve()).cli;
+    if (!cli) return { installed: false, status: null };
+    try {
+      const { stdout } = await this.execCli(cli, ['status', '--json'], 6_000);
+      const parsed: unknown = JSON.parse(stdout);
+      return parsed && typeof parsed === 'object'
+        ? { installed: true, status: parsed as Record<string, any> }
+        : { installed: true, status: null, error: 'Tailscale returned an invalid status document.' };
+    } catch (error) {
+      return { installed: true, status: null, error: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   private execCli(cli: TailscaleCli, args: string[], timeoutMs: number): Promise<ExecCommandResult> {
