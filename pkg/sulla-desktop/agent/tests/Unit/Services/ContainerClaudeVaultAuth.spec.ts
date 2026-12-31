@@ -532,4 +532,26 @@ describe('the Claude bridge endpoint after a container lifecycle ends', () => {
     expect(reply.body).not.toContain('synthetic-capability');
     expect(create).not.toHaveBeenCalled();
   });
+
+  // Story: a child run started after the parent agent's job ends must stop working
+  // Asked: 2026-12-30 · Source: Jonathon via Product Owner, BUG.md (break-it)
+  // Catches: a capability handed out because the container ended while its sign-in was still being prepared
+  it('answers 410 and hands out nothing when the container ends while the capability is being created', async() => {
+    const issued = await create();
+    let finishCreate!: () => void;
+    const creating = new Promise<void>(started => {
+      create.mockImplementationOnce(() => {
+        started();
+        return new Promise(resolve => { finishCreate = () => resolve(issued) });
+      });
+    });
+    const pending = post(endpoint(), session);
+    await creating;
+    unregister();
+    finishCreate();
+
+    const reply = await pending;
+    expect(reply.status).toBe(410);
+    expect(reply.body).not.toContain('synthetic-capability');
+  });
 });
