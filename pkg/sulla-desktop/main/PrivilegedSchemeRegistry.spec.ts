@@ -25,7 +25,7 @@ describe('PrivilegedSchemeRegistry', () => {
   // Story: Jonathon's pinned HTML dashboards served over sulla-files-preview:// can fetch sibling data.json while keeping scheme privileges tightly scoped
   // Asked: 2026-12-17 · Source: Projects/sulla-desktop/TASKS.md (live repro on efaa11235e)
   // Catches: missing or overwritten custom-scheme privilege flags, or over-privileged flags leaking onto media/preview/app schemes
-  it('registers all four internal schemes in one call with exact privilege flags and security invariants', () => {
+  it('registers all five internal schemes in one call with exact privilege flags and security invariants', () => {
     const registerSchemesAsPrivileged = vi.fn();
     const registry = new PrivilegedSchemeRegistry({ registerSchemesAsPrivileged });
 
@@ -60,6 +60,16 @@ describe('PrivilegedSchemeRegistry', () => {
         },
       },
       {
+        // Epic C (C7/C8): connected sheet pages load their page SDK from sulla-sheet://.
+        scheme:     'sulla-sheet',
+        privileges: {
+          secure:          true,
+          standard:        true,
+          supportFetchAPI: true,
+          corsEnabled:     true,
+        },
+      },
+      {
         scheme:     'x-sulla-extension',
         privileges: {
           standard:            true,
@@ -78,6 +88,10 @@ describe('PrivilegedSchemeRegistry', () => {
     expect(byScheme.get('sulla-files-media')?.bypassCSP).toBeUndefined();
     expect(byScheme.get('sulla-files-preview')?.bypassCSP).toBeUndefined();
     expect(byScheme.get('sulla-files-preview')?.allowServiceWorkers).toBeUndefined();
+    // The connected-page SDK scheme must never bypass CSP, register service workers or stream.
+    expect(byScheme.get('sulla-sheet')?.bypassCSP).toBeUndefined();
+    expect(byScheme.get('sulla-sheet')?.allowServiceWorkers).toBeUndefined();
+    expect(byScheme.get('sulla-sheet')?.stream).toBeUndefined();
     expect(byScheme.get('app')?.bypassCSP).toBeUndefined();
     expect(byScheme.get('app')?.corsEnabled).toBeUndefined();
   });
@@ -114,12 +128,12 @@ describe('PrivilegedSchemeRegistry', () => {
     const previewDefault = PrivilegedSchemeRegistry.DEFAULT_SCHEMES.find((entry) => entry.scheme === 'sulla-files-preview');
     expect(previewDefault?.privileges?.corsEnabled).toBe(true);
     expect(previewDefault?.privileges?.bypassCSP).toBeUndefined();
-    expect(PrivilegedSchemeRegistry.DEFAULT_SCHEMES).toHaveLength(4);
+    expect(PrivilegedSchemeRegistry.DEFAULT_SCHEMES).toHaveLength(5);
 
     const secondSpy = vi.fn();
     new PrivilegedSchemeRegistry({ registerSchemesAsPrivileged: secondSpy }).register();
     const [secondRegistered] = secondSpy.mock.calls[0] as [CustomScheme[]];
-    expect(secondRegistered).toHaveLength(4);
+    expect(secondRegistered).toHaveLength(5);
     expect(secondRegistered.find((entry) => entry.scheme === 'sulla-files-preview')?.privileges).toEqual({
       secure:          true,
       standard:        true,
