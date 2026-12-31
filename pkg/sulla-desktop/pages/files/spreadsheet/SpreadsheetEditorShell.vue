@@ -67,6 +67,20 @@
     <p v-if="state.notice" role="status" class="spreadsheet-notice">
       {{ state.notice }}
     </p>
+    <section v-if="state.remoteUpdate" class="spreadsheet-remote-update" role="status">
+      <div class="spreadsheet-remote-update-copy">
+        <b>Sulla updated this file</b>
+        <span v-if="state.remoteUpdate.hasLocalEdits"> while you had it open. Your unsaved edits are still here.</span>
+        <span v-else-if="state.remoteUpdate.refreshed"> while you had it open. The grid now shows the latest workbook.</span>
+        <span v-else> while you had it open. The latest version could not be loaded; the current grid is unchanged.</span>
+      </div>
+      <div class="spreadsheet-remote-update-actions">
+        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" @click="keepMine">Keep mine</button>
+        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" class="primary" @click="reloadRemote">Use Sulla’s version</button>
+        <button v-else-if="!state.remoteUpdate.refreshed" type="button" class="primary" @click="reloadRemote">Retry refresh</button>
+        <button v-else type="button" @click="controller.dismissRemoteUpdate()">Dismiss</button>
+      </div>
+    </section>
     <p v-if="state.error" role="alert" class="spreadsheet-error">
       {{ state.error }}
     </p>
@@ -177,6 +191,7 @@ const state = ref<SpreadsheetEditorSnapshot>({
   save:{ status:'saved', label:'Saved', versionId:'' },
   error:'',
   notice:'',
+  remoteUpdate:null,
 });
 let unregisterCloseGuard:(() => void) | undefined;
 const controller = new SpreadsheetEditorController(
@@ -238,6 +253,16 @@ function moveActiveSheet(direction:-1 | 1):void {
 
 function saveNow():void {
   void controller.saveNow();
+}
+
+function keepMine():void {
+  if (!window.confirm('Save your version over Sulla’s update? Sulla’s version stays in this file’s history.')) return;
+  void controller.keepMine();
+}
+
+function reloadRemote():void {
+  if (state.value.remoteUpdate?.hasLocalEdits && !window.confirm('Use Sulla’s version and discard your unsaved spreadsheet edits?')) return;
+  void controller.reloadRemote();
 }
 
 function applyStyle(style:SpreadsheetStylePatch):void {
@@ -409,6 +434,56 @@ function onKeydown(event:KeyboardEvent):void {
 
 .spreadsheet-notice {
   background: var(--bg-surface-hover);
+}
+
+.spreadsheet-remote-update {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 12px 0;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 9px 11px;
+  background: var(--bg-surface-hover);
+  font-size: 12px;
+}
+
+.spreadsheet-remote-update-copy {
+  flex: 1 1 260px;
+}
+
+.spreadsheet-remote-update-copy span {
+  color: var(--text-secondary);
+}
+
+.spreadsheet-remote-update-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.spreadsheet-remote-update-actions button {
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  padding: 5px 9px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  font-size: 12px;
+}
+
+.spreadsheet-remote-update-actions button.primary {
+  border-color: var(--accent-primary);
+  background: var(--accent-primary);
+  color: var(--text-on-accent, white);
+  font-weight: 600;
+}
+
+.spreadsheet-remote-update-actions button:disabled {
+  cursor: default;
+  opacity: .65;
 }
 
 .spreadsheet-error {
