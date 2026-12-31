@@ -19,6 +19,7 @@ import { SpreadsheetDocumentUniverAdapter } from './SpreadsheetDocumentUniverAda
 import {
   SpreadsheetSortFilterController,
   type SpreadsheetFilterValue,
+  type SpreadsheetFilterHistorySnapshot,
   type SpreadsheetSortDirection,
   type SpreadsheetSortFilterSnapshot,
 } from './SpreadsheetSortFilterController';
@@ -357,6 +358,32 @@ export class SpreadsheetUniverSession {
       selectedColumnNumeric:this.isNumericColumn(selectedColumn),
       columns,
     };
+  }
+
+  filterHistorySnapshot():SpreadsheetFilterHistorySnapshot {
+    return this.sortFilter.filterHistorySnapshot(this.workbook.getActiveSheet().getSheetId());
+  }
+
+  filterHistorySnapshots():readonly SpreadsheetFilterHistorySnapshot[] {
+    return this.document.sheets.map(sheet => this.sortFilter.filterHistorySnapshot(sheet.id));
+  }
+
+  restoreFilterHistory(snapshot:SpreadsheetFilterHistorySnapshot):boolean {
+    if (this.disposed || !this.workbook.getSheetBySheetId(snapshot.sheetId)) return false;
+
+    this.sortFilter.restoreFilterHistory(snapshot);
+    this.applyFilterRows(snapshot.sheetId, !this.sortFilter.hasActiveFilter(snapshot.sheetId));
+    return true;
+  }
+
+  restoreFilterHistorySnapshots(snapshots:readonly SpreadsheetFilterHistorySnapshot[]):boolean {
+    if (this.disposed) return false;
+    for (const snapshot of snapshots) {
+      if (!this.workbook.getSheetBySheetId(snapshot.sheetId)) continue;
+      this.sortFilter.restoreFilterHistory(snapshot);
+      if (this.sortFilter.hasActiveFilter(snapshot.sheetId)) this.applyFilterRows(snapshot.sheetId);
+    }
+    return true;
   }
 
   isNumericColumn(column:number):boolean {

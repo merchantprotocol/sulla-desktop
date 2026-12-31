@@ -9,7 +9,12 @@ import { SpreadsheetSaveSchedulerFactory } from './io/SpreadsheetSaveSchedulerFa
 import { SpreadsheetCodecRegistry } from './SpreadsheetCodecRegistry';
 import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFactory';
 import { SpreadsheetLiveRefreshController, type SpreadsheetRemoteUpdate } from './SpreadsheetLiveRefreshController';
-import type { SpreadsheetFilterValue, SpreadsheetSortDirection, SpreadsheetSortFilterSnapshot } from './SpreadsheetSortFilterController';
+import type {
+  SpreadsheetFilterHistorySnapshot,
+  SpreadsheetFilterValue,
+  SpreadsheetSortDirection,
+  SpreadsheetSortFilterSnapshot,
+} from './SpreadsheetSortFilterController';
 
 import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch, SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import { SpreadsheetChartModelBuilder, type SpreadsheetChartType, type SpreadsheetChartViewModel } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
@@ -28,11 +33,22 @@ export interface SpreadsheetEditorSnapshot {
   remoteUpdate:SpreadsheetRemoteUpdate | null;
 }
 
-interface SpreadsheetEditHistoryEntry {
+interface SpreadsheetDocumentEditHistoryEntry {
+  kind:'document';
   beforeEditCount:number;
   afterEditCount:number;
   edits:readonly SpreadsheetEdit[];
 }
+
+interface SpreadsheetFilterHistoryEntry {
+  kind:'filter';
+  beforeEditCount:number;
+  afterEditCount:number;
+  before:SpreadsheetFilterHistorySnapshot;
+  after:SpreadsheetFilterHistorySnapshot;
+}
+
+type SpreadsheetHistoryEntry = SpreadsheetDocumentEditHistoryEntry | SpreadsheetFilterHistoryEntry;
 
 /** Orchestrates the version-pinned Files read, document-backed grid edits, and scheduler saves. */
 export class SpreadsheetEditorController {
@@ -42,8 +58,8 @@ export class SpreadsheetEditorController {
   private grid:ReturnType<SpreadsheetUniverSessionFactory['create']> | undefined;
   private gridContainer:HTMLElement | undefined;
   private readonly liveRefresh:SpreadsheetLiveRefreshController;
-  private readonly undoHistory:SpreadsheetEditHistoryEntry[] = [];
-  private readonly redoHistory:SpreadsheetEditHistoryEntry[] = [];
+  private readonly undoHistory:SpreadsheetHistoryEntry[] = [];
+  private readonly redoHistory:SpreadsheetHistoryEntry[] = [];
   private reloadInProgress = false;
   private unsavedSaveFailure = false;
   private rollbackFailed = false;
@@ -162,11 +178,7 @@ export class SpreadsheetEditorController {
   }
 
   toggleFilter(enabled:boolean):boolean {
-    if (!this.grid || this.disposed) return false;
-    const changed = this.grid.toggleFilter(enabled);
-
-    if (changed) this.publish({ sortFilter:this.grid.filterSnapshot() });
-    return changed;
+    return this.changeFilter(() => this.grid?.toggleFilter(enabled) ?? false);
   }
 
   filterValues(column:number):readonly SpreadsheetFilterValue[] {
@@ -182,19 +194,11 @@ export class SpreadsheetEditorController {
   }
 
   applyFilter(column:number, values:readonly string[]):boolean {
-    if (!this.grid || this.disposed) return false;
-    const changed = this.grid.applyFilter(column, values);
-
-    if (changed) this.publish({ sortFilter:this.grid.filterSnapshot() });
-    return changed;
+    return this.changeFilter(() => this.grid?.applyFilter(column, values) ?? false);
   }
 
   clearFilter(column:number):boolean {
-    if (!this.grid || this.disposed) return false;
-    const changed = this.grid.clearFilter(column);
-
-    if (changed) this.publish({ sortFilter:this.grid.filterSnapshot() });
-    return changed;
+    return this.changeFilter(() => this.grid?.clearFilter(column) ?? false);
   }
 
   undo():boolean {
@@ -433,6 +437,29 @@ export class SpreadsheetEditorController {
     }
   }
 
+  private changeFilter(action:() => boolean):boolean {
+    const grid = this.grid;
+
+    if (!grid || this.disposed) return false;
+    const before = grid.filterHistorySnapshot();
+    const changed = action();
+
+    if (!changed) return false;
+    const after = grid.filterHistorySnapshot();
+
+    if (JSON.stringify(before) !== JSON.stringify(after)) this.recordFilterHistory(before, after);
+    this.publish({ sortFilter:grid.filterSnapshot() });
+    return true;
+  }
+
+  private recordFilterHistory(before:SpreadsheetFilterHistorySnapshot, after:SpreadsheetFilterHistorySnapshot):void {
+    const editCount = this.document?.editCount;
+
+    if (editCount === undefined) return;
+    this.undoHistory.push({ kind:'filter', beforeEditCount:editCount, afterEditCount:editCount, before, after });
+    this.redoHistory.length = 0;
+  }
+
   private recordEditHistory(beforeEditCount:number):void {
     const document = this.document;
 
@@ -441,6 +468,7 @@ export class SpreadsheetEditorController {
 
     if (afterEditCount <= beforeEditCount) return;
     this.undoHistory.push({
+      kind:'document',
       beforeEditCount,
       afterEditCount,
       edits:document.edits.slice(beforeEditCount),
@@ -454,7 +482,7 @@ export class SpreadsheetEditorController {
     const source = direction === 'undo' ? this.undoHistory : this.redoHistory;
     const entry = source.at(-1);
 
-    if (!document || !scheduler || !entry || !document.revertTo || this.disposed || this.reloadInProgress) return false;
+    if (!document || !scheduler || !entry || this.disposed || this.reloadInProgress) return false;
     const previousEditCount = document.editCount;
     const expectedEditCount = direction === 'undo' ? entry.afterEditCount : entry.beforeEditCount;
 
@@ -462,6 +490,8 @@ export class SpreadsheetEditorController {
       this.publish({ error:'Spreadsheet undo history no longer matches the current edit log. Reload the spreadsheet before continuing.' });
       return false;
     }
+    if (entry.kind === 'filter') return this.replayFilterHistory(direction, source, entry);
+    if (!document.revertTo) return false;
     const viewport = this.grid?.captureViewport();
 
     try {
@@ -497,7 +527,7 @@ export class SpreadsheetEditorController {
 
     source.pop();
     if (direction === 'undo') this.redoHistory.push(entry);
-    else this.undoHistory.push({ beforeEditCount:previousEditCount, afterEditCount:document.editCount, edits:entry.edits });
+    else this.undoHistory.push({ kind:'document', beforeEditCount:previousEditCount, afterEditCount:document.editCount, edits:entry.edits });
     this.lastSavedEditCount = document.editCount;
     this.unsavedSaveFailure = false;
     this.rollbackFailed = false;
@@ -506,6 +536,43 @@ export class SpreadsheetEditorController {
     this.publish({ charts:this.chartViews(), sheets:document.sheets, activeSheetId, error:'', notice:'' });
     if (!this.refreshGrid(activeSheetId)) return false;
     if (viewport) this.currentGrid()?.restoreViewport(viewport, activeSheetId);
+    return true;
+  }
+
+  private replayFilterHistory(
+    direction:'undo' | 'redo',
+    source:SpreadsheetHistoryEntry[],
+    entry:SpreadsheetFilterHistoryEntry,
+  ):boolean {
+    const grid = this.grid;
+
+    if (!grid) return false;
+    const target = direction === 'undo' ? entry.before : entry.after;
+    const rollback = direction === 'undo' ? entry.after : entry.before;
+    const viewport = grid.captureViewport();
+
+    try {
+      if (!grid.restoreFilterHistory(target)) throw new Error('The filter history could not be restored.');
+    }
+    catch (error) {
+      try {
+        if (!grid.restoreFilterHistory(rollback)) throw new Error('The prior filter state could not be restored.');
+      }
+      catch (rollbackError) {
+        this.publish({ error:`Filter undo/redo failed and the prior filter state could not be restored: ${ this.errorMessage(rollbackError) }.` });
+        return false;
+      }
+      this.publish({ error:this.errorMessage(error) });
+      return false;
+    }
+
+    source.pop();
+    if (direction === 'undo') this.redoHistory.push(entry);
+    else this.undoHistory.push(entry);
+    const activeSheetId = this.usableSheetId(this.stateValue.activeSheetId);
+
+    this.publish({ activeSheetId, sortFilter:grid.filterSnapshot(), error:'', notice:'' });
+    grid.restoreViewport(viewport, activeSheetId);
     return true;
   }
 
@@ -595,6 +662,8 @@ export class SpreadsheetEditorController {
 
   private refreshGrid(activeSheetId:string):boolean {
     if (!this.document || !this.gridContainer || this.disposed) return false;
+    const filterHistory = this.grid?.filterHistorySnapshots() ?? [];
+
     this.grid?.dispose();
     try {
       this.grid = this.gridFactory.create(
@@ -610,6 +679,7 @@ export class SpreadsheetEditorController {
         ?? this.document.sheets[0];
 
       if (active) this.grid.activateSheet(active.id);
+      this.grid.restoreFilterHistorySnapshots(filterHistory);
       this.publish({
         sheets:this.document.sheets,
         charts:this.chartViews(),

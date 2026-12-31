@@ -35,7 +35,13 @@ interface SheetFilterState {
   columns:Map<number, Set<string>>;
 }
 
-/** Keeps grid-only filter state and supports sort edits and rollback. */
+export interface SpreadsheetFilterHistorySnapshot {
+  sheetId:string;
+  enabled:boolean;
+  columns:readonly { column:number; values:readonly string[] }[];
+}
+
+/** Keeps grid-only filter state and builds sort edits for the document history. */
 export class SpreadsheetSortFilterController {
   /** CSV cells are always text; plain decimal numbers in them sort numerically. */
   private static readonly NUMERIC_TEXT = /^\s*[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?\s*$/;
@@ -154,6 +160,24 @@ export class SpreadsheetSortFilterController {
     return (this.filters.get(sheetId)?.columns.size ?? 0) > 0;
   }
 
+  filterHistorySnapshot(sheetId:string):SpreadsheetFilterHistorySnapshot {
+    const state = this.filters.get(sheetId);
+
+    return {
+      sheetId,
+      enabled:state?.enabled ?? false,
+      columns:[...(state?.columns ?? new Map<number, Set<string>>())]
+        .map(([column, values]) => ({ column, values:[...values] })),
+    };
+  }
+
+  restoreFilterHistory(snapshot:SpreadsheetFilterHistorySnapshot):void {
+    const state = this.stateFor(snapshot.sheetId);
+
+    state.enabled = snapshot.enabled;
+    state.columns.clear();
+    for (const { column, values } of snapshot.columns) state.columns.set(column, new Set(values));
+  }
   inverseEdit(edit:Extract<SpreadsheetEdit, { op:'sort-rows' }>):Extract<SpreadsheetEdit, { op:'sort-rows' }> {
     return this.inverseSortEdit(edit);
   }
