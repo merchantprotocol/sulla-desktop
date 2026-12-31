@@ -139,7 +139,7 @@ export class TailnetProviderRegistry {
 
 export class TailnetUnavailableError extends Error {
   constructor() {
-    super('Tailnet networking is not enabled on this Mac.');
+    super('Tailnet networking is not enabled on this device.');
     this.name = 'TailnetUnavailableError';
   }
 }
@@ -202,7 +202,7 @@ export class SystemCliTailnetProvider implements TailnetProvider {
   async status(): Promise<TailnetProviderStatus> {
     const result = await this.tailscale.readStatusJson();
     this.lastStatus = result.status;
-    if (!result.installed) return { mode: 'system', state: 'not-installed', selfAddresses: [], message: 'Tailscale is not installed on this Mac.' };
+    if (!result.installed) return { mode: 'system', state: 'not-installed', selfAddresses: [], message: 'Tailscale is not installed on this device.' };
     if (!result.status) return { mode: 'system', state: 'not-running', selfAddresses: [], message: result.error ?? 'Tailscale is not running.' };
     const status = result.status;
     const backendState = String(status.BackendState ?? 'Unknown');

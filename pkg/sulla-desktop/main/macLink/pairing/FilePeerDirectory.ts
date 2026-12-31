@@ -27,7 +27,7 @@ export class FilePeerDirectory implements PeerDirectory {
       if (loaded.migrated) this.persist(this.records);
     }
     catch (error) {
-      this.loadError = error instanceof Error ? error : new Error('Paired Mac directory is unreadable.');
+      this.loadError = error instanceof Error ? error : new Error('Paired device directory is unreadable.');
     }
   }
 
@@ -65,9 +65,9 @@ export class FilePeerDirectory implements PeerDirectory {
   }
 
   async add(peer: PairedPeerRecord): Promise<void> {
-    if (!this.isValid(peer)) throw new Error('Invalid paired Mac record.');
+    if (!this.isValid(peer)) throw new Error('Invalid paired device record.');
     if (this.records.some(record => record.deviceId === peer.deviceId && record.revokedAt === undefined)) {
-      throw new Error('This Mac is already paired.');
+      throw new Error('This device is already paired.');
     }
     const next = [...this.records, { ...peer, addresses: [...peer.addresses], grants: { ...peer.grants }, trustSources: [...peer.trustSources], grantSources: this.cloneGrantSources(peer.grantSources), revokedAt: undefined }];
     this.persist(next);
@@ -125,9 +125,9 @@ export class FilePeerDirectory implements PeerDirectory {
     if (!contents) return { records: [], migrated: false };
     let parsed: Partial<PeerDirectoryDocument>;
     try { parsed = JSON.parse(contents) as Partial<PeerDirectoryDocument> }
-    catch { throw new Error('Paired Mac directory is unreadable; pairing is disabled to avoid losing revocation state.') }
+    catch { throw new Error('Paired device directory is unreadable; pairing is disabled to avoid losing revocation state.') }
     if (parsed.version !== 1 || !Array.isArray(parsed.peers)) {
-      throw new Error('Paired Mac directory has an unsupported format; pairing is disabled to avoid losing revocation state.');
+      throw new Error('Paired device directory has an unsupported format; pairing is disabled to avoid losing revocation state.');
     }
     let migrated = false;
     const peers = parsed.peers.map(record => {
@@ -136,14 +136,14 @@ export class FilePeerDirectory implements PeerDirectory {
       return result?.record ?? null;
     });
     if (peers.some(record => record === null)) {
-      throw new Error('Paired Mac directory contains an invalid record; pairing is disabled to avoid losing revocation state.');
+      throw new Error('Paired device directory contains an invalid record; pairing is disabled to avoid losing revocation state.');
     }
     const validPeers = peers as PairedPeerRecord[];
     const activeIds = new Set<PeerDeviceId>();
     for (const record of validPeers) {
       if (record.revokedAt !== undefined) continue;
       if (activeIds.has(record.deviceId)) {
-        throw new Error('Paired Mac directory contains duplicate active device IDs; pairing is disabled to avoid ambiguous trust state.');
+        throw new Error('Paired device directory contains duplicate active device IDs; pairing is disabled to avoid ambiguous trust state.');
       }
       activeIds.add(record.deviceId);
     }

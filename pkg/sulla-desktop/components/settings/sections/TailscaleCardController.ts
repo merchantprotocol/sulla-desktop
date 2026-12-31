@@ -70,7 +70,7 @@ export class TailscaleCardController {
   }
 
   get nodeName(): string {
-    return this.status?.self?.hostName || 'This Mac';
+    return this.status?.self?.hostName || 'This device';
   }
 
   get networkName(): string {
@@ -108,7 +108,7 @@ export class TailscaleCardController {
       this.applyStatus(await this.ipc.invoke(TAILSCALE_IPC.status));
     } catch {
       this.phase = 'error';
-      this.errorMessage = "This Mac couldn't connect. Check that it's online, then try again.";
+      this.errorMessage = "This device couldn't connect. Check that it's online, then try again.";
     } finally {
       this.busy = false;
     }
@@ -139,7 +139,7 @@ export class TailscaleCardController {
       this.applyStatus(await this.ipc.invoke(TAILSCALE_IPC.setEnabled, enabled));
     } catch {
       this.phase = 'error';
-      this.errorMessage = "This Mac couldn't connect. Check that it's online, then try again.";
+      this.errorMessage = "This device couldn't connect. Check that it's online, then try again.";
     } finally {
       this.busy = false;
     }
@@ -148,7 +148,7 @@ export class TailscaleCardController {
   private applyStatus(value: unknown): void {
     if (!value || typeof value !== 'object') {
       this.phase = 'error';
-      this.errorMessage = "This Mac couldn't connect. Check that it's online, then try again.";
+      this.errorMessage = "This device couldn't connect. Check that it's online, then try again.";
 
       return;
     }
@@ -156,7 +156,7 @@ export class TailscaleCardController {
     const status = value as TailnetStatus;
     this.status = status;
     this.errorMessage = '';
-    if (status.backendState === 'Stopped') this.errorMessage = "This Mac couldn't connect. Check that it's online, then try again.";
+    if (status.backendState === 'Stopped') this.errorMessage = "This device couldn't connect. Check that it's online, then try again.";
 
     if (status.approvalState === 'signed_out') {
       this.phase = 'signed-out';

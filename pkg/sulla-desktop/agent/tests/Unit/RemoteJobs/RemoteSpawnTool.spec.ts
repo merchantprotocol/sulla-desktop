@@ -17,6 +17,7 @@ import { MacLinkPort } from '../../../app/Services/remoteJobs/MacLinkPort';
 import { agentToolManifests } from '@pkg/agent/tools/agents/manifests';
 import { ListPairedMacsWorker } from '@pkg/agent/tools/agents/list_paired_macs';
 import { SpawnAgentWorker } from '@pkg/agent/tools/agents/spawn_agent';
+import { ToolRegistry } from '@pkg/agent/tools/registry';
 import { RemoteDeviceDirectory } from '@pkg/agent/app/Services/remoteJobs/RemoteDeviceDirectory';
 import { RemoteSpawnDispatcher } from '@pkg/agent/app/Services/remoteJobs/RemoteSpawnDispatcher';
 import { toolDecisionPort } from '@pkg/agent/tools/toolDecisionPort';
@@ -197,5 +198,23 @@ describe('agents/list_paired_macs', () => {
       ['mac-local', 'MacBook', true], ['mac-imac', 'iMac', false],
     ]);
     expect(response.responseString).not.toMatch(/fp-mac|owner@example\.com|fingerprint|tailnet/i);
+  });
+
+  // Story: Existing agents that call agents/list_paired_macs keep working after the rename to list_paired_devices
+  // Asked: 2026-12-31 · Source: ACCEPTANCE-mac-to-mac.md, G1 (device-neutral wording)
+  // Catches: the old tool name returning a different (or empty) device list than the new one
+  it('returns the same devices from agents/list_paired_devices and the older agents/list_paired_macs', async() => {
+    // risk: data accuracy — an alias drifting or unregistered would send remote work to the wrong device or fail.
+    vi.spyOn(Date, 'now').mockReturnValue(1_798_750_000_000);
+    world();
+    const registry = new ToolRegistry();
+    registry.registerManifests(agentToolManifests.filter(m => m.name === 'list_paired_devices' || m.name === 'list_paired_macs'));
+
+    const viaDevices: any = await (await registry.getTool('list_paired_devices'))._validatedCall({});
+    const viaMacs: any = await (await registry.getTool('list_paired_macs'))._validatedCall({});
+
+    expect(viaDevices.successBoolean).toBe(true);
+    expect(viaDevices.result.devices.map((d: any) => d.deviceId)).toEqual(['mac-local', 'mac-imac']);
+    expect(viaMacs).toEqual(viaDevices);
   });
 });

@@ -323,7 +323,7 @@ export class RemoteJobExecutor {
     if (!requestId) return;
     const name = this.peerName(record.peerDeviceId).trim() || record.peerDeviceId;
     await this.reject(record.peerDeviceId, requestId, 'not_granted',
-      `This Mac hasn't allowed ${ name } to use it. Allow it in Settings on this Mac.`);
+      `This device hasn't allowed ${ name } to use it. Allow it in Settings on this device.`);
   }
 
   private requestId(record: RemoteJobInboxRecord): string | undefined {
@@ -338,7 +338,7 @@ export class RemoteJobExecutor {
     }
     const definition = await this.agentResolver.findBySlug(slug);
     if (!definition || !definition.enabled || definition.status !== 'production') {
-      return { code: 'unknown_agent', message: `Agent "${ slug }" is not enabled on the executor Mac.` };
+      return { code: 'unknown_agent', message: `Agent "${ slug }" is not enabled on the executor device.` };
     }
     const channel = definition.channel ?? definition.config?.channel;
     if (definition.slug === 'heartbeat' || channel === 'heartbeat') {
@@ -349,7 +349,7 @@ export class RemoteJobExecutor {
 
   private async admitDefaultAgent(slug: string): Promise<{ code: string; message: string } | undefined> {
     const normalized = slug.trim();
-    if (!normalized) return { code: 'unknown_agent', message: 'The executor Mac default agent could not be resolved.' };
+    if (!normalized) return { code: 'unknown_agent', message: 'The executor device default agent could not be resolved.' };
     if (normalized.toLocaleLowerCase() === 'heartbeat') {
       return { code: 'heartbeat_singleton', message: 'Heartbeat is a singleton; a remote spawn cannot start another instance.' };
     }

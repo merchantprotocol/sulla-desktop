@@ -49,10 +49,10 @@ export class MacPairingIpcController {
     });
     ipcMain.handle('mac-link:pair-join', async(event, input: unknown) => {
       this.requireTrusted(event);
-      if (!input || typeof input !== 'object') return { ok: false, reason: 'error', message: 'Select a Mac and enter its pairing code.' };
+      if (!input || typeof input !== 'object') return { ok: false, reason: 'error', message: 'Select a device and enter its pairing code.' };
       const value = input as Record<string, unknown>;
       if (typeof value.address !== 'string' || typeof value.code !== 'string') {
-        return { ok: false, reason: 'error', message: 'Select a Mac and enter its pairing code.' };
+        return { ok: false, reason: 'error', message: 'Select a device and enter its pairing code.' };
       }
       return this.pairing.join(value.address, value.code);
     });
@@ -84,7 +84,7 @@ export class MacPairingIpcController {
       const value = input && typeof input === 'object' ? input as Record<string, unknown> : {};
       return this.access && typeof value.address === 'string'
         ? this.access.requestAccess(value.address, typeof value.displayName === 'string' ? value.displayName : undefined)
-        : { ok: false, message: 'Select a Mac on the local network.' };
+        : { ok: false, message: 'Select a device on the local network.' };
     });
     ipcMain.handle('mac-link:revoke', async(event, input: unknown) => {
       this.requireTrusted(event);
@@ -102,7 +102,7 @@ export class MacPairingIpcController {
   private requireTrusted(event: IpcMainInvokeEvent): void {
     const window = BrowserWindow.fromWebContents(event.sender);
     if (!window || event.senderFrame !== event.sender.mainFrame || !/^(file:|app:)/.test(event.senderFrame?.url ?? '')) {
-      throw new Error('Untrusted Mac pairing IPC sender.');
+      throw new Error('Untrusted device pairing IPC sender.');
     }
     if (this.windows.has(event.sender)) return;
     this.windows.add(event.sender);

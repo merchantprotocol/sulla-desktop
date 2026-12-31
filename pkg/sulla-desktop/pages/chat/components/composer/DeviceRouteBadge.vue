@@ -13,8 +13,8 @@ const label = computed(() => ({ direct: 'Direct', cloud: 'Cloud', offline: 'Offl
 const tooltip = computed(() => {
   if (props.route === 'direct') return props.rttMs === undefined ? 'Direct connection' : `Direct connection · ${ props.rttMs } ms`;
   if (props.route === 'cloud') return props.rttMs === undefined ? 'Using the Cloud relay' : `Using the Cloud relay · ${ props.rttMs } ms`;
-  if (props.route === 'offline') return 'This Mac is offline';
-  return 'Reconnecting to this Mac';
+  if (props.route === 'offline') return 'This device is offline';
+  return 'Reconnecting to this device';
 });
 </script>
 
