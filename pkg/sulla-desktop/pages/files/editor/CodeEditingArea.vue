@@ -78,7 +78,7 @@ function build():void {
         validatedDocument = editor.state.doc;
         validationIssue.value = issue;
         if (!issue) return [];
-        const line = editor.state.doc.line(issue.line);
+        const line = editor.state.doc.line(Math.max(1, Math.min(editor.state.doc.lines, issue.line)));
         return [validator.diagnostic(issue, line.from, Math.min(line.to, line.from + 1))];
       }, { delay: 850 }),
       EditorView.theme({ '.cm-line:has(.cm-lintRange-error)': { backgroundColor:'var(--bg-error)' } }),
@@ -114,7 +114,8 @@ function toggleWrap():void {
 function formatDocument():void {
   const editor = view;
   if (!editor || !canFormat.value) return;
-  const formatted = presentation.formatJson(editor.state.doc.toString(), props.modelValue);
+  // A live session keeps LF-normalized text; only a non-live view mirrors the disk EOL.
+  const formatted = presentation.formatJson(editor.state.doc.toString(), props.live ? editor.state.doc.toString() : props.modelValue);
   if (formatted === null) return;
   applying = true;
   editor.dispatch({ changes:{ from:0, to:editor.state.doc.length, insert:formatted } });
@@ -138,7 +139,7 @@ function addMissingComma():void {
   if (!view || props.readOnly) return;
   const issue = validator.validate(view.state.doc.toString(), props.filePath);
   if (issue?.kind !== 'JSON' || issue.missingCommaAt === undefined) return;
-  const line = view.state.doc.line(issue.line);
+  const line = view.state.doc.line(Math.max(1, Math.min(view.state.doc.lines, issue.line)));
   const insertAt = line.to - (line.text.length - line.text.trimEnd().length);
   view.dispatch({ changes:{ from:insertAt, insert:',' } });
   view.focus();
@@ -167,7 +168,7 @@ async function flushPendingSnapshot():Promise<void> {
     }
     validatedDocument = document;
     validationIssue.value = issue;
-    const line = issue ? document.line(issue.line) : undefined;
+    const line = issue ? document.line(Math.max(1, Math.min(document.lines, issue.line))) : undefined;
     editor.dispatch(setDiagnostics(editor.state, issue && line ? [validator.diagnostic(issue, line.from, Math.min(line.to, line.from + 1))] : []));
     return;
   }
