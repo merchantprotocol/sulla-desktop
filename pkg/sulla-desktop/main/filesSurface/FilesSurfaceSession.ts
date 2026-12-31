@@ -37,6 +37,7 @@ interface FilesSurfaceSessionOptions {
   screenshotStore: DesktopTabScreenshotStore;
   shim: FilesSurfaceRendererShim;
   viewport: AgentViewport;
+  confirmDefault: boolean;
   onTerminated: () => void;
 }
 
@@ -46,6 +47,7 @@ export class FilesSurfaceSession {
   private debuggerOwned = false;
   private disposed = false;
   private preparing?: Promise<void>;
+  private confirmDefault: boolean;
 
   readonly id: string;
   readonly callerId: string;
@@ -74,6 +76,7 @@ export class FilesSurfaceSession {
     this.screenshotStore = options.screenshotStore;
     this.shim = options.shim;
     this.viewport = options.viewport;
+    this.confirmDefault = options.confirmDefault;
     this.onTerminated = options.onTerminated;
 
     this.contents.once('destroyed', () => {
@@ -164,7 +167,8 @@ export class FilesSurfaceSession {
         } else {
           const characters = Array.from(lines[index]);
           const first = characters.shift();
-          if (first) await this.dispatchKey(first, {});
+          if (first && first.length === 1) await this.dispatchKey(first, {});
+          else if (first) await this.contents.debugger.sendCommand('Input.insertText', { text: first });
           const remainder = characters.join('');
           if (remainder) {
             if (await this.hasEditableFocus()) await this.contents.debugger.sendCommand('Input.insertText', { text: remainder });
@@ -196,7 +200,7 @@ export class FilesSurfaceSession {
 
   async paste(): Promise<Record<string, unknown>> {
     this.assertLive();
-    const data = Object.fromEntries(this.clipboard);
+    const data = await this.clipboardGet();
     const serialized = JSON.stringify(data);
     await this.syncClipboardToRenderer(data);
     const result = await this.contents.executeJavaScript(`(() => {
@@ -261,6 +265,7 @@ export class FilesSurfaceSession {
   async setConfirmDefault(value: boolean): Promise<{ confirm_default: boolean }> {
     this.assertLive();
     if (typeof value !== 'boolean') throw new Error('confirm_default must be a boolean');
+    this.confirmDefault = value;
     await this.contents.executeJavaScript(`(() => { if (!window.__sullaFilesSurfaceState) throw new Error('Files surface safety shim is not installed'); window.__sullaFilesSurfaceState.confirmDefault = ${ value }; })()`);
     return { confirm_default: value };
   }
@@ -340,6 +345,7 @@ export class FilesSurfaceSession {
         this.debuggerOwned = true;
       }
       await this.shim.install(this.contents);
+      await this.contents.executeJavaScript(`window.__sullaFilesSurfaceState.confirmDefault = ${ this.confirmDefault };`);
       await this.contents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
       this.applyViewport(this.viewport);
       if (this.clipboard.size) await this.syncClipboardToRenderer(Object.fromEntries(this.clipboard));

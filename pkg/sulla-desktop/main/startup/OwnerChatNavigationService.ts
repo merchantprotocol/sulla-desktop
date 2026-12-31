@@ -19,6 +19,7 @@ import {
 
 interface OwnerLookup {
   resolveOwner(sender: Electron.WebContents): Electron.BrowserWindow | null;
+  isAgentFilesSurface?(sender: Electron.WebContents): boolean;
 }
 
 interface ConversationHistoryRepository {
@@ -56,6 +57,7 @@ export class OwnerChatNavigationService {
   }
 
   private async open(event: Electron.IpcMainInvokeEvent, payload: unknown): Promise<OwnerChatNavigationResult> {
+    if (this.tabs.isAgentFilesSurface?.(event.sender)) throw new Error('Hidden Files surfaces cannot forward navigation into the owner window');
     const owner = this.tabs.resolveOwner(event.sender);
     if (!owner || owner.isDestroyed() || event.sender.isDestroyed()) throw new Error('Untrusted internal tab caller');
 

@@ -24,7 +24,11 @@ export class InternalTabViewIpc implements MainProcessIpcStep {
       return win;
     };
     ipc.handle('internal-tab-view:activate', (event: Electron.IpcMainInvokeEvent, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown, shellStart?: number) => manager.activate(owner(event), tabId, windowKey, bounds, descriptor, shellStart));
-    ipc.handle('internal-tab-view:chrome-ready', (event: Electron.IpcMainInvokeEvent) => manager.markChromeReady(owner(event)));
+    ipc.handle('internal-tab-view:chrome-ready', (event: Electron.IpcMainInvokeEvent) => {
+      if (manager.isAgentFilesSurface(event.sender)) return false;
+      manager.markChromeReady(owner(event));
+      return true;
+    });
     ipc.handle('internal-tab-view:bounds', (event: Electron.IpcMainInvokeEvent, tabId: string, bounds: Electron.Rectangle) => manager.setBounds(owner(event), tabId, bounds));
     ipc.handle('internal-tab-view:visible', (event: Electron.IpcMainInvokeEvent, tabId: string, visible: boolean) => manager.setVisible(owner(event), tabId, visible));
     ipc.handle('internal-tab-view:close', (event: Electron.IpcMainInvokeEvent, tabId: string) => manager.destroy(owner(event), tabId));

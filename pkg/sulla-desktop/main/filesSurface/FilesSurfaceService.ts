@@ -88,7 +88,10 @@ export class FilesSurfaceService {
       documentFile: { fileId: target.fileId, path: target.path, collectionId: target.collectionId },
     };
     const contents = this.tabs.createAgentFilesSurface(owner, id, windowKey, descriptor, size);
-    this.guardSurfacePermissions(contents);
+    try { this.guardSurfacePermissions(contents) } catch (error) {
+      this.tabs.destroy(owner, id);
+      throw error;
+    }
     this.viewports.set(contents, size);
     this.emulation.apply(contents, size, true);
 
@@ -96,7 +99,7 @@ export class FilesSurfaceService {
     const session = new FilesSurfaceSession({
       id, callerId, documentFile: { fileId: target.fileId, path: target.path, collectionId: target.collectionId },
       owner, contents, tabManager: this.tabs, viewports: this.viewports, emulation: this.emulation,
-      screenshots: this.screenshots, screenshotStore: this.screenshotStore, shim: this.rendererShim, viewport: size,
+      screenshots: this.screenshots, screenshotStore: this.screenshotStore, shim: this.rendererShim, viewport: size, confirmDefault,
       onTerminated: () => { if (record) this.closeRecord(record); },
     });
     record = { id, callerId, owner, session, lastAccessAt: Date.now() };
@@ -104,7 +107,6 @@ export class FilesSurfaceService {
     this.armIdleClose(record);
     try {
       await session.initialize();
-      await session.setConfirmDefault(confirmDefault);
       return { surface_id: id, file_id: target.fileId, path: target.path, viewport: { ...size }, hidden: true };
     } catch (error) {
       if (record) this.closeRecord(record);
@@ -255,12 +257,16 @@ export class FilesSurfaceService {
     this.guardedPermissionSessions.add(session);
     // This app has no default-session permission grants. Keep requests denied, and
     // explicitly deny clipboard permissions for the hidden surface webContents.
-    session.setPermissionRequestHandler((requester, _permission, callback) => {
-      if (this.surfaceContents.has(requester)) callback(false);
-      else callback(false);
+    session.setPermissionRequestHandler((requester, permission, callback) => {
+      if (this.surfaceContents.has(requester) && (permission === 'clipboard-read' || permission === 'clipboard-sanitized-write')) {
+        callback(false);
+        return;
+      }
+      // No other permission is granted by this app's default session policy.
+      callback(false);
     });
-    session.setPermissionCheckHandler((requester, _permission) => {
-      if (this.surfaceContents.has(requester)) return false;
+    session.setPermissionCheckHandler((requester, permission) => {
+      if (this.surfaceContents.has(requester) && (permission === 'clipboard-read' || permission === 'clipboard-sanitized-write')) return false;
       return false;
     });
   }
