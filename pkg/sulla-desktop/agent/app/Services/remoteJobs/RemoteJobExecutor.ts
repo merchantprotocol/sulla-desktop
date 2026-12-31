@@ -13,7 +13,7 @@ import { RemoteJobProtocol } from './RemoteJobProtocol';
 import type { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
 import { RemoteParentThreadId } from './RemoteParentThreadId';
-import type { RemoteJobExecutorRepositoryPort } from './RemoteJobExecutorRepository';
+import type { RemoteJobExecutorRepositoryPort } from '../../Repositories/RemoteJobExecutorRepository';
 import { RemoteJobPrincipal } from './RemoteJobPrincipal';
 import type { RemoteJobStopHandler } from './RemoteJobStopHandler';
 import { normalizeContract, assertContractSchema } from '../../../tools/agents/contract';

@@ -4,19 +4,18 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { hostname } from 'node:os';
-import type { LinkPeer, MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import type { RemoteLinkPeer, RemoteMacLink, RemoteMacLinkSource } from './RemoteMacLink';
 
 export interface RemoteDeviceSummary {
   deviceId: string; name: string; self: boolean; online: boolean; route: 'direct' | 'cloud' | 'offline';
   lastSeenAt: number; rttMs?: number;
 }
 export type RemoteDeviceResolution = { ok: true; device: RemoteDeviceSummary } | { ok: false; error: string };
-export type MacLinkSource = MacLink | (() => MacLink);
+export type MacLinkSource = RemoteMacLinkSource;
 
 /** Resolves only the local Mac or currently paired peers exposed by MacLink. */
 export class RemoteDeviceDirectory {
-  constructor(private readonly linkSource: MacLinkSource = () => MacLinkRegistry.instance(), private readonly selfName: () => string = () => hostname().split('.')[0] || 'This Mac') {}
+  constructor(private readonly linkSource?: MacLinkSource, private readonly selfName: () => string = () => hostname().split('.')[0] || 'This Mac') {}
 
   list(): RemoteDeviceSummary[] {
     const link = this.link();
@@ -38,12 +37,13 @@ export class RemoteDeviceDirectory {
     return { ok: true, device: this.toSummary(matches[0]) };
   }
 
-  private toSummary(peer: LinkPeer): RemoteDeviceSummary {
+  private toSummary(peer: RemoteLinkPeer): RemoteDeviceSummary {
     return { deviceId: peer.deviceId, name: peer.name, self: false, online: peer.online, route: peer.route, lastSeenAt: peer.lastSeenAt,
       ...(peer.rttMs !== undefined ? { rttMs: peer.rttMs } : {}) };
   }
 
-  private link(): MacLink {
+  private link(): RemoteMacLink {
+    if (!this.linkSource) throw new Error('Mac Link is unavailable in this process; inject it from the desktop main process.');
     return typeof this.linkSource === 'function' ? this.linkSource() : this.linkSource;
   }
 }

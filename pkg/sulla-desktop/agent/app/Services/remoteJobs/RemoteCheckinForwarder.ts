@@ -7,7 +7,6 @@ import type { AgentJobCheckinReceipt } from '../../../database/models/AgentJobMe
 import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
 import { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteParentThreadId } from './RemoteParentThreadId';
-import { MacLinkError } from '../../../../main/macLink/MacLinkContract';
 
 /** Forwards durable E-side check-ins instead of trying to address a fake local parent thread. */
 export class RemoteCheckinForwarder {
@@ -44,7 +43,8 @@ export class RemoteCheckinForwarder {
   async forwardSafely(receipt: AgentJobCheckinReceipt): Promise<boolean> {
     try { return await this.forward(receipt) }
     catch (error) {
-      if (!(error instanceof MacLinkError) || error.code !== 'secret_detected') throw error;
+      const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
+      if (code !== 'secret_detected') throw error;
       return this.forward({
         ...receipt,
         checkin: {

@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { LinkEnvelope, MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import type { RemoteLinkEnvelope, RemoteMacLink, RemoteMacLinkSource } from './RemoteMacLink';
 import { RemoteJobInboxRepository } from './RemoteJobInboxRepository';
 import { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
 import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
@@ -13,11 +12,11 @@ import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
 export class RemoteJobInbox {
   private static readonly ACK_BUDGET_MS = 180;
   private unsubscribe?: () => void;
-  private activeLink?: MacLink;
+  private activeLink?: RemoteMacLink;
 
   constructor(
     private readonly repository: Pick<RemoteJobInboxRepository, 'insert'> = new RemoteJobInboxRepository(),
-    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance(),
+    private readonly linkSource?: RemoteMacLinkSource,
     private readonly now: () => number = Date.now,
     private readonly authorization = new RemoteJobPeerAuthorization(linkSource),
   ) {}
@@ -27,7 +26,7 @@ export class RemoteJobInbox {
     if (this.activeLink !== link) {
       this.unsubscribe?.();
       this.activeLink = link;
-      this.unsubscribe = link.handle('jobs', async(envelope: LinkEnvelope) => {
+      this.unsubscribe = link.handle('jobs', async(envelope: RemoteLinkEnvelope) => {
         const binding = this.authorization.capture(envelope);
         if (!binding) throw new Error('Jobs-channel envelope no longer belongs to a currently paired Mac.');
         await this.persistBeforeAck(envelope, binding);
@@ -43,11 +42,12 @@ export class RemoteJobInbox {
     this.activeLink = undefined;
   }
 
-  private link(): MacLink {
+  private link(): RemoteMacLink {
+    if (!this.linkSource) throw new Error('Mac Link is unavailable in this process; inject it from the desktop main process.');
     return typeof this.linkSource === 'function' ? this.linkSource() : this.linkSource;
   }
 
-  private async persistBeforeAck(envelope: LinkEnvelope, binding: NonNullable<ReturnType<RemoteJobPeerAuthorization['capture']>>): Promise<void> {
+  private async persistBeforeAck(envelope: RemoteLinkEnvelope, binding: NonNullable<ReturnType<RemoteJobPeerAuthorization['capture']>>): Promise<void> {
     const startedAt = this.now();
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const persisted = this.repository.insert({

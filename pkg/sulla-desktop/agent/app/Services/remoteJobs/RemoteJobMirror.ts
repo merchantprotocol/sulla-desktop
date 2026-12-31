@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { randomUUID } from 'node:crypto';
-import type { MacLink, MacLinkEvent } from '../../../../main/macLink/MacLinkContract';
+import type { RemoteMacLink, RemoteMacLinkEvent, RemoteMacLinkSource } from './RemoteMacLink';
 import { RemoteJobInbox } from './RemoteJobInbox';
 import { RemoteJobInboxProcessor, type RemoteJobInboxHandler } from './RemoteJobInboxProcessor';
 import type { RemoteJobInboxRecord } from './RemoteJobInboxRepository';
@@ -38,7 +38,7 @@ import type { JobStopService } from '../JobStopService';
 import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
 
 export interface RemoteJobMirrorDependencies {
-  link: MacLink | (() => MacLink);
+  link: RemoteMacLinkSource;
   inbox: RemoteJobInbox;
   processor: RemoteJobInboxProcessor;
   links: Pick<AgentJobRemoteLinkStore,
@@ -65,7 +65,7 @@ export class RemoteJobMirror {
   private readonly authorization: RemoteJobPeerAuthorization;
   private started = false;
   private readonly unsubs: Array<() => void> = [];
-  private activeLink?: MacLink;
+  private activeLink?: RemoteMacLink;
   private linkUnsubscribe?: () => void;
   private readonly pendingMessageThreads = new Map<string, string>();
 
@@ -448,7 +448,7 @@ export class RemoteJobMirror {
     this.deps.states.notifyPresentationChange();
   }
 
-  private async onLinkEvent(event: MacLinkEvent): Promise<void> {
+  private async onLinkEvent(event: RemoteMacLinkEvent): Promise<void> {
     if (event.type === 'peer-added' || event.type === 'peer-updated') {
       await this.deps.links.setLinkState(event.peer.deviceId, event.peer.online && event.peer.route !== 'offline' ? event.peer.route : 'down');
       for (const link of await this.deps.links.listForPeer(event.peer.deviceId)) {
@@ -496,7 +496,7 @@ export class RemoteJobMirror {
     try { return JSON.stringify(value) } catch { return String(value) }
   }
 
-  private link(): MacLink {
+  private link(): RemoteMacLink {
     return typeof this.deps.link === 'function' ? this.deps.link() : this.deps.link;
   }
 }

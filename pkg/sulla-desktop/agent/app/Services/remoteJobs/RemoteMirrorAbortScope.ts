@@ -4,8 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { randomUUID } from 'node:crypto';
-import type { MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import type { RemoteMacLink, RemoteMacLinkSource } from './RemoteMacLink';
 import { JobAbortScope } from '../JobAbortScope';
 import type { AgentJobRemoteLinkStore } from '../../Repositories/AgentJobRemoteLinkRepository';
 import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
@@ -19,7 +18,7 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
     private readonly localJobId: string,
     private readonly localTaskIndex: number,
     private readonly links: Pick<AgentJobRemoteLinkStore, 'findByLocalTask' | 'recordStopSent'>,
-    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance(),
+    private readonly linkSource?: RemoteMacLinkSource,
     private readonly codec: RemoteJobPayloadCodec = new RemoteJobPayloadCodec(),
     private readonly now: () => number = Date.now,
     private readonly createId: () => string = randomUUID,
@@ -90,7 +89,8 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
     return stopId;
   }
 
-  private link(): MacLink {
+  private link(): RemoteMacLink {
+    if (!this.linkSource) throw new Error('Mac Link is unavailable in this process; inject it from the desktop main process.');
     return typeof this.linkSource === 'function' ? this.linkSource() : this.linkSource;
   }
 }

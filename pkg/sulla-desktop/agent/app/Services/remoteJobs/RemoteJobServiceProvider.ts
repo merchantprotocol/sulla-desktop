@@ -2,8 +2,7 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import type { RemoteMacLink, RemoteMacLinkSource } from './RemoteMacLink';
 import type { AgentJobService } from '../AgentJobService';
 import type { AgentStateService } from '../AgentStateService';
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
@@ -17,7 +16,7 @@ import { RemoteCompletionForwarder } from './RemoteCompletionForwarder';
 import { RemoteCheckinForwarder } from './RemoteCheckinForwarder';
 import { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteJobExecutor } from './RemoteJobExecutor';
-import { RemoteJobExecutorRepository, type RemoteJobExecutorRepositoryPort } from './RemoteJobExecutorRepository';
+import { RemoteJobExecutorRepository, type RemoteJobExecutorRepositoryPort } from '../../Repositories/RemoteJobExecutorRepository';
 import type { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
 import { RemoteJobPeerLifecycleObserver } from './RemoteJobPeerLifecycleObserver';
 import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
@@ -41,7 +40,7 @@ export interface RemoteJobServiceDependencies {
   launcher: RemoteTaskLaunchAdapter;
   messages: RemoteJobMessageRouter;
   agentResolver: RemoteAgentResolver;
-  link?: MacLink | (() => MacLink);
+  link?: RemoteMacLinkSource;
   now?: () => number;
 }
 
@@ -54,15 +53,15 @@ export class RemoteJobServiceProvider {
   private readonly processor: RemoteJobInboxProcessor;
   private readonly states: RemoteJobStateForwarder;
   private readonly peers: RemoteJobPeerLifecycleObserver;
-  private readonly link: MacLink | (() => MacLink);
+  private readonly link?: RemoteMacLinkSource;
   private readonly executorRepository: RemoteJobExecutorRepositoryPort;
   private readonly stops: RemoteJobStopHandler;
   private readonly checkinForwarder: RemoteCheckinForwarder;
-  private activeLink?: MacLink;
+  private activeLink?: RemoteMacLink;
   private started = false;
 
   constructor(private readonly dependencies: RemoteJobServiceDependencies) {
-    const link = dependencies.link ?? (() => MacLinkRegistry.instance());
+    const link = dependencies.link;
     this.link = link;
     const now = dependencies.now ?? Date.now;
     const authorization = new RemoteJobPeerAuthorization(link);
@@ -97,8 +96,8 @@ export class RemoteJobServiceProvider {
       this.sender,
       dependencies.agentResolver,
       now,
-      peerDeviceId => (typeof link === 'function' ? link() : link).peer(peerDeviceId)?.name ?? peerDeviceId,
-      peerDeviceId => (typeof link === 'function' ? link() : link).peer(peerDeviceId) !== undefined,
+      peerDeviceId => this.resolveLink(link).peer(peerDeviceId)?.name ?? peerDeviceId,
+      peerDeviceId => this.resolveLink(link).peer(peerDeviceId) !== undefined,
       binding => authorization.isCurrent(binding),
       {
         replayTerminal: async(job, taskIndex, remoteLink) => {
@@ -114,7 +113,7 @@ export class RemoteJobServiceProvider {
   }
 
   async start(): Promise<void> {
-    const link = typeof this.link === 'function' ? this.link() : this.link;
+    const link = this.resolveLink(this.link);
     const linkChanged = this.activeLink !== link;
     if (!this.started) {
       this.dependencies.delivery.registerRemoteParentRouter(this.remoteCompletions);
@@ -186,5 +185,10 @@ export class RemoteJobServiceProvider {
         }
       }
     }
+  }
+
+  private resolveLink(source: RemoteMacLinkSource | undefined): RemoteMacLink {
+    if (!source) throw new Error('Mac Link is unavailable in this process; inject it from the desktop main process.');
+    return typeof source === 'function' ? source() : source;
   }
 }

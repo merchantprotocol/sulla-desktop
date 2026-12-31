@@ -16,7 +16,6 @@ import type { AgentJobService } from '../../app/Services/AgentJobService';
 import type { AgentJobRemoteLinkRepository } from '../../app/Services/remoteJobs/AgentJobRemoteLinkRepository';
 import { RemoteMirrorAbortScope } from '../../app/Services/remoteJobs/RemoteMirrorAbortScope';
 import type { JobRuntimeRegistry } from '../../app/Services/JobRuntimeRegistry';
-import { MacLinkRegistry } from '../../../main/macLink/MacLinkRegistry';
 
 export interface StopAgentJobOptions { taskIndex?: number; mode?: 'hard' | 'wrap_up'; gracePeriodSeconds?: number }
 
@@ -91,7 +90,7 @@ class RemoteStopFollowThrough {
     for (const link of mirrorLinks) {
       const current = this.runtime.abortScopes.get(link.localJobId);
       const scope = current instanceof RemoteMirrorAbortScope ? current : new RemoteMirrorAbortScope(
-        link.localJobId, link.localTaskIndex, this.links, () => MacLinkRegistry.instance(),
+        link.localJobId, link.localTaskIndex, this.links, () => agentJobProvider.remoteMacLink(),
       );
       if (!(current instanceof RemoteMirrorAbortScope)) this.runtime.abortScopes.set(link.localJobId, scope);
       try { await scope.requestStop(plan.taskIndex === undefined ? undefined : link.localTaskIndex) }

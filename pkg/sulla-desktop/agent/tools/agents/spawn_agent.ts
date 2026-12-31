@@ -109,7 +109,6 @@ import { DelegatedTurnScope } from '../../services/AmbientAgentScope';
 import { HiddenTaskLauncher, type HiddenTaskLaunchRequest } from '../../app/Services/HiddenTaskLauncher';
 import { RemoteDeviceDirectory, type RemoteDeviceSummary } from '../../app/Services/remoteJobs/RemoteDeviceDirectory';
 import { RemoteSpawnDispatcher } from '../../app/Services/remoteJobs/RemoteSpawnDispatcher';
-import { MacLinkRegistry } from '../../../main/macLink/MacLinkRegistry';
 
 export function childAbortForJob(asyncJob: boolean, parentAbort: any, taskAbortSignal?: AbortSignal) {
   return asyncJob ? combineAborts(undefined, taskAbortSignal) : combineAborts(parentAbort, taskAbortSignal);
@@ -315,7 +314,7 @@ export class SpawnAgentWorker extends BaseTool {
     this.workspaceInspector = workspaceInspector;
     this.lastStateSnapshot = lastStateSnapshot;
     this.terminalErrors = terminalErrors;
-    this.remoteDevices = remoteDevices ?? new RemoteDeviceDirectory(() => MacLinkRegistry.instance());
+    this.remoteDevices = remoteDevices ?? new RemoteDeviceDirectory(() => agentJobProvider.remoteMacLink());
     this.remoteSpawns = remoteSpawns ?? new RemoteSpawnDispatcher({
       devices: this.remoteDevices,
       links: agentJobProvider.remoteJobLinks,
@@ -323,7 +322,7 @@ export class SpawnAgentWorker extends BaseTool {
       runtime: agentJobProvider.runtime,
       delivery: agentJobProvider.delivery,
       startRemoteJobs: () => agentJobProvider.startRemoteJobs(),
-      link: () => MacLinkRegistry.instance(),
+      link: () => agentJobProvider.remoteMacLink(),
     });
   }
 

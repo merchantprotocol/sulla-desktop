@@ -45,8 +45,8 @@ import { NoopCustodyChangeNotifier } from '../Services/JobCustodyTypes';
 import { AgentWorkSleepPrevention, type AgentWorkPowerHold } from '../Services/AgentWorkSleepPrevention';
 import { LazySleepPreventionHold } from '../Services/LazySleepPreventionHold';
 import { SettledAgentWorkCleanup, type SettledRunActivity } from '../Services/SettledAgentWorkCleanup';
-import { MacLinkRegistry } from '../../../main/macLink/MacLinkRegistry';
 import { AgentJobRemoteLinkRepository } from '../Services/remoteJobs/AgentJobRemoteLinkRepository';
+import type { RemoteMacLink, RemoteMacLinkSource } from '../Services/remoteJobs/RemoteMacLink';
 import { RemoteJobInbox } from '../Services/remoteJobs/RemoteJobInbox';
 import { RemoteJobInboxProcessor } from '../Services/remoteJobs/RemoteJobInboxProcessor';
 import { RemoteJobInboxRepository } from '../Services/remoteJobs/RemoteJobInboxRepository';
@@ -76,6 +76,7 @@ export class AgentJobServiceProvider {
   remoteJobInbox?: RemoteJobInbox;
   remoteJobMirror?: RemoteJobMirror;
   remoteJobService?: RemoteJobServiceProvider;
+  private remoteMacLinkSource?: RemoteMacLinkSource;
   readonly custody: JobCustodyService;
   readonly custodyCallerVerifier: CustodyCallerVerifier;
   readonly custodyLineage: JobTaskCustodyLineage;
@@ -122,6 +123,17 @@ export class AgentJobServiceProvider {
     this.remoteJobProcessor = new RemoteJobInboxProcessor();
   }
 
+  /** Injected by the desktop main-process composition root; resolves the live registry on every use. */
+  setRemoteMacLinkSource(linkSource: RemoteMacLinkSource): void {
+    this.remoteMacLinkSource = linkSource;
+  }
+
+  /** Returns the current link rather than capturing the registry's startup loopback stub. */
+  remoteMacLink(): RemoteMacLink {
+    if (!this.remoteMacLinkSource) throw new Error('Mac Link is unavailable in this process; inject it from the desktop main process.');
+    return typeof this.remoteMacLinkSource === 'function' ? this.remoteMacLinkSource() : this.remoteMacLinkSource;
+  }
+
   /** Starts the one durable jobs-channel receiver after desktop storage is ready. */
   startRemoteJobs(): Promise<void> {
     if (!this.remoteJobsStart) {
@@ -162,7 +174,7 @@ export class AgentJobServiceProvider {
       import('./AgentCompletionServiceProvider'),
       import('../../services/AgentDefinitionService'),
     ]);
-    const link = () => MacLinkRegistry.instance();
+    const link = () => this.remoteMacLink();
     if (!this.remoteJobMirror) {
       const inbox = new RemoteJobInbox(new RemoteJobInboxRepository(), link);
       this.remoteJobMirror = new RemoteJobMirror({

@@ -4,8 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { randomUUID } from 'node:crypto';
-import type { MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import type { RemoteMacLink, RemoteMacLinkSource } from './RemoteMacLink';
 import { normalizeContract } from '../../../tools/agents/contract';
 import type { AgentJob, AgentJobResult, AgentJobTask } from '../../../tools/agents/jobRegistry';
 import type { AgentJobService } from '../AgentJobService';
@@ -28,7 +27,7 @@ export interface RemoteSpawnDispatcherDependencies {
   runtime: Pick<JobRuntimeRegistry, 'abortScopes'>;
   delivery: Pick<JobCompletionDelivery, 'deliver'>;
   startRemoteJobs: () => Promise<void>;
-  link?: MacLink | (() => MacLink);
+  link?: RemoteMacLinkSource;
   codec?: RemoteJobPayloadCodec;
   now?: () => number;
   createId?: () => string;
@@ -37,13 +36,13 @@ type DurableRemoteTask = NonNullable<AgentJobTask['remote']> & { spawnBody?: Rem
 
 /** Creates one durable mirror per remote task and records the exact request before first send. */
 export class RemoteSpawnDispatcher {
-  private readonly linkSource: MacLink | (() => MacLink);
+  private readonly linkSource?: RemoteMacLinkSource;
   private readonly codec: RemoteJobPayloadCodec;
   private readonly now: () => number;
   private readonly createId: () => string;
 
   constructor(private readonly dependencies: RemoteSpawnDispatcherDependencies) {
-    this.linkSource = dependencies.link ?? (() => MacLinkRegistry.instance());
+    this.linkSource = dependencies.link;
     this.codec = dependencies.codec ?? new RemoteJobPayloadCodec();
     this.now = dependencies.now ?? Date.now;
     this.createId = dependencies.createId ?? randomUUID;
@@ -129,7 +128,8 @@ export class RemoteSpawnDispatcher {
     if (completed) await this.dependencies.delivery.deliver(completed, [result], 0, message);
   }
 
-  private link(): MacLink {
+  private link(): RemoteMacLink {
+    if (!this.linkSource) throw new Error('Mac Link is unavailable in this process; inject it from the desktop main process.');
     return typeof this.linkSource === 'function' ? this.linkSource() : this.linkSource;
   }
 }

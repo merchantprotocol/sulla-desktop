@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { LinkEnvelope, MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import type { RemoteLinkEnvelope, RemoteMacLink, RemoteMacLinkSource } from './RemoteMacLink';
 
 /** Pair generation proof captured only after the authenticated link accepted an envelope. */
 export interface RemoteJobPeerBinding {
@@ -16,9 +15,9 @@ export interface RemoteJobPeerBinding {
 
 /** Revalidates durable jobs-channel work against the peer currently pinned by MacLink. */
 export class RemoteJobPeerAuthorization {
-  constructor(private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance()) {}
+  constructor(private readonly linkSource?: RemoteMacLinkSource) {}
 
-  capture(envelope: LinkEnvelope): RemoteJobPeerBinding | undefined {
+  capture(envelope: RemoteLinkEnvelope): RemoteJobPeerBinding | undefined {
     const peer = this.link().peer(envelope.from);
     if (!peer || !envelope.epoch.trim() || !peer.keyFingerprint.trim() || !Number.isFinite(peer.pairedAt)) return undefined;
     return {
@@ -39,7 +38,8 @@ export class RemoteJobPeerAuthorization {
     return this.isCurrent(binding) && binding.peerEpoch === peerEpoch;
   }
 
-  private link(): MacLink {
+  private link(): RemoteMacLink {
+    if (!this.linkSource) throw new Error('Mac Link is unavailable in this process; inject it from the desktop main process.');
     return typeof this.linkSource === 'function' ? this.linkSource() : this.linkSource;
   }
 }

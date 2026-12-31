@@ -59,6 +59,10 @@ import {
 } from './agentEditorContract';
 import type { AgentDefinitionPatch } from '@pkg/agent/database/models/AgentDefinitionModel';
 
+// The agent-services bundle does not include main/. Inject a lazy getter so Epic B
+// resolves the installed Mac Link at startup and every subsequent send/rebind.
+agentJobProvider.setRemoteMacLinkSource(() => MacLinkRegistry.instance());
+
 // ── Response shape ───────────────────────────────────────────────────────────
 
 export interface AgentsListResponse {

@@ -4,7 +4,6 @@
 
 import type { AgentJob, AgentJobResult } from '../../../tools/agents/jobRegistry';
 import type { AgentJobRemoteLinkRepository } from './AgentJobRemoteLinkRepository';
-import { MacLinkError } from '../../../../main/macLink/MacLinkContract';
 import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
 import type { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteParentThreadId } from './RemoteParentThreadId';
@@ -59,7 +58,8 @@ export class RemoteCompletionForwarder {
     try {
       persisted = await this.sender.send(link.peerDeviceId, 'job.result', body, { id: envelopeId });
     } catch (error) {
-      if (!(error instanceof MacLinkError) || error.code !== 'secret_detected') throw error;
+      const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
+      if (code !== 'secret_detected') throw error;
       const safeResult: AgentJobResult = {
         label: task.label,
         status: 'error',

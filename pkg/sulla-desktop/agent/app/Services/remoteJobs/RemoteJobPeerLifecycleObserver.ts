@@ -2,20 +2,19 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { MacLink, MacLinkEvent } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import type { RemoteMacLink, RemoteMacLinkEvent, RemoteMacLinkSource } from './RemoteMacLink';
 import type { AgentJobRemoteLinkRepository, RemoteJobLinkState } from './AgentJobRemoteLinkRepository';
 import type { RemoteJobStopHandler } from './RemoteJobStopHandler';
 
 /** Mirrors authenticated link liveness into job links and stops remote-owned work on revocation. */
 export class RemoteJobPeerLifecycleObserver {
   private unsubscribe?: () => void;
-  private activeLink?: MacLink;
+  private activeLink?: RemoteMacLink;
 
   constructor(
     private readonly links: Pick<AgentJobRemoteLinkRepository, 'setLinkState'>,
     private readonly stops: Pick<RemoteJobStopHandler, 'peerRevoked' | 'revokeStaleBindings'>,
-    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance(),
+    private readonly linkSource?: RemoteMacLinkSource,
   ) {}
 
   start(): void {
@@ -40,7 +39,7 @@ export class RemoteJobPeerLifecycleObserver {
     this.activeLink = undefined;
   }
 
-  private async handle(event: MacLinkEvent): Promise<void> {
+  private async handle(event: RemoteMacLinkEvent): Promise<void> {
     if (event.type === 'peer-added' || event.type === 'peer-updated') {
       await this.stops.revokeStaleBindings(event.peer.deviceId);
       await this.links.setLinkState(event.peer.deviceId, this.state(event.peer.route));
@@ -59,7 +58,8 @@ export class RemoteJobPeerLifecycleObserver {
     return route === 'direct' || route === 'cloud' ? route : 'down';
   }
 
-  private link(): MacLink {
+  private link(): RemoteMacLink {
+    if (!this.linkSource) throw new Error('Mac Link is unavailable in this process; inject it from the desktop main process.');
     return typeof this.linkSource === 'function' ? this.linkSource() : this.linkSource;
   }
 }
