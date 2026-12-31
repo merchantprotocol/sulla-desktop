@@ -807,8 +807,13 @@ export class RichDocumentSession {
   private emitUiState():void{
     const view=this.view;
     if(!view)return;
-    const state=view.state,selection=state.selection,marks=state.storedMarks||selection.$from.marks();
-    const hasMark=(...names:string[])=>marks.some(mark=>names.includes(mark.type.name));
+    const state=view.state,selection=state.selection,cursorMarks=state.storedMarks??selection.$from.marks();
+    const hasMark=(...names:string[])=>selection.empty
+      ? cursorMarks.some(mark=>names.includes(mark.type.name))
+      : names.some(name=>{
+        const markType=state.schema.marks[name];
+        return Boolean(markType&&state.doc.rangeHasMark(selection.from,selection.to,markType));
+      });
     let styleLabel='Normal text',activeBlock='';
     for(let depth=selection.$from.depth;depth>0;depth--){
       const node=selection.$from.node(depth),name=node.type.name;
