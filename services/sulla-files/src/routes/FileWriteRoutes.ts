@@ -15,6 +15,7 @@ import type { RequestAuditLog } from '../Http/RequestAuditLog.js';
 import type { IndexingQueue } from '../indexing.js';
 import type { FileWriteRepository } from '../Repositories/FileWriteRepository.js';
 import type { VersionRestoreRepository } from '../Repositories/VersionRestoreRepository.js';
+import type { LiveTextCoordinator } from '../Services/LiveTextCoordinator.js';
 import type { VersionWriter } from '../Services/VersionWriter.js';
 import { lockStoredNamespace } from '../storedNamespace.js';
 import type { OperationAccessFactory } from './TrashRoutes.js';
@@ -34,6 +35,7 @@ export class FileWriteRoutes {
     private readonly transactions:TransactionRunner,
     private readonly writes:FileWriteRepository,
     private readonly restores:VersionRestoreRepository,
+    private readonly live:LiveTextCoordinator,
     private readonly audit:RequestAuditLog,
     private readonly operationAccess:OperationAccessFactory,
     private readonly indexer?:IndexingQueue,
@@ -123,7 +125,7 @@ export class FileWriteRoutes {
       const actor = this.access.identity(request);
       const source = await this.restores.liveVersion(await this.access.visibleVersion(request, file, String(request.body.versionId ?? '')), file.id);
       if (!source) throw new HttpError(404, 'version not found');
-      const version = await this.transactions.run('restore-version', async client => {
+      const restored = await this.transactions.run('restore-version', async client => {
         await lockStoredNamespace(client, file.collection_id, file.path);
         await this.restores.lockFile(client, file.id);
         const current = await this.access.requireFile(request, file.id, 'edit', client);
@@ -136,9 +138,10 @@ export class FileWriteRoutes {
         await this.restores.makeCurrent(client, file.id, version.id, source.size);
         await this.restores.journalRestore(client, file.collection_id, file.id, version.id);
         await this.audit.record(request, 'version-restore', { ...file, current_version_id: version.id }, {}, client);
-        return version;
+        return { version, baseVersionId: current.current_version_id };
       });
-      response.json({ ok: true, versionId: version.id });
+      await this.live.adoptVersion(request,file.id,restored.baseVersionId,restored.version.id,'restore');
+      response.json({ ok: true, versionId: restored.version.id });
     } catch (error) { next(error) } });
   }
 }

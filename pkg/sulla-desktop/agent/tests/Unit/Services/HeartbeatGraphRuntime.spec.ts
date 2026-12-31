@@ -3,6 +3,7 @@
 import '../../Support/TestHomeEnv';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkerCatalogUnavailable } from '../../../languagemodels/workerModelBindings';
+import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
 import { AccountAuthorityUnavailable } from '../../../services/WorkerModelRoutingPolicy';
 import { workerModelRouting } from '../../../services/WorkerModelRouting';
 
@@ -10,6 +11,8 @@ const fixture = vi.hoisted(() => {
   class HeartbeatWakeFixture {
     assigned = 'heartbeat';
     providerAvailable = true;
+    defaultChoice: any = { mode: 'list' };
+    settings: Record<string, unknown> = {};
     rows = new Map<string, any>();
     bindings: Record<string, any> = {};
     defaultsFailure: unknown | null = null;
@@ -20,6 +23,8 @@ const fixture = vi.hoisted(() => {
     reset(): void {
       this.assigned = 'heartbeat';
       this.providerAvailable = true;
+      this.defaultChoice = { mode: 'list' };
+      this.settings = {};
       this.rows.clear();
       this.bindings = {};
       this.defaultsFailure = null;
@@ -90,12 +95,13 @@ vi.mock('../../../services/AgentDefinitionService', () => ({ agentDefinitionServ
 } }));
 vi.mock('../../../languagemodels/modelDefaults', () => ({
   HEARTBEAT_AGENT_ID: 'heartbeat',
+  legacyHeartbeatDefault: (provider: string, model: string) => (model ? { kind: 'model', choice: { mode: 'pin', provider, model } } : null),
   getModelDefaults: vi.fn(async() => {
     if (fixture.defaultsFailure) throw fixture.defaultsFailure;
     // getModelDefaults returns the migrated ModelDefaultChoice shape (Heartbeat A3 #4499).
     return ({
     chat: { kind: 'agent', agentId: 'sulla' },
-    heartbeat: { kind: 'agent', agentId: fixture.assigned, modelChoice: { mode: 'pin', provider: 'provider-beta', model: 'model-beta-1' } },
+    heartbeat: { kind: 'agent', agentId: fixture.assigned, modelChoice: fixture.defaultChoice },
     });
   }),
 }));
@@ -160,13 +166,14 @@ async function buildWakeThroughRetry(): Promise<any> {
   }
 }
 
-const heartbeatDefault = { mode: 'pin', provider: 'provider-beta', model: 'model-beta-1' };
+const heartbeatDefault = { mode: 'list' };
 const neon = { provider: 'provider-alpha', model: 'model-alpha-1' };
 
 describe('Heartbeat real scheduler wake model routing', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     fixture.reset();
+    vi.spyOn(SullaSettingsModel, 'get').mockImplementation(async(key: string, fallback?: unknown) => (fixture.settings[key] ?? fallback) as any);
     vi.spyOn(workerModelRouting, 'subscriptionConnections').mockImplementation(async(candidates) =>
       Object.fromEntries(candidates.map(({ provider }) => [provider, 'synthetic-account'])),
     );
@@ -185,6 +192,21 @@ describe('Heartbeat real scheduler wake model routing', () => {
       resolvedProvider: 'provider-alpha', resolvedModel: 'model-alpha-1', modelChoice: { mode: 'pin', ...neon },
     });
     expect(state.metadata.modelChoice).toBeUndefined();
+  });
+
+  // Story: The model the human picked for Heartbeat in Preferences runs the wake, over the agent definition's own model
+  // Asked: 2026-12-30 · Source: heartbeat-pacer-removal brief, live criterion 9 (human set Heartbeat's model)
+  // Catches: the agent definition's model_choice silently beating the Preferences pin, or the audit not saying it came from settings
+  it('runs the human Preferences pin over the agent own model', async() => {
+    fixture.bind('heartbeat');
+    fixture.settings = { heartbeatProvider: 'provider-beta', heartbeatModelId: 'model-beta-legacy' };
+    const legacy = await buildWake();
+    expect(legacy.metadata.heartbeatRun).toMatchObject({ modelChoiceSource: 'settings', modelChoice: { mode: 'pin', provider: 'provider-beta', model: 'model-beta-legacy' }, resolvedModel: 'model-beta-legacy' });
+    expect(legacy.metadata.workerModelRoute).toBeUndefined();
+
+    fixture.defaultChoice = { mode: 'pin', provider: 'provider-beta', model: 'model-beta-1' };
+    const exact = await buildWake();
+    expect(exact.metadata.heartbeatRun).toMatchObject({ modelChoiceSource: 'settings', modelChoice: fixture.defaultChoice, resolvedModel: 'model-beta-1' });
   });
 
   // Story: With no custom Heartbeat model, a scheduler wake uses the Heartbeat default.

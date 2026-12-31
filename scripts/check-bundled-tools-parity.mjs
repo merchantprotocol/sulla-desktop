@@ -20,14 +20,22 @@ export class GitRepository {
   }
 
   manifestNames(commit = 'HEAD') {
-    const output = this.run(['grep', '-h', '-E', '^    name:', commit, '--', BundledToolsParityGuard.manifestsRoot]);
-    return new Set([...output.matchAll(/name:\s*['\"]([^'\"]+)['\"]/g)].map(match => match[1]));
+    return new Set(this.manifestKeys(commit).map(key => key.slice(key.indexOf('/') + 1)));
+  }
+
+  /** Every manifest tool as `category/name`, the form the placement policy uses. */
+  manifestKeys(commit = 'HEAD') {
+    const root = BundledToolsParityGuard.manifestsRoot;
+    const output = this.run(['grep', '-E', '^    name:', commit, '--', root]);
+    return [...output.matchAll(/^[^:]+:([^:]+):\s*name:\s*['\"]([^'\"]+)['\"]/gm)]
+      .map(([, file, name]) => `${ file.slice(root.length + 1).split('/')[0] }/${ name }`);
   }
 }
 
 export class BundledToolsParityGuard {
   static manifestPath = 'packaging/bundled-images.yaml';
   static manifestsRoot = 'pkg/sulla-desktop/agent/tools';
+  static placementPolicyPath = 'pkg/sulla-desktop/agent/tools/tool-placement-policy.json';
 
   constructor(repository = new GitRepository(), readFile = readFileSync) {
     this.repository = repository;
@@ -46,7 +54,13 @@ export class BundledToolsParityGuard {
     const distance = this.repository.commitDistance(pinned);
     const current = this.repository.manifestNames();
     const bundled = this.repository.manifestNames(pinned);
-    const missing = [...current].filter(name => !bundled.has(name)).sort();
+    // desktopOnly tools run in the desktop app and never belong in the tools image.
+    // A name is exempt only when every HEAD tool carrying it is desktopOnly.
+    const { desktopOnly } = JSON.parse(this.readFile(BundledToolsParityGuard.placementPolicyPath, 'utf8'));
+    const eligible = new Set(this.repository.manifestKeys()
+      .filter(key => !desktopOnly.includes(key))
+      .map(key => key.slice(key.indexOf('/') + 1)));
+    const missing = [...current].filter(name => !bundled.has(name) && eligible.has(name)).sort();
     if (missing.length) throw new Error(`Bundled sulla-tools manifests are missing: ${ missing.join(', ') }`);
     console.log(`bundled-tools-parity: OK (${ pinned.slice(0, 12) }, ${ distance } commits behind, ${ current.size } manifest tools)`);
   }

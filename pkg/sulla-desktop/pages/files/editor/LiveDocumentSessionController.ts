@@ -9,6 +9,7 @@ import { LiveDocument } from './liveDocument';
 
 export type LiveConnectionState = 'live' | 'syncing' | 'offline';
 export type LivePeer = { id: string; name: string; kind: string };
+export type LiveRemoteEdit = { writer:{name:string;kind:string}; before:string; after:string };
 
 export interface LiveDocumentSessionHost {
   getGeneration(): number;
@@ -24,6 +25,7 @@ export interface LiveDocumentSessionHost {
   setLiveBinding(binding: EditorCollaboration | null): void;
   setLiveState(state: LiveConnectionState | null): void;
   setPeers(peers: LivePeer[]): void;
+  setRemoteEdit(edit: LiveRemoteEdit | null): void;
   setRecoveryDrafts(drafts: readonly string[]): void;
   setEditingBlocked(blocked: boolean): void;
 }
@@ -36,6 +38,7 @@ export type LiveDocumentFactory = (
   presence: (peers: LivePeer[]) => void,
   recovered: (drafts: readonly string[]) => void,
   editingBlocked: (blocked: boolean) => void,
+  remoteEdit: (change: LiveRemoteEdit) => void,
 ) => LiveDocument;
 
 /**
@@ -65,7 +68,8 @@ export class LiveDocumentSessionController {
       presence,
       recovered,
       editingBlocked,
-    ) => new LiveDocument(source, fileId, text, status, presence, undefined, recovered, editingBlocked),
+      remoteEdit,
+    ) => new LiveDocument(source, fileId, text, status, presence, undefined, recovered, editingBlocked, remoteEdit),
   ) {}
 
   get isActive(): boolean {
@@ -103,11 +107,13 @@ export class LiveDocumentSessionController {
       peers: LivePeer[];
       recoveryDrafts: readonly string[];
       editingBlocked: boolean;
+      remoteEdit: LiveRemoteEdit | null;
     } = {
       status: 'syncing',
       peers: [],
       recoveryDrafts: [],
       editingBlocked: false,
+      remoteEdit: null,
     };
 
     const session = this.factory(
@@ -147,6 +153,12 @@ export class LiveDocumentSessionController {
         buffered.editingBlocked = blocked;
         if (this.active !== session) return;
         this.host.setEditingBlocked(blocked);
+      },
+      change => {
+        if (generation !== this.host.getGeneration()) return;
+        buffered.remoteEdit = change;
+        if (this.active !== session) return;
+        this.host.setRemoteEdit(change);
       },
     );
 
@@ -205,6 +217,7 @@ export class LiveDocumentSessionController {
 
     this.host.setRecoveryDrafts(buffered.recoveryDrafts);
     this.host.setEditingBlocked(buffered.editingBlocked);
+    this.host.setRemoteEdit(buffered.remoteEdit);
     this.host.setPeers(buffered.peers);
     this.host.setLiveState(buffered.status);
     if (buffered.status === 'live' && !this.host.isSaving() && !this.host.hasConflict() && !hasUnsavedLocalEdits) {
@@ -228,6 +241,7 @@ export class LiveDocumentSessionController {
     this.host.setLiveState(null);
     this.host.setPeers([]);
     this.host.setRecoveryDrafts([]);
+    this.host.setRemoteEdit(null);
     this.host.setEditingBlocked(false);
 
     await Promise.all([

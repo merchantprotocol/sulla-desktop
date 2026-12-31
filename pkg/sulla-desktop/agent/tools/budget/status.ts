@@ -1,7 +1,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { getHeartbeatPaceDecision, getUsageSummary, refreshProviderLimits } from '../../usage/providerUsage';
+import { getUsageSummary, refreshProviderLimits } from '../../usage/providerUsage';
 import type { UsageLimitReport } from '../../usage/providerUsage';
 import { QuotaFreshness } from '../../app/Services/ProviderUsage/QuotaFreshness';
 import { getRunningWorkerCount } from '../agents/jobRegistry';
@@ -29,7 +29,6 @@ export class BudgetStatusWorker extends BaseTool {
     };
     const agents = { running: null as number | null };
     let providerLimits: unknown = null;
-    let pacer: Record<string, unknown> | null = null;
     const errors: string[] = [];
 
     try {
@@ -45,15 +44,9 @@ export class BudgetStatusWorker extends BaseTool {
       errors.push('The running agent count is unavailable because the database read failed.');
     }
     try {
-      pacer = await getHeartbeatPaceDecision();
-    } catch {
-      errors.push('Heartbeat pacing status is unavailable because the settings read failed.');
-    }
-    try {
       const providers = await this.providerRouter.providerInfo(true);
       const codexConfigured = providers.some(provider => provider.id === 'codex' && (provider.connected || provider.status === 'error'));
-      const heartbeatUsesCodex = pacer?.providerId === 'codex';
-      if (codexConfigured || heartbeatUsesCodex) await refreshProviderLimits('codex');
+      if (codexConfigured) await refreshProviderLimits('codex');
       providerLimits = this.presentProviderLimits((await getUsageSummary(168)).limits);
     } catch {
       errors.push('Provider limits are unavailable because the usage read failed.');
@@ -65,7 +58,6 @@ export class BudgetStatusWorker extends BaseTool {
       workflowJobsNote: 'limit caps how many new top-level workflow runs start at once; extra runs wait in order. Child runs and resumed (previously suspended) runs are not held back, so running can briefly read above limit. Agents are never limited by it.',
       agents,
       providerLimits,
-      pacer,
       ...(errors.length ? { error: errors.join(' ') } : {}),
     };
     return { successBoolean: true, responseString: JSON.stringify(payload, null, 2), result: payload };
@@ -83,7 +75,7 @@ export class BudgetStatusWorker extends BaseTool {
         state: this.quotaFreshness.classify(window),
         source: window.source,
       })) ?? [];
-      // One freshness rule shared with the heartbeat pacer (HeartbeatQuotaReader).
+      // One freshness rule for every provider-limit readout.
       const state = snapshot ? this.quotaFreshness.assess(snapshot.windows).state : 'missing';
       return [providerId, {
         providerId,

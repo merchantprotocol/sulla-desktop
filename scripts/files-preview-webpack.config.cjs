@@ -16,7 +16,7 @@ module.exports = {
   context: rendererRoot,
   entry: path.join(rendererRoot, 'entry', 'files-preview.ts'),
   output: { path: path.join(repoRoot, '.files-preview-dev'), filename: 'files-preview.js', clean: true },
-  resolve: { extensions: ['.ts', '.js', '.vue'], alias: { '@pkg': rendererRoot } },
+  resolve: { extensions: ['.ts', '.js', '.vue'], alias: { '@pkg': rendererRoot, electron: false } },
   module: {
     rules: [
       { test: /\.vue$/, loader: require.resolve('vue-loader') },

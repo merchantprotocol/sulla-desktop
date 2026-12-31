@@ -66,6 +66,8 @@ export async function sendJobMessage(input: {
   jobId: string;
   taskIndex?: number;
   message: string;
+  /** Optional transport id for exactly-once ingestion of remote messages. */
+  messageId?: string;
   waitForWake?: boolean;
   messageKind?: 'decision';
   reviewItems?: string[];
@@ -79,6 +81,9 @@ export async function sendJobMessage(input: {
   }
   if (taskIndex !== undefined && (!Number.isFinite(taskIndex) || !Number.isInteger(taskIndex) || taskIndex < 0)) {
     return reply.unavailable(jobId, taskIndex, 'taskIndex must be a finite non-negative integer');
+  }
+  if (input.messageId !== undefined && (!input.messageId.trim() || input.messageId.length > 512)) {
+    return reply.unavailable(jobId, taskIndex, 'messageId must be a non-empty string of at most 512 characters');
   }
 
   const returnedJob = await agentJobProvider.jobs.job(jobId);
@@ -158,7 +163,8 @@ export async function sendJobMessage(input: {
   const messageKind: AgentJobMessageKind = input.messageKind ?? 'orchestrator';
   const queued = await Promise.all(targets.map(async(target) => ({
     target,
-    record: await AgentJobMessagingModel.queueMessage(target, reviewMessageByTask.get(target.taskIndex) ?? message, messageKind),
+    record: await AgentJobMessagingModel.queueMessage(target, reviewMessageByTask.get(target.taskIndex) ?? message, messageKind,
+      input.messageId ? (targets.length === 1 ? input.messageId : `${ input.messageId }:${ target.taskIndex }`) : undefined),
   })));
   for (const { target, record } of queued) {
     try { await input.onQueued?.({ id: record.id, taskIndex: target.taskIndex, threadId: target.threadId ?? '' }) }
@@ -171,6 +177,23 @@ export async function sendJobMessage(input: {
   const nonblocking = input.waitForWake === false;
 
   for (const { target, record } of queued) {
+    const remoteLink = await agentJobProvider.remoteJobLinks.findByLocalTask(jobId, target.taskIndex);
+    if (remoteLink?.role === 'mirror') {
+      try {
+        // Startup normally warms this path; await it here too so an immediate
+        // post-restart steer cannot race RemoteJobMirror rehydration.
+        await agentJobProvider.startRemoteJobs();
+        const mirror = agentJobProvider.remoteJobMirror;
+        if (!mirror) throw new Error('paired Mac job transport is not initialized');
+        await mirror.sendMessage(jobId, target.taskIndex, record, job?.parentAgentId ?? job?.parentChannel ?? 'orchestrator');
+        outcomes.push({ taskIndex: target.taskIndex, disposition: 'running_next_step', queued: true, reason: 'durably queued for the paired Mac executor' });
+      } catch (error) {
+        const reason = (error as Error).message || 'the paired Mac route rejected the message';
+        outcomes.push({ taskIndex: target.taskIndex, disposition: 'could_not_wake', queued: true, reason });
+        routingNotes.push(`Task ${ target.taskIndex } remains queued locally; remote delivery failed: ${ reason }.`);
+      }
+      continue;
+    }
     if (!target.threadId) {
       const outcome: MessageWakeOutcome = {
         taskIndex: target.taskIndex, disposition: 'could_not_wake', queued: true,

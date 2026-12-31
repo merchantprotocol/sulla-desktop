@@ -21,6 +21,9 @@ import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvid
 import { AgentTraceHistory } from '@pkg/agent/app/Services/AgentTraceHistory';
 import { AgentRuntimeLiveness } from '@pkg/agent/app/Services/AgentRuntimeLiveness';
 import { AgentStateProjector } from '@pkg/agent/app/Services/AgentStateProjector';
+import { AgentJobRemoteLinkReader } from '@pkg/agent/app/Repositories/AgentJobRemoteLinkReader';
+import { MacLinkRegistry } from './macLink/MacLinkRegistry';
+import { MacLinkPort } from '@pkg/agent/app/Services/remoteJobs/MacLinkPort';
 import { NativeSubagentActivity } from '@pkg/agent/app/Services/NativeSubagentActivityRegistry';
 import { AgentLaunchCapabilityLookup } from '@pkg/agent/services/AgentLaunchCapabilityLookup';
 import { agentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
@@ -56,6 +59,8 @@ import {
   validateAgentEditorPatch,
 } from './agentEditorContract';
 import type { AgentDefinitionPatch } from '@pkg/agent/database/models/AgentDefinitionModel';
+
+MacLinkPort.register(() => MacLinkRegistry.instance());
 
 // ── Response shape ───────────────────────────────────────────────────────────
 
@@ -235,7 +240,8 @@ const agentStateProjector = new AgentStateProjector(agentJobProvider.states, {
     return Object.fromEntries(Object.entries(telemetry).map(([jobId, tasks]) =>
       [jobId, Object.fromEntries(Object.entries(tasks).map(([index, item]) => [index, item.lastMessageDeliveredAt ?? null]))]));
   },
-}, Date.now, {}, agentJobProvider.activity, agentRuntimeLiveness, Date.now(), agentLaunchCapabilities, NativeSubagentActivity.shared);
+}, Date.now, {}, agentJobProvider.activity, agentRuntimeLiveness, Date.now(), agentLaunchCapabilities, NativeSubagentActivity.shared,
+  new AgentJobRemoteLinkReader(postgresClient, () => MacLinkRegistry.instance()));
 const stallDecisions = new PendingDecisionRepository(postgresClient);
 const parentStallNotices = new ParentStallNoticeService({
   jobs: () => agentJobProvider.jobs.liveJobs(),

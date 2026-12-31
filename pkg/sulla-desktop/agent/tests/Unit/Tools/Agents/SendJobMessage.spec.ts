@@ -23,7 +23,7 @@ vi.mock('../../../../database/models/AgentJobMessagingModel', () => ({ AgentJobM
   messagesForTask: runtime.messagesForTask,
   markMessagesDelivered: runtime.markMessagesDelivered,
 } }));
-vi.mock('../../../../app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: { jobs: { job: vi.fn(async() => runtime.job) }, reviewItems: {} } }));
+vi.mock('../../../../app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: { jobs: { job: vi.fn(async() => runtime.job) }, reviewItems: {}, remoteJobLinks: { findByLocalTask: vi.fn(async() => undefined) } } }));
 vi.mock('../../../../tools/agents/jobRegistry', () => ({ getJob: vi.fn(async() => runtime.job) }));
 vi.mock('../../../../services/GraphRegistry', () => ({ GraphRegistry: { get: vi.fn(() => runtime.graph) } }));
 vi.mock('../../../../services/AgentWaitServices', () => ({ agentWaitProvider: { cancel: runtime.cancel } }));
@@ -69,7 +69,7 @@ describe('sendJobMessage', () => {
 
     expect(returnedBeforeTurnFinished).toBe(true);
     expect(runtime.queueMessage).toHaveBeenCalledOnce();
-    expect(runtime.queueMessage).toHaveBeenCalledWith(expect.anything(), '[Decision from child] Choose?', 'decision');
+    expect(runtime.queueMessage).toHaveBeenCalledWith(expect.anything(), '[Decision from child] Choose?', 'decision', undefined);
     expect(runtime.cancel).toHaveBeenCalledWith('parent-job', 0);
     expect(runtime.wakeParkedAgentForMessage).toHaveBeenCalledWith('sulla-desktop', 'parent-thread', expect.any(String), 'manager', expect.objectContaining({ jobMessageId: 'queued-message', jobMessageKind: 'decision' }));
     expect(response.result).toMatchObject({ messageQueued: true, targetedTasks: [0] });
@@ -84,7 +84,7 @@ describe('sendJobMessage', () => {
 
     await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message });
 
-    expect(runtime.queueMessage).toHaveBeenCalledWith(expect.anything(), message, 'orchestrator');
+    expect(runtime.queueMessage).toHaveBeenCalledWith(expect.anything(), message, 'orchestrator', undefined);
     expect(injectSteer).toHaveBeenCalledWith(runtime.graph.state, expect.objectContaining({
       content: `[Message from orchestrator]\n${ message }`,
       metadata: expect.objectContaining({ jobMessageKind: 'orchestrator' }),
