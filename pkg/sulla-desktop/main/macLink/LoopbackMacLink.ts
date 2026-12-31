@@ -43,6 +43,7 @@ export class LoopbackMacLink implements MacLink {
   private attach(other: LoopbackMacLink): void {
     const peer: LinkPeer = {
       deviceId: other.deviceId, name: other.name, platform: 'darwin', keyFingerprint: `fp-${ other.deviceId }`,
+      trustSource: 'code', grants: { useThisMac: true, thisMacCanUse: true }, isOtherAccount: false,
       tailnetLogin: 'owner@example.com', pairedAt: Date.now(), online: true, route: 'direct', lastSeenAt: Date.now(),
     };
     this.remotes.set(other.deviceId, { link: other, peer });
@@ -72,7 +73,8 @@ export class LoopbackMacLink implements MacLink {
     const seq = (this.seqs.get(key) ?? 0) + 1;
     this.seqs.set(key, seq);
     const envelope: LinkEnvelope<TBody> = {
-      id: options.id ?? randomUUID(), channel, type, seq, epoch: this.epoch, ...(urgent ? { urgent: true } : {}), from: this.deviceId, to, sentAt: Date.now(), body,
+      id: options.id ?? randomUUID(), channel, type, seq, epoch: this.epoch, ...(urgent ? { urgent: true } : {}),
+      ...(options.notice === 'terminal' ? { notice: 'terminal' as const } : {}), from: this.deviceId, to, sentAt: Date.now(), body,
     };
     remote.link.accept(envelope, this);
     return { id: envelope.id, seq, persisted: true };
@@ -116,7 +118,11 @@ export class LoopbackMacLink implements MacLink {
     if (this.seen.has(dedupe)) return;
     this.seen.add(dedupe);
     const key = `${ envelope.from }\u0000${ envelope.channel }\u0000${ envelope.urgent ? 'u' : 'n' }`;
-    this.queue.set(key, [...(this.queue.get(key) ?? []), envelope]);
+    // Append to the live array: drain() holds this same reference while it awaits a handler,
+    // so replacing the array here would strand envelopes that arrive mid-drain.
+    const list = this.queue.get(key);
+    if (list) list.push(envelope);
+    else this.queue.set(key, [envelope]);
     sender.emit({ type: 'delivered', deviceId: this.deviceId, id: envelope.id, channel: envelope.channel, seq: envelope.seq, deliveredAt: Date.now() });
     void this.drain(key, sender);
   }
@@ -125,8 +131,7 @@ export class LoopbackMacLink implements MacLink {
     if (this.draining.has(key)) return;
     this.draining.add(key);
     try {
-      const list = this.queue.get(key) ?? [];
-      while (list.length) {
+      for (let list = this.queue.get(key); list?.length; list = this.queue.get(key)) {
         const envelope = list[0];
         const handler = this.handlers.get(envelope.channel);
         if (!handler) return;

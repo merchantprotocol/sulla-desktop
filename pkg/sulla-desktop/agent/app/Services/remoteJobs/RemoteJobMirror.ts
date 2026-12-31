@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import type { MacLink, MacLinkEvent } from '../../../../main/macLink/MacLinkContract';
 import { RemoteJobInbox } from './RemoteJobInbox';
-import { RemoteJobInboxProcessor, type RemoteJobInboxHandler } from './RemoteJobInboxProcessor';
+import { RemoteJobInboxProcessor, type RemoteJobInboxHandler, type RemoteJobInboxRecordFilter } from './RemoteJobInboxProcessor';
 import type { RemoteJobInboxRecord } from '../../Repositories/RemoteJobInboxRepository';
 import type { AgentJobRemoteLink, AgentJobRemoteLinkStore } from '../../Repositories/AgentJobRemoteLinkRepository';
 import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
@@ -35,6 +35,8 @@ import type { JobCompletionDelivery } from '../../../tools/agents/jobDelivery';
 import type { JobRuntimeRegistry } from '../JobRuntimeRegistry';
 import type { JobStopService } from '../JobStopService';
 import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
+import { RemoteJobPeerGrant } from './RemoteJobPeerGrant';
+import { RemoteJobChannelPolicy } from './RemoteJobChannelPolicy';
 
 export interface RemoteJobMirrorDependencies {
   link: MacLink | (() => MacLink);
@@ -57,11 +59,13 @@ export interface RemoteJobMirrorDependencies {
 
 /** Applies remote executor events to the local durable mirror and its parent wake path. */
 export class RemoteJobMirror {
+  private readonly channelPolicy = new RemoteJobChannelPolicy();
   private readonly codec: RemoteJobPayloadCodec;
   private readonly notifier: ReportProgressParentNotifier;
   private readonly now: () => number;
   private readonly createId: () => string;
   private readonly authorization: RemoteJobPeerAuthorization;
+  private readonly peerGrant: RemoteJobPeerGrant;
   private started = false;
   private readonly unsubs: Array<() => void> = [];
   private activeLink?: MacLink;
@@ -74,6 +78,7 @@ export class RemoteJobMirror {
     this.now = deps.now ?? Date.now;
     this.createId = deps.createId ?? randomUUID;
     this.authorization = new RemoteJobPeerAuthorization(deps.link);
+    this.peerGrant = new RemoteJobPeerGrant(deps.link);
   }
 
   /** Registers handlers before the durable link handler starts, then repairs mirror state. */
@@ -102,6 +107,7 @@ export class RemoteJobMirror {
   async sendMessage(jobId: string, taskIndex: number, message: AgentJobMessage, fromLabel: string): Promise<void> {
     const link = await this.deps.links.findByLocalTask(jobId, taskIndex);
     if (!link || link.role !== 'mirror') throw new Error(`Remote mirror link for ${ jobId }#${ taskIndex } was not found.`);
+    this.requireOutboundGrant(link.peerDeviceId);
     this.pendingMessageThreads.set(message.id, '');
     try {
       const body = this.codec.encode('job.message', {
@@ -122,11 +128,11 @@ export class RemoteJobMirror {
   }
 
   private registerHandlers(): void {
-    const register = (type: RemoteJobMessageType, handler: RemoteJobInboxHandler): void => {
+    const register = (type: RemoteJobMessageType, handler: RemoteJobInboxHandler, accepts?: RemoteJobInboxRecordFilter): void => {
       this.unsubs.push(this.deps.processor.register(type, async record => {
         if (!await this.authorizeRecord(record)) return;
         await handler(record);
-      }));
+      }, accepts));
     };
     register('job.accepted', row => this.accepted(row));
     register('job.rejected', row => this.rejected(row));
@@ -134,7 +140,8 @@ export class RemoteJobMirror {
     register('job.checkin', row => this.checkin(row));
     register('job.result', row => this.result(row));
     register('job.stopped', row => this.stopped(row));
-    register('job.sync', row => this.sync(row));
+    // The executor's job.sync probe handler shares this type; this Mirror only takes the executor's answers.
+    register('job.sync', row => this.sync(row), row => this.channelPolicy.isSyncReply(row.body));
     this.unsubs.push(this.deps.processor.registerDeadLetterHandler('job.result', record => this.deadLetterResult(record)));
   }
 
@@ -212,11 +219,13 @@ export class RemoteJobMirror {
       return;
     }
     const body = this.codec.encode('job.spawn', spawnBody)[0];
+    this.requireOutboundGrant(link.peerDeviceId);
     await this.link().send(link.peerDeviceId, 'jobs', body.type, body.body, { id: link.requestId });
   }
 
   private async sendSync(link: AgentJobRemoteLink): Promise<void> {
     if (!link.remoteJobId) return;
+    this.requireOutboundGrant(link.peerDeviceId);
     const body = this.codec.encode('job.sync', {
       v: 1,
       requestId: link.requestId,
@@ -453,6 +462,11 @@ export class RemoteJobMirror {
   }
 
   private async onLinkEvent(event: MacLinkEvent): Promise<void> {
+    if (event.type === 'dead-letter' && event.channel === 'jobs' && event.error === 'not_granted') {
+      const link = await this.deps.links.findByRequest(event.deviceId, event.id);
+      if (link?.role === 'mirror') await this.failMirror(link, 'not_granted: the remote Mac did not allow this jobs request.');
+      return;
+    }
     if (event.type === 'peer-added' || event.type === 'peer-updated') {
       await this.deps.links.setLinkState(event.peer.deviceId, event.peer.online && event.peer.route !== 'offline' ? event.peer.route : 'down');
       for (const link of await this.deps.links.listForPeer(event.peer.deviceId)) {
@@ -480,6 +494,12 @@ export class RemoteJobMirror {
       const threadId = this.pendingMessageThreads.get(event.id) ?? '';
       this.pendingMessageThreads.delete(event.id);
       await this.deps.messaging.markMessagesDelivered([event.id], threadId);
+    }
+  }
+
+  private requireOutboundGrant(peerDeviceId: string): void {
+    if (!this.peerGrant.allowsOutboundJobs(peerDeviceId)) {
+      throw new Error(`This Mac has not been granted permission to use paired device ${ peerDeviceId } for remote jobs.`);
     }
   }
 

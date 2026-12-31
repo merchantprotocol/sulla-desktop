@@ -12,6 +12,8 @@ import PrefCard from '../PrefCard.vue';
 import PrefRow from '../PrefRow.vue';
 import PrefToggle from '../PrefToggle.vue';
 import BuiltInTailscaleCard from './BuiltInTailscaleCard.vue';
+import MacLinkPairingPanel from './MacLinkPairingPanel.vue';
+import MacLinkNetworkTrustPanel from './MacLinkNetworkTrustPanel.vue';
 import { NetworkDevicesController } from './NetworkDevicesController';
 import type { NetworkDevicesIpc } from './NetworkDevicesController';
 
@@ -190,6 +192,9 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </PrefCard>
+
+    <MacLinkNetworkTrustPanel />
+    <MacLinkPairingPanel />
 
     <PrefCard title="Mobile Remote Access">
       <PrefRow title="Enable Remote Access on this Mac" :subtitle="toggleSubtitle">

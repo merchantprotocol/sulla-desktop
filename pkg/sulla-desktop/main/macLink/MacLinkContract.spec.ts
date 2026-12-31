@@ -74,8 +74,8 @@ describe('Mac-to-Mac link contract', () => {
 
     // Story: A chat message sent the instant the iMac's handler attaches is not stranded
     // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC5 (nothing lost)
-    // Catches: an envelope accepted while the inbox is mid-drain never being handled (LoopbackMacLink.drain keeps a stale queue array)
-    it.fails('S-A1 BUG(stub): delivers an envelope accepted while the backlog is still draining', async() => {
+    // Catches: an envelope accepted while the inbox is mid-drain never being handled (fixed in #4875)
+    it('delivers an envelope accepted while the backlog is still draining', async() => {
       await pair.mac.send('imac', 'chat', 'm', {}, { id: 'e1' });
       const seen = pair.recordOnImac('chat');
       await pair.mac.send('imac', 'chat', 'm', {}, { id: 'e2' });

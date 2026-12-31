@@ -65,6 +65,7 @@ export interface TailnetPeer {
   online: boolean;
   lastSeen: string | null;
   userLogin: string | null;
+  ownerStatus?: 'confirmed' | 'tagged' | 'unavailable';
   isSulla?: boolean;
 }
 

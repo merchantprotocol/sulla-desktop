@@ -81,7 +81,7 @@ dbDescribe('remote job persistence', () => {
     const receiver = new RemoteJobInbox(inbox, parent);
     receiver.start(stopped);
     stopped.stop();
-    await executor.send('P', 'jobs', 'job.checkin', { v: 1, note: 'synthetic' }, { id: 'envelope-1' });
+    await executor.send('P', 'jobs.reply', 'job.checkin', { v: 1, note: 'synthetic' }, { id: 'envelope-1' });
     await vi.waitFor(async() => expect(await parent.pending('E')).toBe(0));
     await vi.waitFor(async() => expect(await inbox.nextPerPeer(false)).toHaveLength(1));
     receiver.stop();

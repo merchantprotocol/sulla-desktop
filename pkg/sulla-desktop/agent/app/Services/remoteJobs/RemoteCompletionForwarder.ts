@@ -57,7 +57,7 @@ export class RemoteCompletionForwarder {
     const envelopeId = this.ids.result(job.jobId, taskIndex);
     let persisted: boolean;
     try {
-      persisted = await this.sender.send(link.peerDeviceId, 'job.result', body, { id: envelopeId });
+      persisted = await this.sender.sendReply(link.peerDeviceId, 'job.result', body, { id: envelopeId });
     } catch (error) {
       if (!MacLinkPort.isErrorCode(error, 'secret_detected')) throw error;
       const safeResult: AgentJobResult = {
@@ -68,7 +68,7 @@ export class RemoteCompletionForwarder {
         contract: task.contract?.name ?? 'result',
       };
       await this.marker.markTaskResultWithheld?.(job.jobId, taskIndex, safeResult);
-      persisted = await this.sender.send(link.peerDeviceId, 'job.result', {
+      persisted = await this.sender.sendReply(link.peerDeviceId, 'job.result', {
         v: 1,
         remoteJobId: job.jobId,
         taskIndex,

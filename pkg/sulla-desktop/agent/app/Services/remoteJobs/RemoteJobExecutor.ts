@@ -19,6 +19,7 @@ import type { RemoteJobStopHandler } from './RemoteJobStopHandler';
 import { normalizeContract, assertContractSchema } from '../../../tools/agents/contract';
 import type { RemoteJobPeerBinding } from './RemoteJobPeerAuthorization';
 import { RemoteJobPeerGrant } from './RemoteJobPeerGrant';
+import { RemoteJobChannelPolicy } from './RemoteJobChannelPolicy';
 
 export interface RemoteTaskLaunchRequest {
   job: AgentJob;
@@ -98,13 +99,15 @@ export class RemoteJobExecutor {
     private readonly peerGrant: Pick<RemoteJobPeerGrant, 'allowsJobs'> = new RemoteJobPeerGrant(),
   ) {}
 
+  private readonly channelPolicy = new RemoteJobChannelPolicy();
+
   start(processor: RemoteJobInboxProcessor): void {
     if (this.unregister.length) return;
     this.unregister = [
       processor.register('job.spawn', record => this.handleSpawn(record)),
       processor.register('job.message', record => this.handleMessage(record)),
       processor.register('job.stop', record => this.stops.handle(record)),
-      processor.register('job.sync', record => this.handleSync(record)),
+      processor.register('job.sync', record => this.handleSync(record), record => !this.channelPolicy.isSyncReply(record.body)),
     ];
     void this.recoverPendingLaunches().catch(error => {
       console.error('[RemoteJobExecutor] queued executor launch recovery failed:', error);
@@ -296,7 +299,7 @@ export class RemoteJobExecutor {
   }
 
   private async replyUnknown(peerDeviceId: string, body: RemoteJobSyncBody): Promise<void> {
-    await this.sender.send(peerDeviceId, 'job.sync', {
+    await this.sender.sendReply(peerDeviceId, 'job.sync', {
       v: 1,
       requestId: body.requestId,
       remoteJobId: body.remoteJobId,
@@ -405,12 +408,17 @@ export class RemoteJobExecutor {
       threadId: task.threadId || `remote-agent-${ requestId }-${ taskIndex }`,
       acceptedAt: new Date(this.now()).toISOString(),
     };
-    await this.sender.send(peerDeviceId, 'job.accepted', body, { id: this.ids.create(`${ peerDeviceId }:${ requestId }:accepted`) });
+    await this.sender.sendReply(peerDeviceId, 'job.accepted', body, { id: this.ids.create(`${ peerDeviceId }:${ requestId }:accepted`) });
   }
 
   private async reject(peerDeviceId: string, requestId: string, code: string, message: string): Promise<void> {
     const body: RemoteJobRejectedBody = { v: 1, requestId, code, message: message.slice(0, 400) };
-    await this.sender.send(peerDeviceId, 'job.rejected', body, { id: this.ids.create(`${ peerDeviceId }:${ requestId }:rejected:${ code }`) });
+    const options = { id: this.ids.create(`${ peerDeviceId }:${ requestId }:rejected:${ code }`) };
+    if (code === 'not_granted') {
+      await this.sender.sendTerminalNotice(peerDeviceId, 'job.rejected', body, options);
+      return;
+    }
+    await this.sender.sendReply(peerDeviceId, 'job.rejected', body, options);
   }
 
   private scheduleLaunch(job: AgentJob, taskIndex: number, link: AgentJobRemoteLink): void {

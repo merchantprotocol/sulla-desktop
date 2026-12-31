@@ -10,6 +10,8 @@ import { MOBILE_RELAY_CHANNEL, type DesktopRelayAgentBridge } from './DesktopRel
 import type { DesktopRelayConversationOutbox } from './DesktopRelayConversationOutbox';
 import type { DesktopRelayAgentChannel, DesktopRelayChatPorts, DesktopRelayLog, RelayFrameSink, RelayIncomingFrame, ScopedRelayBinding } from './DesktopRelayPorts';
 import type { DesktopRelayTurnScribe } from './DesktopRelayTurnScribe';
+import type { PeerDirectory } from '@pkg/main/macLink/PeerDirectory';
+import type { MacLinkChatDispatchRepository } from '@pkg/main/macLink/chat/Repositories/MacLinkChatDispatchRepository';
 
 /** The desktop identity the handlers stamp on cards; resolved lazily for secure-channel commands. */
 export interface DesktopRelayIdentity {
@@ -25,6 +27,8 @@ export interface DesktopRelayIdentity {
 export class DesktopRelayRequestHandlers {
   private readonly preparing = new Map<string, { id: string; stopped: boolean }>();
   private readonly claims = new Map<string, Promise<void>>();
+  private readonly pairedRoutes = new Map<string, string>();
+  private readonly pairedDispatchDrains = new Set<string>();
 
   private validId(value: unknown): value is string {
     return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(value);
@@ -39,7 +43,11 @@ export class DesktopRelayRequestHandlers {
     private readonly channel: () => DesktopRelayAgentChannel,
     private readonly chat: DesktopRelayChatPorts,
     private readonly log: DesktopRelayLog,
+    private peerDirectory?: Pick<PeerDirectory, 'get'>,
+    private readonly pairedDispatches?: MacLinkChatDispatchRepository,
   ) {}
+
+  setPeerDirectory(directory: Pick<PeerDirectory, 'get'>): void { this.peerDirectory = directory }
 
   /**
    * Entry point for commands that arrived over the secure desktop channel and
@@ -92,12 +100,14 @@ export class DesktopRelayRequestHandlers {
         || !msg.targetDeviceId || msg.targetDeviceId !== await this.resolveDeviceId()) return;
     if (!msg.accountId) return;
     const scope = { accountId: msg.accountId, workspaceId: msg.workspaceId, hostDeviceId: msg.targetDeviceId };
-    const allowed = await this.chat.approveViewer?.(msg.viewerId, msg.viewerKey) === true;
+    const allowed = !this.isRevokedCloudViewer(msg.viewerId)
+      && await this.chat.approveViewer?.(msg.viewerId, msg.viewerKey) === true;
     const models = allowed ? await this.chat.modelCapabilities?.().catch(() => []) ?? [] : [];
     const consent = allowed && await this.chat.allowScopedHistory?.() === true;
     const threads = consent ? await this.chat.discoverThreads?.(scope).catch(() => []) ?? [] : [];
     const currentConsent = threads.length > 0 && await this.chat.allowScopedHistory?.() === true;
-    const current = allowed && await this.chat.approveViewer?.(msg.viewerId, msg.viewerKey) === true
+    const current = allowed && !this.isRevokedCloudViewer(msg.viewerId)
+      && await this.chat.approveViewer?.(msg.viewerId, msg.viewerKey) === true
       && msg.accountId === await this.chat.currentRelayAccount?.();
     this.outbox.send({ type: 'relay_inventory_result', relayScope: 'v1', relayRequest: msg.relayRequest,
       allowed: current, models: current ? models : [], threads: current && currentConsent ? threads : [] });
@@ -110,6 +120,10 @@ export class DesktopRelayRequestHandlers {
     const respond: RelayFrameSink = frame => this.outbox.sendScoped(thread, frame, msg.relayRequest);
     const accountId = await this.chat.currentRelayAccount?.();
     const hostDeviceId = await this.resolveDeviceId();
+    if (this.isRevokedCloudViewer(msg.viewerId)) {
+      respond({ type: 'error', reason: 'peer_revoked', definitelyNotAccepted: true });
+      return;
+    }
     if (!accountId || msg.accountId !== accountId || !this.validId(msg.workspaceId)
         || !hostDeviceId || msg.targetDeviceId !== hostDeviceId
         || !await this.chat.approveViewer?.(msg.viewerId, msg.viewerKey)) {
@@ -145,6 +159,211 @@ export class DesktopRelayRequestHandlers {
       }
       else respond({ type: 'error', reason: 'thread_not_authorized' });
     }
+  }
+
+  /** Context used to isolate direct MacLink threads from Cloud-scoped history. */
+  async pairedPeerChatContext(peerDeviceId: string): Promise<ScopedRelayBinding | undefined> {
+    if (!this.validId(peerDeviceId)) return undefined;
+    const peer = this.peerDirectory?.get(peerDeviceId);
+    if (!peer || peer.revokedAt) return undefined;
+    const [accountId, hostDeviceId] = await Promise.all([this.chat.currentRelayAccount?.(), this.resolveDeviceId()]);
+    if (!accountId || !hostDeviceId || hostDeviceId === peerDeviceId) return undefined;
+    return { accountId, workspaceId: `mac-link:${ peerDeviceId }`, hostDeviceId };
+  }
+
+  async pairedPeerChatInventory(peerDeviceId: string): Promise<{ models: readonly { providerId: string; modelId: string }[]; threads: { id: string; updatedAt: number }[] } | undefined> {
+    const context = await this.pairedPeerChatContext(peerDeviceId);
+    if (!context) return undefined;
+    const models = await this.chat.modelCapabilities?.().catch(() => []) ?? [];
+    const threads = await this.chat.discoverThreads?.(context).catch(() => []) ?? [];
+    return { models, threads };
+  }
+
+  /** Authenticated MacLink entry point; paired identity comes from the link envelope, never caller-supplied Cloud claims. */
+  async handlePairedPeerCommand(peerDeviceId: string, msg: RelayIncomingFrame, reply: RelayFrameSink): Promise<void> {
+    if (!this.pairedPeerCanUseThisMac(peerDeviceId)) return;
+    const localDeviceId = await this.resolveDeviceId();
+    const conversationId = typeof msg.conversationId === 'string' ? msg.conversationId : '';
+    const context = await this.pairedPeerChatContext(peerDeviceId);
+    const respond: RelayFrameSink = frame => reply({ ...frame,
+      ...(conversationId ? { conversationId } : {}), deviceId: localDeviceId });
+    if (!context || !conversationId || !/^remote_[A-Za-z0-9_-]{12,180}$/.test(conversationId)
+        || msg.targetDeviceId !== localDeviceId) {
+      respond({ type: 'error', reason: 'thread_not_authorized', definitelyNotAccepted: true, userMessageId: msg.userMessageId });
+      return;
+    }
+    if (msg.type === 'chat') {
+      const chat = msg.messages ? msg : { ...msg, messages: [{ role: 'user' as const, content: msg.text ?? '' }] };
+      this.bindPairedRoute(peerDeviceId, conversationId, reply);
+      await this.enqueuePairedChat(peerDeviceId, chat, context, respond);
+      return;
+    }
+    if (msg.type === 'relay_subscribe') {
+      if (await this.chat.admitRelayThread?.(conversationId, true, context)) {
+        this.bindPairedRoute(peerDeviceId, conversationId, reply);
+        respond({ type: 'relay_subscribed', subscriptionId: msg.requestId, clientRunId: this.outbox.activeRun(conversationId) });
+        this.drainPairedDispatch(peerDeviceId, conversationId);
+      } else respond({ type: 'error', reason: 'thread_not_authorized', subscriptionId: msg.requestId });
+      return;
+    }
+    if (msg.type === 'relay_receipt' && this.validId(msg.userMessageId)) {
+      const accepted = await this.chat.hasScopedReceipt?.(conversationId, msg.userMessageId, context) === true;
+      respond({ type: 'relay_receipt', accepted, userMessageId: msg.userMessageId, clientRunId: accepted ? msg.userMessageId : undefined });
+      return;
+    }
+    if (msg.type === 'cancel') {
+      if (await this.chat.admitRelayThread?.(conversationId, true, context)) {
+        this.bindPairedRoute(peerDeviceId, conversationId, reply);
+        const hostDeviceId = context.hostDeviceId;
+        const activeRun = this.outbox.activeRun(conversationId);
+        if (activeRun === msg.clientRunId) {
+          await respond({ type: 'ack', userMessageId: msg.clientRunId, clientRunId: msg.clientRunId });
+          queueMicrotask(() => this.handleCancel(msg, respond));
+        } else if (this.pairedDispatches) {
+          await respond({ type: 'ack', userMessageId: msg.clientRunId, clientRunId: msg.clientRunId });
+          void this.pairedDispatches.cancelPending(hostDeviceId, conversationId, String(msg.clientRunId ?? ''))
+            .then(cancelled => cancelled
+              ? respond({ type: 'stopped', clientRunId: msg.clientRunId, userMessageId: msg.clientRunId, outcome: 'stopped' })
+              : respond({ type: 'error', reason: 'stale_run', clientRunId: msg.clientRunId }))
+            .catch(() => respond({ type: 'error', reason: 'cancel_unavailable', clientRunId: msg.clientRunId }));
+        } else respond({ type: 'error', reason: 'stale_run', clientRunId: msg.clientRunId });
+      } else respond({ type: 'error', reason: 'thread_not_authorized', clientRunId: msg.clientRunId });
+      return;
+    }
+    if (msg.type === 'relay_unsubscribe') this.clearPairedPeerRoute(peerDeviceId, conversationId);
+  }
+
+  pairedPeerAuthorized(peerDeviceId: string): boolean {
+    const peer = this.peerDirectory?.get(peerDeviceId);
+    return !!peer && !peer.revokedAt;
+  }
+
+  pairedPeerCanUseThisMac(peerDeviceId: string): boolean {
+    const peer = this.peerDirectory?.get(peerDeviceId);
+    return !!peer && !peer.revokedAt && peer.grants.useThisMac;
+  }
+
+  pairedPeerKnown(peerDeviceId: string): boolean {
+    return !!this.peerDirectory?.get(peerDeviceId) || this.chat.isPairedMacViewer?.(peerDeviceId) === true;
+  }
+
+  pairedPeerRevokedOrUnconfigured(peerDeviceId: string): boolean {
+    return this.isPeerRevokedOrUnconfiguredPaired(peerDeviceId);
+  }
+
+  private async enqueuePairedChat(
+    peerDeviceId: string,
+    msg: RelayIncomingFrame,
+    scope: ScopedRelayBinding,
+    respond: RelayFrameSink,
+  ): Promise<void> {
+    const conversationId = typeof msg.conversationId === 'string' ? msg.conversationId : '';
+    const id = msg.userMessageId;
+    const identity = { userMessageId: id, clientRunId: id };
+    const reject = (reason: string) => respond({ type: 'error', reason, ...identity, definitelyNotAccepted: true });
+    if (!this.validId(conversationId) || !this.validId(id)) return reject('missing_user_message_id');
+    if (!this.pairedDispatches) return reject('dispatch_queue_unavailable');
+    if (this.chat.admitRelayThread && !await this.chat.admitRelayThread(conversationId, false, scope)) return reject('thread_not_authorized');
+    const messages = Array.isArray(msg.messages) ? msg.messages : [];
+    const turn = normalizeMobileContent([...messages].reverse().find(message => message?.role === 'user')?.content);
+    if (!turn.text && !turn.files.length) return reject('empty_user_message');
+    if (turn.files.length) return reject('unsupported_attachments');
+    let selection: Awaited<ReturnType<DesktopRelayChatPorts['validateSelection']>>;
+    try { selection = await this.chat.validateSelection(msg) }
+    catch { return reject('selection_unavailable') }
+    if ((['providerId', 'modelId', 'agentId'] as const).some(key => msg[key] != null && msg[key] !== (selection as Record<string, unknown>)[key])) {
+      return reject('selection_unavailable');
+    }
+    if (!selection.providerId || !selection.modelId) return reject('selection_unavailable');
+    const content = transcriptText(turn);
+    let acceptance: 'accepted' | 'duplicate' | 'conflict';
+    try {
+      acceptance = await this.scribe.acceptUserTurn(conversationId, id, content, scope, undefined, {
+        hostDeviceId: scope.hostDeviceId, peerDeviceId,
+        providerId: selection.providerId, modelId: selection.modelId,
+        ...(selection.agentId ? { agentId: selection.agentId } : {}),
+      });
+    } catch { return reject('acceptance_unavailable') }
+    if (acceptance === 'conflict') return reject('message_identity_conflict');
+    this.bridge.ensureBridged();
+    await respond({ type: 'ack', ...identity, ...(acceptance === 'duplicate' ? { duplicate: true } : {}) });
+    this.drainPairedDispatch(peerDeviceId, conversationId);
+  }
+
+  private drainPairedDispatch(peerDeviceId: string, conversationId: string): void {
+    if (!this.pairedDispatches) return;
+    const drainKey = `${ peerDeviceId }:${ conversationId }`;
+    if (this.pairedDispatchDrains.has(drainKey)) return;
+    this.pairedDispatchDrains.add(drainKey);
+    void this.runPairedDispatchQueue(peerDeviceId, conversationId)
+      .catch(() => this.log.warn('[DesktopRelay] Paired chat dispatch queue failed'))
+      .finally(() => this.pairedDispatchDrains.delete(drainKey));
+  }
+
+  private async runPairedDispatchQueue(peerDeviceId: string, conversationId: string): Promise<void> {
+    if (!this.pairedDispatches) return;
+    const hostDeviceId = await this.resolveDeviceId();
+    for (let count = 0; count < 64; count++) {
+      if (this.outbox.activeRun(conversationId)) await this.outbox.waitForIdle(conversationId);
+      const item = (await this.pairedDispatches.pending(hostDeviceId, conversationId))
+        .find(candidate => candidate.peerDeviceId === peerDeviceId);
+      if (!item || !this.pairedPeerCanUseThisMac(peerDeviceId)) return;
+      if (this.outbox.activeRun(conversationId)) continue;
+      this.bridge.ensureBridged();
+      this.outbox.registerRun(conversationId, item.sendId);
+      this.outbox.beginRun(conversationId);
+      try {
+        this.channel().send(MOBILE_RELAY_CHANNEL, {
+          type: 'user_message',
+          data: {
+            content: item.content, threadId: conversationId, relayRunId: item.sendId,
+            humanSend: { sendId: item.sendId, route: 'idle', path: 'queued', enqueuedAtMs: Date.now() },
+            metadata: {
+              source: 'mobile-relay', inputSource: 'keyboard', conversationId,
+              providerId: item.providerId, modelId: item.modelId,
+              ...(item.agentId ? { agentId: item.agentId } : {}),
+              inputProducerId: this.scribe.inputProducerId(conversationId, item.sendId),
+            },
+          },
+          timestamp: Date.now(),
+        });
+      } catch {
+        this.outbox.completeRun(conversationId, { type: 'error', reason: 'dispatch_unavailable', ...{ userMessageId: item.sendId, clientRunId: item.sendId } });
+        return;
+      }
+    }
+  }
+
+  clearPairedPeerRoute(peerDeviceId: string, conversationId: string): void {
+    if (this.pairedRoutes.get(conversationId) !== peerDeviceId) return;
+    this.pairedRoutes.delete(conversationId);
+    this.outbox.clearSecureRoute(conversationId);
+  }
+
+  private bindPairedRoute(peerDeviceId: string, conversationId: string, reply: RelayFrameSink): void {
+    this.pairedRoutes.set(conversationId, peerDeviceId);
+    this.outbox.setSecureRoute(conversationId, reply);
+  }
+
+  private isPeerRevokedOrUnconfiguredPaired(peerDeviceId: string): boolean {
+    const peer = this.peerDirectory?.get(peerDeviceId);
+    if (peer) return !!peer.revokedAt;
+    return !this.peerDirectory && this.chat.isPairedMacViewer?.(peerDeviceId) === true;
+  }
+
+  /** Cloud viewer ids share the paired device-id namespace, but only a durable directory record makes that mapping authoritative. */
+  private pairedDeviceIdForCloudViewer(viewerId: unknown): string | undefined {
+    if (!this.validId(viewerId)) return undefined;
+    const peer = this.peerDirectory?.get(viewerId);
+    if (peer) return peer.deviceId;
+    // During startup before pairing services install their durable directory,
+    // retain the existing legacy paired-viewer refusal path.
+    return !this.peerDirectory && this.chat.isPairedMacViewer?.(viewerId) === true ? viewerId : undefined;
+  }
+
+  private isRevokedCloudViewer(viewerId: unknown): boolean {
+    const peerDeviceId = this.pairedDeviceIdForCloudViewer(viewerId);
+    return !!peerDeviceId && this.isPeerRevokedOrUnconfiguredPaired(peerDeviceId);
   }
 
   handleCancel(msg: RelayIncomingFrame, respond?: RelayFrameSink): void {

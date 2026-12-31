@@ -240,7 +240,6 @@ export class TailnetDialer {
 
   private isTailnetHost(host: string): boolean {
     const normalized = host.toLowerCase().replace(/\.$/, '');
-    if (normalized.endsWith('.ts.net')) return true;
     const configuredDomain = (process.env.SULLA_NET_DNS_DOMAIN || 'n.sulladesktop.com').toLowerCase().replace(/^\.+|\.+$/g, '');
     if (configuredDomain && normalized.endsWith(`.${ configuredDomain }`)) {
       const prefix = normalized.slice(0, -(configuredDomain.length + 1));

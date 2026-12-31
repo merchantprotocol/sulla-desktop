@@ -26,7 +26,7 @@ export class RemoteCheckinForwarder {
     const link = await this.links.findByLocalTask(target.jobId, target.taskIndex);
     if (!link || link.role !== 'executor' || link.peerDeviceId !== parent.deviceId) return false;
     const checkinId = this.ids.create(`${ target.jobId }:${ target.taskIndex }:${ checkin.createdAt }:${ checkin.step }:${ checkin.summary }:${ JSON.stringify(checkin.blockers) }:${ JSON.stringify(checkin.filesTouched) }`);
-    const persisted = await this.sender.send(link.peerDeviceId, 'job.checkin', {
+    const persisted = await this.sender.sendReply(link.peerDeviceId, 'job.checkin', {
       v: 1,
       remoteJobId: target.jobId,
       taskIndex: target.taskIndex,

@@ -28,6 +28,7 @@ export class LocalDeviceMessage {
     'slack-workspace-v1': 'sulla-slack-workspace-v1',
     'shared-live-relay-v1': 'sulla-shared-live-relay-v1',
     'org-files-key-v1':   'sulla-org-files-key-v1',
+    'mac-link-v1':        'sulla-mac-link-v1',
   } as const;
 
   static isLocalPurpose(purpose: string): purpose is LocalDevicePurpose {

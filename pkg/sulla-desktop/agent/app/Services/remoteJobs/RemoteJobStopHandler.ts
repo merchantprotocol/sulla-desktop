@@ -121,7 +121,7 @@ export class RemoteJobStopHandler {
       code: 'not_granted',
       message: `This Mac hasn't allowed ${ name } to use it. Allow it in Settings on this Mac.`,
     };
-    await this.sender.send(record.peerDeviceId, 'job.rejected', body, {
+    await this.sender.sendTerminalNotice(record.peerDeviceId, 'job.rejected', body, {
       id: this.ids.create(`${ record.peerDeviceId }:${ body.requestId }:rejected:not_granted`),
     });
   }
@@ -155,7 +155,7 @@ export class RemoteJobStopHandler {
       stoppedAt: new Date(stoppedAt).toISOString(),
       partial: this.hasPartialResult(job, taskIndex),
     };
-    await this.sender.send(peerDeviceId, 'job.stopped', stopped, {
+    await this.sender.sendTerminalNotice(peerDeviceId, 'job.stopped', stopped, {
       id: this.ids.create(`${ peerDeviceId }:${ body.stopId }:stopped:${ taskIndex ?? 'job' }`),
       urgent: true,
     });

@@ -8,12 +8,14 @@ import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
 import { RemoteJobProtocol, type RemoteJobResultBody } from './RemoteJobProtocol';
 
 export type RemoteJobInboxHandler = (record: RemoteJobInboxRecord) => Promise<void>;
+/** Optional filter when two services share a message type (job.sync probe vs. job.sync answer). */
+export type RemoteJobInboxRecordFilter = (record: RemoteJobInboxRecord) => boolean;
 export type RemoteJobInboxDeadLetterHandler = (record: RemoteJobInboxRecord, error: string) => Promise<void>;
 
 /** Independently drains durable inbox lanes; urgent stop receipts never queue behind normal work. */
 export class RemoteJobInboxProcessor {
   private static readonly PARTIAL_RESULT_STALE_AFTER_MS = 24 * 60 * 60 * 1_000;
-  private readonly handlers = new Map<string, RemoteJobInboxHandler>();
+  private readonly handlers = new Map<string, Array<{ handler: RemoteJobInboxHandler; accepts?: RemoteJobInboxRecordFilter }>>();
   private readonly deadLetterHandlers = new Map<string, RemoteJobInboxDeadLetterHandler>();
   private started = false;
   private urgentDrain?: Promise<void>;
@@ -31,10 +33,21 @@ export class RemoteJobInboxProcessor {
     private readonly now: () => number = Date.now,
   ) {}
 
-  register(type: string, handler: RemoteJobInboxHandler): () => void {
-    this.handlers.set(type, handler);
+  /** Without a filter a handler owns the type alone; filtered handlers share it and each takes the records it accepts. */
+  register(type: string, handler: RemoteJobInboxHandler, accepts?: RemoteJobInboxRecordFilter): () => void {
+    const entry = { handler, accepts };
+    const existing = accepts ? (this.handlers.get(type) ?? []).filter(item => item.accepts) : [];
+    this.handlers.set(type, [...existing, entry]);
     this.wake();
-    return () => { if (this.handlers.get(type) === handler) this.handlers.delete(type); };
+    return () => {
+      const remaining = (this.handlers.get(type) ?? []).filter(item => item !== entry);
+      if (remaining.length) this.handlers.set(type, remaining);
+      else this.handlers.delete(type);
+    };
+  }
+
+  private handlerFor(row: RemoteJobInboxRecord): RemoteJobInboxHandler | undefined {
+    return (this.handlers.get(row.type) ?? []).find(item => !item.accepts || item.accepts(row))?.handler;
   }
 
   registerDeadLetterHandler(type: string, handler: RemoteJobInboxDeadLetterHandler): () => void {
@@ -88,7 +101,7 @@ export class RemoteJobInboxProcessor {
       }
       let succeeded = false;
       for (const row of rows) {
-        const handler = this.handlers.get(row.type);
+        const handler = this.handlerFor(row);
         let relatedIds = [row.envelopeId];
         try {
           let record = row;

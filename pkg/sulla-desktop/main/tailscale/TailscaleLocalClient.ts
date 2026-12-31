@@ -25,6 +25,7 @@ export interface TailscaleNodeResponse {
   HostName?: unknown;
   DNSName?: unknown;
   TailscaleIPs?: unknown;
+  Tags?: unknown;
   OS?: unknown;
   Online?: unknown;
   LastSeen?: unknown;
@@ -96,6 +97,12 @@ export class TailscaleLocalClient {
   /** Removes the current machine from its selected tailnet. */
   async logout(): Promise<void> {
     await this.run(['logout'], 10_000);
+  }
+
+  /** Configures a TCP Serve target on this selected Sulla network node. */
+  async configureTcpForward(port: number, targetPort: number | null): Promise<void> {
+    const target = targetPort === null ? 'off' : `tcp://127.0.0.1:${ targetPort }`;
+    await this.run(['serve', '--bg', `--tcp=${ port }`, target], 10_000);
   }
 
   private run(args: string[], timeoutMs: number): Promise<CommandResult> {
