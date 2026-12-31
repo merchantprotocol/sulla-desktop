@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { DecisionRecord, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
+import { DecisionAskerJobId } from '../../shared/DecisionAskerJobId';
 import type { PendingDecisionRepository } from '../repositories/PendingDecisionRepository';
 import type { QuestionChatSyncStore } from '../repositories/QuestionChatSyncRepository';
 
@@ -47,10 +48,8 @@ export class QuestionChatSyncService {
   ) {}
 
   private isDelegatedOrRoutedQuestion(record: Pick<DecisionRecord, 'payload' | 'route' | 'requestedBy'>): boolean {
-    const askerJobId = record.payload?.askerJobId;
-    if (typeof askerJobId === 'string' ? askerJobId.trim().length > 0 : Boolean(askerJobId)) return true;
-    const requestedJobId = record.requestedBy?.jobId;
-    if (typeof requestedJobId === 'string' ? requestedJobId.trim().length > 0 : Boolean(requestedJobId)) return true;
+    if (DecisionAskerJobId.isDelegatedJobId(record.payload?.askerJobId)) return true;
+    if (DecisionAskerJobId.isDelegatedJobId(record.requestedBy?.jobId)) return true;
     if (record.route?.chain?.some(entry => entry.kind === 'agent')) return true;
     return false;
   }
