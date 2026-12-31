@@ -243,6 +243,7 @@ import SheetDatabaseGridPanel from './database/SheetDatabaseGridPanel.vue';
 import SheetDatabaseViewBar from './views/SheetDatabaseViewBar.vue';
 import SheetDatabaseRowCard from './database/SheetDatabaseRowCard.vue';
 import SheetBoardView from './views/SheetBoardView.vue';
+import { SheetCalendarTimelineFormRegistrar } from './views/SheetCalendarTimelineFormRegistrar';
 import { SheetDatabaseViewDataSource } from './views/SheetDatabaseViewDataSource';
 import { SheetViewRegistry } from './views/SheetViewRegistry';
 import { SpreadsheetCodecRegistry } from './SpreadsheetCodecRegistry';
@@ -332,6 +333,7 @@ const controller = new SpreadsheetEditorController(
 );
 const databaseViewRegistry = new SheetViewRegistry();
 databaseViewRegistry.register('board', SheetBoardView);
+new SheetCalendarTimelineFormRegistrar().register(databaseViewRegistry);
 const activeDatabaseViewId = ref('');
 const activeDatabaseView = computed(() => {
   void state.value.databaseRevision;
