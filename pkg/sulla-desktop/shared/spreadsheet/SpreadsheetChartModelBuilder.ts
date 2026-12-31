@@ -82,6 +82,8 @@ export class SpreadsheetChartModelBuilder {
     return { name: series.name || 'Series', labels: labels.map(value => String(value)), values };
   }
 
+  private readVector(sheetId: string, range: CellRange, numeric: false): string[];
+  private readVector(sheetId: string, range: CellRange, numeric: true): number[];
   private readVector(sheetId: string, range: CellRange, numeric: boolean): Array<string | number> {
     const count = Math.max(range.end.row - range.start.row + 1, range.end.col - range.start.col + 1);
     const boundedRange: CellRange = range.start.row === range.end.row

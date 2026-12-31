@@ -7,6 +7,7 @@ import {
   BooleanNumber, BorderStyleTypes, CellValueType, HorizontalAlign, VerticalAlign, WorksheetHiddenState, WrapStrategy,
   type ICellData, type IWorkbookData, type IWorksheetData,
 } from '@univerjs/core';
+import { SheetValueChangeType } from '@univerjs/sheets';
 
 import type {
   CellRange, CellValue, SpreadsheetCell, SpreadsheetCellStyle, SpreadsheetDocument, SpreadsheetEdit,
@@ -71,6 +72,7 @@ export class SpreadsheetDocumentUniverAdapter {
   }
 
   editsFrom(event:ISheetValueChangedEventParams):SpreadsheetEdit[] {
+    if (event.payload.id !== SheetValueChangeType.SET_RANGE_VALUES) return [];
     const sheetId = event.payload.params.subUnitId;
     const pending = new Map<string, SpreadsheetEdit>();
 

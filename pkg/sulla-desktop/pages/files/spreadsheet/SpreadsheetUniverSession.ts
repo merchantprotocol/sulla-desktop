@@ -6,7 +6,7 @@
 import { SheetValueChangeType } from '@univerjs/preset-sheets-core';
 import type { ISheetValueChangedEventParams } from '@univerjs/sheets/lib/types/facade/f-event';
 import { createUniver, LocaleType } from '@univerjs/presets';
-import SheetsCoreEnUS from '@univerjs/preset-sheets-core/lib/es/locales/en-US';
+import SheetsCoreEnUS from '@univerjs/preset-sheets-core/locales/en-US';
 import '@univerjs/preset-sheets-core/lib/index.css';
 
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
@@ -47,7 +47,7 @@ export class SpreadsheetUniverSession {
     const firstVisible = document.sheets.find(sheet => !sheet.hidden) ?? document.sheets[0];
 
     if (firstVisible) this.workbook.setActiveSheet(firstVisible.id);
-    this.changeSubscription = this.univerAPI.addEvent(this.univerAPI.Event.SheetValueChanged, event => this.onSheetValueChanged(event));
+    this.changeSubscription = this.univerAPI.addEvent(this.univerAPI.Event.SheetValueChanged, (event:ISheetValueChangedEventParams) => this.onSheetValueChanged(event));
   }
 
   activateSheet(sheetId:string):boolean {
