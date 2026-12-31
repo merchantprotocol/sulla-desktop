@@ -112,8 +112,9 @@ export class LanBonjourPeerProvider implements PeerAddressProvider {
   }
 
   addressesFor(peer: PairedPeerRecord): LanPeerAddress[] {
-    if (peer.revokedAt !== undefined) return [];
-    const expected = this.shortFingerprint(peer.publicKey);
+    const pinnedPeer = this.directory.get(peer.deviceId);
+    if (!pinnedPeer || pinnedPeer.revokedAt !== undefined || pinnedPeer.epoch !== peer.epoch || pinnedPeer.publicKey !== peer.publicKey) return [];
+    const expected = this.shortFingerprint(pinnedPeer.publicKey);
     const addresses = new Map<string, LanPeerAddress>();
     for (const service of this.services.values()) {
       if (service.deviceId !== peer.deviceId || service.fingerprint !== expected || !service.port) continue;

@@ -96,7 +96,7 @@ export class LanBonjourAdvertiser {
         this.publicKey(),
       ]);
       if (revision !== this.revision || !this.enabledForLan || !this.linkRunning || this.suspended) return;
-      const name = this.hostName().trim() || 'Sulla Mac';
+      const name = this.hostName().trim().replace(/\.local$/i, '') || 'Sulla Mac';
       const fingerprint = this.shortFingerprint(publicKey);
       for (const networkInterface of interfaces) {
         const process = this.runtime.start([

@@ -58,10 +58,12 @@ export class SystemLanBonjourRuntime implements LanBonjourRuntime {
       const [first, second] = octets;
       const tailnet = first === 100 && second >= 64 && second <= 127;
       return !tailnet && (first === 10 || (first === 172 && second >= 16 && second <= 31) ||
-        (first === 192 && second === 168) || (first === 169 && second === 254));
+        (first === 192 && second === 168));
     }
     if (value.startsWith('fd7a:115c:a1e0:')) return false;
-    return /^(?:f[cd][0-9a-f]{2}:)/.test(value);
+    // The dedicated MacLink listener currently binds LAN IPv4 addresses only.
+    // Keep discovery candidates aligned with that host until it supports IPv6.
+    return false;
   }
 
   watchInterfaces(listener: () => void): () => void {
