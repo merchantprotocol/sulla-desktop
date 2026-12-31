@@ -281,7 +281,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
       if (!table) return { ok: false, reason: 'The target sheet is not a database table' };
       if (operation.requestId && this.schemaValue.recentRequests?.some(item => item.requestId === operation.requestId)) return { ok: true, activity: [] };
-      const planned = this.planValues(table, operation.values);
+      const planned = this.planValues(table, operation.values, true);
 
       return planned.ok ? { ok: true, activity: [] } : { ok: false, reason: planned.reason };
     }
