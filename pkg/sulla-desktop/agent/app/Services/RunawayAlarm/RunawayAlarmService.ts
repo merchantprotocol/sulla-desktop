@@ -9,6 +9,7 @@ import type { RunawayAlarmCardSender } from './RunawayAlarmCardSender';
 import { RunawayDetector } from './RunawayDetector';
 import type {
   NewRunawayIncident,
+  RunawayAgentWindowCounts,
   RunawayCandidate,
   RunawayIncident,
   RunawayReplayIncident,
@@ -50,6 +51,8 @@ export class RunawayAlarmService {
   static readonly CARD_RETRY_WINDOW_MS = 24 * 60 * 60_000;
   static readonly REPLAY_MAX_SPAN_MS = 8 * 24 * 60 * 60_000;
   static readonly DEFAULT_STEP_MINUTES = 5;
+  /** Last quiet log per exempt agent, so a busy memory writer logs at most once per quiet hour. */
+  private readonly quietLogged = new Map<string, Date>();
 
   constructor(
     private readonly turns: RunawayTurnSource,
@@ -71,7 +74,8 @@ export class RunawayAlarmService {
     const result: RunawayTickResult = { fired: 0, cardsDelivered: 0, stopped: 0 };
     if (thresholds.perAgentActive || thresholds.fleetActive) {
       const windowEnd = this.now();
-      const candidates = await this.evaluate(windowEnd, thresholds);
+      const { candidates, exempt } = await this.evaluateWindow(windowEnd, thresholds);
+      await this.logExempt(exempt, windowEnd);
       for (const candidate of candidates) {
         const opened = await this.open(candidate);
         if (!opened) continue;
@@ -81,10 +85,13 @@ export class RunawayAlarmService {
     }
     // Finish incidents whose stop or card did not complete (crash, no chat yet), even if the alarm was just switched off.
     for (const incident of await this.incidents.pendingActions()) {
+      if (this.detector.isExempt(incident)) continue;
       if (await this.applyStop(incident) === 'stopped') result.stopped++;
     }
     const since = new Date(this.now().getTime() - RunawayAlarmService.CARD_RETRY_WINDOW_MS);
     for (const incident of await this.incidents.undeliveredCards(RunawayAlarmService.CARD_MAX_ATTEMPTS, since)) {
+      // Incidents stored for memory writers before the exemption never become a card.
+      if (this.detector.isExempt(incident)) continue;
       if (await this.deliverCard(incident)) result.cardsDelivered++;
     }
     return result;
@@ -137,12 +144,34 @@ export class RunawayAlarmService {
   }
 
   private async evaluate(windowEnd: Date, thresholds: RunawayAlarmThresholds): Promise<RunawayCandidate[]> {
+    return (await this.evaluateWindow(windowEnd, thresholds)).candidates;
+  }
+
+  private async evaluateWindow(windowEnd: Date, thresholds: RunawayAlarmThresholds): Promise<{ candidates: RunawayCandidate[]; exempt: RunawayAgentWindowCounts[] }> {
     const windowStart = new Date(windowEnd.getTime() - RunawayDetector.WINDOW_MS);
     const [counts, fleet] = await Promise.all([
       this.turns.emptyTurnsPerAgentInWindow(windowStart, windowEnd),
       thresholds.fleetActive ? this.turns.fleetTurns(windowStart, windowEnd) : Promise.resolve(0),
     ]);
-    return this.detector.detect(windowEnd, counts, fleet, thresholds);
+    return { candidates: this.detector.detect(windowEnd, counts, fleet, thresholds), exempt: this.detector.exemptBreaches(counts, thresholds) };
+  }
+
+  /**
+   * A memory writer over the empty-turn limit is normal; it gets one quiet log line per quiet hour
+   * (with its tokens, so a real token-burning writer loop is still visible in the logs), never a card or a stop.
+   */
+  private async logExempt(rows: readonly RunawayAgentWindowCounts[], windowEnd: Date): Promise<void> {
+    for (const row of rows) {
+      const key = this.detector.agentKey(row);
+      if (!this.detector.isNewEpisode(this.quietLogged.get(key), windowEnd)) continue;
+      this.quietLogged.set(key, windowEnd);
+      const windowStart = new Date(windowEnd.getTime() - RunawayDetector.WINDOW_MS);
+      const tokens = await this.tokensFor({
+        rule: 'agent_empty_turns', agentKey: key, agentId: row.agentId, jobId: row.jobId, taskIndex: null, threadId: row.threadId,
+        dominantWakeReason: row.dominantWakeReason, turns: row.turns, emptyTurns: row.emptyTurns, threshold: 0, windowStart, windowEnd, topAgents: [],
+      });
+      this.logger.warn(`[RunawayAlarm] Memory writer ${ row.agentId } ran ${ row.emptyTurns } empty of ${ row.turns } turns in the last hour (${ tokens } tokens); exempt, no card or stop.`);
+    }
   }
 
   /** Opens a new incident (and applies its stop), or extends the agent's current one. Returns only a new incident's stop result. */
@@ -170,7 +199,7 @@ export class RunawayAlarmService {
     let outcome: RunawayStopOutcome = incident.rule === 'fleet_turns' ? 'skipped_fleet' : 'skipped_no_job';
     let managerNotified = false;
     try {
-      if (incident.rule === 'agent_empty_turns' && incident.jobId) {
+      if (incident.rule === 'agent_empty_turns' && incident.jobId && !this.detector.isExempt(incident)) {
         const job = await this.jobs.job(incident.jobId);
         const taskIndex = incident.taskIndex ?? (job ? this.taskIndexOf(job, null, incident.threadId, incident.agentId) : null);
         if (!job || taskIndex === null) {

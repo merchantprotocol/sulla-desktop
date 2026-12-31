@@ -4,6 +4,7 @@
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { RunawayAlarmCardPresenter } from './RunawayAlarmCardPresenter';
+import { RunawayAlarmExemptionPolicy } from './RunawayAlarmExemptionPolicy';
 import type { RunawayIncident } from './RunawayAlarmTypes';
 
 export interface RunawayCardTarget { conversationId: string; channel: string }
@@ -34,10 +35,13 @@ export class RunawayAlarmCardSender {
     private readonly target: RunawayCardTargetResolver,
     private readonly agentThreads: RunawayAgentThreadCheck,
     private readonly presenter: RunawayAlarmCardPresenter,
+    private readonly exemptions: RunawayAlarmExemptionPolicy = new RunawayAlarmExemptionPolicy(),
   ) {}
 
   /** The decision id when the card was saved; undefined when no human chat target exists yet (retried later). */
   async send(incident: RunawayIncident): Promise<string | undefined> {
+    // Subconscious memory writers never get a card (their empty turns are normal); nothing is saved.
+    if (this.exemptions.isExempt(incident)) return undefined;
     const target = await this.target.resolve();
     if (!target?.conversationId || !target.channel) return undefined;
     if (await this.agentThreads.taskForThread(target.conversationId)) {
