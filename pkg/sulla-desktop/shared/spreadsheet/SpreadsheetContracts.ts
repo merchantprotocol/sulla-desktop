@@ -169,6 +169,8 @@ export type SpreadsheetOpenResult =
 
 /** An opened file: the read view plus the transactional write path. */
 export interface SpreadsheetDocument extends SpreadsheetWorkbookView {
+  /** Number of accepted edits in the replayable log, used to track rollback savepoints. */
+  readonly editCount:number;
   /** Validate an edit against the current state without applying it (UI greys out / agent gets reason). */
   check(edit: SpreadsheetEdit): SpreadsheetBlockedEdit | null;
   /** Widths of explicitly-sized columns, in grid layout pixels. */

@@ -15,6 +15,7 @@ import { OoxmlChartPackage } from './OoxmlChartPackage';
 import { OoxmlSpreadsheetPackageSaver } from './OoxmlSpreadsheetPackageSaver';
 import { OoxmlStylesPart } from './OoxmlStylesPart';
 import { OoxmlWorkbookIndex, type OoxmlSheetInfo } from './OoxmlWorkbookIndex';
+import type { OoxmlStructuralEdit } from './OoxmlFormulaReferenceMapper';
 import { OoxmlWorksheetPart } from './OoxmlWorksheetPart';
 import { OoxmlZipWriter } from './OoxmlZipWriter';
 
@@ -104,6 +105,10 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
   get edits(): readonly SpreadsheetEdit[] {
     return [...this.editLog];
+  }
+
+  get editCount():number {
+    return this.editLog.length;
   }
 
   readCell(sheetId: string, address: CellAddress): SpreadsheetCell {
@@ -258,7 +263,10 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       if (state.sheets.some(item => item.info.id !== sheet.info.id && item.info.name.toLocaleLowerCase('en-US') === name.toLocaleLowerCase('en-US'))) {
         return this.block(edit, 'A sheet with that name already exists');
       }
-      if (this.dependencies.referencesSheet(state, sheet.info.name) || this.index.hasPackageReferenceToSheet(sheet.info.name)) return this.block(edit, 'Renaming this sheet could break formulas, names, charts, or preserved references', sheet.info.name);
+      if (this.dependencies.referencesSheet(state, sheet.info.name) || this.index.hasDefinedNameReferenceToSheet(sheet.info.id, sheet.info.name)) {
+        return this.block(edit, 'This sheet is referenced by a formula or named range and cannot be renamed safely.', sheet.info.name);
+      }
+      if (this.index.hasPackageReferenceToSheet(sheet.info.name)) return this.block(edit, 'This sheet is referenced by a chart or preserved workbook feature and cannot be renamed safely.', sheet.info.name);
       if (sheet.info.name === name) return { changed: false };
       sheet.info.name = name;
       state.workbookChanged = true;
@@ -270,7 +278,10 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       if (state.charts.some(chart => chart.sheetId === sheet.info.id || chart.series.some(series => series.sheetId === sheet.info.id))) {
         return this.block(edit, 'This sheet hosts or feeds chart data that cannot be safely detached', sheet.info.name);
       }
-      if (this.dependencies.referencesSheet(state, sheet.info.name) || this.index.hasPackageReferenceToSheet(sheet.info.name)) return this.block(edit, 'Deleting this sheet could break formulas, names, charts, or preserved references', sheet.info.name);
+      if (this.dependencies.referencesSheet(state, sheet.info.name) || this.index.hasDefinedNameReferenceToSheet(sheet.info.id, sheet.info.name)) {
+        return this.block(edit, 'This sheet is referenced by a formula or named range and cannot be deleted safely.', sheet.info.name);
+      }
+      if (this.index.hasPackageReferenceToSheet(sheet.info.name)) return this.block(edit, 'This sheet is referenced by a chart or preserved workbook feature and cannot be deleted safely.', sheet.info.name);
       const relationPart = this.index.relationshipTarget(sheet.info.partName);
 
       if (this.zip.hasPart(relationPart)) return this.block(edit, 'This sheet has related parts that cannot be safely detached', relationPart);
@@ -305,8 +316,9 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     if (edit.op === 'set-freeze') return this.setFreeze(sheet, edit);
     if (edit.op === 'merge' || edit.op === 'unmerge') return this.block(edit, 'Merged cells are blocked until the codec can prove no occupied cells or preserved references would be lost', sheet.info.name);
     if (edit.op === 'add-chart') return this.addChart(state, sheet, edit);
-    if (edit.op === 'insert-rows' || edit.op === 'delete-rows' || edit.op === 'insert-cols' || edit.op === 'delete-cols' || edit.op === 'sort-rows') {
-      return this.block(edit, 'Structural cell moves are blocked until formulas and preserved ranges can be rewritten safely');
+    if (edit.op === 'sort-rows') return this.block(edit, 'Structural cell moves are blocked until formulas and preserved ranges can be rewritten safely');
+    if (edit.op === 'insert-rows' || edit.op === 'delete-rows' || edit.op === 'insert-cols' || edit.op === 'delete-cols') {
+      return this.applyStructuralCellEdit(state, sheet, edit);
     }
 
     return this.block(edit, 'This OOXML package layer does not yet support the requested formatting or chart edit');
@@ -412,6 +424,61 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     state.structureChanged = true;
 
     return { changed: true };
+  }
+
+  private applyStructuralCellEdit(
+    state:OoxmlDocumentState,
+    target:OoxmlSheetState,
+    edit:OoxmlStructuralEdit,
+  ):{ changed:boolean; blocked?:SpreadsheetBlockedEdit } {
+    const rowOperation = edit.op.endsWith('rows');
+    const limit = rowOperation ? 1_048_576 : 16_384;
+
+    if (!Number.isInteger(edit.index) || !Number.isInteger(edit.count) || edit.index < 0 || edit.count < 1
+      || edit.index + edit.count > limit) {
+      return this.block(edit, `The requested ${ rowOperation ? 'row' : 'column' } range is outside Excel worksheet limits`, target.info.name);
+    }
+    if (this.index.hasDefinedNameReferenceToSheet(target.info.id, target.info.name)) {
+      return this.block(edit, 'This worksheet is referenced by a named range that cannot be shifted safely.', target.info.name);
+    }
+    if (this.index.hasExternalPackageReferenceToSheet(target.info.name)) {
+      return this.block(edit, 'A chart or preserved workbook feature references this worksheet; the structural edit was refused to avoid changing saved data.', target.info.name);
+    }
+
+    let changed = false;
+
+    try {
+      for (const sheet of state.sheets) {
+        const materialized = sheet.part.write(sheet.overrides, sheet.freeze, sheet.columnWidths);
+        const source = new OoxmlWorksheetPart(materialized, this.index.parts.sharedStrings, this.formulas);
+
+        if (sheet !== target) {
+          const unsupported = source.structuralEditBlockReason(edit);
+
+          if (unsupported) return this.block(edit, unsupported, sheet.info.name);
+          if (sheet.info.readOnly) {
+            if (this.index.hasSheetPartReferenceToSheet(sheet.info.partName, target.info.name)) {
+              return this.block(edit, 'A read-only worksheet refers to this sheet; the structural edit was refused to preserve its references.', sheet.info.name);
+            }
+            continue;
+          }
+        }
+        const result = source.rewriteForStructuralEdit(edit, target.info.name, sheet.info.name, sheet === target);
+
+        if (result.blocked) return this.block(edit, result.blocked, sheet.info.name);
+        if (!result.changed) continue;
+        sheet.part = new OoxmlWorksheetPart(result.bytes, this.index.parts.sharedStrings, this.formulas);
+        sheet.overrides.clear();
+        sheet.freeze = { ...sheet.part.frozen };
+        sheet.columnWidths.clear();
+        changed = true;
+      }
+    }
+    catch (error) {
+      return this.block(edit, error instanceof Error ? error.message : 'The OOXML structural edit could not be written safely.', target.info.name);
+    }
+
+    return { changed };
   }
 
   private setStyle(

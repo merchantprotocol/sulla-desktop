@@ -57,6 +57,13 @@
       <button type="button" class="spreadsheet-chart-action" :aria-pressed="chartPanelOpen" @click="toggleChartPanel">Chart</button>
     </div>
 
+    <div class="spreadsheet-structure-toolbar" role="toolbar" aria-label="Insert or remove spreadsheet rows and columns">
+      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.insertRows()">Insert row above</button>
+      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.deleteRows()">Delete selected row(s)</button>
+      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.insertColumns()">Insert column left</button>
+      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.deleteColumns()">Delete selected column(s)</button>
+    </div>
+
     <p v-if="state.notice" role="status" class="spreadsheet-notice">
       {{ state.notice }}
     </p>
@@ -64,17 +71,26 @@
       {{ state.error }}
     </p>
 
-    <nav v-if="visibleSheets.length > 1" aria-label="Workbook sheets" class="spreadsheet-sheet-picker">
-      <button
-        v-for="sheet in visibleSheets"
-        :key="sheet.id"
-        type="button"
-        :aria-pressed="state.activeSheetId === sheet.id"
-        :class="{ active: state.activeSheetId === sheet.id }"
-        @click="activateSheet(sheet.id)"
-      >
-        {{ sheet.name }}
-      </button>
+    <nav v-if="visibleSheets.length > 1 || supportsSheetStructure" aria-label="Workbook sheets" class="spreadsheet-sheet-picker">
+      <div class="spreadsheet-sheet-tabs">
+        <button
+          v-for="sheet in visibleSheets"
+          :key="sheet.id"
+          type="button"
+          :aria-pressed="state.activeSheetId === sheet.id"
+          :class="{ active: state.activeSheetId === sheet.id }"
+          @click="activateSheet(sheet.id)"
+        >
+          {{ sheet.name }}
+        </button>
+      </div>
+      <div v-if="supportsSheetStructure" class="spreadsheet-sheet-actions" role="toolbar" aria-label="Workbook sheet actions">
+        <button type="button" :disabled="state.loading || !state.activeSheetId" @click="controller.addSheet()">Add sheet</button>
+        <button type="button" :disabled="state.loading || !activeSheet" @click="renameActiveSheet">Rename</button>
+        <button type="button" :disabled="state.loading || !activeSheet || state.sheets.length <= 1" @click="deleteActiveSheet">Delete</button>
+        <button type="button" :disabled="state.loading || !activeSheet || activeVisibleSheetIndex <= 0" @click="moveActiveSheet(-1)">Move left</button>
+        <button type="button" :disabled="state.loading || !activeSheet || activeVisibleSheetIndex >= visibleSheets.length - 1" @click="moveActiveSheet(1)">Move right</button>
+      </div>
     </nav>
 
     <div class="spreadsheet-grid-frame">
@@ -172,6 +188,10 @@ const controller = new SpreadsheetEditorController(
   snapshot => { state.value = snapshot; },
 );
 const visibleSheets = computed(() => state.value.sheets.filter(sheet => !sheet.hidden));
+const activeSheet = computed(() => state.value.sheets.find(sheet => sheet.id === state.value.activeSheetId));
+const activeVisibleSheetIndex = computed(() => visibleSheets.value.findIndex(sheet => sheet.id === state.value.activeSheetId));
+const activeSheetReadOnly = computed(() => activeSheet.value?.readOnly ?? false);
+const supportsSheetStructure = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFile.path));
 const fallbackName = computed(() => props.documentFile.path.split('/').at(-1) || 'Spreadsheet');
 
 onMounted(() => {
@@ -188,6 +208,32 @@ onBeforeUnmount(() => {
 
 function activateSheet(sheetId:string):void {
   controller.activateSheet(sheetId);
+}
+
+function renameActiveSheet():void {
+  const sheet = activeSheet.value;
+
+  if (!sheet) return;
+  const name = window.prompt('Rename sheet', sheet.name);
+
+  if (name !== null) controller.renameSheet(sheet.id, name);
+}
+
+function deleteActiveSheet():void {
+  const sheet = activeSheet.value;
+
+  if (!sheet || !window.confirm(`Delete the sheet “${ sheet.name }”? This cannot be undone.`)) return;
+  controller.deleteSheet(sheet.id);
+}
+
+function moveActiveSheet(direction:-1 | 1):void {
+  const sheet = activeSheet.value;
+  const neighbor = visibleSheets.value[activeVisibleSheetIndex.value + direction];
+
+  if (!sheet || !neighbor) return;
+  const targetIndex = state.value.sheets.findIndex(candidate => candidate.id === neighbor.id);
+
+  if (targetIndex >= 0) controller.moveSheet(sheet.id, targetIndex);
 }
 
 function saveNow():void {
@@ -266,6 +312,7 @@ function onKeydown(event:KeyboardEvent):void {
 
 .spreadsheet-save-button,
 .spreadsheet-sheet-picker button,
+.spreadsheet-structure-toolbar button,
 .spreadsheet-format-toolbar button,
 .spreadsheet-format-toolbar select,
 .spreadsheet-format-toolbar input[type="number"] {
@@ -314,10 +361,37 @@ function onKeydown(event:KeyboardEvent):void {
 .spreadsheet-sheet-picker {
   display: flex;
   flex: 0 0 auto;
-  gap: 4px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   overflow-x: auto;
   border-bottom: 1px solid var(--border-default);
   padding: 5px 12px;
+}
+
+.spreadsheet-sheet-tabs,
+.spreadsheet-sheet-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.spreadsheet-structure-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border-default);
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+
+.spreadsheet-structure-toolbar button:disabled,
+.spreadsheet-sheet-picker button:disabled {
+  cursor: not-allowed;
+  opacity: .55;
 }
 
 .spreadsheet-sheet-picker button.active {
