@@ -23,7 +23,18 @@ export class DesktopTabsWorker extends BaseTool {
   }
 
   /**
-   * Task-scoped caller id used for tab custody and foreground leases. Thread
+   * Foreground lease holder. Must match spawn_agent, AgentTabPromoter,
+   * AgentChatTabCloser and BrowserTabForegroundPolicy (holderId = jobId), so a
+   * job's own leases interoperate across tools and its return/stop frees them.
+   */
+  protected leaseHolderId(): string {
+    const caller = TabCaller.fromToolState(this.state);
+    if (caller.jobId) return caller.jobId;
+    return this.callerId();
+  }
+
+  /**
+   * Task-scoped caller id used for tab custody (who may close a tab). Thread
    * callers retain their thread identity; anonymous default callers are refused.
    */
   protected callerId(): string {
@@ -56,9 +67,9 @@ export class DesktopTabsWorker extends BaseTool {
     }
     case 'focus_tab':
       if (!tabId) return { ok: false, message: 'tabId is required.' };
-      return service.focus(callerId, tabId, typeof input.reason === 'string' ? input.reason : '');
+      return service.focus(this.leaseHolderId(), tabId, typeof input.reason === 'string' ? input.reason : '');
     case 'restore_active_tab':
-      return service.restore(callerId);
+      return service.restore(this.leaseHolderId());
     case 'close_tab':
       if (!tabId) return { ok: false, message: 'tabId is required.' };
       return service.close(callerId, tabId);
