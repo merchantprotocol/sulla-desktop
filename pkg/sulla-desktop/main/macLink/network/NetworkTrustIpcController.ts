@@ -52,8 +52,9 @@ export class NetworkTrustIpcController {
     ipcMain.handle(NetworkTrustChannels.setDecision, async(event, input: unknown): Promise<NetworkTrustAnswerResult> => {
       this.requireTrusted(event);
       const decision = this.parseDecision(input);
-      if (!decision) return { ok: false };
+      if (!decision || decision.key.length > 256) return { ok: false };
       const record = await this.store.get(decision.key);
+      if (!record && this.gate.currentQuestion()?.key !== decision.key) return { ok: false };
       await this.gate.setDecision(decision.key, decision.decision, record?.displayName ?? null);
       return { ok: true };
     });
@@ -61,7 +62,8 @@ export class NetworkTrustIpcController {
     ipcMain.handle(NetworkTrustChannels.forget, async(event, input: unknown): Promise<NetworkTrustAnswerResult> => {
       this.requireTrusted(event);
       const key = input && typeof input === 'object' ? (input as Record<string, unknown>).key : undefined;
-      if (typeof key !== 'string' || !key.trim()) return { ok: false };
+      if (typeof key !== 'string' || !key.trim() || key.length > 256) return { ok: false };
+      if (!await this.store.get(key)) return { ok: false };
       await this.gate.forgetNetwork(key);
       return { ok: true };
     });

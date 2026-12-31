@@ -44,7 +44,7 @@ export class RemoteChatTransportRouter {
       this.guard = guard;
       this.redactor = redactor;
       this.macViewer = new MacLinkChatViewer(link, this.emit, guard, metrics,
-        line => Logging.background.debug(line), peerId => relay.pairedPeerAuthorized(peerId));
+        line => Logging.background.debug(line), peerId => relay.pairedPeerAuthorized(peerId) && !!link.peer(peerId)?.grants.thisMacCanUse);
       this.macViewer.start();
       this.link = link;
       this.relay = relay;
@@ -87,7 +87,7 @@ export class RemoteChatTransportRouter {
     const target = typeof frame.targetDeviceId === 'string' ? frame.targetDeviceId : '';
     const linkPeer = !!target && !!link.peer(target);
     if (frame.route === 'mac-link' || linkPeer) {
-      if (!target || !linkPeer || !relay.pairedPeerAuthorized(target)) return Promise.resolve(false);
+      if (!target || !linkPeer || !relay.pairedPeerAuthorized(target) || !link.peer(target)?.grants.thisMacCanUse) return Promise.resolve(false);
       return viewer.send(frame);
     }
     if (target && relay.pairedPeerRevokedOrUnconfigured(target)) return Promise.resolve(false);
