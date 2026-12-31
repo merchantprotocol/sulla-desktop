@@ -72,6 +72,7 @@ export class RichTaskItemNodeView implements NodeView {
 
   private updateCheckbox():void{
     const checked=this.isChecked();
+    this.dom.classList.toggle('done',checked);
     this.checkbox.classList.toggle('checked',checked);
     this.checkbox.setAttribute('aria-checked',String(checked));
     this.checkbox.setAttribute('aria-label',checked?'Mark task incomplete':'Mark task complete');

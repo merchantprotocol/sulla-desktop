@@ -227,6 +227,15 @@ export class RichDocumentSession {
     if(command==='divider'){this.insertNodeType('horizontalRule','thematicBreak','horizontal_rule');return}
   }
 
+  insertTextAtSelection(text:string):void{
+    const view=this.view;
+    if(this.readOnly||!view||!text)return;
+    const {from,to}=view.state.selection;
+    this.engine.markDirty(from,to);
+    view.dispatch(view.state.tr.insertText(text,from,to).scrollIntoView());
+    view.focus();
+  }
+
   applyLink(href:string,label:string):void{
     if(this.readOnly||!this.view)return;
     const mark=this.markType('link');
