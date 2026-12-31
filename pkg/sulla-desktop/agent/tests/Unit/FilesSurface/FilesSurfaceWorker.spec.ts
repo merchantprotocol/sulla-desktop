@@ -1,7 +1,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Specs for the files_surface_* tool adapter (QA path epic, PR #5030): it resolves only
+// Specs for the files_surface_* tool adapter (QA path epic, PRs #5030 + #5040): it resolves only
 // Sulla Files documents/spreadsheets and binds every call to the caller's own identity.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -41,7 +41,7 @@ beforeEach(() => {
     if (path.startsWith('/v1/agent-files/')) throw new Error('Sulla Files file not found');
     throw new Error(`Unexpected Files endpoint ${ path }`);
   });
-  harness.service = Object.fromEntries(['open', 'list', 'read', 'click', 'hover', 'type', 'press', 'copy', 'cut', 'paste', 'clipboardSet', 'clipboardGet', 'screenshot', 'setViewport', 'close']
+  harness.service = Object.fromEntries(['open', 'list', 'read', 'click', 'hover', 'type', 'press', 'copy', 'cut', 'paste', 'clipboardSet', 'clipboardGet', 'setValue', 'dialogs', 'setConfirmDefault', 'screenshot', 'setViewport', 'close']
     .map(method => [method, vi.fn(async() => ({ ok: method }))]));
   harness.service.list = vi.fn(() => []) as any;
   harness.service.close = vi.fn(() => ({ closed: true })) as any;
@@ -62,8 +62,8 @@ describe('files_surface_open path handling', () => {
     expect(result.success).toBe(true);
     expect(harness.containerRequest).toHaveBeenCalledWith(
       `/v1/files/resolve?path=${ encodeURIComponent('/mnt/sulla-files/Projects/qa/plan.md') }`, expect.anything(), expect.anything());
-    expect(harness.service.open).toHaveBeenCalledWith(expect.stringContaining('job-a'),
-      { fileId: 'file-1', path: 'Projects/qa/plan.md', collectionId: 'collection-1' }, { width: 390, height: 844 });
+    expect(harness.service.open).toHaveBeenCalledWith('job-a#0',
+      { fileId: 'file-1', path: 'Projects/qa/plan.md', collectionId: 'collection-1' }, { width: 390, height: 844 }, false);
   });
 
   // Story: S1 agents can only reach files inside Sulla Files
@@ -112,7 +112,7 @@ describe('files_surface_open path handling', () => {
   // Catches: file_id lookups using the wrong collection/path, or an unknown id surfacing a raw transport error
   it('opens a spreadsheet by file_id and reports an unknown id clearly', async() => {
     expect((await tool('files_surface_open')({ file_id: 'file-9' })).success).toBe(true);
-    expect(harness.service.open).toHaveBeenCalledWith(expect.stringContaining('job-a'), { fileId: 'file-9', path: 'Reports/q4.xlsx', collectionId: 'collection-9' }, undefined);
+    expect(harness.service.open).toHaveBeenCalledWith('job-a#0', { fileId: 'file-9', path: 'Reports/q4.xlsx', collectionId: 'collection-9' }, undefined, false);
 
     const missing = await tool('files_surface_open')({ file_id: 'nope' });
     expect(missing.success).toBe(false);
@@ -132,12 +132,32 @@ describe('files_surface caller identity', () => {
     await tool('files_surface_read', { threadId: 'shared-thread', jobId: 'job-b', taskIndex: 0 })({ surface_id: 's-1' });
     await tool('files_surface_read', { threadId: 'shared-thread', jobId: 'job-a', taskIndex: 0 })({ surface_id: 's-1' });
 
-    const [first, second, again] = harness.service.read.mock.calls;
+    await tool('files_surface_read', { threadId: 'shared-thread', jobId: 'job-a', taskIndex: 1 })({ surface_id: 's-1' });
+
+    const [first, second, again, sibling] = harness.service.read.mock.calls;
     expect(first[1]).toBe('s-1');
-    expect(String(first[0])).toContain('job-a');
-    expect(String(second[0])).toContain('job-b');
-    expect(first[0]).not.toBe(second[0]);
-    expect(again[0]).toBe(first[0]);
+    expect(first[0]).toBe('job-a#0');
+    expect(second[0]).toBe('job-b#0');
+    expect(again[0]).toBe('job-a#0');
+    expect(sibling[0]).toBe('job-a#1');
+  });
+
+  // Story: S5 a surface is owned by one task, never by a shared anonymous identity
+  // Asked: 2026-12-31 · Source: Opus epic review must-fix (#5040): 'default' identity refused
+  // Catches: every caller without a job sharing the 'default' identity and so each other's surfaces
+  it.each([
+    [{ threadId: 'default' }],
+    [{}],
+  ])('refuses callers with no task or thread identity (%j) before reaching the service', async(metadata) => {
+    const result = await tool('files_surface_open', metadata)({ path: 'Projects/qa/plan.md' });
+    expect(result.success).toBe(false);
+    expect(String(result.error)).toMatch(/refusing the shared default identity/);
+    expect(harness.service.open).not.toHaveBeenCalled();
+  });
+
+  it('a thread-only caller (no job) keeps its thread identity', async() => {
+    await tool('files_surface_list', { threadId: 'thread-7' })({});
+    expect(harness.service.list).toHaveBeenCalledWith('thread-7');
   });
 
   // Story: S2/S3/S4 every tool reaches the matching service operation with its arguments
@@ -145,7 +165,11 @@ describe('files_surface caller identity', () => {
   // Catches: a tool wired to the wrong operation (e.g. cut calling copy) or modifiers/viewport dropped
   it('routes each files_surface tool to its service operation', async() => {
     const id = { surface_id: 's-1' };
-    await tool('files_surface_click')({ ...id, selector: '.cell' });
+    await tool('files_surface_open')({ path: 'Projects/qa/plan.md', confirm_default: true });
+    await tool('files_surface_click')({ ...id, selector: '.cell', click_count: 2 });
+    await tool('files_surface_set_value')({ ...id, selector: 'select', value: 'b' });
+    await tool('files_surface_dialogs')(id);
+    await tool('files_surface_set_confirm_default')({ ...id, confirm_default: false });
     await tool('files_surface_hover')({ ...id, x: 3, y: 4 });
     await tool('files_surface_type')({ ...id, text: 'a\nb' });
     await tool('files_surface_press')({ ...id, key: 'Tab', shift: true, meta: true });
@@ -161,8 +185,12 @@ describe('files_surface caller identity', () => {
 
     const s = harness.service;
     const caller = s.list.mock.calls[0][0];
-    expect(String(caller)).toContain('job-a');
-    expect(s.click).toHaveBeenCalledWith(caller, 's-1', '.cell', undefined, undefined);
+    expect(caller).toBe('job-a#0');
+    expect(s.open).toHaveBeenCalledWith(caller, expect.objectContaining({ fileId: 'file-1' }), undefined, true);
+    expect(s.click).toHaveBeenCalledWith(caller, 's-1', '.cell', undefined, undefined, 2);
+    expect(s.setValue).toHaveBeenCalledWith(caller, 's-1', 'select', 'b');
+    expect(s.dialogs).toHaveBeenCalledWith(caller, 's-1');
+    expect(s.setConfirmDefault).toHaveBeenCalledWith(caller, 's-1', false);
     expect(s.hover).toHaveBeenCalledWith(caller, 's-1', undefined, 3, 4);
     expect(s.type).toHaveBeenCalledWith(caller, 's-1', 'a\nb');
     expect(s.press).toHaveBeenCalledWith(caller, 's-1', 'Tab', { shift: true, meta: true, ctrl: undefined, alt: undefined });
@@ -171,9 +199,7 @@ describe('files_surface caller identity', () => {
     expect(s.paste).toHaveBeenCalledWith(caller, 's-1');
     expect(s.clipboardSet).toHaveBeenCalledWith(caller, 's-1', { 'text/plain': 'x' });
     expect(s.clipboardGet).toHaveBeenCalledWith(caller, 's-1');
-    const shot = s.screenshot.mock.calls[0];
-    expect(shot.slice(0, 2)).toEqual([caller, 's-1']);
-    expect(shot.at(-1)).toEqual({ width: 390, height: 844 });
+    expect(s.screenshot).toHaveBeenCalledWith(caller, 's-1', { width: 390, height: 844 });
     expect(s.setViewport).toHaveBeenCalledWith(caller, 's-1', { width: 1440, height: 900 });
     expect(s.close).toHaveBeenCalledWith(caller, 's-1');
     expect(s.list).toHaveBeenCalledWith(caller);

@@ -1,7 +1,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Specs for D2 (PR #5021): a Files/Paper tab created by an agent's files/open is owned by that
+// Specs for D2 (PRs #5021 + #5040): a Files/Paper tab created by an agent's files/open is owned by that
 // agent and only it may close it; reused human Files/Paper tabs stay human-owned.
 import { describe, expect, it, vi } from 'vitest';
 
@@ -94,6 +94,41 @@ describe('D2 desktop_tabs close_tab on Files tabs', () => {
     expect(strip.close).not.toHaveBeenCalled();
   });
 
+  // Story: S6 a sibling task of the same job is a different owner
+  // Asked: 2026-12-31 · Source: manager decision on #5040: custody is per task (jobId#taskIndex)
+  // Catches: job-a#1 (or the bare job id) closing a Files tab job-a#0 opened
+  it.each(['job-a#1', 'job-a'])('sibling identity %j is refused', async(caller) => {
+    const { instance, strip } = service([agentFiles]);
+    expect(await instance.close(caller, 'files-agent')).toMatchObject({ ok: false });
+    expect(strip.close).not.toHaveBeenCalled();
+  });
+
+  // Story: S6 an agent cannot close its Files tab while the human is looking at it
+  // Asked: 2026-12-31 · Source: manager decision on #5040 (active-tab refusal narrowed to Files tabs)
+  // Catches: the document in view (possibly with the human's unsaved edits) removed from under them
+  it('the opener is refused while its Files tab is in view, and may close it once the human switches away', async() => {
+    const inView = classifier.snapshot({ id: 'files-agent', mode: 'files', title: 'File Manager', agentOpener: { callerId: AGENT_A } }, 'files-agent');
+    expect(inView.active).toBe(true);
+    const refused = service([inView]);
+    const result = await refused.instance.close(AGENT_A, 'files-agent');
+    expect(result).toMatchObject({ ok: false });
+    expect(JSON.stringify(result)).toContain('currently in view');
+    expect(refused.strip.close).not.toHaveBeenCalled();
+
+    const switchedAway = service([agentFiles]);
+    expect(await switchedAway.instance.close(AGENT_A, 'files-agent')).toMatchObject({ ok: true });
+  });
+
+  // Story: S6 browser/chat agent tabs keep focus-then-close
+  // Asked: 2026-12-31 · Source: manager decision on #5040
+  // Catches: the Files-in-view refusal spreading to agent chat tabs in view
+  it('an agent chat tab in view is still closable', async() => {
+    const chatInView = classifier.snapshot({ id: 'chat-1', mode: 'chat', agentChat: { contractId: 'job-z', openedByAgent: true } }, 'chat-1');
+    const { instance, strip } = service([chatInView]);
+    expect(await instance.close(AGENT_B, 'chat-1')).toMatchObject({ ok: true });
+    expect(strip.close).toHaveBeenCalledWith('chat-1');
+  });
+
   // Story: S6 human Files tabs stay protected (close refused human_tab)
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
   // Catches: an agent closing the human's own Paper tab
@@ -120,7 +155,7 @@ describe('D2 desktop_tabs close_tab on Files tabs', () => {
 class RecordingOperations implements FilesOpenCommandOperations {
   readonly calls: Array<{ op: string; opener?: FilesOpenCommandOpener }> = [];
   readonly replies: FilesOpenCommandReply[] = [];
-  existing?: { id: string };
+  existing?: { id: string; agentOpener?: { callerId: string } };
   hasWindow() { return true; }
   openDocumentTab(_file: unknown, _focus: boolean, opener?: FilesOpenCommandOpener) { this.calls.push({ op: 'openDocumentTab', opener }); return { id: 'paper-1' }; }
   findFilesTab() { return this.existing; }
@@ -158,6 +193,22 @@ describe('D2 FilesOpenCommandHandler opener', () => {
 
     expect(operations.calls).toEqual([{ op: 'updateFilesTab' }]);
     expect(operations.replies[0]).toMatchObject({ opened: true, tabId: 'files-human' });
+  });
+
+  // Story: S6 one agent's files/open never takes over another agent's Files tab
+  // Asked: 2026-12-31 · Source: Opus epic review must-fix (#5040)
+  // Catches: agent B navigating agent A's File Manager tab (which only A may close), or A not reusing its own tab
+  it('creates a new tab instead of reusing another agent\'s Files tab, and reuses the caller\'s own', () => {
+    const other = new RecordingOperations();
+    other.existing = { id: 'files-a', agentOpener: { callerId: AGENT_A } };
+    new FilesOpenCommandHandler(other).handle({ requestId: 'r', kind: 'folder', path: 'Projects', focus: false, openedBy: AGENT_B });
+    expect(other.calls).toEqual([{ op: 'createFilesTab', opener: { callerId: AGENT_B } }]);
+
+    const own = new RecordingOperations();
+    own.existing = { id: 'files-a', agentOpener: { callerId: AGENT_A } };
+    new FilesOpenCommandHandler(own).handle({ requestId: 'r', kind: 'folder', path: 'Projects', focus: false, openedBy: AGENT_A });
+    expect(own.calls).toEqual([{ op: 'updateFilesTab' }]);
+    expect(own.replies[0]).toMatchObject({ tabId: 'files-a' });
   });
 
   // Story: S6 human opens stay human-owned

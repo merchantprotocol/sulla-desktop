@@ -8,7 +8,7 @@ import { allToolManifests } from '../../../tools/allManifests';
 import { filesSurfaceToolManifests } from '../../../tools/files_surface/manifests';
 import { ToolRegistry } from '../../../tools/registry';
 
-const OPERATIONS = ['open', 'list', 'read', 'click', 'hover', 'type', 'press', 'copy', 'cut', 'paste', 'clipboard_set', 'clipboard_get', 'screenshot', 'set_viewport', 'close'];
+const OPERATIONS = ['open', 'list', 'read', 'click', 'hover', 'type', 'press', 'copy', 'cut', 'paste', 'clipboard_set', 'clipboard_get', 'set_value', 'dialogs', 'set_confirm_default', 'screenshot', 'set_viewport', 'close'];
 
 describe('files_surface tool manifests', () => {
   // Story: S1-S5 agents can discover and call every Files surface operation
@@ -34,5 +34,15 @@ describe('files_surface tool manifests', () => {
     for (const manifest of filesSurfaceToolManifests.filter(m => !['files_surface_open', 'files_surface_list'].includes(m.name))) {
       expect(Object.keys(manifest.schemaDef ?? {}), manifest.name).toContain('surface_id');
     }
+  });
+
+  // Story: S4 screenshots land in the standard screenshot store, never at an agent-chosen path
+  // Asked: 2026-12-31 · Source: Opus epic review must-fix (#5040): screenshot drops the free-form path
+  // Catches: a path/output parameter letting an agent write PNGs anywhere on disk
+  it('files_surface_screenshot accepts no output path', () => {
+    const screenshot = filesSurfaceToolManifests.find(m => m.name === 'files_surface_screenshot')!;
+    const keys = Object.keys(screenshot.schemaDef ?? {});
+    expect(keys).toContain('surface_id');
+    for (const forbidden of ['path', 'output', 'output_path', 'file', 'filename']) expect(keys).not.toContain(forbidden);
   });
 });
