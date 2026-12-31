@@ -50,6 +50,8 @@ export interface SheetDbColumnOptions {
   linkPairColumnId?: string;
   /** True only on the automatically-created inverse column; link data remains on its owner. */
   linkBacklink?: boolean;
+  /** Hidden same-row cell containing this owning link column's durable row ids. */
+  linkCompanionColumnId?: string;
   allowMultiple?: boolean;
   /** rollup: link column on this sheet, column on the target sheet, aggregate */
   rollupLinkColumnId?: string;
@@ -68,6 +70,10 @@ export interface SheetDbColumn {
   options: SheetDbColumnOptions;
   /** The column whose text names a row (shown in link chips, cards, calendar). One per sheet. */
   primary?: boolean;
+  /** Last physical index matched against the header, used only after name matching. */
+  lastKnownIndex?: number;
+  /** True when no safe physical column mapping can be found in the current workbook. */
+  unmapped?: boolean;
 }
 
 export interface SheetDbTable {
@@ -109,6 +115,8 @@ export interface SheetDbView {
 /** C7/C8: what one connected HTML page may do with one sheet. Enforced by the bridge, not the page. */
 export interface SheetDbPageGrant {
   id: string;
+  /** Stable Sulla Files identity; pagePath is display-only and can change. */
+  pageFileId: string;
   /** Sulla Files path of the HTML page. */
   pagePath: string;
   sheetId: string;
@@ -142,6 +150,8 @@ export interface SheetDbActivityEntry {
   columnId?: string;
   before?: string;
   after?: string;
+  /** C7/M9: idempotency key for the originating submission, when present. */
+  requestId?: string;
   /** Files version id produced by the save that contained this change, when known. */
   versionId?: string;
 }
