@@ -484,7 +484,8 @@ export class OoxmlChartPackage {
         : `<c:tx><c:v>${ StreamingXmlTokenizer.escapeText(item.name) }</c:v></c:tx>`;
 
       return `<c:ser><c:idx val="${ index }"/><c:order val="${ index }"/>${ title }<c:cat><c:strRef><c:f>${ this.cellFormula(item.sheetId, item.categoryRange, sheets) }</c:f></c:strRef></c:cat><c:val><c:numRef><c:f>${ this.cellFormula(item.sheetId, item.valueRange, sheets) }</c:f></c:numRef></c:val></c:ser>`;
-    }).join('');
+    });
+    const seriesXml = series.join('');
     const title = chart.title?.trim()
       ? `<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t xml:space="preserve">${ StreamingXmlTokenizer.escapeText(chart.title.trim()) }</a:t></a:r><a:endParaRPr lang="en-US"/></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>`
       : '<c:autoTitleDeleted val="1"/>';
@@ -493,9 +494,9 @@ export class OoxmlChartPackage {
     const axis = `<c:catAx><c:axId val="${ categoryAxisId }"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="${ valueAxisId }"/><c:crosses val="autoZero"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/></c:catAx><c:valAx><c:axId val="${ valueAxisId }"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:majorGridlines><c:spPr><a:ln><a:solidFill><a:srgbClr val="D9E1F2"/></a:solidFill></a:ln></c:spPr></c:majorGridlines><c:numFmt formatCode="General" sourceLinked="1"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="${ categoryAxisId }"/><c:crosses val="autoZero"/><c:crossBetween val="between"/></c:valAx>`;
     let plot: string;
 
-    if (chart.type === 'bar') plot = `<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>${ series }<c:gapWidth val="150"/><c:overlap val="0"/><c:axId val="${ categoryAxisId }"/><c:axId val="${ valueAxisId }"/></c:barChart>${ axis }`;
-    else if (chart.type === 'line') plot = `<c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>${ series }<c:marker val="1"/><c:smooth val="0"/><c:axId val="${ categoryAxisId }"/><c:axId val="${ valueAxisId }"/></c:lineChart>${ axis }`;
-    else plot = `<c:pieChart><c:varyColors val="1"/>${ series.slice(0, series.length ? 1 : 0) }<c:firstSliceAng val="0"/></c:pieChart>`;
+    if (chart.type === 'bar') plot = `<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>${ seriesXml }<c:gapWidth val="150"/><c:overlap val="0"/><c:axId val="${ categoryAxisId }"/><c:axId val="${ valueAxisId }"/></c:barChart>${ axis }`;
+    else if (chart.type === 'line') plot = `<c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>${ seriesXml }<c:marker val="1"/><c:smooth val="0"/><c:axId val="${ categoryAxisId }"/><c:axId val="${ valueAxisId }"/></c:lineChart>${ axis }`;
+    else plot = `<c:pieChart><c:varyColors val="1"/>${ series.slice(0, 1).join('') }<c:firstSliceAng val="0"/></c:pieChart>`;
 
     const legend = chart.type === 'pie' || chart.series.length > 1 ? '<c:legend><c:legendPos val="r"/><c:overlay val="0"/></c:legend>' : '';
 
