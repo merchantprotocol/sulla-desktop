@@ -231,10 +231,9 @@ export class MarkdownAstAdapter {
     let rowPosition = pmFrom + 1;
     for (const [rowIndex, rowNode] of (node.children ?? []).entries()) {
       const rowRange = this.range(rowNode);
-      const lineStart = source.lastIndexOf('\n', Math.max(0, rowRange.from - 1)) + 1;
-      let lineEnd = source.indexOf('\n', rowRange.from);
+      const lineStart = this.lineStart(source, rowRange.from);
+      let lineEnd = this.lineEnd(source, rowRange.from);
       if (lineEnd < 0 || lineEnd > range.to) lineEnd = range.to;
-      if (lineEnd > lineStart && source[lineEnd - 1] === '\r') lineEnd -= 1;
       const spans = this.tableCellSpans(source, lineStart, lineEnd);
       const cells: ProseMirrorNode[] = [];
       let cellPosition = rowPosition + 1;
@@ -317,5 +316,18 @@ export class MarkdownAstAdapter {
     let slashes = 0;
     for (let cursor = index - 1; cursor >= 0 && text[cursor] === '\\'; cursor -= 1) slashes += 1;
     return slashes % 2 === 1;
+  }
+
+  private lineStart(source: string, offset: number): number {
+    if (offset <= 0) return 0;
+    return Math.max(source.lastIndexOf('\n', offset - 1), source.lastIndexOf('\r', offset - 1)) + 1;
+  }
+
+  private lineEnd(source: string, offset: number): number {
+    const nextLf = source.indexOf('\n', offset);
+    const nextCr = source.indexOf('\r', offset);
+    if (nextLf < 0) return nextCr;
+    if (nextCr < 0) return nextLf;
+    return Math.min(nextLf, nextCr);
   }
 }

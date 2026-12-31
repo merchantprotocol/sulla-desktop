@@ -37,7 +37,7 @@ export class RoundTripFacade {
     const range = this.targetRange(target);
     const transaction = state.tr.insertText(replacement, range.from, range.to);
     this.state = state.apply(transaction);
-    this.engine.markDirty(range.from, range.from + replacement.length);
+    this.markTransactionDirty(transaction, range.from, range.to);
     return this;
   }
 
@@ -48,7 +48,7 @@ export class RoundTripFacade {
     const hasStrong = state.doc.rangeHasMark(range.from, range.to, MarkdownSchema.marks.strong);
     const transaction = hasStrong ? state.tr.removeMark(range.from, range.to, MarkdownSchema.marks.strong) : state.tr.addMark(range.from, range.to, mark);
     this.state = state.apply(transaction);
-    this.engine.markDirty(range.from, range.to);
+    this.markTransactionDirty(transaction, range.from, range.to);
     return this;
   }
 
@@ -65,7 +65,7 @@ export class RoundTripFacade {
     const content = text ? Fragment.from(MarkdownSchema.text(text)) : Fragment.empty;
     const transaction = state.tr.replaceWith(entry.pmFrom, entry.pmTo, content);
     this.state = state.apply(transaction);
-    this.engine.markDirty(entry.pmFrom, entry.pmFrom + text.length);
+    this.markTransactionDirty(transaction, entry.pmFrom, entry.pmTo);
     return this;
   }
 
@@ -78,7 +78,7 @@ export class RoundTripFacade {
     if (!item || item.type.name !== 'listItem' || typeof item.attrs.checked !== 'boolean') throw new Error('Target is not a task list item');
     const transaction = state.tr.setNodeMarkup(entry.pmFrom, undefined, { ...item.attrs, checked: !item.attrs.checked });
     this.state = state.apply(transaction);
-    this.engine.markDirty(entry.pmFrom, entry.pmTo);
+    this.markTransactionDirty(transaction, entry.pmFrom, entry.pmTo);
     return this;
   }
 
@@ -93,6 +93,10 @@ export class RoundTripFacade {
   private currentState(): EditorState {
     if (!this.state) throw new Error('Load a document before editing or serializing');
     return this.state;
+  }
+
+  private markTransactionDirty(transaction: Transaction, from: number, to: number): void {
+    this.engine.markDirty(transaction.mapping.map(from, -1), transaction.mapping.map(to, 1));
   }
 
   private targetRange(target: MarkdownEditTarget | string): { from: number; to: number } {

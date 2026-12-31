@@ -54,7 +54,14 @@ export class RichDocumentEngine {
     const deduplicated = this.uniqueRanges(ranges);
     if (!deduplicated.length) return this.source;
     const mapping = pluginState?.mapping ?? new Mapping();
-    return this.splicer.serialize(this.sourceMap, state, deduplicated, (position, association) => mapping.map(position, association));
+    const inverse = mapping.invert();
+    return this.splicer.serialize(
+      this.sourceMap,
+      state,
+      deduplicated,
+      (position, association) => mapping.map(position, association),
+      (position, association) => inverse.map(position, association),
+    );
   }
 
   markDirty(from: number, to: number): void {
@@ -135,13 +142,18 @@ export class RichDocumentEngine {
   }
 
   private uniqueRanges(ranges: DirtyRange[]): DirtyRange[] {
-    const unique = new Map<string, DirtyRange>();
-    for (const range of ranges) {
-      const from = Math.min(range.from, range.to);
-      const to = Math.max(range.from, range.to);
-      unique.set(`${ from }:${ to }`, { from, to });
+    const ordered = ranges.map(range => ({ from: Math.min(range.from, range.to), to: Math.max(range.from, range.to) }))
+      .sort((left, right) => left.from - right.from || left.to - right.to);
+    const merged: DirtyRange[] = [];
+    for (const range of ordered) {
+      const previous = merged.at(-1);
+      if (previous && (range.from < previous.to || (range.from === previous.from && range.to === previous.to))) {
+        previous.to = Math.max(previous.to, range.to);
+      } else {
+        merged.push({ ...range });
+      }
     }
-    return [...unique.values()];
+    return merged;
   }
 
   private sourceChange(before: string, after: string): { from: number; oldTo: number; newTo: number } {

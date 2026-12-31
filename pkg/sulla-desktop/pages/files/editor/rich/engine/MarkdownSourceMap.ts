@@ -154,7 +154,10 @@ export class MarkdownSourceMap {
   }
 
   linePrefix(offset: number): string {
-    const lineStart = this.source.lastIndexOf('\n', Math.max(0, offset - 1)) + 1;
+    const previous = offset > 0
+      ? Math.max(this.source.lastIndexOf('\n', offset - 1), this.source.lastIndexOf('\r', offset - 1))
+      : -1;
+    const lineStart = previous + 1;
     const raw = this.source.slice(lineStart, offset);
     return /^[\t >+*\d.)-]*$/.test(raw) ? raw : '';
   }
@@ -168,7 +171,7 @@ export class MarkdownSourceMap {
     return `${ prefix.slice(0, markerStart) }${ ' '.repeat(marker.length + 1) }`;
   }
 
-  escapeText(text: string, tableCell = false, continuationPrefix = ''): string {
+  escapeText(text: string, tableCell = false, continuationPrefix = '', eol = this.eol): string {
     let result = text;
     if (this.kind !== 'text') {
       result = result.replace(/\\/g, '\\\\');
@@ -186,9 +189,9 @@ export class MarkdownSourceMap {
         if (/^ {0,3}(?:[-+*]|\d+[.)])(?:\s|$)/.test(line)) return line.replace(/^ {0,3}([-+*]|\d+[.)])/, marker => `\\${ marker }`);
         if (/^ {0,3}(?:`{3,}|~{3,})/.test(line)) return line.replace(/^ {0,3}([`~])/, '\\$1');
         return line;
-      }).join(`${ this.eol }${ continuationPrefix }`);
+      }).join(`${ eol }${ continuationPrefix }`);
     } else {
-      result = result.split(/\r\n|\r|\n/).join(`${ this.eol }${ continuationPrefix }`);
+      result = result.split(/\r\n|\r|\n/).join(`${ eol }${ continuationPrefix }`);
     }
     return result;
   }
