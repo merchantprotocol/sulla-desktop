@@ -6,11 +6,15 @@
 import { randomUUID } from 'node:crypto';
 import { BooleanNumber, CellValueType, Univer, UniverInstanceType, WorksheetHiddenState } from '@univerjs/core';
 import type { ICellData, IWorkbookData, IWorksheetData, ObjectMatrix } from '@univerjs/core';
-import { ICalculateFormulaService, FormulaDataModel, FormulaExecutedStateType, UniverFormulaEnginePlugin } from '@univerjs/engine-formula';
+import {
+  ICalculateFormulaService, FormulaDataModel, FormulaExecutedStateType, IDefinedNamesService, ISuperTableService,
+  UniverFormulaEnginePlugin,
+} from '@univerjs/engine-formula';
 import type { IAllRuntimeData } from '@univerjs/engine-formula';
 import { UniverSheetsPlugin } from '@univerjs/sheets';
 
 import type { CellAddress, CellValue, SpreadsheetCell, SpreadsheetDocument } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import { OoxmlSpreadsheetDocument } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetDocument';
 
 export interface SpreadsheetFormulaEvaluation {
   sheetId:string;
@@ -35,6 +39,7 @@ export class UniverSpreadsheetFormulaEvaluator {
       univer.registerPlugin(UniverFormulaEnginePlugin);
       univer.createUnit(UniverInstanceType.UNIVER_SHEET, workbookData);
       const injector = univer.__getInjector();
+      this.registerWorkbookMetadata(injector, unitId, document);
       const formulaDataModel = injector.get(FormulaDataModel);
       const calculator = injector.get(ICalculateFormulaService);
       subscription = calculator.executionCompleteListener$.subscribe(data => { results = data; });
@@ -59,6 +64,45 @@ export class UniverSpreadsheetFormulaEvaluator {
     } finally {
       subscription?.unsubscribe();
       univer.dispose();
+    }
+  }
+
+  private registerWorkbookMetadata(
+    injector:ReturnType<Univer['__getInjector']>,
+    unitId:string,
+    document:SpreadsheetDocument,
+  ):void {
+    if (!(document instanceof OoxmlSpreadsheetDocument)) return;
+    const metadata = document.getFormulaWorkbookMetadata();
+    // Univer 1.7 keeps names and structured table references in formula-engine services, not IWorkbookData.
+    const names:Record<string, { id:string; name:string; formulaOrRefString:string; localSheetId?:string }> = {};
+
+    for (const [index, name] of metadata.definedNames.entries()) {
+      if (name.localSheetScopeUnknown) continue;
+      const id = `ooxml-defined-name-${ index }`;
+      names[id] = {
+        id,
+        name:name.name,
+        formulaOrRefString:name.formula,
+        ...(name.localSheetId ? { localSheetId:name.localSheetId } : {}),
+      };
+    }
+    if (Object.keys(names).length) injector.get(IDefinedNamesService).registerDefinedNames(unitId, names);
+
+    const tableService = injector.get(ISuperTableService);
+    for (const table of metadata.tables) {
+      tableService.registerTable(unitId, table.name, {
+        sheetId:table.sheetId,
+        titleMap:new Map(table.columnNames.map((name, index) => [name, index] as const)),
+        range:{
+          startRow:table.range.start.row,
+          endRow:table.range.end.row,
+          startColumn:table.range.start.col,
+          endColumn:table.range.end.col,
+        },
+        showHeader:table.headerRowCount > 0,
+        showFooter:table.totalsRowCount > 0,
+      });
     }
   }
 

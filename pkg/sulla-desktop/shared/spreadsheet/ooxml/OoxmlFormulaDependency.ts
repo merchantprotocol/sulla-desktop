@@ -4,11 +4,20 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { CellAddress, SpreadsheetCell, SpreadsheetEdit } from '../SpreadsheetContracts';
+import type { OoxmlDefinedName } from './OoxmlWorkbookIndex';
+import type { OoxmlTableDefinition } from './OoxmlTablePart';
 import type { OoxmlDocumentState, OoxmlSheetState } from './OoxmlSpreadsheetDocument';
 
 /** Tracks the formula dependency closure used to admit session-local result edits. */
 export class OoxmlFormulaDependency {
-  isDownstreamOfEdit(state: OoxmlDocumentState, targetSheet: OoxmlSheetState, target: CellAddress, prior: readonly SpreadsheetEdit[]): boolean {
+  isDownstreamOfEdit(
+    state:OoxmlDocumentState,
+    targetSheet:OoxmlSheetState,
+    target:CellAddress,
+    prior:readonly SpreadsheetEdit[],
+    definedNames:readonly OoxmlDefinedName[] = [],
+    tables:readonly OoxmlTableDefinition[] = [],
+  ):boolean {
     const affected = new Set<string>();
 
     for (const edit of prior) if (edit.op === 'set-cell' || edit.op === 'set-cell-result') affected.add(this.identity(edit.sheetId, edit.address));
@@ -22,7 +31,7 @@ export class OoxmlFormulaDependency {
           if (!cell.cell.formula) continue;
           const identity = this.identity(sheet.info.id, cell.address);
 
-          if (affected.has(identity) || !this.referencesAffected(cell.cell.formula, sheet, state, affected)) continue;
+          if (affected.has(identity) || !this.referencesAffected(cell.cell.formula, sheet, state, affected, definedNames, tables, new Set())) continue;
           affected.add(identity);
           changed = true;
         }
@@ -41,7 +50,38 @@ export class OoxmlFormulaDependency {
     return false;
   }
 
-  private referencesAffected(formula: string, formulaSheet: OoxmlSheetState, state: OoxmlDocumentState, affected: ReadonlySet<string>): boolean {
+  private referencesAffected(
+    formula:string,
+    formulaSheet:OoxmlSheetState,
+    state:OoxmlDocumentState,
+    affected:ReadonlySet<string>,
+    definedNames:readonly OoxmlDefinedName[],
+    tables:readonly OoxmlTableDefinition[],
+    resolvingNames:ReadonlySet<string>,
+  ):boolean {
+    if (this.referencesCellsAffected(formula, formulaSheet, state, affected)) return true;
+    if (this.referencesTablesAffected(formula, formulaSheet, affected, tables)) return true;
+    if (/\b(?:INDIRECT|OFFSET)\s*\(/iu.test(this.withoutTextLiterals(formula))) return true;
+
+    const expression = this.withoutTextLiterals(formula);
+    for (const name of definedNames) {
+      if (!this.referencesName(expression, name, formulaSheet, state)) continue;
+      if (name.localSheetScopeUnknown) return true;
+      const identity = `${ name.localSheetId ?? '*' }:${ name.name.toLocaleLowerCase('en-US') }`;
+      if (resolvingNames.has(identity)) continue;
+      const definitionSheet = name.localSheetId
+        ? state.sheets.find(sheet => sheet.info.id === name.localSheetId)
+        : formulaSheet;
+      if (!definitionSheet) return true;
+      const nextNames = new Set(resolvingNames);
+      nextNames.add(identity);
+      if (this.referencesAffected(name.formula, definitionSheet, state, affected, definedNames, tables, nextNames)) return true;
+    }
+
+    return false;
+  }
+
+  private referencesCellsAffected(formula:string, formulaSheet:OoxmlSheetState, state:OoxmlDocumentState, affected:ReadonlySet<string>):boolean {
     const pattern = /(?:(?:'((?:[^']|'')+)'|([\p{L}_][\p{L}\p{N}_.]*))!)?\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?/giu;
     let match: RegExpExecArray | null;
 
@@ -67,6 +107,67 @@ export class OoxmlFormulaDependency {
     }
 
     return false;
+  }
+
+  private referencesTablesAffected(
+    formula:string,
+    formulaSheet:OoxmlSheetState,
+    affected:ReadonlySet<string>,
+    tables:readonly OoxmlTableDefinition[],
+  ):boolean {
+    const expression = this.withoutTextLiterals(formula);
+    const references = [...expression.matchAll(/([\p{L}_][\p{L}\p{N}_.]*)\s*\[/giu)].map(match => match[1]);
+    if (!references.length) return expression.includes('[');
+
+    for (const reference of references) {
+      const table = tables.find(item => item.name.toLocaleLowerCase('en-US') === reference.toLocaleLowerCase('en-US'));
+      if (!table) return true;
+      if (this.rangeContainsAffected(table.sheetId, table.range, affected)) return true;
+    }
+
+    // A bare structured reference (for example [@Amount]) is relative to the row's table.
+    if (/\[[^\]]+\]/u.test(expression) && references.every(reference => tables.some(table => table.name.toLocaleLowerCase('en-US') === reference.toLocaleLowerCase('en-US')))) {
+      const table = tables.find(item => item.sheetId === formulaSheet.info.id);
+      if (table && this.rangeContainsAffected(table.sheetId, table.range, affected)) return true;
+      if (!table) return true;
+    }
+
+    return false;
+  }
+
+  private referencesName(formula:string, name:OoxmlDefinedName, formulaSheet:OoxmlSheetState, state:OoxmlDocumentState):boolean {
+    const token = new RegExp(`(^|[^\\p{L}\\p{N}_.])${ this.escapePattern(name.name) }($|[^\\p{L}\\p{N}_.])`, 'iu');
+    if (!token.test(formula)) return false;
+    if (name.localSheetScopeUnknown || !name.localSheetId || name.localSheetId === formulaSheet.info.id) return true;
+    const definitionSheet = state.sheets.find(sheet => sheet.info.id === name.localSheetId);
+    if (!definitionSheet) return true;
+    const quoted = this.escapePattern(definitionSheet.info.name.replace(/'/g, "''"));
+    const escapedName = this.escapePattern(name.name);
+    const escapedSheet = this.escapePattern(definitionSheet.info.name);
+    const qualifier = new RegExp(`(?:'${ quoted }'|${ escapedSheet })!\\s*${ escapedName }($|[^\\p{L}\\p{N}_.])`, 'iu');
+
+    return qualifier.test(formula);
+  }
+
+  private rangeContainsAffected(sheetId:string, range:{ start:CellAddress; end:CellAddress }, affected:ReadonlySet<string>):boolean {
+    for (const identity of affected) {
+      const [affectedSheetId, rowText, colText] = identity.split(':');
+      const row = Number(rowText);
+      const col = Number(colText);
+      if (affectedSheetId === sheetId
+        && row >= range.start.row && row <= range.end.row
+        && col >= range.start.col && col <= range.end.col) return true;
+    }
+
+    return false;
+  }
+
+  private withoutTextLiterals(formula:string):string {
+    return formula.replace(/"(?:[^"]|"")*"/gu, match => ' '.repeat(match.length));
+  }
+
+  private escapePattern(value:string):string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
 
   private allCells(sheet: OoxmlSheetState): Array<{ address: CellAddress; cell: SpreadsheetCell }> {
