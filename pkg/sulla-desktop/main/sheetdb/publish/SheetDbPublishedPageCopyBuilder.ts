@@ -60,7 +60,8 @@ export class SheetDbPublishedPageCopyBuilder {
     if (value.type === 'link') return { type:value.type, rowIds:[...value.rowIds] };
     if (value.type === 'rollup') return { type:value.type, value:value.value };
     if (value.type === 'files') return { type:value.type, paths:[...value.paths] };
-    return { type:'invalid', raw:String(value.raw) };
+    if (value.type === 'invalid') return { type:'invalid', raw:String(value.raw) };
+    return { type:'empty' };
   }
 
   private display(value:unknown):string {

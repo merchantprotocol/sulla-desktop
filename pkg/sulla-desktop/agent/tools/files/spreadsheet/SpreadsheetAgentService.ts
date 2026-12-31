@@ -189,7 +189,7 @@ export class SpreadsheetAgentService {
   ):Promise<AgentSheetDatabaseMutationResult> {
     const firstMetadata = await this.metadata(fileId, input);
     const fileName = this.fileName(firstMetadata, fileId);
-    let currentVersion = this.versionId(firstMetadata);
+    let currentVersion:string | null = this.versionId(firstMetadata);
     let replayedFrom:string | undefined;
     let replayedValues:AgentSheetDatabaseMutationResult['replayed_values'] = [];
 
