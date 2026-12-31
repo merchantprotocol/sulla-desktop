@@ -72,8 +72,48 @@ export class StreamingXmlTokenizer {
     return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
+  /** Encodes OOXML cell text without emitting characters XML 1.0 forbids. */
+  static escapeExcelText(text: string): string {
+    const escapedLiterals = text.replace(/_[xX][0-9a-fA-F]{4}_/g, (match: string): string => `_x005F_${ match.slice(1) }`);
+    let encoded = '';
+
+    for (const character of escapedLiterals) {
+      const codePoint = character.codePointAt(0) ?? 0;
+
+      if (this.isXmlForbiddenCodePoint(codePoint)) encoded += `_x${ codePoint.toString(16).toUpperCase().padStart(4, '0') }_`;
+      else encoded += character;
+    }
+
+    return this.escapeText(encoded);
+  }
+
+  /** Restores Excel's _xHHHH_ cell-text escapes after XML entities are decoded. */
+  static decodeExcelText(text: string): string {
+    return text.replace(/_x([0-9a-fA-F]{4})_/gi, (_match: string, hex: string): string => String.fromCharCode(Number.parseInt(hex, 16)));
+  }
+
+  /** Formula text has no Excel escape representation for XML-forbidden characters. */
+  static escapeFormulaText(text: string): string {
+    for (const character of text) {
+      const codePoint = character.codePointAt(0) ?? 0;
+
+      if (this.isXmlForbiddenCodePoint(codePoint)) {
+        throw new Error('Formula contains a character that XML cannot represent safely');
+      }
+    }
+
+    return this.escapeText(text);
+  }
+
   static escapeAttribute(text: string): string {
     return this.escapeText(text).replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+  }
+
+  private static isXmlForbiddenCodePoint(codePoint: number): boolean {
+    return codePoint <= 0x08 || codePoint === 0x0b || codePoint === 0x0c
+      || codePoint >= 0x0e && codePoint <= 0x1f
+      || codePoint >= 0xd800 && codePoint <= 0xdfff
+      || codePoint === 0xfffe || codePoint === 0xffff;
   }
 
   private consumeOther(terminator: string): XmlToken {
