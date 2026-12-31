@@ -57,7 +57,7 @@ export class SullaNetdProcess {
     this.socketPath = path.join(this.stateDirectory, 'netd.sock');
     this.proofSocketPath = path.join(this.stateDirectory, 'proof.sock');
     this.spawn = deps.spawn ?? ((binary, args, options) => nodeSpawn(binary, args, options));
-    this.makeDirectory = deps.makeDirectory ?? ((candidate) => fs.mkdir(candidate, { recursive: true, mode: 0o700 }));
+    this.makeDirectory = deps.makeDirectory ?? (async(candidate) => { await fs.mkdir(candidate, { recursive: true, mode: 0o700 }) });
     this.chmod = deps.chmod ?? ((candidate, mode) => fs.chmod(candidate, mode));
     this.writeFile = deps.writeFile ?? ((candidate, contents, options) => fs.writeFile(candidate, contents, options));
     this.lstat = deps.lstat ?? (candidate => fs.lstat(candidate));
