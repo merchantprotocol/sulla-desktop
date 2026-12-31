@@ -19,7 +19,7 @@ import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/to
 
 const json = (body: unknown) => ({ status: 200, json: async() => body }) as Response;
 
-function tool(name: string, metadata: Record<string, unknown> = { threadId: 'thread-1', jobId: 'job-a' }) {
+function tool(name: string, metadata: Record<string, unknown> = { threadId: 'thread-1', jobId: 'job-a', taskIndex: 0 }) {
   const manifest = filesSurfaceToolManifests.find(candidate => candidate.name === name)!;
   const instance = new FilesSurfaceWorker();
   instance.name = manifest.name;
@@ -62,7 +62,7 @@ describe('files_surface_open path handling', () => {
     expect(result.success).toBe(true);
     expect(harness.containerRequest).toHaveBeenCalledWith(
       `/v1/files/resolve?path=${ encodeURIComponent('/mnt/sulla-files/Projects/qa/plan.md') }`, expect.anything(), expect.anything());
-    expect(harness.service.open).toHaveBeenCalledWith('job-a',
+    expect(harness.service.open).toHaveBeenCalledWith(expect.stringContaining('job-a'),
       { fileId: 'file-1', path: 'Projects/qa/plan.md', collectionId: 'collection-1' }, { width: 390, height: 844 });
   });
 
@@ -112,7 +112,7 @@ describe('files_surface_open path handling', () => {
   // Catches: file_id lookups using the wrong collection/path, or an unknown id surfacing a raw transport error
   it('opens a spreadsheet by file_id and reports an unknown id clearly', async() => {
     expect((await tool('files_surface_open')({ file_id: 'file-9' })).success).toBe(true);
-    expect(harness.service.open).toHaveBeenCalledWith('job-a', { fileId: 'file-9', path: 'Reports/q4.xlsx', collectionId: 'collection-9' }, undefined);
+    expect(harness.service.open).toHaveBeenCalledWith(expect.stringContaining('job-a'), { fileId: 'file-9', path: 'Reports/q4.xlsx', collectionId: 'collection-9' }, undefined);
 
     const missing = await tool('files_surface_open')({ file_id: 'nope' });
     expect(missing.success).toBe(false);
@@ -127,12 +127,17 @@ describe('files_surface caller identity', () => {
   // Story: S5 only the opening agent can operate a surface
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
   // Catches: two sub-agents in one thread sharing custody (thread id used instead of job id), or a caller-supplied id trusted
-  it('binds each call to the job id when present, else the thread, never to input fields', async() => {
-    await tool('files_surface_read', { threadId: 'shared-thread', jobId: 'job-a' })({ surface_id: ' s-1 ', callerId: 'job-b' });
-    await tool('files_surface_read', { threadId: 'shared-thread', jobId: 'job-b' })({ surface_id: 's-1' });
-    await tool('files_surface_read', { threadId: 'solo-thread' })({ surface_id: 's-1' });
+  it('gives two sub-agents in one thread different custody, and ignores caller ids supplied in input', async() => {
+    await tool('files_surface_read', { threadId: 'shared-thread', jobId: 'job-a', taskIndex: 0 })({ surface_id: ' s-1 ', callerId: 'job-b' });
+    await tool('files_surface_read', { threadId: 'shared-thread', jobId: 'job-b', taskIndex: 0 })({ surface_id: 's-1' });
+    await tool('files_surface_read', { threadId: 'shared-thread', jobId: 'job-a', taskIndex: 0 })({ surface_id: 's-1' });
 
-    expect(harness.service.read.mock.calls).toEqual([['job-a', 's-1'], ['job-b', 's-1'], ['solo-thread', 's-1']]);
+    const [first, second, again] = harness.service.read.mock.calls;
+    expect(first[1]).toBe('s-1');
+    expect(String(first[0])).toContain('job-a');
+    expect(String(second[0])).toContain('job-b');
+    expect(first[0]).not.toBe(second[0]);
+    expect(again[0]).toBe(first[0]);
   });
 
   // Story: S2/S3/S4 every tool reaches the matching service operation with its arguments
@@ -149,25 +154,29 @@ describe('files_surface caller identity', () => {
     await tool('files_surface_paste')(id);
     await tool('files_surface_clipboard_set')({ ...id, data: { 'text/plain': 'x' } });
     await tool('files_surface_clipboard_get')(id);
-    await tool('files_surface_screenshot')({ ...id, path: '/tmp/s.png', viewport: { width: 390, height: 844 } });
+    await tool('files_surface_screenshot')({ ...id, viewport: { width: 390, height: 844 } });
     await tool('files_surface_set_viewport')({ ...id, width: 1440, height: 900 });
     await tool('files_surface_close')(id);
     await tool('files_surface_list')({});
 
     const s = harness.service;
-    expect(s.click).toHaveBeenCalledWith('job-a', 's-1', '.cell', undefined, undefined);
-    expect(s.hover).toHaveBeenCalledWith('job-a', 's-1', undefined, 3, 4);
-    expect(s.type).toHaveBeenCalledWith('job-a', 's-1', 'a\nb');
-    expect(s.press).toHaveBeenCalledWith('job-a', 's-1', 'Tab', { shift: true, meta: true, ctrl: undefined, alt: undefined });
-    expect(s.copy).toHaveBeenCalledWith('job-a', 's-1');
-    expect(s.cut).toHaveBeenCalledWith('job-a', 's-1');
-    expect(s.paste).toHaveBeenCalledWith('job-a', 's-1');
-    expect(s.clipboardSet).toHaveBeenCalledWith('job-a', 's-1', { 'text/plain': 'x' });
-    expect(s.clipboardGet).toHaveBeenCalledWith('job-a', 's-1');
-    expect(s.screenshot).toHaveBeenCalledWith('job-a', 's-1', '/tmp/s.png', { width: 390, height: 844 });
-    expect(s.setViewport).toHaveBeenCalledWith('job-a', 's-1', { width: 1440, height: 900 });
-    expect(s.close).toHaveBeenCalledWith('job-a', 's-1');
-    expect(s.list).toHaveBeenCalledWith('job-a');
+    const caller = s.list.mock.calls[0][0];
+    expect(String(caller)).toContain('job-a');
+    expect(s.click).toHaveBeenCalledWith(caller, 's-1', '.cell', undefined, undefined);
+    expect(s.hover).toHaveBeenCalledWith(caller, 's-1', undefined, 3, 4);
+    expect(s.type).toHaveBeenCalledWith(caller, 's-1', 'a\nb');
+    expect(s.press).toHaveBeenCalledWith(caller, 's-1', 'Tab', { shift: true, meta: true, ctrl: undefined, alt: undefined });
+    expect(s.copy).toHaveBeenCalledWith(caller, 's-1');
+    expect(s.cut).toHaveBeenCalledWith(caller, 's-1');
+    expect(s.paste).toHaveBeenCalledWith(caller, 's-1');
+    expect(s.clipboardSet).toHaveBeenCalledWith(caller, 's-1', { 'text/plain': 'x' });
+    expect(s.clipboardGet).toHaveBeenCalledWith(caller, 's-1');
+    const shot = s.screenshot.mock.calls[0];
+    expect(shot.slice(0, 2)).toEqual([caller, 's-1']);
+    expect(shot.at(-1)).toEqual({ width: 390, height: 844 });
+    expect(s.setViewport).toHaveBeenCalledWith(caller, 's-1', { width: 1440, height: 900 });
+    expect(s.close).toHaveBeenCalledWith(caller, 's-1');
+    expect(s.list).toHaveBeenCalledWith(caller);
   });
 
   // Story: S5 a refused custody check reaches the agent as a failed tool call

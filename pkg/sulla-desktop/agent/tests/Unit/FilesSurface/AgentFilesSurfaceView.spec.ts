@@ -139,15 +139,15 @@ describe('InternalTabViewManager.createAgentFilesSurface', () => {
   // Story: S1 the human's Cmd+R reloads the human's tab, never the agent's hidden surface
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
   // Catches: visibleTabFor() picking the always-"visible" off-screen surface as the tab the human is looking at.
-  // KNOWN BUG on epic head 4dd0454d: the surface is registered with visible:true and is not excluded from
-  // visibleTabFor(), so when it was created before the human's tab it wins. `it.fails` keeps CI green while
-  // documenting the defect; flip it to `it` once visibleTabFor/reloadVisibleTab skip agentFilesSurface tabs.
-  it.fails('visibleTabFor ignores an agent Files surface and reports the human tab', () => {
+  // Found on epic head 4dd0454d (surface registered visible:true and not excluded); fixed by fix/files-surface-review.
+  it('visibleTabFor ignores an agent Files surface and reports the human tab', () => {
     const owner = ownerWindow(7);
     const instance = manager() as any;
     instance.createAgentFilesSurface(owner, 'surface-7', 'main', DESCRIPTOR, { width: 1440, height: 900 });
     instance.activate(owner, 'human-paper', 'main', { x: 0, y: 0, width: 800, height: 600 }, { id: 'human-paper', mode: 'paper' });
 
     expect(instance.visibleTabFor(owner)).toBe('human-paper');
+    instance.setVisible(owner, 'human-paper', false);
+    expect(instance.visibleTabFor(owner)).not.toBe('surface-7');
   });
 });
