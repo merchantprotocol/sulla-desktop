@@ -395,14 +395,17 @@ class Builder {
     await spawnFile('codesign', [...args, '--entitlements', entitlements, binary], { stdio: 'inherit' });
   }
 
-  /** Pre-sign the bundled Tailscale tools with empty entitlements before electron-builder seals the app. */
+  /** Pre-sign the bundled Tailscale tools and Sulla net daemon before electron-builder seals the app. */
   protected async signTailscaleBinaries(context:AfterPackContext):Promise<void> {
     const { MacPackager } = await import('app-builder-lib/out/macPackager');
 
     if (context.electronPlatformName !== 'darwin' || !(context.packager instanceof MacPackager)) return;
     const appPath = path.join(context.appOutDir, `${ context.packager.appInfo.productFilename }.app`);
-    const resourceDirectory = path.join(appPath, 'Contents', 'Resources', 'resources', 'darwin', 'tailscale');
-    const binaries = ['tailscale', 'tailscaled'].map(file => path.join(resourceDirectory, file));
+    const resourcesDirectory = path.join(appPath, 'Contents', 'Resources', 'resources', 'darwin');
+    const binaries = [
+      ...['tailscale', 'tailscaled'].map(file => path.join(resourcesDirectory, 'tailscale', file)),
+      path.join(resourcesDirectory, 'sulla-netd'),
+    ];
     const entitlements = path.join(process.cwd(), 'packaging', 'entitlements.tailscale.plist');
     const { keychainFile } = await context.packager.codeSigningInfo.value;
     const identity = await findIdentity('Developer ID Application', context.packager.platformSpecificBuildOptions.identity, keychainFile);
@@ -410,7 +413,7 @@ class Builder {
       ? ['--force', '--options', 'runtime', '--timestamp', '--sign', identity.hash!, ...(keychainFile ? ['--keychain', keychainFile] : [])]
       : ['--force', '--options', 'runtime', '--sign', '-'];
 
-    if (!identity) log.warn('No Developer ID identity; bundled Tailscale tools are ad-hoc signed for this local build.');
+    if (!identity) log.warn('No Developer ID identity; bundled Tailscale tools and sulla-netd are ad-hoc signed for this local build.');
     for (const binary of binaries) {
       await spawnFile('codesign', [...signingArgs, '--entitlements', entitlements, binary], { stdio: 'inherit' });
       await spawnFile('codesign', ['--verify', '--strict', '--verbose=2', binary], { stdio: 'inherit' });
@@ -475,8 +478,9 @@ class Builder {
       '/Contents/Resources/resources/darwin/images/', '/Contents/Resources/resources/darwin/whisper/',
       '/Contents/Resources/resources/darwin/audio-driver/[^/]+\\.pkg$',
       // Pre-signed with an empty plist in afterPack; keep electron-builder's
-      // inherited full app entitlements off these two user-space tools.
+      // inherited full app entitlements off these user-space tools.
       '/Contents/Resources/resources/darwin/tailscale/(tailscale|tailscaled)$',
+      '/Contents/Resources/resources/darwin/sulla-netd$',
     ];
     const profile = process.env.SULLA_MAC_PROVISIONING_PROFILE_APP?.trim();
     if (!profile) return;

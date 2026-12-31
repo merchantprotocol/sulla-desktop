@@ -51,7 +51,7 @@ export class TailscaleLocalClient {
 
   /** Reads the backend's machine, peer, login, and HTTPS certificate state. */
   async status(timeoutMs = 8_000): Promise<TailscaleStatusResponse> {
-    const { stdout } = await this.runCli(['status', '--json'], timeoutMs);
+    const { stdout } = await this.run(['status', '--json'], timeoutMs);
     try {
       return JSON.parse(stdout) as TailscaleStatusResponse;
     } catch (error) {
@@ -59,23 +59,34 @@ export class TailscaleLocalClient {
     }
   }
 
+  /** Reads the active backend preferences (used to verify ControlURL on upgrades). */
+  async prefs(timeoutMs = 5_000): Promise<{ ControlURL?: string }> {
+    try {
+      const { stdout } = await this.run(['debug', 'prefs'], timeoutMs);
+      const parsed = JSON.parse(stdout) as { ControlURL?: unknown };
+      return typeof parsed?.ControlURL === 'string' ? { ControlURL: parsed.ControlURL } : {};
+    } catch {
+      return {};
+    }
+  }
+
   /** Requests login for this Mac and captures the browser URL from output or status. */
-  async up(hostName: string): Promise<{ authUrl: string | null; output: string }> {
+  async up(hostName: string, controlURL?: string, options: { forceReauth?: boolean } = {}): Promise<{ authUrl: string | null; output: string }> {
     let output = '';
     let failure: unknown;
     try {
-      const result = await this.runCli(['up', `--hostname=${ hostName }`], 10_000);
+      const args = ['up', `--hostname=${ hostName }`];
+      if (controlURL) args.push(`--login-server=${ controlURL }`);
+      if (options.forceReauth) args.push('--force-reauth');
+      const result = await this.run(args, 10_000);
       output = `${ result.stdout }\n${ result.stderr }`;
     } catch (error) {
       failure = error;
       output = this.errorOutput(error);
     }
-    const outputUrl = this.extractAuthUrl(output);
-    if (outputUrl) return { authUrl: outputUrl, output };
     try {
-      const state = await this.status();
-      const authUrl = typeof state.AuthURL === 'string' && state.AuthURL ? state.AuthURL : null;
-      if (authUrl || !failure) return { authUrl, output };
+      await this.status();
+      return { authUrl: null, output };
     } catch (statusError) {
       if (failure) throw new Error('Could not start Tailscale login or read login status', { cause: statusError });
       throw statusError;
@@ -85,10 +96,16 @@ export class TailscaleLocalClient {
 
   /** Removes the current machine from its selected tailnet. */
   async logout(): Promise<void> {
-    await this.runCli(['logout'], 10_000);
+    await this.run(['logout'], 10_000);
   }
 
-  runCli(args: string[], timeoutMs = 10_000): Promise<CommandResult> {
+  /** Configures a TCP Serve target on this selected Sulla network node. */
+  async configureTcpForward(port: number, targetPort: number | null): Promise<void> {
+    const target = targetPort === null ? 'off' : `tcp://127.0.0.1:${ targetPort }`;
+    await this.run(['serve', '--bg', `--tcp=${ port }`, target], 10_000);
+  }
+
+  private run(args: string[], timeoutMs: number): Promise<CommandResult> {
     return this.executor.run(this.invocation.binary, [...this.invocation.baseArgs, ...args], timeoutMs);
   }
 
@@ -98,8 +115,4 @@ export class TailscaleLocalClient {
     return `${ output.stdout ?? '' }\n${ output.stderr ?? '' }\n${ error.message }`;
   }
 
-  private extractAuthUrl(output: string): string | null {
-    const match = output.match(/https?:\/\/login\.tailscale\.com\/[a-zA-Z0-9_/?=&%.-]+/);
-    return match?.[0] ?? null;
-  }
 }

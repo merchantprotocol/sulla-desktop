@@ -7,15 +7,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const h = vi.hoisted(() => ({
   settings: {} as Record<string, unknown>,
   execute: vi.fn(),
+  executeOwnerApiGraph: vi.fn(async (_state: any, _channel: string, _thread: string, run: () => Promise<unknown>, ..._rest: unknown[]) => run()),
+  remove: vi.fn(async (_key: string) => undefined),
 }));
 
 vi.mock('../../../tools/util/CommandRunner', () => ({ runCommand: vi.fn(async () => ({ stdout: '', stderr: '', exitCode: 1 })) }));
 vi.mock('../../../../main/SleepPreventionService', () => ({ startCaffeinate: vi.fn(), stopCaffeinate: vi.fn(), scheduleWake: vi.fn() }));
 vi.mock('../../../database/models/HeartbeatRunAuditModel', () => ({ HeartbeatRunAuditModel: { record: vi.fn(async () => undefined) } }));
 vi.mock('../../../database/models/SullaSettingsModel', () => ({
-  SullaSettingsModel: { get: async (key: string, fallback: unknown) => (key in h.settings ? h.settings[key] : fallback), set: vi.fn() },
+  SullaSettingsModel: { get: async (key: string, fallback: unknown) => (key in h.settings ? h.settings[key] : fallback), set: vi.fn(), delete: h.remove },
 }));
 vi.mock('@pkg/main/chromeApi', () => ({ getChromeApi: () => ({ notifications: { create: vi.fn() } }) }));
+vi.mock('../../../services/BackendGraphWebSocketService', () => ({
+  getBackendGraphWebSocketService: () => ({ executeOwnerApiGraph: h.executeOwnerApiGraph }),
+}));
 vi.mock('../../../services/GraphRegistry', () => ({
   GraphRegistry: {
     getOrCreateOverlordGraph: async () => ({ graph: { execute: h.execute }, state: { messages: [], metadata: {} } }),
@@ -76,23 +81,11 @@ class MemoryLeaseStore implements HeartbeatRunLeaseStore {
   }
 }
 
-let decision: any;
-const tomorrow = () => new Date(Date.now() + 24 * 3_600_000).toISOString();
-const setDecision = (mode: string) => {
-  decision = { providerId: null, mode, reason: `test ${ mode }`, intervalMinutes: 15, workSize: 1, usedPercent: null, fairSharePercent: null,
-    projectedEndPercent: null, dataState: 'missing', pauseUntil: null, holdUntil: null, quotaCapturedAt: null, burnEstimate: null,
-    nextSnapshot: null, nextDueAt: tomorrow(), decidedAt: new Date().toISOString() };
-};
-
 function build(opts: { maxRunMs?: number; graceMs?: number } = {}) {
   const store = new MemoryLeaseStore();
   const lease = new HeartbeatRunLease(store, 1, 60_000, 3_600_000, opts.maxRunMs ?? 3_600_000, opts.graceMs ?? 30_000);
   const service = new HeartbeatService(
     { buildEnv: () => ({}) } as any,
-    { read: async () => ({ providerId: null, weeklyWindow: null, fiveHourWindow: null, dataState: 'missing', budgetPace: null }) } as any,
-    { readState: async () => ({ providerId: null, previousSnapshot: null, previousBurnEstimate: null, pauseUntil: null, holdUntil: null, lastIntervalMinutes: null, lastWorkSize: null }),
-      readDecision: async () => decision, save: async () => undefined } as any,
-    { decide: () => decision } as any,
     lease,
     { peekBatch: async () => [], ack: async () => undefined } as any,
     { render: () => '' } as any,
@@ -115,13 +108,12 @@ const quiet = () => new Promise(resolve => setTimeout(resolve, 60));
 beforeEach(() => {
   vi.clearAllMocks();
   h.settings = { heartbeatEnabled: true };
-  setDecision('steady');
 });
 afterEach(() => vi.restoreAllMocks());
 
 // Story: Heartbeat is a singleton: pings during a run are coalesced into exactly one follow-up, and that follow-up still obeys the human's settings (H1, review item 1)
 // Asked: 2026-12-23 · Source: Jonathon via PO brief (H1) and review of the run gate
-// Catches: scheduler ticks piling up work during a run, a second run starting alongside the first, or a follow-up bypassing disabled / window / quota pause
+// Catches: scheduler ticks piling up work during a run, a second run starting alongside the first, or a follow-up bypassing disabled / window
 describe('Heartbeat run gate (review item 1)', () => {
   it('a scheduler tick during a run queues nothing and starts nothing', async () => {
     const runs = gates();
@@ -156,8 +148,6 @@ describe('Heartbeat run gate (review item 1)', () => {
   const gatesToTry: [string, () => void][] = [
     ['heartbeat is disabled', () => { h.settings.heartbeatEnabled = false; }],
     ['it is outside the configured window', () => { h.settings.heartbeatWindow = { days: [(new Date().getDay() + 3) % 7] }; }],
-    ['quota is paused', () => setDecision('pause')],
-    ['quota is on hold', () => setDecision('hold')],
   ];
   it.each(gatesToTry)('the follow-up is skipped and its work stays pending when %s', async (_name, closeGate) => {
     const runs = gates();
@@ -173,6 +163,47 @@ describe('Heartbeat run gate (review item 1)', () => {
     expect(store.lease).toBeNull();
     expect(store.pendingWork.count).toBe(1);
     expect(store.pendingWork.reasons).toContain('child finished');
+  });
+});
+
+// Story: Heartbeat runs again: it wakes on the human's own interval whatever the quota says, and stays off when they disable it
+// Asked: 2026-12-30 · Source: epic PR #4904 "Heartbeat runs again: remove the budget pacer"
+// Catches: a spent quota or a leftover pacer pause stalling the scheduled wake, stale pace settings surviving boot, or a disabled Heartbeat running
+describe('Heartbeat schedule without a budget pacer', () => {
+  it('clears stale pace settings at boot, runs when the interval has elapsed despite spent quota, and skips when disabled', async () => {
+    h.execute.mockImplementation(async () => undefined);
+    const spent = { providerId: 'codex', capturedAt: new Date().toISOString(), windows: [{ id: 'secondary', label: 'Weekly', usedPercent: 99, windowMinutes: 10_080, resetsAt: new Date(Date.now() + 3 * 86_400_000).toISOString() }] };
+    h.settings = {
+      heartbeatEnabled: false,
+      heartbeatDelayMinutes: 15,
+      codexLimitSnapshot: spent,
+      heartbeatPaceState: { pauseUntil: new Date(Date.now() + 86_400_000).toISOString() },
+      heartbeatPaceDecision: { mode: 'pause' },
+    };
+    const { service } = build();
+    service.initialized = false;
+    service.startScheduler = () => undefined; // checks are driven by hand
+    await service.initialize();
+    expect(h.remove.mock.calls.map(([key]) => key).sort()).toEqual(['heartbeatPaceDecision', 'heartbeatPaceState']);
+
+    service.lastTriggerMs = Date.now() - 16 * 60_000;
+    await service.checkAndMaybeTrigger();
+    expect(h.execute).not.toHaveBeenCalled();
+
+    h.settings.heartbeatEnabled = true;
+    service.lastTriggerMs = Date.now() - 5 * 60_000;
+    await service.checkAndMaybeTrigger();
+    expect(h.execute).not.toHaveBeenCalled();
+
+    service.lastTriggerMs = Date.now() - 16 * 60_000;
+    await service.checkAndMaybeTrigger();
+    expect(h.execute).toHaveBeenCalledTimes(1);
+    // Story: Heartbeat runs like any chat agent, through the normal agent container lifecycle
+    // Asked: 2026-12-30 · Source: heartbeat-pacer-removal brief, criterion 8
+    // Catches: the wake calling the graph directly, with no agent workspace or provider transport
+    expect(h.executeOwnerApiGraph).toHaveBeenCalledTimes(1);
+    expect(h.executeOwnerApiGraph.mock.calls[0].slice(1, 3)).toEqual(['heartbeat', 'heartbeat']);
+    service.destroy();
   });
 });
 

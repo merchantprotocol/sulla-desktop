@@ -706,12 +706,22 @@ export function nextMessageId(): string {
 }
 
 async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<AgentGraphState> {
-  const { getModelDefaults, HEARTBEAT_AGENT_ID } = await import('../languagemodels/modelDefaults');
+  const { getModelDefaults, HEARTBEAT_AGENT_ID, legacyHeartbeatDefault } = await import('../languagemodels/modelDefaults');
   const { resolveRoutableAgent, isSullaRoute } = await import('./ChatAgentRouting');
+  const rawModelDefaults = await SullaSettingsModel.get('modelDefaults', null) as { heartbeat?: unknown } | null;
+  const allowLegacyHeartbeatPin = rawModelDefaults?.heartbeat === undefined || rawModelDefaults.heartbeat === null;
   const heartbeatAgentResolver = new HeartbeatAgentResolver({
     resolveAgent: resolveRoutableAgent,
     findAgent: agentId => agentDefinitionService.findBySlug(agentId),
     loadAgentConfig,
+    legacyHeartbeatPin: async() => {
+      const [provider, model] = await Promise.all([
+        SullaSettingsModel.get('heartbeatProvider', 'default'),
+        SullaSettingsModel.get('heartbeatModelId', ''),
+      ]);
+      const legacy = legacyHeartbeatDefault(provider, model);
+      return legacy?.kind === 'model' && legacy.choice.mode === 'pin' ? legacy.choice : undefined;
+    },
     resolveWorkerRoute: agentId => workerModelRouting.newRoute(agentId),
     providerConnectionState: async providerId => {
       try {
@@ -726,7 +736,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   });
   let heartbeatResolution: Awaited<ReturnType<typeof heartbeatAgentResolver.resolve>>;
   try {
-    heartbeatResolution = await heartbeatAgentResolver.resolve(HEARTBEAT_AGENT_ID, (await getModelDefaults()).heartbeat);
+    heartbeatResolution = await heartbeatAgentResolver.resolve(HEARTBEAT_AGENT_ID, (await getModelDefaults()).heartbeat, allowLegacyHeartbeatPin);
   } catch {
     heartbeatResolution = heartbeatAgentResolver.skipForUnavailableSettings(HEARTBEAT_AGENT_ID);
   }
@@ -744,6 +754,8 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   }
   const llmLocal = false;
 
+  // Keep one chat-compatible identity across cycles so the normal container
+  // lifecycle can reuse this thread's provider homes and workspace.
   const threadId = HeartbeatThreadIdentity.THREAD_ID;
 
   const heartbeatTools = heartbeatResolution.deferred || heartbeatResolution.skipped || heartbeatResolution.failed
@@ -766,9 +778,10 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       waitingForUser:       false,
       isSubAgent:           false,
       subAgentDepth:        0,
+      isTrustedUser:        'trusted',
       llmModel,
       llmLocal,
-      options:              {},
+      options:              { abort: undefined },
       currentNodeId:        'input_handler',
       consecutiveSameNode:  0,
       iterations:           0,

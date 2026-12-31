@@ -19,30 +19,30 @@ describe('RemoteAccessAuth & QrSvgEncoder', () => {
     const storage = new MemoryAuthStorage();
     const auth = new RemoteAccessAuth(storage);
     await auth.initialize();
-    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'acct-test@sulla');
 
     const token = auth.getPairingToken();
     expect(token.length).toBeGreaterThanOrEqual(24);
 
     // Wrong token fails
     const badToken = await auth.pairDevice('wrong', 'Phone', {
-      host:                   'seths-mac.tail1234.ts.net:8443',
-      'tailscale-user-login': 'seth@example.com',
+      host:                   'seths-mac.acct-test.n.sulladesktop.com:8443',
+      'tailscale-user-login': 'acct-test@sulla',
     });
     expect(badToken.ok).toBe(false);
 
     // Unauthorized tailnet user fails
     const otherUser = await auth.pairDevice(token, 'Other Phone', {
-      host:                   'seths-mac.tail1234.ts.net:8443',
-      'tailscale-user-login': 'intruder@example.com',
+      host:                   'seths-mac.acct-test.n.sulladesktop.com:8443',
+      'tailscale-user-login': 'acct-foreign@sulla',
     });
     expect(otherUser.ok).toBe(false);
     if (!otherUser.ok) expect(otherUser.status).toBe(403);
 
     // Owner succeeds
     const paired = await auth.pairDevice(token, 'Seth iPhone', {
-      host:                   'seths-mac.tail1234.ts.net:8443',
-      'tailscale-user-login': 'seth@example.com',
+      host:                   'seths-mac.acct-test.n.sulladesktop.com:8443',
+      'tailscale-user-login': 'acct-test@sulla',
     });
     expect(paired.ok).toBe(true);
     if (!paired.ok) return;
@@ -51,9 +51,9 @@ describe('RemoteAccessAuth & QrSvgEncoder', () => {
 
     // Valid request passes
     const valid = auth.verifyRequest({
-      host:                   'seths-mac.tail1234.ts.net:8443',
-      origin:                 'https://seths-mac.tail1234.ts.net:8443',
-      'tailscale-user-login': 'seth@example.com',
+      host:                   'seths-mac.acct-test.n.sulladesktop.com:8443',
+      origin:                 'https://seths-mac.acct-test.n.sulladesktop.com:8443',
+      'tailscale-user-login': 'acct-test@sulla',
       cookie:                 cookieHeader,
     });
     expect(valid.ok).toBe(true);
@@ -62,7 +62,7 @@ describe('RemoteAccessAuth & QrSvgEncoder', () => {
     // DNS rebinding Host or Origin is rejected
     const rebindHost = auth.verifyRequest({
       host:                   'evil.attacker.com',
-      'tailscale-user-login': 'seth@example.com',
+      'tailscale-user-login': 'acct-test@sulla',
       cookie:                 cookieHeader,
     });
     expect(rebindHost.ok).toBe(false);
@@ -78,49 +78,64 @@ describe('RemoteAccessAuth & QrSvgEncoder', () => {
     const rotated = await auth.rotatePairingToken();
     expect(rotated).not.toBe(token);
     expect(auth.verifyRequest({
-      host:                   'seths-mac.tail1234.ts.net:8443',
-      'tailscale-user-login': 'seth@example.com',
+      host:                   'seths-mac.acct-test.n.sulladesktop.com:8443',
+      'tailscale-user-login': 'acct-test@sulla',
       cookie:                 cookieHeader,
     }).ok).toBe(true);
 
     // Revoking session immediately invalidates cookie
     expect(await auth.revokeSession(paired.session.sessionId)).toBe(true);
     expect(auth.verifyRequest({
-      host:                   'seths-mac.tail1234.ts.net:8443',
-      'tailscale-user-login': 'seth@example.com',
+      host:                   'seths-mac.acct-test.n.sulladesktop.com:8443',
+      'tailscale-user-login': 'acct-test@sulla',
       cookie:                 cookieHeader,
     }).ok).toBe(false);
   });
 
-  // risk: permissions — cross-site WebSocket hijacking / CSRF from another *.ts.net origin
+  // risk: permissions — cross-site WebSocket hijacking / CSRF from another *.n.sulladesktop.com origin
   it('accepts only the exact serve Host/Origin and fails closed when the DNS name is unknown', async() => {
     const auth = new RemoteAccessAuth(new MemoryAuthStorage());
     await auth.initialize();
-    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'acct-test@sulla');
     const ok = (headers: Record<string, string>, requireOrigin = false) => auth.verifyHostAndOrigin(headers, { requireOrigin }).ok;
 
-    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'https://seths-mac.tail1234.ts.net:8443' }, true)).toBe(true);
-    expect(ok({ host: 'seths-mac.tail1234.ts.net' })).toBe(true);
+    expect(ok({ host: 'seths-mac.acct-test.n.sulladesktop.com:8443', origin: 'https://seths-mac.acct-test.n.sulladesktop.com:8443' }, true)).toBe(true);
+    expect(ok({ host: 'seths-mac.acct-test.n.sulladesktop.com' })).toBe(true);
     expect(ok({ host: '127.0.0.1:6125' })).toBe(true);
 
     // Same tailnet, different node: rejected as Host and as Origin
-    expect(ok({ host: 'other.tail1234.ts.net:8443' })).toBe(false);
-    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'https://other.tail1234.ts.net' })).toBe(false);
-    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'https://other.tail1234.ts.net:8443' })).toBe(false);
+    expect(ok({ host: 'other.acct-test.n.sulladesktop.com:8443' })).toBe(false);
+    expect(ok({ host: 'seths-mac.acct-test.n.sulladesktop.com:8443', origin: 'https://other.acct-test.n.sulladesktop.com' })).toBe(false);
+    expect(ok({ host: 'seths-mac.acct-test.n.sulladesktop.com:8443', origin: 'https://other.acct-test.n.sulladesktop.com:8443' })).toBe(false);
     // Full origin must match: scheme and port too
-    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'http://seths-mac.tail1234.ts.net:8443' })).toBe(false);
-    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'https://seths-mac.tail1234.ts.net:9443' })).toBe(false);
-    expect(ok({ host: 'seths-mac.tail1234.ts.net:9443' })).toBe(false);
+    expect(ok({ host: 'seths-mac.acct-test.n.sulladesktop.com:8443', origin: 'http://seths-mac.acct-test.n.sulladesktop.com:8443' })).toBe(false);
+    expect(ok({ host: 'seths-mac.acct-test.n.sulladesktop.com:8443', origin: 'https://seths-mac.acct-test.n.sulladesktop.com:9443' })).toBe(false);
+    expect(ok({ host: 'seths-mac.acct-test.n.sulladesktop.com:9443' })).toBe(false);
     // Loopback is allowed for Host only, never as an Origin
     expect(ok({ host: '127.0.0.1:6125', origin: 'http://127.0.0.1:6125' })).toBe(false);
-    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'null' })).toBe(false);
+    expect(ok({ host: 'seths-mac.acct-test.n.sulladesktop.com:8443', origin: 'null' })).toBe(false);
     // Origin is mandatory where required
-    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443' }, true)).toBe(false);
+    expect(ok({ host: 'seths-mac.acct-test.n.sulladesktop.com:8443' }, true)).toBe(false);
 
     // Unknown DNS name: fail closed for the tailnet host and every origin
-    auth.setTailscaleContext(null, 'seth@example.com');
-    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443' })).toBe(false);
-    expect(ok({ host: '127.0.0.1:6125', origin: 'https://seths-mac.tail1234.ts.net:8443' })).toBe(false);
+    auth.setTailscaleContext(null, 'acct-test@sulla');
+    expect(ok({ host: 'seths-mac.acct-test.n.sulladesktop.com:8443' })).toBe(false);
+    expect(ok({ host: '127.0.0.1:6125', origin: 'https://seths-mac.acct-test.n.sulladesktop.com:8443' })).toBe(false);
+  });
+
+  it('uses an explicitly configured Sulla network DNS domain instead of accepting the default suffix', async() => {
+    const auth = new RemoteAccessAuth(new MemoryAuthStorage(), undefined, 'devices.example.test');
+    await auth.initialize();
+    auth.setTailscaleContext('mac.acct-test.devices.example.test', 'acct-test@sulla');
+
+    expect(auth.verifyHostAndOrigin({
+      host: 'mac.acct-test.devices.example.test:8443',
+      origin: 'https://mac.acct-test.devices.example.test:8443',
+    }, { requireOrigin: true }).ok).toBe(true);
+    expect(auth.verifyHostAndOrigin({
+      host: 'mac.acct-test.n.sulladesktop.com:8443',
+      origin: 'https://mac.acct-test.n.sulladesktop.com:8443',
+    }, { requireOrigin: true }).ok).toBe(false);
   });
 
   // risk: permissions — a leaked pairing code must not grant lasting access
@@ -128,8 +143,8 @@ describe('RemoteAccessAuth & QrSvgEncoder', () => {
     let nowMs = Date.parse('2026-12-16T12:00:00.000Z');
     const auth = new RemoteAccessAuth(new MemoryAuthStorage(), () => new Date(nowMs));
     await auth.initialize();
-    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
-    const headers = { host: 'seths-mac.tail1234.ts.net:8443', 'tailscale-user-login': 'seth@example.com' };
+    auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'acct-test@sulla');
+    const headers = { host: 'seths-mac.acct-test.n.sulladesktop.com:8443', 'tailscale-user-login': 'acct-test@sulla' };
 
     const first = await auth.startPairing();
     expect(first.expiresAt).toBe('2026-12-16T12:10:00.000Z');
@@ -173,10 +188,10 @@ describe('RemoteAccessAuth & QrSvgEncoder', () => {
     };
     const auth = new RemoteAccessAuth(storage);
     await auth.initialize();
-    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'acct-test@sulla');
     const res = await auth.pairDevice('old-permanent-token-0123456789', 'Phone', {
-      host:                   'seths-mac.tail1234.ts.net:8443',
-      'tailscale-user-login': 'seth@example.com',
+      host:                   'seths-mac.acct-test.n.sulladesktop.com:8443',
+      'tailscale-user-login': 'acct-test@sulla',
     });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.status).toBe(401);
@@ -186,10 +201,10 @@ describe('RemoteAccessAuth & QrSvgEncoder', () => {
   it('requires Tailscale-User-Login even when Host claims loopback', async() => {
     const auth = new RemoteAccessAuth(new MemoryAuthStorage());
     await auth.initialize();
-    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'acct-test@sulla');
     const paired = await auth.pairDevice(auth.getPairingToken(), 'Phone', {
-      host:                   'seths-mac.tail1234.ts.net:8443',
-      'tailscale-user-login': 'seth@example.com',
+      host:                   'seths-mac.acct-test.n.sulladesktop.com:8443',
+      'tailscale-user-login': 'acct-test@sulla',
     });
     expect(paired.ok).toBe(true);
     if (!paired.ok) return;
@@ -200,12 +215,12 @@ describe('RemoteAccessAuth & QrSvgEncoder', () => {
 
     const cookie = `${ REMOTE_SESSION_COOKIE }=${ encodeURIComponent(paired.cookieValue) }`;
     expect(auth.verifyRequest({ host: 'localhost', cookie }).ok).toBe(false);
-    expect(auth.verifyRequest({ host: 'localhost', cookie, 'tailscale-user-login': 'seth@example.com' }).ok).toBe(true);
+    expect(auth.verifyRequest({ host: 'localhost', cookie, 'tailscale-user-login': 'acct-test@sulla' }).ok).toBe(true);
   });
 
   it('encodes pairing URLs into crisp local SVG QR codes', () => {
     const encoder = new QrSvgEncoder();
-    const url = 'https://seths-mac.tail1234.ts.net:8443/#pair=abcdefghijklmnopqrstuvwx123456';
+    const url = 'https://seths-mac.acct-test.n.sulladesktop.com:8443/#pair=abcdefghijklmnopqrstuvwx123456';
     const matrix = encoder.encodeMatrix(url);
     expect(matrix.length).toBeGreaterThanOrEqual(29);
     expect(matrix.length).toBe(matrix[0].length);

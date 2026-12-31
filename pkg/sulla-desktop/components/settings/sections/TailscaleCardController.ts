@@ -3,53 +3,55 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { QrSvgEncoder } from '@pkg/main/remoteWeb/QrSvgEncoder';
 import { TAILSCALE_IPC } from '@pkg/shared/tailscale';
 
-import type { TailnetStatus } from '@pkg/shared/tailscale';
-import { ipcRenderer, type IpcRendererListener } from '@pkg/utils/ipcRenderer';
+import type { TailnetApprovalState, TailnetStatus } from '@pkg/shared/tailscale';
 
-export type TailscaleCardPhase = 'signed-out' | 'signing-in' | 'connected' | 'off' | 'error';
+export type TailscaleCardPhase =
+  | 'connected'
+  | 'pending-approval'
+  | 'off'
+  | 'waiting-for-cloud'
+  | 'denied'
+  | 'revoked'
+  | 'signed-out'
+  | 'error';
 
-export interface TailscaleCardControllerDependencies {
-  ipc: typeof ipcRenderer;
-  openExternal: (url: string) => void;
-  writeClipboard: (text: string) => Promise<void>;
-  qrEncoder?: QrSvgEncoder;
+/** Narrow renderer port so this controller doesn't depend on Electron's channel registry. */
+export interface TailnetCardIpc {
+  invoke(channel: string, ...args: unknown[]): Promise<unknown>;
+  on(channel: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener(channel: string, listener: (...args: unknown[]) => void): unknown;
 }
 
-/** Owns the renderer state and IPC lifecycle for the built-in Tailscale card. */
+export interface TailscaleCardControllerDependencies {
+  ipc: TailnetCardIpc;
+}
+
+/** Owns the Sulla network card's state and status IPC lifecycle. */
 export class TailscaleCardController {
   phase: TailscaleCardPhase = 'signed-out';
   status: TailnetStatus | null = null;
   busy = false;
-  loginUrl: string | null = null;
-  loginQrSvg: string | null = null;
-  copied = false;
-  copyError = '';
+  errorMessage = '';
 
-  private readonly ipc: typeof ipcRenderer;
-  private readonly openExternal: (url: string) => void;
-  private readonly writeClipboard: (text: string) => Promise<void>;
-  private readonly qrEncoder: QrSvgEncoder;
-  private readonly statusChangedListener: IpcRendererListener<typeof TAILSCALE_IPC.statusChanged>;
-  private signedOutByUser = false;
+  private readonly ipc: TailnetCardIpc;
+  private readonly statusChangedListener: (...args: unknown[]) => void;
   private listening = false;
-  private copyTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(dependencies: TailscaleCardControllerDependencies) {
     this.ipc = dependencies.ipc;
-    this.openExternal = dependencies.openExternal;
-    this.writeClipboard = dependencies.writeClipboard;
-    this.qrEncoder = dependencies.qrEncoder ?? new QrSvgEncoder();
     this.statusChangedListener = (_event, status) => this.applyStatus(status);
   }
 
   get statusLabel(): string {
     switch (this.phase) {
-      case 'signing-in': return 'Signing in';
-      case 'connected': return 'Online';
+      case 'connected': return 'Connected';
+      case 'pending-approval': return 'Waiting for approval';
       case 'off': return 'Off';
+      case 'waiting-for-cloud': return 'Waiting for Cloud';
+      case 'denied': return 'Denied';
+      case 'revoked': return 'Revoked';
       case 'error': return "Can't connect";
       default: return 'Not signed in';
     }
@@ -57,32 +59,32 @@ export class TailscaleCardController {
 
   get statusTone(): 'muted' | 'warn' | 'ok' | 'bad' {
     switch (this.phase) {
-      case 'signing-in': return 'warn';
       case 'connected': return 'ok';
+      case 'pending-approval':
+      case 'waiting-for-cloud': return 'warn';
+      case 'denied':
+      case 'revoked':
       case 'error': return 'bad';
       default: return 'muted';
     }
   }
 
-  get displayLoginUrl(): string {
-    return this.loginUrl?.replace(/^https?:\/\//i, '') ?? '';
-  }
-
   get nodeName(): string {
-    return this.status?.self?.hostName || this.status?.self?.dnsName || '—';
+    return this.status?.self?.hostName || 'This Mac';
   }
 
-  get tailnetName(): string {
-    return this.status?.tailnetName || this.status?.self?.dnsName || '—';
+  get networkName(): string {
+    return 'Sulla account';
   }
 
   get nodeAddress(): string {
     const addresses = this.status?.self?.ips ?? [];
-    return addresses.find(address => address.includes('.')) || addresses[0] || '—';
+
+    return addresses.find(address => /^100\./.test(address)) ?? '—';
   }
 
-  get sourceLabel(): string {
-    return this.status?.mode === 'system' ? 'Using your Tailscale app' : "Using Sulla's built-in Tailscale";
+  get hasToggle(): boolean {
+    return this.phase === 'connected' || this.phase === 'pending-approval' || this.phase === 'off' || this.phase === 'waiting-for-cloud';
   }
 
   async mount(): Promise<void> {
@@ -94,118 +96,96 @@ export class TailscaleCardController {
   }
 
   dispose(): void {
-    if (this.listening) {
-      this.ipc.removeListener(TAILSCALE_IPC.statusChanged, this.statusChangedListener);
-      this.listening = false;
-    }
-    if (this.copyTimer) clearTimeout(this.copyTimer);
-    this.copyTimer = null;
+    if (!this.listening) return;
+    this.ipc.removeListener(TAILSCALE_IPC.statusChanged, this.statusChangedListener);
+    this.listening = false;
   }
 
   async refreshStatus(): Promise<void> {
     this.busy = true;
+    this.errorMessage = '';
     try {
       this.applyStatus(await this.ipc.invoke(TAILSCALE_IPC.status));
     } catch {
       this.phase = 'error';
-      this.setLoginUrl(null);
+      this.errorMessage = "This Mac couldn't connect. Check that it's online, then try again.";
     } finally {
       this.busy = false;
     }
   }
 
-  async signIn(): Promise<void> {
+  async turnOn(): Promise<void> {
+    await this.setEnabled(true);
+  }
+
+  async turnOff(): Promise<void> {
+    await this.setEnabled(false);
+  }
+
+  async tryAgain(): Promise<void> {
+    if (this.status?.enabled) {
+      await this.refreshStatus();
+
+      return;
+    }
+    await this.turnOn();
+  }
+
+  private async setEnabled(enabled: boolean): Promise<void> {
     if (this.busy) return;
     this.busy = true;
-    this.signedOutByUser = false;
-    this.phase = 'signing-in';
-    this.copyError = '';
-    this.copied = false;
-    this.setLoginUrl(null);
+    this.errorMessage = '';
     try {
-      const enabledStatus = await this.ipc.invoke(TAILSCALE_IPC.setEnabled, true);
-      this.applyStatus(enabledStatus);
-      const login = await this.ipc.invoke(TAILSCALE_IPC.login);
-      const loginUrl = login.authUrl ?? this.status?.authUrl ?? enabledStatus.authUrl;
-      if (this.status?.loggedIn || enabledStatus.loggedIn) {
-        this.phase = 'connected';
-        this.setLoginUrl(null);
-      } else if (loginUrl) {
-        this.phase = 'signing-in';
-        this.setLoginUrl(loginUrl);
-        try { this.openExternal(loginUrl) } catch { /* Copy link remains available if the browser cannot open. */ }
-      }
+      this.applyStatus(await this.ipc.invoke(TAILSCALE_IPC.setEnabled, enabled));
     } catch {
       this.phase = 'error';
-      this.setLoginUrl(null);
+      this.errorMessage = "This Mac couldn't connect. Check that it's online, then try again.";
     } finally {
       this.busy = false;
     }
   }
 
-  async signOut(): Promise<void> {
-    if (this.busy) return;
-    this.busy = true;
-    this.signedOutByUser = true;
-    this.copyError = '';
-    this.setLoginUrl(null);
-    try {
-      await this.ipc.invoke(TAILSCALE_IPC.logout);
-      this.phase = 'off';
-    } catch {
+  private applyStatus(value: unknown): void {
+    if (!value || typeof value !== 'object') {
       this.phase = 'error';
-    } finally {
-      this.busy = false;
-    }
-  }
+      this.errorMessage = "This Mac couldn't connect. Check that it's online, then try again.";
 
-  async copyLoginLink(): Promise<void> {
-    if (!this.loginUrl) return;
-    this.copyError = '';
-    try {
-      await this.writeClipboard(this.loginUrl);
-      this.copied = true;
-      if (this.copyTimer) clearTimeout(this.copyTimer);
-      this.copyTimer = setTimeout(() => {
-        this.copied = false;
-        this.copyTimer = null;
-      }, 1400);
-    } catch {
-      this.copyError = 'Could not copy the link.';
+      return;
     }
-  }
 
-  private applyStatus(status: TailnetStatus): void {
+    const status = value as TailnetStatus;
     this.status = status;
-    if (status.loggedIn) {
-      this.phase = 'connected';
-      this.setLoginUrl(null);
+    this.errorMessage = '';
+    if (status.backendState === 'Stopped') this.errorMessage = "This Mac couldn't connect. Check that it's online, then try again.";
+
+    if (status.approvalState === 'signed_out') {
+      this.phase = 'signed-out';
+
       return;
     }
     if (!status.enabled || status.mode === 'off') {
-      this.phase = this.signedOutByUser ? 'off' : 'signed-out';
-      this.setLoginUrl(null);
+      this.phase = 'off';
+
       return;
     }
-    if (status.backendState === 'Stopped') {
+
+    this.phase = this.phaseForApproval(status.approvalState);
+    if (this.phase !== 'signed-out') return;
+    if (status.loggedIn) {
+      this.phase = 'connected';
+    } else if (status.backendState === 'Stopped') {
       this.phase = 'error';
-      this.setLoginUrl(null);
-      return;
     }
-    if (status.authUrl) {
-      this.phase = 'signing-in';
-      this.setLoginUrl(status.authUrl);
-      return;
-    }
-    if (this.phase !== 'signing-in') this.phase = 'signed-out';
   }
 
-  private setLoginUrl(url: string | null): void {
-    const nextUrl = url?.trim() || null;
-    if (this.loginUrl === nextUrl) return;
-    this.loginUrl = nextUrl;
-    this.loginQrSvg = null;
-    if (!nextUrl) return;
-    try { this.loginQrSvg = this.qrEncoder.toSvg(nextUrl) } catch { this.loginQrSvg = null; }
+  private phaseForApproval(approvalState: TailnetApprovalState | undefined): TailscaleCardPhase {
+    switch (approvalState) {
+      case 'waiting_for_cloud': return 'waiting-for-cloud';
+      case 'pending_approval': return 'pending-approval';
+      case 'approved': return 'connected';
+      case 'denied': return 'denied';
+      case 'revoked': return 'revoked';
+      default: return 'signed-out';
+    }
   }
 }

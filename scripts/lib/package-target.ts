@@ -136,6 +136,7 @@ export class PackageTargetAssetManifest {
     'darwin/sulla-runtime/sulla-runtime',
     'darwin/tailscale/tailscale',
     'darwin/tailscale/tailscaled',
+    'darwin/sulla-netd',
   ] as const);
 
   static readonly required = Object.freeze([
@@ -148,6 +149,7 @@ export class PackageTargetAssetManifest {
     'darwin/sulla-runtime/guest/usr.erofs',
     'darwin/tailscale/tailscale',
     'darwin/tailscale/tailscaled',
+    'darwin/sulla-netd',
     'darwin/tailscale/LICENSE',
     'darwin/tailscale/NOTICE',
     'darwin/tailscale/CHECKSUMS.json',

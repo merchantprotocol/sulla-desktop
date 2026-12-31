@@ -50,10 +50,12 @@ export interface RemoteAccessServerOptions {
   staticDir:          string;
   getTailscaleStatus: () => TailscaleStatusSnapshot;
   getAppVersion:      () => string;
+  networkDnsDomain?:  string;
   onClientsChanged?:  (count: number) => void;
 }
 
 export type RemoteAccessMacLinkUpgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
+const DEFAULT_SULLA_NETWORK_DNS_DOMAIN = 'n.sulladesktop.com';
 
 /**
  * HTTP + WebSocket server for the loopback PWA. Mac pairing uses a separate,
@@ -81,8 +83,12 @@ export class RemoteAccessServer {
   private unsubChat: (() => void) | null = null;
   private activityTimer: ReturnType<typeof setInterval> | null = null;
   private lastTabsBroadcastKey = '';
+  private readonly networkDnsDomain: string;
 
   constructor(private readonly options: RemoteAccessServerOptions) {
+    this.networkDnsDomain = this.normalizeNetworkDnsDomain(
+      options.networkDnsDomain ?? process.env.SULLA_NET_DNS_DOMAIN ?? DEFAULT_SULLA_NETWORK_DNS_DOMAIN,
+    );
     this.app = express();
     this.setupMiddleware();
     this.routes = new RemoteAccessRoutes({
@@ -303,8 +309,27 @@ export class RemoteAccessServer {
 
   private isSecureRequest(req: Request | IncomingMessage): boolean {
     const proto = String(req.headers['x-forwarded-proto'] ?? '').toLowerCase();
-    const host = String(req.headers.host ?? '').toLowerCase();
-    return proto === 'https' || host.includes('.ts.net');
+    const host = String(req.headers.host ?? '').trim().toLowerCase();
+    return proto === 'https' || this.isSullaNetworkHost(host);
+  }
+
+  private normalizeNetworkDnsDomain(domain: string): string {
+    return domain.trim().toLowerCase().replace(/^\.+|\.+$/g, '') || DEFAULT_SULLA_NETWORK_DNS_DOMAIN;
+  }
+
+  private isSullaNetworkHost(host: string): boolean {
+    if (!host) return false;
+    try {
+      const parsed = new URL(`https://${ host }`);
+      if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) return false;
+      const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+      const suffix = `.${ this.networkDnsDomain }`;
+      if (!hostname.endsWith(suffix)) return false;
+      const labels = hostname.slice(0, -suffix.length).split('.');
+      return labels.length === 2 && labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+    } catch {
+      return false;
+    }
   }
 
   private setupStaticPwa(): void {

@@ -6,14 +6,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BudgetStatusWorker } from '@pkg/agent/tools/budget/status';
 
-const { readPolicy, runningAgents, usageSummary, paceDecision, refreshLimits } = vi.hoisted(() => ({
+const { readPolicy, runningAgents, usageSummary, refreshLimits } = vi.hoisted(() => ({
   readPolicy: vi.fn(), runningAgents: vi.fn(), usageSummary: vi.fn(),
-  paceDecision: vi.fn(), refreshLimits: vi.fn(),
+  refreshLimits: vi.fn(),
 }));
 
 vi.mock('@pkg/agent/services/BudgetPolicyService', () => ({ budgetPolicyService: { read: readPolicy } }));
 vi.mock('@pkg/agent/tools/agents/jobRegistry', () => ({ getRunningWorkerCount: runningAgents }));
-vi.mock('@pkg/agent/usage/providerUsage', () => ({ getUsageSummary: usageSummary, getHeartbeatPaceDecision: paceDecision, refreshProviderLimits: refreshLimits }));
+vi.mock('@pkg/agent/usage/providerUsage', () => ({ getUsageSummary: usageSummary, refreshProviderLimits: refreshLimits }));
 
 describe('budget/status workflow-job counts', () => {
   beforeEach(() => {
@@ -21,7 +21,6 @@ describe('budget/status workflow-job counts', () => {
     readPolicy.mockResolvedValue({ machine: { max_concurrent_workers: 3 } });
     runningAgents.mockResolvedValue(8);
     usageSummary.mockResolvedValue({ limits: {} });
-    paceDecision.mockResolvedValue({ providerId: 'claude-code' });
   });
 
   // Story: Jonathon can see the workflow-job limit and live running/queued counts so that Budgeter reports what the machine setting actually controls
@@ -51,10 +50,10 @@ describe('budget/status workflow-job counts', () => {
     expect(response.result.agents).toEqual({ running: 8 });
   });
 
-  // Story: Jonathon's budget status avoids starting Codex when Codex is neither configured nor pacing Heartbeat
+  // Story: Jonathon's budget status avoids starting Codex when Codex is not configured
   // Asked: 2026-12-22 · Source: Epic C Feature Brief, Opus must-fix
   // Catches: opening budget/status unexpectedly spawning an unconfigured Codex CLI
-  it('does not refresh Codex limits when Codex is unconfigured and the pacer uses another provider', async() => {
+  it('does not refresh Codex limits when Codex is unconfigured', async() => {
     const providerInfo = vi.fn(async() => [{ id: 'claude-code', connected: true, status: 'connected' }]);
     const worker = new BudgetStatusWorker({ count: vi.fn(async() => ({ running: 0, queued: 0 })) } as any, undefined, { providerInfo } as any);
     const response = await (worker as any)._validatedCall();
@@ -62,4 +61,17 @@ describe('budget/status workflow-job counts', () => {
     expect(refreshLimits).not.toHaveBeenCalledWith('codex');
   });
 
+  // Story: A weekly-only Claude reading taken seconds ago is reported as fresh by budget/status
+  // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md C2/C5, live acceptance round 3
+  // Catches: a missing 5-hour window turning a live weekly reading into stale or missing
+  it('reports a 31 s old weekly-only reading as fresh', async() => {
+    const capturedAt = new Date(Date.now() - 31_000).toISOString();
+    const weekly = { id: 'seven_day', label: 'Weekly', usedPercent: 35, resetsAt: new Date(Date.now() + 5 * 86_400_000).toISOString(), windowMinutes: 10_080, capturedAt, source: 'live' };
+    usageSummary.mockResolvedValue({ limits: { 'claude-code': { providerId: 'claude-code', capturedAt, windows: [weekly] } } });
+    const worker = new BudgetStatusWorker({ count: vi.fn(async() => ({ running: 0, queued: 0 })) } as any, undefined, { providerInfo: vi.fn(async() => [{ id: 'claude-code', connected: true, status: 'connected' }]) } as any);
+
+    const response = await (worker as any)._validatedCall();
+
+    expect(response.result.providerLimits['claude-code'].state).toBe('fresh');
+  });
 });

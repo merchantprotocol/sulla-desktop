@@ -52,6 +52,16 @@ async updateJobTask(jobId: string, index: number, patch: Partial<AgentJobTask>):
       : { ...job, tasks };
   }, undefined, false);
 }
+/** Atomically admit one queued remote executor task; a winning stop leaves no launch claim. */
+async claimQueuedRemoteTaskLaunch(jobId: string, index: number, startedAt: number): Promise<AgentJob | undefined> {
+  return this.states.mutateJob(jobId, current => {
+    if (!['running', 'parked'].includes(current.status) || current.tasks[index]?.status !== 'queued') return undefined;
+    const tasks = current.tasks.map((task, taskIndex) => taskIndex === index
+      ? { ...task, status: 'running' as const, startedAt }
+      : task);
+    return { ...current, tasks };
+  }, undefined, false);
+}
 /** Visible this.runtime.jobs for one graph thread. Hot cache wins over persisted rows. */
 async getJobsForParentThread(parentThreadId: string): Promise<AgentJob[]> {
   return (await this.states.jobsForParentThread(parentThreadId)).sort((a, b) => a.createdAt - b.createdAt);

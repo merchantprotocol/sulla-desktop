@@ -23,6 +23,12 @@ describe('AgentRunLocationResolver', () => {
   it('keeps VM operator channels on the VM route regardless of configured agent location', () => {
     // risk: preserving privileged operator-channel routing
     expect(new AgentRunLocationResolver(location => location).resolve(state('container'), 'sulla-desktop')).toBe('vm');
-    expect(new AgentRunLocationResolver(location => location).resolve(state('container'), 'heartbeat')).toBe('vm');
+  });
+
+  // Story: Heartbeat runs in an agent container like any chat agent
+  // Asked: 2026-12-30 · Source: heartbeat-pacer-removal brief, criterion 8
+  // Catches: the heartbeat channel being forced onto the VM route
+  it('does not force the heartbeat channel onto the VM', () => {
+    expect(new AgentRunLocationResolver(location => location).resolve(state('container'), 'heartbeat')).toBe('container');
   });
 });

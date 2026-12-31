@@ -9,7 +9,9 @@ export type TextDocument = { text:string };
 
 export function utf8Text(bytes:Buffer):string | undefined {
   try {
-    const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+    // keepBOM: true means the decoded string still starts with U+FEFF, so live and
+    // version-checked writes round-trip the original three UTF-8 bytes.
+    const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
     return text.includes('\0') ? undefined : text;
   } catch { return undefined }
 }

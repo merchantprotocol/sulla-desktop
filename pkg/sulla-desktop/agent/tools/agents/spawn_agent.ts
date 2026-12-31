@@ -96,7 +96,7 @@ import { WorkspaceDetachPolicy } from '../../services/workspaces/WorkspaceDetach
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import Logging from '@pkg/utils/logging';
 
-import type { AgentJobResult, AgentJobTask, AgentJobVisibility } from './jobRegistry';
+import type { AgentJob, AgentJobResult, AgentJobTask, AgentJobVisibility } from './jobRegistry';
 import type { AgentContainerLifecycleRun } from '../../services/AgentContainerLauncher';
 import type { WorkspaceNeed } from '../../services/workspaces/WorkspaceNeedPolicy';
 import { WorkspaceLaunchFieldsValidator, type WorkspaceLaunchFields } from './WorkspaceLaunchFieldsValidator';
@@ -106,6 +106,10 @@ import type { ModelDecision } from '../../languagemodels/modelPrecedence';
 import type { RoutableAgent } from '../../services/ChatAgentRouting';
 import { ModelOverrideRefusal } from '../../languagemodels/ModelOverrideRefusal';
 import { DelegatedTurnScope } from '../../services/AmbientAgentScope';
+import { HiddenTaskLauncher, type HiddenTaskLaunchRequest } from '../../app/Services/HiddenTaskLauncher';
+import { RemoteDeviceDirectory, type RemoteDeviceSummary } from '../../app/Services/remoteJobs/RemoteDeviceDirectory';
+import { RemoteSpawnDispatcher } from '../../app/Services/remoteJobs/RemoteSpawnDispatcher';
+import { MacLinkPort } from '../../app/Services/remoteJobs/MacLinkPort';
 
 export function childAbortForJob(asyncJob: boolean, parentAbort: any, taskAbortSignal?: AbortSignal) {
   return asyncJob ? combineAborts(undefined, taskAbortSignal) : combineAborts(parentAbort, taskAbortSignal);
@@ -124,7 +128,7 @@ const CONTRACT_REMINDER = '[Return contract reminder]\nYou ended your turn witho
 
 type DelegatedWorkflowStep = import('../../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
 
-interface SpawnTask {
+export interface SpawnTask {
   inputProducerId?: string;
   workflowStep?: DelegatedWorkflowStep;
   followUpOf?:    ResultReference;
@@ -133,7 +137,8 @@ interface SpawnTask {
   model?: string;
   effort?:        string;
   provider?: string;
-  runLocation?: 'vm' | 'container';
+  runLocation?: 'vm' | 'container' | 'remote';
+  targetDevice?: string;
   /** Per-launch "Run sandboxed" override: true = own private container, false = shared repo workspace. */
   sandboxed?: boolean;
   /** Per-launch repo for a shared workspace: GitHub owner/name or github.com URL. */
@@ -282,6 +287,8 @@ export class SpawnAgentWorker extends BaseTool {
   allowVisibleTabs = true;
   private readonly foregroundOutcomes = new WeakMap<SpawnTask, AgentTabForegroundOutcome>();
   private readonly heartbeatLineage = new HeartbeatLineage();
+  private readonly remoteDevices: RemoteDeviceDirectory;
+  private readonly remoteSpawns: RemoteSpawnDispatcher;
 
   constructor(
     private readonly turnPreparer = new DelegatedTurnPreparer(),
@@ -301,11 +308,23 @@ export class SpawnAgentWorker extends BaseTool {
     private readonly legacyWorkspaceMode = new LegacyTaskWorkspaceMode(),
     private readonly sharedHolderEvidence = new SharedWorkspaceHolderEvidence(),
     private readonly foregroundPolicy = new AgentTabForegroundPolicy(),
+    remoteDevices?: RemoteDeviceDirectory,
+    remoteSpawns?: RemoteSpawnDispatcher,
   ) {
     super();
     this.workspaceInspector = workspaceInspector;
     this.lastStateSnapshot = lastStateSnapshot;
     this.terminalErrors = terminalErrors;
+    this.remoteDevices = remoteDevices ?? new RemoteDeviceDirectory(() => MacLinkPort.instance());
+    this.remoteSpawns = remoteSpawns ?? new RemoteSpawnDispatcher({
+      devices: this.remoteDevices,
+      links: agentJobProvider.remoteJobLinks,
+      jobs: agentJobProvider.service,
+      runtime: agentJobProvider.runtime,
+      delivery: agentJobProvider.delivery,
+      startRemoteJobs: () => agentJobProvider.startRemoteJobs(),
+      link: () => MacLinkPort.instance(),
+    });
   }
 
   /** Validated repo/branch/workspace for the job record; launches and dormant wakes decide the workspace from them. */
@@ -424,7 +443,39 @@ export class SpawnAgentWorker extends BaseTool {
     }
 
     const parentChannel = (this.state)?.metadata?.wsChannel || 'sulla-desktop';
+    const remoteTargets = new Map<SpawnTask, RemoteDeviceSummary>();
     for (const task of tasks) {
+      if (task.targetDevice === undefined) continue;
+      if (typeof task.targetDevice !== 'string') return { successBoolean: false, responseString: 'targetDevice must be a paired Mac deviceId or exact name from agents/list_paired_macs.' };
+      const resolution = this.remoteDevices.resolve(task.targetDevice);
+      if (!resolution.ok) return { successBoolean: false, responseString: resolution.error };
+      if (resolution.device.self) { delete task.targetDevice; continue; }
+      if (task.visibility !== undefined && task.visibility !== 'hidden') return { successBoolean: false, responseString: 'Remote targetDevice tasks must use visibility:"hidden"; paired Macs do not open local tabs.' };
+      if (task.workspacePath !== undefined && !this.workspaceSeedRequest.omitted(task.workspacePath)) return { successBoolean: false, responseString: 'Remote targetDevice tasks cannot set workspacePath; the executor Mac owns its workspace.' };
+      const unsupported = Object.entries({
+        effort: task.effort,
+        sandboxed: task.sandboxed,
+        repo: task.repo,
+        branch: task.branch,
+        workspace: task.workspace,
+        projectTaskId: task.projectTaskId,
+        workflowStep: task.workflowStep,
+        followUpOf: task.followUpOf,
+        implementationSource: task.implementationSource,
+        foreground: task.foreground,
+        foregroundReason: task.foregroundReason,
+        focus: task.focus,
+      }).find(([, value]) => value !== undefined)?.[0];
+      if (unsupported) return { successBoolean: false, responseString: `Remote targetDevice tasks do not support ${unsupported}; only agentId, label, prompt, contract, model, provider and runLocation are forwarded.` };
+      if (task.agentName !== undefined) {
+        if (typeof task.agentName !== 'string' || !task.agentName.trim()) return { successBoolean: false, responseString: 'Remote agentName must be a non-empty string; use agentId.' };
+        task.agentId ??= task.agentName;
+        delete task.agentName;
+      }
+      remoteTargets.set(task, resolution.device);
+    }
+    for (const task of tasks) {
+      if (remoteTargets.has(task)) continue;
       if (await this.isHeartbeatSpawnTarget(task)) {
         await this.rejectTasks([task], SpawnAgentWorker.HEARTBEAT_SINGLETON_REJECTION);
         return { successBoolean: false, responseString: SpawnAgentWorker.HEARTBEAT_SINGLETON_REJECTION };
@@ -448,11 +499,18 @@ export class SpawnAgentWorker extends BaseTool {
     // parent graph with their results when they finish, so an orchestrator
     // that fired-and-forgot doesn't sit thinking its sub-agents "died".
     const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
+    if (remoteTargets.size && input.async === false) {
+      return { successBoolean: false, responseString: 'Remote targetDevice tasks are asynchronous; omit async:false or use a local target.' };
+    }
+    if (remoteTargets.size && !parentThreadId?.trim()) {
+      return { successBoolean: false, responseString: 'Remote targetDevice tasks require a parent threadId; this workflow or run has no thread to receive state and results.' };
+    }
     const plans: TabPlan[] = [];
     const callerIsHiddenJob = Number((this.state as any)?.metadata?.subAgentDepth ?? 0) > 0;
 
     // New jobs use the stored slug. Existing job records retain their captured selectors.
     for (const task of tasks) {
+      if (remoteTargets.has(task)) continue;
       const selector = taskAgentSelector(task);
       if (!selector || !newerBuiltinAgentSlug(selector)) continue;
       const definition = await agentDefinitionService.findBySlug(selector);
@@ -461,12 +519,24 @@ export class SpawnAgentWorker extends BaseTool {
 
     // A step is scoped by the canonical job owner and its root chat, never by a title.
     const actor = resolveAgentIdentity(this.state?.metadata);
-    const workflowRequested = tasks.some(task => task.workflowStep !== undefined || task.implementationSource !== undefined || (actor === 'account-manager'
-      && ['designer', 'coding-manager', 'ui-test-manager'].includes(newerBuiltinAgentSlug(taskAgentSelector(task) ?? '') ?? taskAgentSelector(task) ?? '')));
+    const workflowRequested = tasks.some(task => !remoteTargets.has(task) && (task.workflowStep !== undefined || task.implementationSource !== undefined || (actor === 'account-manager'
+      && ['designer', 'coding-manager', 'ui-test-manager'].includes(newerBuiltinAgentSlug(taskAgentSelector(task) ?? '') ?? taskAgentSelector(task) ?? ''))));
     const workflow = parentThreadId && workflowRequested ? (await import('../../services/ProductOwnerWorkflow')).productOwnerWorkflow : undefined;
     const workflowScope = workflow && parentThreadId ? await workflow.productOwnerDelegationScope(actor, parentThreadId) : undefined;
 
     for (let i = 0; i < tasks.length; i++) {
+      const task = tasks[i];
+      if (remoteTargets.has(task)) {
+        if (typeof task.prompt !== 'string' || !task.prompt.trim()) return { successBoolean: false, responseString: `Task at index ${i} is missing a "prompt" string.` };
+        for (const key of ['model', 'provider', 'agentId', 'label'] as const) {
+          if (task[key] !== undefined && (typeof task[key] !== 'string' || !task[key]!.trim())) return { successBoolean: false, responseString: `Remote task ${i}: ${key} must be a non-empty string.` };
+        }
+        if (task.runLocation !== undefined && task.runLocation !== 'vm' && task.runLocation !== 'container') return { successBoolean: false, responseString: `Remote task ${i}: runLocation must be vm or container.` };
+        try { assertContractSchema(normalizeContract(task.contract)); }
+        catch (error) { return { successBoolean: false, responseString: `Remote task ${i}: ${(error as Error).message}` }; }
+        plans.push({ decision: { visibility: 'hidden' } });
+        continue;
+      }
       if (tasks[i].followUpOf !== undefined) {
         try { await (await trackingService()).validateFollowUp(tasks[i].followUpOf!, parentThreadId ?? '') } catch (error) { return { successBoolean: false, responseString: (error as Error).message } }
       }
@@ -524,7 +594,7 @@ export class SpawnAgentWorker extends BaseTool {
       } catch (error) {
         return { successBoolean: false, responseString: `Task ${ i }: ${ (error as Error).message }` };
       }
-      if (tasks[i].runLocation !== undefined && !['vm', 'container'].includes(tasks[i].runLocation!)) {
+      if (tasks[i].runLocation !== undefined && tasks[i].runLocation !== 'vm' && tasks[i].runLocation !== 'container') {
         return { successBoolean: false, responseString: `Task ${ i }: runLocation must be vm or container.` };
       }
       if (tasks[i].sandboxed !== undefined && typeof tasks[i].sandboxed !== 'boolean') {
@@ -660,7 +730,8 @@ export class SpawnAgentWorker extends BaseTool {
     // chat, so its depth is read from the job that owns its thread — that
     // registry read is also why a tab can't dodge the cap by omitting it.
     const parentDepth = await resolveAgentDepth((this.state)?.metadata?.subAgentDepth, parentThreadId);
-    if (parentDepth >= MAX_SUBAGENT_DEPTH) {
+    if (remoteTargets.size && parentDepth >= 4) return { successBoolean: false, responseString: 'max cross-device sub-agent depth 4 reached.' };
+    if (tasks.some(task => !remoteTargets.has(task)) && parentDepth >= MAX_SUBAGENT_DEPTH) {
       await this.rejectTasks(tasks, `max sub-agent depth ${ MAX_SUBAGENT_DEPTH } reached`);
       return {
         successBoolean: false,
@@ -669,10 +740,33 @@ export class SpawnAgentWorker extends BaseTool {
     }
 
     const tabIndexes = tasks.map((_, index) => index).filter(index => plans[index].decision.visibility === 'tab');
-    const hiddenIndexes = tasks.map((_, index) => index).filter(index => plans[index].decision.visibility === 'hidden');
+    const hiddenIndexes = tasks.map((task, index) => index).filter(taskIndex => plans[taskIndex].decision.visibility === 'hidden' && !remoteTargets.has(tasks[taskIndex]));
     const hiddenTasks = hiddenIndexes.map(index => tasks[index]);
     const hiddenDecisions = hiddenIndexes.map(index => plans[index].decision);
     const decisions = plans.map(plan => plan.decision);
+
+    const parentContext = {
+      parentChannel,
+      parentThreadId,
+      parentAgentId: resolveAgentIdentity((this.state as any)?.metadata) || undefined,
+      parentDepth,
+    };
+    const remoteJobs: Array<{ jobId: string; device: RemoteDeviceSummary; requestId: string; error?: string }> = [];
+    for (const task of tasks) {
+      const device = remoteTargets.get(task);
+      if (!device) continue;
+      try {
+        const result = await this.remoteSpawns.dispatch({
+          ...task,
+          targetDevice: task.targetDevice!,
+          runLocation: task.runLocation === 'vm' || task.runLocation === 'container' ? task.runLocation : undefined,
+        }, parentContext);
+        remoteJobs.push({ jobId: result.job.jobId, device: result.device, requestId: result.requestId, ...(result.error ? { error: result.error } : {}) });
+      } catch (error) {
+        remoteJobs.push({ jobId: '', device, requestId: '', error: `Remote launch could not be recorded: ${(error as Error).message}` });
+      }
+    }
+    const remoteSuccess = remoteJobs.every(remote => !remote.error);
 
     // ── Tabs first: each is its own job, launched one at a time ──
     const tabs: LaunchedTab[] = [];
@@ -681,26 +775,55 @@ export class SpawnAgentWorker extends BaseTool {
         tabs.push(await this.launchTab(tasks[index], plans[index].routable!, parentDepth, plans[index].decision));
       } catch (err) {
         const opened = tabs.length ? ` Already opened: ${ tabs.map(tab => `${ tab.title } (${ tab.jobId })`).join(', ') }.` : '';
-        return { successBoolean: false, responseString: `Tab launch for task ${ index } failed: ${ (err as Error).message }.${ opened }` };
+        const message = `Tab launch for task ${ index } failed: ${ (err as Error).message }.${ opened }`;
+        if (!remoteJobs.length) return { successBoolean: false, responseString: message };
+        return this.withTaskVisibility(this.response({
+          mode: 'mixed', remoteJobs, ...(tabs.length ? { tabs } : {}), message,
+        }, false), decisions, tasks);
       }
     }
 
     if (hiddenTasks.length === 0) {
       const running = await getRunningWorkerCount();
+      if (tabs.length === 0) {
+        const failedRemote = remoteJobs.filter(remote => remote.error).length;
+        return this.withTaskVisibility(this.response({
+          mode: 'remote', remoteJobs, taskCount: remoteJobs.length, agents: { running },
+          message: failedRemote ? `${failedRemote} remote sub-agent task(s) failed to queue; see remoteJobs for details.` : `${remoteJobs.length} remote sub-agent task(s) queued on paired Macs.`,
+        }, remoteSuccess), decisions, tasks);
+      }
       return this.withTaskVisibility(this.response({
           mode:          'tab',
           jobId:         tabs[0].jobId,
           contractId:    tabs[0].contractId,
           childThreadId: tabs[0].childThreadId,
           tabs,
+          remoteJobs,
           agents: { running },
           message:       `${ tabs.length } agent tab(s) opened in the background. Each closes when its agent returns its contract (or after 30 minutes unused; the job keeps running); the result wakes this graph. Your <subagent_directory> shows their progress every turn.`,
-      }), decisions, tasks);
+      }, remoteSuccess), decisions, tasks);
     }
 
-    const hidden = await this.launchHidden(hiddenTasks, input, parentDepth, hiddenDecisions);
-    if (tabs.length === 0 || !hidden.successBoolean) return this.withTaskVisibility(hidden, decisions, tasks);
-    return this.withTaskVisibility(this.response({ ...(hidden.result as Record<string, unknown>), tabs }, hidden.successBoolean), decisions, tasks);
+    let hidden: ToolResponse;
+    try { hidden = await this.launchHidden(hiddenTasks, input, parentDepth, hiddenDecisions) }
+    catch (error) {
+      const message = `Local hidden task launch failed: ${(error as Error).message}`;
+      if (!remoteJobs.length && !tabs.length) return { successBoolean: false, responseString: message };
+      return this.withTaskVisibility(this.response({
+        mode: 'mixed',
+        ...(remoteJobs.length ? { remoteJobs } : {}),
+        ...(tabs.length ? { tabs } : {}),
+        message,
+      }, false), decisions, tasks);
+    }
+    if (tabs.length === 0 && remoteJobs.length === 0) return this.withTaskVisibility(hidden, decisions, tasks);
+    const hiddenResult = hidden.result && typeof hidden.result === 'object' ? hidden.result as Record<string, unknown> : {};
+    return this.withTaskVisibility(this.response({
+      ...hiddenResult,
+      ...(tabs.length ? { tabs } : {}),
+      ...(remoteJobs.length ? { remoteJobs } : {}),
+      ...(!hidden.successBoolean ? { message: hidden.responseString || 'Local hidden task launch failed.' } : {}),
+    }, hidden.successBoolean && remoteSuccess), decisions, tasks);
   }
 
   /** The agent a visible tab would open with, or undefined when it isn't routable. */
@@ -854,7 +977,12 @@ export class SpawnAgentWorker extends BaseTool {
         workflowStep:     task.workflowStep,
         providerCliSnapshot,
         heartbeatLineage: this.heartbeatLineage.inheritedMarker(metadata),
-        runOverrides: { model: task.model, provider: task.provider, effort: task.effort, runLocation: task.runLocation },
+        runOverrides: {
+          model: task.model,
+          provider: task.provider,
+          effort: task.effort,
+          runLocation: task.runLocation === 'vm' || task.runLocation === 'container' ? task.runLocation : undefined,
+        },
       });
     } catch (err) {
       this.foregroundPolicy.release(job.jobId);
@@ -883,6 +1011,61 @@ export class SpawnAgentWorker extends BaseTool {
 
   /** Background children: one job for the batch, each child a full graph run. */
   private async launchHidden(tasks: SpawnTask[], input: any, parentDepth: number, decisions: TabVisibilityDecision[]): Promise<ToolResponse> {
+    const metadata = (this.state as any)?.metadata ?? {};
+    const request: HiddenTaskLaunchRequest<SpawnTask, any, TabVisibilityDecision> = {
+      tasks,
+      input,
+      parent: {
+        parentChannel: metadata.wsChannel || 'sulla-desktop',
+        parentThreadId: metadata.threadId,
+        parentAgentId: resolveAgentIdentity(metadata) || undefined,
+        parentDepth,
+      },
+      decisions,
+    };
+    return HiddenTaskLauncher.launch(request, value => this.runHiddenTasks(value));
+  }
+
+  /** Starts a durable executor task through this Mac's ordinary hidden-runner path. */
+  public async launchRemoteExecutorTask(input: {
+    job: AgentJob;
+    taskIndex: number;
+    parentThreadId: string;
+  }, request: HiddenTaskLaunchRequest<SpawnTask, Record<string, unknown>, TabVisibilityDecision>): Promise<void> {
+    const job = await getJob(input.job.jobId);
+    const task = job?.tasks[input.taskIndex];
+    if (!job || job.parentChannel !== 'remote' || job.parentThreadId !== input.parentThreadId ||
+      !task || task.status !== 'running' || !task.inputProducerId?.startsWith('remote-job-spawn:')) {
+      throw new Error('The durable remote executor task is no longer admitted for launch.');
+    }
+    const parentDepth = Math.max(0, (Number(task.depth) || 1) - 1);
+    this.setState({ metadata: { wsChannel: job.parentChannel, threadId: job.parentThreadId, routedAgentId: job.parentAgentId } });
+    const hiddenRequest: HiddenTaskLaunchRequest<SpawnTask, Record<string, unknown>, TabVisibilityDecision> = {
+      tasks: [task as SpawnTask],
+      input: { ...request.input, remoteExecutorJobId: job.jobId },
+      parent: {
+        parentChannel: job.parentChannel,
+        parentThreadId: job.parentThreadId,
+        parentAgentId: job.parentAgentId,
+        parentDepth,
+      },
+      decisions: [],
+    };
+    const response = await this.runHiddenTasks(hiddenRequest);
+    if (!response.successBoolean) throw new Error(response.responseString || 'Remote hidden task launch was refused.');
+  }
+
+  private async runHiddenTasks(request: HiddenTaskLaunchRequest<SpawnTask, any, TabVisibilityDecision>): Promise<ToolResponse> {
+    const { input, parent: parentContext, decisions } = request;
+    const { parentChannel, parentThreadId, parentAgentId, parentDepth } = parentContext;
+    const remoteExecutorJobId = typeof input.remoteExecutorJobId === 'string' ? input.remoteExecutorJobId : undefined;
+    const remoteExecutorJob = remoteExecutorJobId ? await getJob(remoteExecutorJobId) : undefined;
+    if (remoteExecutorJobId && (!remoteExecutorJob || remoteExecutorJob.parentChannel !== 'remote' ||
+      remoteExecutorJob.parentThreadId !== parentThreadId || remoteExecutorJob.status !== 'running' ||
+      remoteExecutorJob.tasks.length !== 1 || remoteExecutorJob.tasks[0]?.status !== 'running')) {
+      throw new Error('The durable remote executor job is no longer eligible for hidden launch.');
+    }
+    const tasks = remoteExecutorJob ? remoteExecutorJob.tasks.map(task => task as SpawnTask) : request.tasks;
     // ── Options ───────────────────────────────────────────────────
     const parallel: boolean = input.parallel !== false; // default true
     const async_: boolean = input.async !== false;       // default true
@@ -892,9 +1075,6 @@ export class SpawnAgentWorker extends BaseTool {
     const { captureProviderCliSnapshot } = await import('../../../backend/providerCliUpdates');
     const providerCliSnapshot = await captureProviderCliSnapshot();
 
-    const parentChannel = (this.state)?.metadata?.wsChannel || 'sulla-desktop';
-    const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
-    const parentAgentId = resolveAgentIdentity((this.state as any)?.metadata) || undefined;
     const contracts: AgentContractSpec[] = tasks.map(task => normalizeContract(task.contract));
     const taskWorkspaceInfo = await Promise.all(tasks.map(async task => {
       const selector = taskAgentSelector(task);
@@ -1738,8 +1918,8 @@ export class SpawnAgentWorker extends BaseTool {
 
     // ── Async mode: fire and forget ─────────────────────────────
     if (async_) {
-      const job = await createJob(jobTasks, parentChannel, parentThreadId, jobOptions);
-      if (job.deduplicated) {
+      const job = remoteExecutorJob ?? await createJob(jobTasks, parentChannel, parentThreadId, jobOptions);
+      if (!remoteExecutorJob && job.deduplicated) {
         this.assertDeduplicatedEffort(tasks, job.tasks);
         if (tasks[0].followUpOf) await (await trackingService()).link({ jobId: job.jobId, taskIndex: 0 }, { followUpOf: tasks[0].followUpOf }, parentThreadId ?? '');
         const response = {

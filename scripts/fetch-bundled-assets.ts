@@ -15,7 +15,7 @@
  *             SULLA_BUNDLE_BLACKHOLE=1 (off by default until we hold a
  *             redistribution license; without it the app installs BlackHole
  *             through Homebrew as before)
- *   tailscale — pinned Go-built tailscale + tailscaled for the target CPU
+ *   tailscale — pinned Go-built tailscale + tailscaled and sulla-netd for the target CPU
  *
  *   node scripts/ts-wrapper.js scripts/fetch-bundled-assets.ts [arm64|x86_64]
  *
