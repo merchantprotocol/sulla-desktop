@@ -12,6 +12,7 @@ import { SullaFilesIpcMediaService } from './SullaFilesIpcMediaService';
 import { SullaFilesIpcNativeSourceHandlers } from './SullaFilesIpcNativeSourceHandlers';
 import { SullaFilesIpcOpenedCopyService } from './SullaFilesIpcOpenedCopyService';
 import { SullaFilesIpcOperationHandlers } from './SullaFilesIpcOperationHandlers';
+import { SullaFilesIpcSpreadsheetHandlers } from './SullaFilesIpcSpreadsheetHandlers';
 import { FilesPreviewFolderIndexCache } from './FilesPreviewFolderIndexCache';
 import { FilesPreviewTokenRegistry } from './FilesPreviewTokenRegistry';
 import { SullaFilesIpcPreviewService, type FilesAppPreviewSessionLookup } from './SullaFilesIpcPreviewService';
@@ -129,8 +130,10 @@ export class SullaFilesIpcProvider {
 
     const browse = new SullaFilesIpcBrowseHandlers(api, previewFolderCache);
     const operations = new SullaFilesIpcOperationHandlers(api, previewFolderCache);
+    const spreadsheets = new SullaFilesIpcSpreadsheetHandlers(api, previewFolderCache);
     browse.registerFeed(ipc);
     operations.registerOperations(ipc);
+    spreadsheets.register(ipc);
     try { media.initialize() } catch (error) { logger.error('Files media protocol failed to initialize:', error) }
     try { preview.initialize() } catch (error) { logger.error('Files HTML preview protocol failed to initialize:', error) }
     try { preview.initialize(previewSession.protocol) } catch (error) { logger.error('Isolated Files HTML preview protocol failed to initialize:', error) }

@@ -883,6 +883,9 @@ export interface IpcMainInvokeEvents {
   'sulla-files:live-sync': (input:{peerId:string;message:string}) => {message?:string|null;error?:string};
   'sulla-files:live-leave': (input:{peerId:string}) => {error?:string};
   'sulla-files:preview':         (input: { fileId: string; versionId?: string; thumbnail?: boolean }) => { mime: string; data: Uint8Array };
+  'sulla-files:spreadsheet-save-bytes': (input: { fileId:string; collectionId:string; path:string; mime?:string; baseVersionId:string; data:Uint8Array }) => { version:string } | { conflict:{ currentVersion:string | null } };
+  'sulla-files:spreadsheet-watch-start': (input: { watchId:string; fileId:string; collectionId:string; path:string; baseVersionId:string }) => { watchId:string };
+  'sulla-files:spreadsheet-watch-stop': (input: { watchId:string }) => { stopped:boolean };
   'sulla-files:save-content':    (input: { fileId: string; baseVersionId: string; content: string }) => import('@pkg/sulla-desktop/pages/files/types').FilesSaveSuccess | { conflict: import('@pkg/sulla-desktop/pages/files/types').FilesSaveConflict };
   'sulla-files:history':         (input: { fileId: string }) => any[];
   'sulla-files:restore-version': (input: { fileId: string; versionId: string; expectedVersionId: string }) => { ok: boolean; versionId: string };
@@ -1622,6 +1625,7 @@ export interface IpcRendererEvents {
     level: 'ok' | 'warn' | 'bad' | 'unknown'; summary: string;
   }[]) => void;
   'files-ui:changed': (change:{ collectionId:string; seq:string; paths:string[] }) => void;
+  'sulla-files:spreadsheet-changed': (change:{ watchId:string; fileId:string; currentVersion:string | null }) => void;
   'files-ui:upload-progress': (progress: { current: number; total: number; name: string; percent: number; done: boolean }) => void;
   'files-ui:native-runtime-changed': (status: import('@pkg/utils/sullaFilesNativeSource').SullaFilesNativeRuntimeStatus) => void;
   // #region Files App Bridge push events (main → renderer)
