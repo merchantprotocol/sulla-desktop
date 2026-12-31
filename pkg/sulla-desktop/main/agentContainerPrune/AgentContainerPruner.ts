@@ -32,6 +32,8 @@ import { AgentContainerRemover } from './AgentContainerRemover';
 import type { AgentContainerGitSafetyPort } from './AgentContainerGitSafetyGate';
 import { AgentContainerSupersessionIndex } from './AgentContainerSupersessionIndex';
 import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
+import { AgentTaskTerminalStatusRule } from './AgentTaskTerminalStatusRule';
+import type { AgentContainerRecoveryBackupRetentionPort } from './AgentContainerRecoveryBackupRetention';
 import type { AgentContainerOwnerLivenessGuard } from './AgentContainerOwnerLivenessGuard';
 
 /** Idle-removal lifecycle (C2'/C4'/C6). No save step; removals go through the remover. */
@@ -68,6 +70,8 @@ export interface AgentContainerPrunerDependencies {
   /** Conversation-workspace sweep run in the same single-flight pass; absent keeps container-only behavior. */
   workspaces?: AgentWorkspaceSweeper;
   lifecycle?: AgentContainerLifecycleDependencies;
+  /** Best-effort bounded cleanup for verified recovery snapshots, run once before this pass reaps containers. */
+  recoveryBackupRetention?: AgentContainerRecoveryBackupRetentionPort;
   /**
    * R0 guard over epic B's live-runtime signals, read before every decision and every under-gate
    * recheck. Absent = only durable job/thread state decides (tests and hosts without a launcher).
@@ -91,7 +95,10 @@ export class AgentContainerPruner {
   /** Every container removal goes through this one gated remover. */
   private readonly remover: AgentContainerRemover;
 
-  constructor(private readonly dependencies: AgentContainerPrunerDependencies) {
+  constructor(
+    private readonly dependencies: AgentContainerPrunerDependencies,
+    private readonly terminalStatusRule = new AgentTaskTerminalStatusRule(),
+  ) {
     this.now = dependencies.now ?? Date.now;
     this.remover = dependencies.lifecycle?.remover ?? new AgentContainerRemover({
       inventory: dependencies.inventory,
@@ -164,6 +171,7 @@ export class AgentContainerPruner {
   }): Promise<AgentContainerPruneLastResult> {
     const { trigger, path, dryRun, startedAt, before, simulatedUsagePercent } = input;
     this.dependencies.logger.info(`Agent-container prune started: trigger=${ trigger }, path=${ path }, dryRun=${ dryRun }, before=${ JSON.stringify(before) }`);
+    await this.retainRecoveryBackups(dryRun, this.isLowDiskPass(path, before), startedAt);
     if (before.simulated) {
       this.dependencies.logger.info(`Agent-container prune is using simulated initial usage ${ String(simulatedUsagePercent) }%.`);
     }
@@ -297,7 +305,7 @@ export class AgentContainerPruner {
     const usedTrigger = settings.lowDiskTriggerUsedPercent;
     const overUsedTrigger = usedTrigger !== undefined && usedBefore !== undefined && usedBefore >= usedTrigger;
     const underTrigger = (freeBefore !== undefined && freeBefore <= settings.lowDiskTriggerFreeBytes) || overUsedTrigger;
-    const mode: AgentContainerLifecycleMode = underTrigger || settings.pressureLowDisk === true ? 'low-disk' : 'timer';
+    const mode: AgentContainerLifecycleMode = this.isLowDiskPass(input.path, before) ? 'low-disk' : 'timer';
     const path: AgentContainerPrunePath = mode === 'low-disk' || input.path === 'pressure' ? 'pressure' : 'timer';
     const skippedCounts: Record<string, number> = {};
     const candidates: AgentContainerLifecycleCandidate[] = [];
@@ -599,10 +607,31 @@ export class AgentContainerPruner {
     if (container.running || !evidence || evidence.status === 'unknown' || evidence.status === 'owner-live') return true;
     if (evidence.status === 'chat-lifecycle') return container.running || evidence.threadActive;
     if (evidence.status === 'missing-job') return false;
-    const terminalJob = ['completed', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.jobStatus);
-    const terminalTask = ['completed', 'failed', 'error', 'stopped', 'cancelled', 'canceled'].includes(evidence.taskStatus);
+    const terminalJob = this.terminalStatusRule.isTerminalJobStatus(evidence.jobStatus);
+    const terminalTask = this.terminalStatusRule.isTerminalTaskStatus(evidence.jobStatus, evidence.taskStatus);
 
     return !terminalJob || !terminalTask;
+  }
+
+  private async retainRecoveryBackups(dryRun: boolean, lowDisk: boolean, passStartedAtMs: number): Promise<void> {
+    const retention = this.dependencies.recoveryBackupRetention;
+    if (!retention) return;
+    try {
+      await retention.run({ dryRun, lowDisk, nowMs: this.now(), passStartedAtMs });
+    } catch (error) {
+      this.dependencies.logger.warn(`Recovery-backup retention failed; continuing container prune: ${ String(error) }`);
+    }
+  }
+
+  private isLowDiskPass(path: AgentContainerPrunePath, before: DiskUsageSnapshot): boolean {
+    const settings = this.dependencies.lifecycle?.settings;
+    if (!settings?.enabled) return path === 'pressure';
+    const freeBefore = this.vmFreeBytes(before);
+    const usedBefore = this.vmUsedPercent(before);
+    const overUsedTrigger = settings.lowDiskTriggerUsedPercent !== undefined && usedBefore !== undefined &&
+      usedBefore >= settings.lowDiskTriggerUsedPercent;
+
+    return (freeBefore !== undefined && freeBefore <= settings.lowDiskTriggerFreeBytes) || overUsedTrigger || settings.pressureLowDisk === true;
   }
 
   private async readUsage(simulateUsagePercent?: number): Promise<DiskUsageSnapshot> {

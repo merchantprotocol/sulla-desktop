@@ -10,6 +10,7 @@ import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPr
 import { AgentContainerDiskUsageProbe } from '@pkg/main/agentContainerPrune/AgentContainerPruneDiskUsageProbe';
 import { DurableAgentContainerJobRegistry } from '@pkg/main/agentContainerPrune/AgentContainerPrunePersistence';
 import { AgentContainerPruner, type AgentContainerPruneLogger } from '@pkg/main/agentContainerPrune/AgentContainerPruner';
+import type { AgentContainerRecoveryBackupRetentionPort } from '@pkg/main/agentContainerPrune/AgentContainerRecoveryBackupRetention';
 import { AgentContainerPruneScheduler } from '@pkg/main/agentContainerPrune/AgentContainerPruneScheduler';
 import type {
   AgentContainerInventoryItem,
@@ -130,6 +131,7 @@ function makePruner(input: {
   readings?: DiskUsageSnapshot[];
   usageRead?: (simulateUsagePercent?: number) => Promise<DiskUsageSnapshot>;
   inventory?: InventoryHarness;
+  recoveryBackupRetention?: AgentContainerRecoveryBackupRetentionPort;
 } = {}) {
   const inventory = input.inventory ?? new InventoryHarness(input.containers ?? []);
   const usageHarness = new UsageHarness(input.readings ?? [snapshot(50), snapshot(50)]);
@@ -146,6 +148,7 @@ function makePruner(input: {
     lock,
     logger,
     config: new AgentContainerPruneConfig(RETENTION, 90),
+    recoveryBackupRetention: input.recoveryBackupRetention,
     // These specs cover prune order and eligibility, not git; every container is clean.
     gitSafety: { check: async() => ({ safe: true as const }) },
     now: () => NOW,
@@ -290,10 +293,27 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
       .toMatchObject({ eligible: false, reason: 'container-state-not-prunable' });
   });
 
-  // risk: data loss — blocked tasks are nonterminal and can still be acted on or resumed.
-  it('keeps a blocked task regardless of age or disk pressure', () => {
-    expect(policy.assess(container(), { status: 'found', jobStatus: 'completed', taskStatus: 'blocked' }, NOW, 'pressure'))
-      .toMatchObject({ eligible: false, reason: 'task-not-terminal' });
+  // risk: recovery data loss — a returned-blocked task gets recovery grace, not the shorter completed grace.
+  it('keeps a returned-blocked task inside recovery grace and reaps it afterwards', () => {
+    const recoveryPolicy = new AgentContainerPruneEligibilityPolicy(RETENTION, undefined, HOUR, 4 * HOUR);
+    const withinGrace = container({ finishedAtMs: NOW - 2 * HOUR });
+    const pastGrace = container({ finishedAtMs: NOW - 5 * HOUR });
+    const returnedBlocked = { status: 'found' as const, jobStatus: 'completed', taskStatus: 'blocked' };
+
+    expect(recoveryPolicy.assess(withinGrace, returnedBlocked, NOW, 'timer'))
+      .toMatchObject({ eligible: false, reason: 'finished-grace-not-met' });
+    expect(recoveryPolicy.assess(pastGrace, returnedBlocked, NOW, 'timer'))
+      .toMatchObject({ eligible: true, reason: 'eligible' });
+  });
+
+  // risk: recovery data loss — a returned-blocked task stays pinned while its job can still wake or run.
+  it.each([
+    ['parked', 'parked', 'job-parked'],
+    ['running', 'running', 'job-not-terminal'],
+  ] as const)('keeps a blocked task when the job is %s', (_label, jobStatus, reason) => {
+    expect(policy.assess(container({ finishedAtMs: NOW - 30 * RETENTION }), {
+      status: 'found', jobStatus, taskStatus: 'blocked',
+    }, NOW, 'timer')).toMatchObject({ eligible: false, reason });
   });
 
   // risk: data loss — failed is an explicitly terminal task state and may be cleaned after its grace.
@@ -418,6 +438,33 @@ describe('AgentContainerPruner protected-container boundary', () => {
 });
 
 describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
+  // risk: storage retention — one backup-retention pass runs once, sees the same low-disk state, and leaves dry runs read-only.
+  it('runs backup retention once per pass with dry-run and low-disk context', async() => {
+    const retention: AgentContainerRecoveryBackupRetentionPort = {
+      run: vi.fn(async() => ({ removedCount: 0, reclaimedBytes: 0, keptCount: 0, wouldDeleteCount: 0, wouldReclaimBytes: 0, rejectedCount: 0, failures: 0 })),
+    };
+    const { pruner } = makePruner({ recoveryBackupRetention: retention, readings: [snapshot(95), snapshot(95)] });
+
+    await pruner.runManualPass({ dryRun: true });
+
+    expect(retention.run).toHaveBeenCalledTimes(1);
+    expect(retention.run).toHaveBeenCalledWith({ dryRun: true, lowDisk: true, nowMs: NOW, passStartedAtMs: NOW });
+  });
+
+  // risk: reaper availability — an unavailable backup listing must not fail or block the container cleanup pass.
+  it('continues pruning when recovery-backup retention fails', async() => {
+    const retention: AgentContainerRecoveryBackupRetentionPort = {
+      run: vi.fn(async() => { throw new Error('guest listing unavailable') }),
+    };
+    const { pruner, logger } = makePruner({ recoveryBackupRetention: retention, readings: [snapshot(50), snapshot(50)] });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.status).toBe('completed');
+    expect(retention.run).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('continuing container prune'));
+  });
+
   // risk: resource exhaustion — NaN, negative, over-100%, or failed probes must never authorize pressure deletion.
   it('turns nonsense or invalid simulated disk usage into an explicit failure', async() => {
     expect(AgentContainerDiskUsageProbe.outcomeFromBytes(Number.NaN, 0)).toMatchObject({ ok: false });

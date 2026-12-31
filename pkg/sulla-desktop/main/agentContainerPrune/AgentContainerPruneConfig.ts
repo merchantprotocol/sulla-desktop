@@ -18,6 +18,10 @@ export const AGENT_CONTAINER_PRUNE_LOW_DISK_MAX_CONSECUTIVE_DEFERRALS = 3;
 export const AGENT_CONTAINER_PRUNE_RESULT_FILE = 'agent-container-prune-last-result.json';
 export const AGENT_CONTAINER_PRUNE_LOCK_FILE = 'agent-container-prune.lock';
 export const AGENT_CONTAINER_RECOVERY_BACKUP_BACKOFF_FILE = 'agent-container-recovery-backup-backoff.json';
+export const DEFAULT_AGENT_CONTAINER_RECOVERY_BACKUP_ROOT = '/mnt/data/sulla-agent-recovery-backups';
+export const DEFAULT_AGENT_CONTAINER_RECOVERY_BACKUP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
+export const DEFAULT_AGENT_CONTAINER_RECOVERY_BACKUP_MAX_TOTAL_BYTES = 2 * 1024 ** 3;
+export const DEFAULT_AGENT_CONTAINER_RECOVERY_BACKUP_PROTECTED_AGE_MS = 24 * 60 * 60 * 1_000;
 /** Initial backoff after a recovery-backup failure for the same stopped container run; doubles up to max. */
 export const DEFAULT_AGENT_CONTAINER_RECOVERY_BACKUP_INITIAL_BACKOFF_MS = 6 * 60 * 60 * 1_000;
 export const DEFAULT_AGENT_CONTAINER_RECOVERY_BACKUP_MAX_BACKOFF_MS = 24 * 60 * 60 * 1_000;
