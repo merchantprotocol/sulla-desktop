@@ -13,7 +13,7 @@ export type FilesBrowserOpenKind = 'folder' | 'editor' | 'media-preview' | 'deta
 export class FilesBrowserOpenDecision {
   constructor(
     private readonly previewRouter:FileDetailPreviewRouter,
-    private readonly editorTypeForPath:(path:string) => DocumentEditorTypeId | undefined,
+    private readonly editorTypeForPath:(path:string) => DocumentEditorTypeId | 'spreadsheet' | undefined,
   ) {}
 
   resolve(entry:Pick<DisplayEntry, 'folder' | 'path' | 'mime'>):FilesBrowserOpenKind {

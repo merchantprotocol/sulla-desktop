@@ -17,7 +17,7 @@
         <iframe v-else-if="quickLookUrl && quickLookEntry.mime === 'application/pdf'" :src="quickLookUrl" :title="quickLookEntry.name" sandbox="" />
         <div v-else class="quick-look-fallback"><span class="fi" :class="quickLookEntry.kindClass" v-html="quickLookEntry.icon" /><p v-if="quickLookError" role="alert">Preview could not load: {{ quickLookError }}</p><p v-else>Preview isn’t available for this item.</p></div>
         <footer><b>{{ quickLookEntry.name }}</b><span>{{ formatBytes(quickLookEntry.size) }} · {{ formatDate(quickLookEntry.updatedAt, true) }}</span></footer>
-        <button v-if="supportsDocumentEditor(quickLookEntry.path)" class="btn sm quick-look-open" type="button" @click="openQuickLookSelection">Open</button>
+        <button v-if="supportsDocumentEditor(quickLookEntry.path) || SpreadsheetFileType.formatForPath(quickLookEntry.path)" class="btn sm quick-look-open" type="button" @click="openQuickLookSelection">Open</button>
       </div>
       <button class="quick-look-nav next" type="button" aria-label="Next item" :disabled="quickLookIndex >= quickLookEntries.length - 1" @click="stepQuickLook(1)">›</button>
     </div>
@@ -74,6 +74,11 @@
     <form method="dialog" @submit.prevent="(namePrompt.allowEmpty || namePrompt.value.trim()) && settleNamePrompt(namePrompt.value)">
       <h2 id="name-prompt-title">{{ namePrompt.title }}</h2>
       <label class="folder-guidance-field">{{ namePrompt.label }}<input ref="nameInput" v-model="namePrompt.value" maxlength="255" spellcheck="false" autocomplete="off"></label>
+      <div v-if="namePrompt.spreadsheet" class="spreadsheet-format-choices" role="group" aria-label="Spreadsheet format">
+        <button type="button" :aria-pressed="namePrompt.format === 'xlsx'" @click="namePrompt.format = 'xlsx'"><b>.xlsx</b><span>Excel workbook</span></button>
+        <button type="button" :aria-pressed="namePrompt.format === 'csv'" @click="namePrompt.format = 'csv'"><b>.csv</b><span>Single sheet of values</span></button>
+      </div>
+      <p v-if="namePrompt.spreadsheet" class="spreadsheet-filename">{{ namePrompt.value || 'Untitled spreadsheet' }}.{{ namePrompt.format }}</p>
       <button class="btn" type="button" @click="settleNamePrompt(null)">Cancel</button>
       <button class="btn pri" type="submit" :disabled="!namePrompt.allowEmpty && !namePrompt.value.trim()">{{ namePrompt.confirm }}</button>
     </form>
@@ -99,6 +104,7 @@ import { computed } from 'vue';
 
 import ShareSheet from '../../ShareSheet.vue';
 import { supportsDocumentEditor } from '../../editor/editorTypes';
+import { SpreadsheetFileType } from '../../SpreadsheetFileType';
 import { injectFilesBrowser } from '../useFilesBrowser';
 
 const browser = injectFilesBrowser();
@@ -118,3 +124,6 @@ const { formatBytes, formatDate, timeAgo, fileGlyph, mimeFromName } = browser.fo
 </script>
 
 <style scoped src="./FilesBrowser.css"></style>
+<style scoped>
+.spreadsheet-format-choices{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0}.spreadsheet-format-choices button{display:flex;flex-direction:column;gap:4px;align-items:flex-start;padding:10px;border:1px solid var(--border-default);border-radius:8px;background:var(--bg-surface);color:var(--text-primary);text-align:left;cursor:pointer}.spreadsheet-format-choices button[aria-pressed=true]{border-color:var(--accent-primary);background:var(--bg-info)}.spreadsheet-format-choices b{font-size:13px}.spreadsheet-format-choices span,.spreadsheet-filename{color:var(--text-secondary);font-size:12px}.spreadsheet-filename{margin:0 0 12px}
+</style>

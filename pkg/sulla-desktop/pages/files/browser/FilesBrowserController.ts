@@ -5,6 +5,7 @@
 
 import { FileDetailPreviewRouter } from '../FileDetailPreviewRouter';
 import { documentEditorTypeIdForPath } from '../editor/editorTypes';
+import { SpreadsheetFileType } from '../SpreadsheetFileType';
 
 import { FilesBrowserCreation } from './FilesBrowserCreation';
 import { FilesBrowserDialogs } from './FilesBrowserDialogs';
@@ -103,7 +104,7 @@ export class FilesBrowserController {
     this.liveUpdates = new FilesBrowserLiveUpdates(this);
     this.search = new FilesBrowserSearch(this);
     this.folderLoader = new FilesBrowserFolderLoader(this);
-    this.openDecision = new FilesBrowserOpenDecision(new FileDetailPreviewRouter(), documentEditorTypeIdForPath);
+    this.openDecision = new FilesBrowserOpenDecision(new FileDetailPreviewRouter(), path => SpreadsheetFileType.formatForPath(path) ? 'spreadsheet' : documentEditorTypeIdForPath(path));
     this.navigation = new FilesBrowserNavigation(this);
     this.dragSnapshots = new FilesDragSnapshots(this);
     this.dragDrop = new FilesBrowserDragDrop(this);

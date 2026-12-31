@@ -337,7 +337,12 @@
     <template v-else-if="tabMode === 'paper'">
       <div class="flex-1 min-h-0 overflow-hidden">
         <DocumentPage
-          v-if="getTab(props.tabId)?.documentFile"
+          v-if="getTab(props.tabId)?.documentFile && !SpreadsheetFileType.formatForPath(getTab(props.tabId)!.documentFile!.path)"
+          :tab-id="props.tabId"
+          :document-file="getTab(props.tabId)!.documentFile!"
+        />
+        <FilesEditorPage
+          v-else-if="getTab(props.tabId)?.documentFile"
           :tab-id="props.tabId"
           :document-file="getTab(props.tabId)!.documentFile!"
         />
@@ -444,6 +449,7 @@ import { HiddenChatTabPageState } from './chat/HiddenChatTabPageState';
 import { isChatTabActivitySnapshot, type ChatTabActivitySnapshot } from '@pkg/shared/ChatTabActivity';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { BrowserTabViewCreation } from './BrowserTabViewCreation';
+import { SpreadsheetFileType } from './files/SpreadsheetFileType';
 
 // Tab bodies load on first use instead of with the agent window: each screen
 // is only rendered inside its own v-if branch below, so its code (and heavy
@@ -454,6 +460,7 @@ const AgentIntegrationDetail = lazyScreen(() => import('./AgentIntegrationDetail
 const AgentIntegrations = lazyScreen(() => import('./AgentIntegrations.vue'), 'AgentIntegrations');
 const FilesPage = lazyScreen(() => import('./FilesPage.vue'), 'FilesPage');
 const DocumentPage = lazyScreen(() => import('./DocumentPage.vue'), 'DocumentPage');
+const FilesEditorPage = lazyScreen(() => import('./files/FilesEditorPage.vue'), 'FilesEditorPage');
 const HistoryTab = lazyScreen(() => import('./HistoryTab.vue'), 'HistoryTab');
 const LabsPage = lazyScreen(() => import('./LabsPage.vue'), 'LabsPage');
 const CaptureStudioTab = lazyScreen(() => import('./capture-studio/CaptureStudioTab.vue'), 'CaptureStudioTab');
