@@ -1,0 +1,294 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Drives the real parent-side mirror, inbox, processor and abort scope between
+// loopback Mac links. Only the durable stores and parent delivery are fakes.
+
+import '../../Support/TestHomeEnv';
+
+import { describe, expect, it, vi } from 'vitest';
+
+import { RemoteJobInbox } from '../../../app/Services/remoteJobs/RemoteJobInbox';
+import { RemoteJobInboxProcessor } from '../../../app/Services/remoteJobs/RemoteJobInboxProcessor';
+import type { RemoteJobInboxRecord } from '../../../app/Services/remoteJobs/RemoteJobInboxRepository';
+import { RemoteJobMirror } from '../../../app/Services/remoteJobs/RemoteJobMirror';
+import { RemoteMirrorAbortScope } from '../../../app/Services/remoteJobs/RemoteMirrorAbortScope';
+import { LoopbackMacLink } from '../../../../main/macLink/LoopbackMacLink';
+import type { LinkEnvelope } from '../../../../main/macLink/MacLinkContract';
+
+vi.mock('electron', () => {
+  const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false };
+  return { default: { app }, app, safeStorage: {} };
+});
+vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
+
+const settle = async() => { for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve)) };
+const AT = '2026-12-30T00:00:00.000Z';
+
+/** The durable inbox rows; they outlive a mirror instance, like the table does. */
+class MemoryInbox {
+  rows: (RemoteJobInboxRecord & { done?: boolean })[] = [];
+  async insert(row: any) {
+    if (this.rows.some(r => r.peerDeviceId === row.peerDeviceId && r.envelopeId === row.envelopeId)) return false;
+    this.rows.push({ ...row, attempts: 0 });
+    return true;
+  }
+
+  async nextPerPeer(urgent: boolean, excluded: readonly string[] = []) {
+    const heads = new Map<string, RemoteJobInboxRecord>();
+    for (const row of this.rows) {
+      if (row.done || excluded.includes(row.peerDeviceId) || heads.has(row.peerDeviceId)) continue;
+      if (['job.stop', 'job.stopped'].includes(row.type) === urgent) heads.set(row.peerDeviceId, row);
+    }
+    return [...heads.values()];
+  }
+
+  async findResultParts() { return [] }
+  async markProcessed(id: string) { await this.markProcessedMany([id]) }
+  async markProcessedMany(ids: readonly string[]) { for (const row of this.rows) if (ids.includes(row.envelopeId)) row.done = true }
+  async markFailed() {}
+  async markFailedMany() {}
+}
+
+/** One parked parent on Mac P with one mirrored child running on Mac E. */
+function world(accepted = true) {
+  const parent = new LoopbackMacLink('P');
+  const executor = new LoopbackMacLink('E', 'iMac');
+  const other = new LoopbackMacLink('X', 'Other Mac');
+  LoopbackMacLink.connect(parent, executor);
+  LoopbackMacLink.connect(parent, other);
+  const atExecutor: LinkEnvelope[] = [];
+  executor.handle('jobs', envelope => { atExecutor.push(envelope) });
+
+  const link: any = {
+    localJobId: 'mirror-job', localTaskIndex: 0, role: 'mirror', peerDeviceId: 'E', peerDeviceName: 'iMac',
+    requestId: 'req-1', parentThreadId: 'thread-p', linkState: 'direct', lastCheckinAt: null,
+    remoteJobId: accepted ? 'job-e' : null, remoteTaskIndex: accepted ? 0 : null,
+    stopId: null, stopSentAt: null, stopReceipt: null,
+  };
+  const find = (match: boolean) => (match ? { ...link } : undefined);
+  const links = {
+    findByLocalTask: async(jobId: string, index: number) => find(jobId === link.localJobId && index === 0),
+    findByRequest:   async(peer: string, requestId: string) => find(peer === link.peerDeviceId && requestId === link.requestId),
+    findByRemoteJob: async(peer: string, jobId: string) => find(peer === link.peerDeviceId && jobId === link.remoteJobId),
+    setAccepted:     async(_j: string, _i: number, remoteJobId: string, index: number) => { link.remoteJobId ??= remoteJobId; link.remoteTaskIndex ??= index },
+    setLinkState:    async(peer: string, state: string) => { if (peer === link.peerDeviceId) link.linkState = state },
+    recordCheckin:   async(_j: string, _i: number, at: string) => { link.lastCheckinAt = at },
+    recordStopSent:  async(_j: string, _i: number, stopId: string, stopSentAt: string) => { Object.assign(link, { stopId, stopSentAt, stopReceipt: null }) },
+    recordStopReceipt: async(peer: string, _r: string, stopId: string, stopReceipt: unknown) => {
+      if (peer === link.peerDeviceId && stopId === link.stopId) link.stopReceipt = stopReceipt;
+    },
+    listForPeer: async(peer: string) => peer === link.peerDeviceId ? [{ ...link }] : [],
+    listMirrors: async() => [{ ...link }],
+  };
+
+  let job: any = {
+    jobId: 'mirror-job', status: 'running', createdAt: 0, parentChannel: 'sulla-desktop', parentThreadId: 'thread-p', results: [],
+    tasks: [{ agentId: 'worker', label: 'Remote worker', prompt: 'synthetic brief', status: 'running', runLocation: 'remote', depth: 1,
+      remote: { deviceId: 'E', requestId: 'req-1' } }],
+  };
+  const patchTask = (patch: object) => { job = { ...job, tasks: [{ ...job.tasks[0], ...patch }] } };
+  const jobs = {
+    getJob:        async() => structuredClone(job),
+    updateJobTask: async(_j: string, _i: number, patch: object) => { patchTask(patch); return job },
+    recordTaskReturn: async(_j: string, _i: number, accept: any) => {
+      patchTask({ result: accept.result, summary: accept.summary, status: accept.status, acceptedResult: accept.acceptedResult, returnedAt: 1 });
+      return job;
+    },
+    recordTaskCompletionOnce: async(_j: string, _i: number, completion: unknown) => {
+      if (job.tasks[0].completion) return false;
+      patchTask({ completion, status: 'error' });
+      return true;
+    },
+    completeJob: async(_j: string, results: unknown[]) => { job = { ...job, status: 'completed', results }; return job },
+  };
+  const states = {
+    mutateJob: async(_id: string, mutate: (current: any) => any) => {
+      const next = mutate(structuredClone(job));
+      if (next) job = next;
+      return next;
+    },
+    notifyPresentationChange: vi.fn(),
+  };
+  const delivery = { deliver: vi.fn(async() => true) };
+  const receipts = new Set<string>();
+  const messaging = {
+    appendRemoteCheckin: vi.fn(async(_j: string, _i: number, _p: string, checkinId: string, checkin: any) => {
+      if (receipts.has(checkinId)) return null;
+      receipts.add(checkinId);
+      return { checkinId, ...checkin };
+    }),
+    messagesForTask:       async() => [],
+    markMessagesDelivered: vi.fn(async() => {}),
+  };
+  const notifier = { notify: vi.fn(async() => {}) };
+  const runtime = { abortScopes: new Map<string, any>() };
+  const stops = { stopTask: vi.fn(async() => { patchTask({ status: 'stopped' }); return 'stopped' }) };
+  const inboxStore = new MemoryInbox();
+
+  const startMirror = async() => {
+    const mirror = new RemoteJobMirror({
+      link: parent, inbox: new RemoteJobInbox(inboxStore, parent), processor: new RemoteJobInboxProcessor(inboxStore),
+      links, jobs, states, messaging, delivery, notifier, runtime, stops,
+    } as any);
+    await mirror.start();
+    await settle();
+    return mirror;
+  };
+  const fromExecutor = async(type: string, body: object, id?: string, from = executor) => {
+    await from.send('P', 'jobs', type, { v: 1, ...body }, { ...(id ? { id } : {}), urgent: type === 'job.stopped' });
+    await settle();
+  };
+  const sent = (type: string) => atExecutor.filter(envelope => envelope.type === type);
+  return {
+    parent, link, links, runtime, delivery, messaging, notifier, stops, startMirror, fromExecutor, sent,
+    task: () => job.tasks[0], job: () => job,
+  };
+}
+
+const result = { remoteJobId: 'job-e', taskIndex: 0, status: 'completed', summary: 'done on the iMac', output: { answer: 42 }, returnedAt: AT };
+
+describe('parent mirror of a job running on another Mac', () => {
+  // Story: A result from the iMac wakes the local parked parent like a local child, exactly once
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC9 and AC10
+  // Catches: a resent result waking the parent twice, or the mirror staying "running"
+  it('delivers a remote result to the parent once, even when the other Mac sends it again', async() => {
+    const w = world();
+    await w.startMirror();
+
+    await w.fromExecutor('job.result', result, 'result-1');
+    await w.fromExecutor('job.result', result, 'result-1');
+    await w.fromExecutor('job.result', result, 'result-1-after-restart');
+
+    expect(w.delivery.deliver).toHaveBeenCalledTimes(1);
+    expect(w.job().status).toBe('completed');
+    expect(w.task().status).toBe('completed');
+    expect(JSON.stringify(w.job().results)).toContain('42');
+  });
+
+  // Story: Check-ins from the iMac reach the parent here, once each
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC9 and AC10
+  // Catches: check-ins being dropped, or the parent being notified again on a resend
+  it('notifies the parent once per remote check-in', async() => {
+    const w = world();
+    await w.startMirror();
+    const checkin = { remoteJobId: 'job-e', taskIndex: 0, checkinId: 'c-1', summary: 'halfway', at: AT };
+
+    await w.fromExecutor('job.checkin', checkin, 'c-1');
+    await w.fromExecutor('job.checkin', checkin, 'c-1-resent');
+
+    expect(w.notifier.notify).toHaveBeenCalledTimes(1);
+    expect(w.messaging.appendRemoteCheckin.mock.calls[0][4]).toMatchObject({ summary: 'halfway' });
+  });
+
+  // Story: Only the Mac running the job can report on it
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC12
+  // Catches: another paired Mac completing or stopping a mirror by guessing its job id
+  it('ignores a result and a stop sent by a different Mac', async() => {
+    const w = world();
+    await w.startMirror();
+    const third = new LoopbackMacLink('Y');
+    LoopbackMacLink.connect(w.parent, third);
+
+    await w.fromExecutor('job.result', result, 'forged-result', third);
+    await w.fromExecutor('job.stopped', { stopId: 's', remoteJobId: 'job-e', receivedAt: AT, stoppedAt: AT, partial: false }, 'forged-stop', third);
+
+    expect(w.delivery.deliver).not.toHaveBeenCalled();
+    expect(w.stops.stopTask).not.toHaveBeenCalled();
+    expect(w.task().status).toBe('running');
+  });
+
+  // Story: A message sent here reaches the remote agent
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC9
+  // Catches: send_job_message not leaving this Mac, or never being marked delivered
+  it('sends a parent message to the executing Mac and marks it delivered', async() => {
+    const w = world();
+    const mirror = await w.startMirror();
+
+    await mirror.sendMessage('mirror-job', 0, { id: 'm-1', message: 'change course' } as any, 'manager');
+    await settle();
+
+    expect(w.sent('job.message').map(e => e.body)).toEqual([expect.objectContaining({ remoteJobId: 'job-e', messageId: 'm-1', text: 'change course' })]);
+    expect(w.messaging.markMessagesDelivered).toHaveBeenCalledWith(['m-1'], expect.anything());
+  });
+
+  // Story: After a restart here the remote job is re-attached, never started a second time
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC10
+  // Catches: restart recovery launching an accepted job again on the other Mac
+  it('syncs an accepted remote job after a restart instead of spawning it again', async() => {
+    const w = world(true);
+    const first = await w.startMirror();
+    first.stop();
+    await w.startMirror();
+
+    expect(w.sent('job.spawn')).toHaveLength(0);
+    expect(w.sent('job.sync').length).toBeGreaterThan(0);
+    expect(w.task().status).toBe('running');
+  });
+
+  // Story: A launch interrupted by a restart still reaches the iMac, as one job
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC10
+  // Catches: an unaccepted spawn being forgotten, or resent under a new id that would run twice
+  it('resends an unaccepted spawn under its original request id', async() => {
+    const w = world(false);
+    const first = await w.startMirror();
+    first.stop();
+    await w.startMirror();
+
+    expect(w.sent('job.spawn').map(e => [e.id, (e.body as any).requestId])).toEqual([['req-1', 'req-1']]);
+  });
+
+  // Story: Stop reaches the remote job even while the launch has not been accepted, and survives a restart
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC11
+  // Catches: a stop dropped because there is no remote job id yet, or resent after restart as a different stop
+  it('sends an urgent stop before the other Mac has accepted, and replays the same stop after a restart', async() => {
+    const w = world(false);
+    const scope = new RemoteMirrorAbortScope('mirror-job', 0, w.links as any, w.parent);
+
+    scope.abortJob(); // what a parent stop cascade calls for every child job
+    await vi.waitFor(() => expect(w.sent('job.stop')).toHaveLength(1));
+
+    const [stop] = w.sent('job.stop');
+    expect(stop.urgent).toBe(true);
+    expect(stop.body).toMatchObject({ requestId: 'req-1', mode: 'now' });
+    expect((stop.body as any).remoteJobId).toBeUndefined();
+
+    await w.startMirror();
+    expect(w.sent('job.stop').map(e => e.id)).toEqual([stop.id]);
+    expect(w.sent('job.spawn')).toHaveLength(0);
+  });
+
+  // Story: The stop receipt from the iMac is recorded and the mirror shows stopped
+  // Asked: 2026-12-30 · Source: mockups/mac-to-mac.html frame 5; acceptance AC11
+  // Catches: the receipt being lost, or applying it sending a second stop back
+  it('records the stop receipt and stops the mirror without echoing a stop', async() => {
+    const w = world();
+    await w.startMirror();
+    w.runtime.abortScopes.get('mirror-job').abortTask(0);
+    await vi.waitFor(() => expect(w.sent('job.stop')).toHaveLength(1));
+
+    await w.fromExecutor('job.stopped', {
+      stopId: w.link.stopId, remoteJobId: 'job-e', requestId: 'req-1', receivedAt: AT, stoppedAt: AT, partial: true,
+    });
+
+    expect(w.link.stopReceipt).toMatchObject({ partial: true, durationMs: expect.any(Number) });
+    expect(w.task().status).toBe('stopped');
+    expect(w.sent('job.stop')).toHaveLength(1);
+  });
+
+  // Story: Unpairing the iMac stops showing its jobs as alive here
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC12
+  // Catches: a revoked Mac's job staying "running", or its late result still being accepted
+  it('ends the mirror when the other Mac is unpaired', async() => {
+    const w = world();
+    await w.startMirror();
+
+    w.parent.revoke('E');
+    await settle();
+
+    expect(w.task().status).toBe('lost');
+    expect(w.task().stateReason).toMatch(/revoked/);
+    expect(w.runtime.abortScopes.has('mirror-job')).toBe(false);
+  });
+});
