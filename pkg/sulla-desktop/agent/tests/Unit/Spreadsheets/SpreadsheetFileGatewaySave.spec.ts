@@ -1,83 +1,91 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /**
  * Story (Jonathon, 2026-12-30, Brief B · Spreadsheets, B11/B15): every spreadsheet save is a new
- * version, and a save made from a stale copy is refused. So a save always names the version it
- * started from, and workbook bytes never travel the text save route.
- * Skipped until SpreadsheetFileGateway exists.
+ * version, and a save made from a stale copy is refused instead of overwriting the newer one.
+ * Runs the real gateway, desktop port and main-process save handler; only Files HTTP is faked.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-interface SaveRequest { path: string; bytes: Uint8Array; baseVersionId?: string; message: string }
-interface Gateway { save(request: SaveRequest): Promise<unknown> }
-type GatewayClass = new (transport: unknown) => Gateway;
+import { SullaFilesIpcSpreadsheetHandlers } from '@pkg/main/SullaFilesIpcSpreadsheetHandlers';
+import { DesktopSpreadsheetFileIoPort } from '@pkg/pages/files/spreadsheet/io/DesktopSpreadsheetFileIoPort';
+import { SpreadsheetFileGateway } from '@pkg/pages/files/spreadsheet/io/SpreadsheetFileGateway';
 
-// @ts-ignore -- import.meta.glob is provided by Vitest
-const modules: Record<string, Record<string, unknown>> = import.meta.glob(
-  '../../../../pages/files/spreadsheet/io/**/SpreadsheetFileGateway.ts', { eager: true });
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: {} }));
+vi.mock('@pkg/window/agentWindowTrust', () => ({ isAgentWindowSender: () => true }));
+vi.mock('@pkg/main/sullaFilesClient', () => ({ FilesApiError: class extends Error {} }));
 
-/** Stands in for whatever the gateway is given to reach Files, and records every call. */
-class RecordingTransport {
-  readonly calls: { method: string; args: unknown[] }[] = [];
+const id = (digit: number) => `${ String(digit).repeat(8) }-1111-4111-8111-111111111111`;
+const OPENED = id(3);
+const NEWER = id(4);
+const SAVED = id(5);
+const fileRef = { fileId: id(1), collectionId: id(2), path: 'Budget/q1.xlsx' };
+// Not valid UTF-8, so a text route would corrupt it.
+const bytes = Uint8Array.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0xfe, 0x80]);
 
-  get proxy(): unknown {
-    return new Proxy({}, {
-      get: (_target, property) => property === 'then'
-        ? undefined
-        : (...args: unknown[]) => {
-          this.calls.push({ method: String(property), args });
+/** A gateway wired to the real desktop save path, answering each upload with one Files reply. */
+class SavePath {
+  readonly requests: { url: URL; init: { method?: string; body?: unknown } }[] = [];
+  readonly gateway: SpreadsheetFileGateway;
 
-          return Promise.resolve({});
+  constructor(status: number, reply: Record<string, unknown>) {
+    const handlers = new Map<string, (event: unknown, input: unknown) => unknown>();
+    const api = {
+      client: {
+        request: (endpoint: string, init: { method?: string; body?: unknown }) => {
+          this.requests.push({ url: new URL(endpoint, 'https://files.invalid'), init });
+
+          return Promise.resolve(new Response(JSON.stringify(reply), { status }));
         },
+      },
+    };
+    const mainFrame = {};
+    const event = { sender: { id: 1, mainFrame }, senderFrame: mainFrame };
+
+    new SullaFilesIpcSpreadsheetHandlers(api as any).register({
+      handle: (channel: string, listener: any) => { handlers.set(channel, listener) },
     });
+    const ipc = { invoke: async(channel: string, input: unknown) => handlers.get(channel)!(event, input) };
+
+    this.gateway = new SpreadsheetFileGateway(new DesktopSpreadsheetFileIoPort(ipc as any));
   }
 
-  get usedTextRoute(): boolean {
-    return this.calls.some(call => call.method === 'saveContent' || call.args.includes('sulla-files:save-content'));
-  }
-
-  /** Calls that hand over these exact bytes, as binary. */
-  carrying(bytes: Uint8Array) {
-    return this.calls.filter(call => this.values(call.args).some(value =>
-      value instanceof Uint8Array && Buffer.from(value).equals(Buffer.from(bytes))));
-  }
-
-  values(value: unknown): unknown[] {
-    if (value === null || typeof value !== 'object' || value instanceof Uint8Array) return [value];
-
-    return Object.values(value).flatMap(item => this.values(item));
+  save(baseVersionId: string) {
+    return this.gateway.save({ fileRef, bytes, baseVersionId, message: 'Edited one cell' });
   }
 }
 
-describe.skipIf(Object.keys(modules).length === 0)('SpreadsheetFileGateway save', () => {
-  // Not valid UTF-8, so a text route would corrupt it.
-  const bytes = Uint8Array.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0xfe, 0x80]);
-  const request = { path: 'Budget/q1.xlsx', bytes, message: 'Edited one cell' };
-  const gateway = (transport: RecordingTransport) => {
-    const type = Object.values(modules)[0].SpreadsheetFileGateway as GatewayClass;
+describe('spreadsheet save path', () => {
+  it('uploads the exact bytes against the opened version and returns the new one', async() => {
+    const path = new SavePath(201, { current_version_id: SAVED });
 
-    return new type(transport.proxy);
-  };
+    await expect(path.save(OPENED)).resolves.toEqual({ version: SAVED });
 
-  it('sends the exact bytes with the base version, never over the text route', async() => {
-    const transport = new RecordingTransport();
+    expect(path.requests).toHaveLength(1);
+    const { url, init } = path.requests[0];
 
-    // The stub answers with an empty object; only what was sent is under test.
-    await gateway(transport).save({ ...request, baseVersionId: 'version-1' }).catch(() => undefined);
-
-    const sent = transport.carrying(bytes);
-
-    expect(sent).toHaveLength(1);
-    expect(transport.values(sent[0].args)).toContain('version-1');
-    expect(transport.usedTextRoute).toBe(false);
+    expect([init.method, url.pathname]).toEqual(['PUT', '/v1/files/upload']);
+    expect(url.searchParams.get('baseVersionId')).toBe(OPENED);
+    expect(Buffer.from(init.body as Uint8Array).equals(Buffer.from(bytes))).toBe(true);
   });
 
-  it.each([undefined, ''])('refuses a save whose base version is %j and sends nothing', async(baseVersionId) => {
-    const transport = new RecordingTransport();
-    const outcome = await gateway(transport).save({ ...request, baseVersionId })
-      .then(value => value as { ok?: boolean } | undefined, () => ({ ok: false }));
+  it.each([undefined, ''])('refuses a save whose base version is %j and uploads nothing', async(baseVersionId) => {
+    const path = new SavePath(201, { current_version_id: SAVED });
 
-    expect(outcome?.ok).toBe(false);
-    expect(transport.carrying(bytes)).toHaveLength(0);
-    expect(transport.usedTextRoute).toBe(false);
+    await expect(path.save(baseVersionId as string)).rejects.toThrow();
+    expect(path.requests).toHaveLength(0);
+  });
+
+  it('reports a stale save as a conflict and never retries over the newer version', async() => {
+    // The body FileContentWriteRoutes sends for a stale upload.
+    const path = new SavePath(409, {
+      code:             'VERSION_CONFLICT',
+      error:            'The Files version this upload was based on is no longer current.',
+      currentVersionId: NEWER,
+    });
+
+    await expect(path.save(OPENED)).resolves.toEqual({ conflict: { currentVersion: NEWER } });
+    await expect(path.save(OPENED)).resolves.toEqual({ conflict: { currentVersion: NEWER } });
+
+    expect(path.requests.map(request => request.url.searchParams.get('baseVersionId'))).toEqual([OPENED, OPENED]);
   });
 });
