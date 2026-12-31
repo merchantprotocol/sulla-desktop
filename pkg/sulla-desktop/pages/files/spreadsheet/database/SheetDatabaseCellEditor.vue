@@ -72,6 +72,7 @@ watch(() => [props.value, props.column.id], () => {
 }, { immediate:true });
 
 function commitText():void {
+  if (!textDraft.value.trim()) { emit('commit', { type:'empty' }); return; }
   if (props.column.type === 'person') emit('commit', { type:'person', text:`${agentAssignee.value ? 'agent:' : ''}${textDraft.value.replace(/^agent:/i, '')}` });
   else if (props.column.type === 'url') emit('commit', { type:'url', text:textDraft.value });
   else if (props.column.type === 'contact') emit('commit', { type:'contact', text:textDraft.value });
@@ -80,18 +81,22 @@ function commitText():void {
 
 function commitNumber():void {
   const number = Number(textDraft.value);
-  if (!textDraft.value.trim() || !Number.isFinite(number)) return;
+  if (!textDraft.value.trim()) { emit('commit', { type:'empty' }); return; }
+  if (!Number.isFinite(number)) return;
   emit('commit', props.column.type === 'currency' ? { type:'currency', value:number } : { type:'number', value:number });
 }
 
 function commitDate():void {
-  if (!textDraft.value) return;
-  const iso = props.column.options.withTime ? new Date(textDraft.value).toISOString() : `${textDraft.value}T00:00:00.000Z`;
+  if (!textDraft.value) { emit('commit', { type:'empty' }); return; }
+  const parsed = props.column.options.withTime ? new Date(textDraft.value) : new Date(`${textDraft.value}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime())) return;
+  const iso = parsed.toISOString();
   emit('commit', { type:'date', iso });
 }
 
 function commitStatus(event:Event):void {
   const optionId = (event.target as HTMLSelectElement).value;
+  if (!optionId) { emit('commit', { type:'empty' }); return; }
   const option = props.column.options.statusOptions?.find(candidate => candidate.id === optionId);
   if (option) emit('commit', { type:'status', optionId:option.id, label:option.label });
 }

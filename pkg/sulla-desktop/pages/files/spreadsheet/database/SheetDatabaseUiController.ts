@@ -60,7 +60,8 @@ export class SheetDatabaseUiController {
       if (value.type !== 'link') return false;
       return this.apply([{ op:'set-links', sheetId:this.sheetId, columnId:column.id, rowId, toRowIds:value.rowIds }]);
     }
-    return this.apply([{ op:'update-row', sheetId:this.sheetId, rowId, values:{ [column.id]:value } }]);
+    if (column.type === 'rollup') return false;
+    return this.apply([{ op:'update-row', sheetId:this.sheetId, rowId, values:{ [column.id]:this.inputValue(value) } }]);
   }
 
   setLinks(rowId:string, column:SheetDbColumn, rowIds:readonly string[]):boolean {
@@ -69,9 +70,7 @@ export class SheetDatabaseUiController {
   }
 
   addRow():boolean {
-    const values:Record<string, unknown> = {};
-    for (const column of this.columns()) values[column.id] = { type:'empty' } satisfies SheetDbCellValue;
-    return this.apply([{ op:'add-row', sheetId:this.sheetId, values }]);
+    return this.apply([{ op:'add-row', sheetId:this.sheetId, values:{} }]);
   }
 
   backlinkRows(rowId:string):readonly { sheetId:string; columnId:string; columnName:string; rows:readonly SheetDbRow[] }[] {
@@ -89,5 +88,18 @@ export class SheetDatabaseUiController {
 
   private apply(operations:readonly SheetDbOperation[]):boolean {
     return this.run(operations);
+  }
+
+  private inputValue(value:SheetDbCellValue):unknown {
+    if (value.type === 'empty') return null;
+    if (value.type === 'invalid') return value.raw;
+    if (value.type === 'text' || value.type === 'url' || value.type === 'contact' || value.type === 'person') return value.text;
+    if (value.type === 'number' || value.type === 'currency') return value.value;
+    if (value.type === 'status') return value.optionId;
+    if (value.type === 'date') return value.iso;
+    if (value.type === 'checkbox') return value.checked;
+    if (value.type === 'files') return value.paths;
+    if (value.type === 'rollup') return value.value;
+    return null;
   }
 }

@@ -31,7 +31,9 @@
                 <div v-if="menuColumnId === column.id" class="database-column-menu" role="menu">
                   <span class="database-menu-label">Change type</span>
                   <button v-for="item in columnTypes" :key="item.type" type="button" role="menuitem" @click="changeColumnType(column, item.type)">{{ item.icon }} {{ item.label }}</button>
+                  <button type="button" role="menuitem" @click="openColumnConfig(column, column.type)">Rename column…</button>
                   <button v-if="column.type === 'status'" type="button" role="menuitem" @click="openColumnConfig(column, 'status')">Edit status options…</button>
+                  <button v-if="column.type === 'date'" type="button" role="menuitem" @click="openColumnConfig(column, 'date')">Date settings…</button>
                   <button v-if="column.type === 'link'" type="button" role="menuitem" @click="openColumnConfig(column, 'link')">Choose linked sheet…</button>
                   <button v-if="column.type === 'rollup'" type="button" role="menuitem" @click="openColumnConfig(column, 'rollup')">Configure rollup…</button>
                   <button class="database-danger" type="button" role="menuitem" @click="deleteColumn(column)">Delete column</button>
@@ -75,7 +77,7 @@
           </div>
           <button type="button" aria-label="Close" @click="closeDialog">×</button>
         </header>
-        <label v-if="!configColumn" class="database-form-field">
+        <label class="database-form-field">
           <span>Column name</span>
           <input v-model="newColumnName" maxlength="120" placeholder="Column name" />
         </label>
@@ -112,11 +114,12 @@
         </template>
 
         <label v-if="effectiveType === 'currency'" class="database-form-field"><span>Currency</span><select v-model="currency"><option v-for="code in currencyCodes" :key="code" :value="code">{{ code }}</option></select></label>
+        <label v-if="effectiveType === 'date'" class="database-check-line"><input v-model="withTime" type="checkbox" /> Include time of day</label>
         <label v-if="effectiveType === 'contact'" class="database-form-field"><span>Contact type</span><select v-model="contactKind"><option value="either">Phone or email</option><option value="phone">Phone</option><option value="email">Email</option></select></label>
 
         <footer class="database-dialog-footer">
           <button type="button" @click="closeDialog">Cancel</button>
-          <button type="button" class="database-primary" @click="saveDialog">{{ configColumn ? 'Save changes' : 'Add column' }}</button>
+          <button type="button" class="database-primary" :disabled="!dialogValid" @click="saveDialog">{{ configColumn ? 'Save changes' : 'Add column' }}</button>
         </footer>
       </section>
     </div>
@@ -141,11 +144,13 @@
               <span class="database-row-field-label"><span>{{ typeIcon(column.type) }}</span>{{ column.name }}</span>
               <div class="database-row-field-value">
                 <SheetDatabaseCellEditor
-                  :column="column"
-                  :value="openedRow?.values[column.id]"
-                  :database="database"
+                  v-if="rowEditingColumnId === column.id"
+                  :column="column" :value="openedRow?.values[column.id]" :database="database"
                   @commit="saveRowCell(column, $event)"
                 />
+                <button v-else type="button" class="database-row-value-button" @click="rowEditingColumnId = column.id">
+                  <SheetDatabaseCellView :column="column" :value="openedRow?.values[column.id]" @open-row="openRow" />
+                </button>
                 <small v-if="column.type === 'rollup'">Calculated from linked rows</small>
               </div>
             </div>
@@ -205,7 +210,6 @@ const props = defineProps<{
   revision:number;
   applyOperations:(operations:readonly SheetDbOperation[]) => boolean;
 }>();
-const emit = defineEmits<{ 'open-row':[sheetId:string, rowId:string] }>();
 const presenter = new SheetDatabaseCellPresenter();
 const columnTypes:readonly { type:SheetDbColumnType; label:string; icon:string }[] = [
   { type:'text', label:'Text', icon:'T' }, { type:'number', label:'Number', icon:'#' },
@@ -225,6 +229,7 @@ const linkTargetSheetId = ref('');
 const allowMultiple = ref(true);
 const currency = ref('USD');
 const contactKind = ref<NonNullable<SheetDbColumnOptions['contactKind']>>('either');
+const withTime = ref(false);
 const rollupLinkColumnId = ref('');
 const rollupTargetColumnId = ref('');
 const rollupAggregate = ref<NonNullable<SheetDbColumnOptions['rollupAggregate']>>('count');
@@ -232,11 +237,12 @@ const statusOptionsDraft = ref<SheetDbStatusOption[]>([]);
 const configColumn = ref<SheetDbColumn | undefined>();
 const configType = ref<SheetDbColumnType>('text');
 const activeEdit = ref<{ rowId:string; columnId:string } | undefined>();
+const rowEditingColumnId = ref('');
 const openedSheetId = ref('');
 const openedRowId = ref('');
 
-const ui = computed(() => new SheetDatabaseUiController(props.database, props.sheetId, props.actor, props.applyOperations));
-const table = computed(() => props.database.schema().tables.find(candidate => candidate.sheetId === props.sheetId));
+const ui = computed(() => { void props.revision; return new SheetDatabaseUiController(props.database, props.sheetId, props.actor, props.applyOperations); });
+const table = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === props.sheetId); });
 const columns = computed(() => ui.value.columns());
 const rows = computed(() => ui.value.rows());
 const targetTables = computed(() => props.database.schema().tables.filter(candidate => candidate.sheetId !== props.sheetId));
@@ -247,9 +253,15 @@ const rollupTargetColumns = computed(() => {
   return target?.columns ?? [];
 });
 const effectiveType = computed(() => configColumn.value ? configType.value : newColumnType.value);
-const openedRow = computed(() => openedSheetId.value && openedRowId.value ? props.database.getRow(openedSheetId.value, openedRowId.value) : null);
-const rowTable = computed(() => props.database.schema().tables.find(candidate => candidate.sheetId === openedSheetId.value));
-const rowUi = computed(() => openedSheetId.value ? new SheetDatabaseUiController(props.database, openedSheetId.value, props.actor, props.applyOperations) : undefined);
+const dialogValid = computed(() => {
+  if (!newColumnName.value.trim()) return false;
+  if (effectiveType.value === 'link' && !linkTargetSheetId.value) return false;
+  if (effectiveType.value === 'rollup' && (!rollupLinkColumnId.value || !rollupTargetColumnId.value)) return false;
+  return true;
+});
+const openedRow = computed(() => { void props.revision; return openedSheetId.value && openedRowId.value ? props.database.getRow(openedSheetId.value, openedRowId.value) : null; });
+const rowTable = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === openedSheetId.value); });
+const rowUi = computed(() => { void props.revision; return openedSheetId.value ? new SheetDatabaseUiController(props.database, openedSheetId.value, props.actor, props.applyOperations) : undefined; });
 const rowColumns = computed(() => rowTable.value?.columns ?? []);
 const summaryColumns = computed(() => rowColumns.value.filter(column => column.primary || column.type === 'status' || column.type === 'person').slice(0, 3));
 const rowTitle = computed(() => {
@@ -257,7 +269,7 @@ const rowTitle = computed(() => {
   return primary && openedRow.value ? presenter.text(openedRow.value.values[primary.id], primary) || `Row ${openedRow.value.rowIndex + 1}` : 'Row details';
 });
 const backlinks = computed(() => openedRowId.value ? rowUi.value?.backlinkRows(openedRowId.value) ?? [] : []);
-const rowActivity = computed(() => openedRowId.value ? props.database.activity(openedSheetId.value, openedRowId.value) : []);
+const rowActivity = computed(() => { void props.revision; return openedRowId.value ? props.database.activity(openedSheetId.value, openedRowId.value) : []; });
 
 watch(() => [props.sheetId, props.revision], () => {
   if (openedSheetId.value === props.sheetId && !props.database.getRow(openedSheetId.value, openedRowId.value)) closeRow();
@@ -268,15 +280,15 @@ function sheetName(sheetId:string):string { return props.sheets.find(sheet => sh
 function isEditing(rowId:string, columnId:string):boolean { return activeEdit.value?.rowId === rowId && activeEdit.value.columnId === columnId; }
 function editCell(rowId:string, columnId:string):void { activeEdit.value = { rowId, columnId }; }
 function saveCell(rowId:string, column:SheetDbColumn, value:SheetDbCellValue):void { if (ui.value.updateCell(rowId, column, value)) activeEdit.value = undefined; }
-function saveRowCell(column:SheetDbColumn, value:SheetDbCellValue):void { if (openedRowId.value && rowUi.value?.updateCell(openedRowId.value, column, value)) activeEdit.value = undefined; }
+function saveRowCell(column:SheetDbColumn, value:SheetDbCellValue):void { if (openedRowId.value && rowUi.value?.updateCell(openedRowId.value, column, value)) rowEditingColumnId.value = ''; }
 function openRow(sheetId:string, rowId:string):void {
   if (!sheetId || !rowId || !props.database.getRow(sheetId, rowId)) return;
   openedSheetId.value = sheetId;
   openedRowId.value = rowId;
   activeEdit.value = undefined;
-  emit('open-row', sheetId, rowId);
+  rowEditingColumnId.value = '';
 }
-function closeRow():void { openedRowId.value = ''; openedSheetId.value = ''; activeEdit.value = undefined; }
+function closeRow():void { openedRowId.value = ''; openedSheetId.value = ''; activeEdit.value = undefined; rowEditingColumnId.value = ''; }
 function rowLabel(sheetId:string, row:SheetDbRow):string {
   const tableForRow = props.database.schema().tables.find(candidate => candidate.sheetId === sheetId);
   const column = tableForRow?.columns.find(candidate => candidate.primary) ?? tableForRow?.columns[0];
@@ -301,6 +313,7 @@ function aggregateLabel(value:NonNullable<SheetDbColumnOptions['rollupAggregate'
 
 function openColumnConfig(column:SheetDbColumn, type:SheetDbColumnType):void {
   configColumn.value = column;
+  newColumnName.value = column.name;
   configType.value = type;
   statusOptionsDraft.value = (column.options.statusOptions ?? []).map(option => ({ ...option }));
   linkTargetSheetId.value = column.options.linkTargetSheetId ?? '';
@@ -308,6 +321,7 @@ function openColumnConfig(column:SheetDbColumn, type:SheetDbColumnType):void {
   rollupLinkColumnId.value = column.options.rollupLinkColumnId ?? linkColumns.value[0]?.id ?? '';
   rollupTargetColumnId.value = column.options.rollupTargetColumnId ?? '';
   rollupAggregate.value = column.options.rollupAggregate ?? 'count';
+  withTime.value = column.options.withTime ?? false;
   menuColumnId.value = '';
 }
 function addStatusOption():void { statusOptionsDraft.value.push({ id:globalThis.crypto.randomUUID(), label:'New option', color:'#3b82f6' }); }
@@ -321,6 +335,7 @@ function statusDefaults():SheetDbStatusOption[] {
 function columnOptions(type:SheetDbColumnType):SheetDbColumnOptions {
   if (type === 'status') return { statusOptions:statusOptionsDraft.value.length ? statusOptionsDraft.value : statusDefaults() };
   if (type === 'currency') return { currency:currency.value, decimals:2 };
+  if (type === 'date') return { withTime:withTime.value };
   if (type === 'link') return { linkTargetSheetId:linkTargetSheetId.value, allowMultiple:allowMultiple.value };
   if (type === 'rollup') return { rollupLinkColumnId:rollupLinkColumnId.value, rollupTargetColumnId:rollupTargetColumnId.value, rollupAggregate:rollupAggregate.value };
   if (type === 'contact') return { contactKind:contactKind.value };
@@ -329,13 +344,13 @@ function columnOptions(type:SheetDbColumnType):SheetDbColumnOptions {
 function saveDialog():void {
   const options = columnOptions(effectiveType.value);
   const saved = configColumn.value
-    ? ui.value.updateColumn(configColumn.value.id, { type:effectiveType.value, options })
+    ? ui.value.updateColumn(configColumn.value.id, { name:newColumnName.value.trim(), type:effectiveType.value, options })
     : Boolean(newColumnName.value.trim()) && ui.value.addColumn({ name:newColumnName.value.trim(), type:effectiveType.value, options });
   if (saved) closeDialog();
 }
 function changeColumnType(column:SheetDbColumn, type:SheetDbColumnType):void {
   menuColumnId.value = '';
-  if (type === 'status' || type === 'link' || type === 'rollup') { openColumnConfig({ ...column, type }, type); return; }
+  if (type === 'status' || type === 'date' || type === 'link' || type === 'rollup') { openColumnConfig({ ...column, type }, type); return; }
   ui.value.updateColumn(column.id, { type, options:columnOptions(type) });
 }
 function deleteColumn(column:SheetDbColumn):void { menuColumnId.value = ''; if (window.confirm(`Delete the ${column.name} column and its values?`)) ui.value.deleteColumn(column.id); }
@@ -355,6 +370,6 @@ function closeDialog():void { showAddColumn.value = false; configColumn.value = 
 .database-expand-head,.database-expand-cell{width:48px}.database-expand-cell{display:flex;align-items:center;gap:5px;color:var(--text-secondary);font-size:10px}.database-expand-cell button{padding:2px 5px}.database-column-heading{position:relative;display:flex;align-items:center;gap:7px;min-width:125px}.database-column-icon{display:inline-grid;width:19px;height:19px;flex:0 0 auto;place-items:center;border-radius:5px;color:var(--text-secondary);background:var(--bg-surface);font-size:10px}.database-column-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.database-column-heading>button{margin-left:auto;padding:1px 5px;color:var(--text-secondary)}.database-add-head,.database-add-cell{min-width:42px!important;width:42px}.database-column-menu{position:absolute;z-index:10;top:calc(100% + 7px);left:0;display:flex;width:224px;max-height:360px;flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:9px;padding:5px;background:var(--bg-surface);box-shadow:var(--shadow-md,0 8px 28px rgb(15 23 42 / 16%))}.database-column-menu button{border:0;border-radius:5px;padding:7px 8px;color:var(--text-primary);background:transparent;text-align:left;font-size:12px;cursor:pointer}.database-column-menu button:hover{background:var(--bg-surface-hover)}.database-menu-label{padding:6px 8px;color:var(--text-secondary);font-size:10px;text-transform:uppercase;letter-spacing:.08em}.database-column-menu .database-danger{margin-top:4px;border-top:1px solid var(--border-default);color:var(--status-error)}
 .database-cell{padding:5px 8px!important}.database-cell-hit-area{display:block;width:100%;min-height:28px;border:0;border-radius:5px;padding:4px 5px;color:inherit;background:transparent;text-align:left;cursor:text}.database-cell-hit-area:hover{background:var(--bg-surface-hover)}.database-cell-editing{min-width:190px!important;background:var(--bg-surface-hover)}.database-empty-row td{text-align:center;color:var(--text-secondary);padding:25px}
 .database-dialog-backdrop,.database-card-backdrop{position:absolute;z-index:20;inset:0;display:grid;place-items:center;padding:18px;background:rgb(18 25 36 / 28%);backdrop-filter:blur(4px)}.database-column-dialog{display:flex;width:min(560px,100%);max-height:min(760px,calc(100% - 20px));flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:14px;padding:18px;background:var(--bg-surface);box-shadow:var(--shadow-lg,0 24px 70px rgb(15 23 42 / 25%))}.database-dialog-header{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px}.database-dialog-header h2{margin:5px 0 0;font-size:20px;font-weight:600}.database-dialog-header>button,.database-row-card-header>button{border:1px solid var(--border-default);border-radius:8px;padding:4px 10px;color:var(--text-secondary);background:var(--bg-surface);font-size:22px;cursor:pointer}.database-eyebrow{color:var(--text-secondary);font-size:10px;font-weight:700;letter-spacing:.13em}.database-form-field{display:flex;flex-direction:column;gap:6px;margin:10px 0;color:var(--text-secondary);font-size:12px}.database-form-field input,.database-form-field select,.database-status-option-editor input:not([type=color]){min-width:0;border:1px solid var(--border-default);border-radius:7px;padding:8px;color:var(--text-primary);background:var(--bg-surface);font:inherit}.database-form-field small{color:var(--text-secondary)}.database-check-line{display:flex;align-items:center;gap:7px;margin-top:6px}.database-type-picker{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin:8px 0}.database-type-picker button{display:flex;align-items:center;gap:10px;border:1px solid transparent;border-radius:8px;padding:9px;color:var(--text-primary);background:transparent;text-align:left;cursor:pointer}.database-type-picker button:hover,.database-type-picker button.selected{border-color:var(--border-focus);background:var(--bg-surface-hover)}.database-type-picker button>span{display:grid;width:26px;height:26px;place-items:center;border:1px solid var(--border-default);border-radius:7px;background:var(--bg-surface)}.database-type-picker b{font-size:12px;font-weight:500}.database-config-box{margin-top:10px;border:1px solid var(--border-default);border-radius:9px;padding:11px}.database-config-box h3{margin:0 0 9px;font-size:13px}.database-status-option-editor{display:flex;align-items:center;gap:8px;margin:6px 0}.database-status-option-editor input:not([type=color]){flex:1}.database-status-option-editor input[type=color]{width:30px;height:30px;border:0;background:transparent}.database-status-option-editor button,.database-add-option{border:0;border-radius:6px;padding:6px;color:var(--text-secondary);background:var(--bg-surface-hover);cursor:pointer}.database-add-option{margin-top:6px}.database-dialog-footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px;border-top:1px solid var(--border-default);padding-top:12px}.database-dialog-footer button{border:1px solid var(--border-default);border-radius:7px;padding:7px 11px;color:var(--text-primary);background:var(--bg-surface);cursor:pointer}.database-dialog-footer .database-primary{border-color:var(--accent-primary);color:var(--text-on-accent,white);background:var(--accent-primary);font-weight:600}
-.database-row-card{display:flex;width:min(980px,100%);max-height:calc(100% - 20px);flex-direction:column;overflow:hidden;border:1px solid var(--border-default);border-radius:14px;background:var(--bg-surface);box-shadow:var(--shadow-lg,0 24px 70px rgb(15 23 42 / 25%))}.database-row-card-header{display:flex;flex:0 0 auto;align-items:flex-start;justify-content:space-between;gap:16px;border-bottom:1px solid var(--border-default);padding:18px 22px}.database-row-card-header h2{margin:5px 0 8px;font-size:22px;line-height:1.2}.database-row-card-summary{display:flex;flex-wrap:wrap;gap:8px}.database-row-card-body{display:grid;min-height:0;grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr);overflow:auto}.database-row-fields{min-width:0;padding:14px 22px}.database-row-field{display:grid;grid-template-columns:minmax(100px,160px) minmax(0,1fr);gap:12px;border-bottom:1px solid var(--border-default);padding:10px 0}.database-row-field-label{display:flex;align-items:center;gap:8px;color:var(--text-secondary);font-size:12px}.database-row-field-value{min-width:0}.database-row-field-value>small{display:block;margin-top:5px;color:var(--text-secondary);font-size:10px}.database-related-records{margin-top:16px}.database-related-records h3,.database-activity-panel h3{display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:13px}.database-related-records h3 span{color:var(--text-secondary);font-size:11px}.database-related-link{display:flex;width:100%;align-items:center;gap:8px;border:0;border-bottom:1px solid var(--border-default);padding:9px 3px;color:var(--text-primary);background:transparent;text-align:left;cursor:pointer}.database-related-link:hover{color:var(--accent-primary)}.database-activity-panel{min-width:0;border-left:1px solid var(--border-default);padding:16px;background:var(--bg-surface-hover)}.database-activity-panel h3{margin-bottom:15px}.database-activity-panel h3 span{color:var(--text-secondary);font-size:10px;font-weight:400}.database-activity-empty{color:var(--text-secondary);font-size:12px}.database-activity-entry{display:grid;grid-template-columns:30px minmax(0,1fr);gap:8px;margin:12px 0}.database-activity-avatar{display:grid;width:28px;height:28px;place-items:center;border:1px solid var(--border-default);border-radius:50%;color:var(--text-primary);background:var(--bg-surface);font-size:10px;font-weight:700}.database-activity-avatar.agent{border-radius:8px;color:var(--accent-primary)}.database-activity-entry b{font-size:12px}.database-activity-entry time{display:block;margin-top:2px;color:var(--text-secondary);font-size:10px}.database-activity-entry p{margin:6px 0 0;border:1px solid var(--border-default);border-radius:8px;padding:8px;color:var(--text-primary);background:var(--bg-surface);font-size:12px;line-height:1.45}.database-agent-badge{margin-left:5px;border-radius:99px;padding:2px 5px;color:var(--accent-primary);background:var(--bg-surface);font-size:9px}
-@media (max-width:650px){.database-grid-toolbar{align-items:flex-start;flex-direction:column;gap:8px;padding:9px 10px}.database-grid-actions{width:100%}.database-grid-actions button{flex:1}.database-table th,.database-table td{min-width:130px;padding:7px 8px}.database-table th:first-child,.database-table td:first-child{min-width:42px;max-width:42px}.database-card-backdrop{position:fixed;z-index:100;display:block;overflow:auto;padding:0;background:var(--bg-surface);backdrop-filter:none}.database-row-card{position:fixed;inset:0;width:auto;max-height:none;border:0;border-radius:0;box-shadow:none}.database-row-card-header{position:sticky;z-index:2;top:0;padding:22px 18px 14px;background:var(--bg-surface)}.database-row-card-header h2{font-size:20px}.database-row-card-body{display:flex;flex-direction:column;overflow:visible}.database-row-fields{padding:10px 18px 22px}.database-row-field{grid-template-columns:minmax(82px,105px) minmax(0,1fr);gap:9px}.database-activity-panel{border-top:1px solid var(--border-default);border-left:0;padding:14px 18px 32px}.database-dialog-backdrop{position:fixed;z-index:100;padding:10px;background:rgb(18 25 36 / 30%)}.database-column-dialog{max-height:calc(100% - 12px);padding:14px}.database-type-picker{grid-template-columns:1fr 1fr}}
+.database-row-card{display:flex;width:min(980px,100%);max-height:calc(100% - 20px);flex-direction:column;overflow:hidden;border:1px solid var(--border-default);border-radius:14px;background:var(--bg-surface);box-shadow:var(--shadow-lg,0 24px 70px rgb(15 23 42 / 25%))}.database-row-card-header{display:flex;flex:0 0 auto;align-items:flex-start;justify-content:space-between;gap:16px;border-bottom:1px solid var(--border-default);padding:18px 22px}.database-row-card-header h2{margin:5px 0 8px;font-size:22px;line-height:1.2}.database-row-card-summary{display:flex;flex-wrap:wrap;gap:8px}.database-row-card-body{display:grid;min-height:0;grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr);overflow:auto}.database-row-fields{min-width:0;padding:14px 22px}.database-row-field{display:grid;grid-template-columns:minmax(100px,160px) minmax(0,1fr);gap:12px;border-bottom:1px solid var(--border-default);padding:10px 0}.database-row-field-label{display:flex;align-items:center;gap:8px;color:var(--text-secondary);font-size:12px}.database-row-field-value{min-width:0}.database-row-value-button{display:block;width:100%;min-height:28px;border:0;border-radius:5px;padding:3px 4px;color:var(--text-primary);background:transparent;text-align:left;cursor:text}.database-row-value-button:hover{background:var(--bg-surface-hover)}.database-row-field-value>small{display:block;margin-top:5px;color:var(--text-secondary);font-size:10px}.database-related-records{margin-top:16px}.database-related-records h3,.database-activity-panel h3{display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:13px}.database-related-records h3 span{color:var(--text-secondary);font-size:11px}.database-related-link{display:flex;width:100%;align-items:center;gap:8px;border:0;border-bottom:1px solid var(--border-default);padding:9px 3px;color:var(--text-primary);background:transparent;text-align:left;cursor:pointer}.database-related-link:hover{color:var(--accent-primary)}.database-activity-panel{min-width:0;border-left:1px solid var(--border-default);padding:16px;background:var(--bg-surface-hover)}.database-activity-panel h3{margin-bottom:15px}.database-activity-panel h3 span{color:var(--text-secondary);font-size:10px;font-weight:400}.database-activity-empty{color:var(--text-secondary);font-size:12px}.database-activity-entry{display:grid;grid-template-columns:30px minmax(0,1fr);gap:8px;margin:12px 0}.database-activity-avatar{display:grid;width:28px;height:28px;place-items:center;border:1px solid var(--border-default);border-radius:50%;color:var(--text-primary);background:var(--bg-surface);font-size:10px;font-weight:700}.database-activity-avatar.agent{border-radius:8px;color:var(--accent-primary)}.database-activity-entry b{font-size:12px}.database-activity-entry time{display:block;margin-top:2px;color:var(--text-secondary);font-size:10px}.database-activity-entry p{margin:6px 0 0;border:1px solid var(--border-default);border-radius:8px;padding:8px;color:var(--text-primary);background:var(--bg-surface);font-size:12px;line-height:1.45}.database-agent-badge{margin-left:5px;border-radius:99px;padding:2px 5px;color:var(--accent-primary);background:var(--bg-surface);font-size:9px}
+@media (max-width:650px){.database-grid-toolbar{align-items:flex-start;flex-direction:column;gap:8px;padding:9px 10px}.database-grid-actions{width:100%}.database-grid-actions button{flex:1}.database-table th,.database-table td{min-width:130px;padding:7px 8px}.database-table th:first-child,.database-table td:first-child{min-width:42px;max-width:42px}.database-card-backdrop{position:fixed;z-index:100;display:block;overflow:auto;padding:0;background:var(--bg-surface);backdrop-filter:none}.database-row-card{position:fixed;inset:0;width:auto;max-height:none;border:0;border-radius:0;box-shadow:none}.database-row-card-header{position:sticky;z-index:2;top:0;padding:22px 18px 14px;background:var(--bg-surface)}.database-row-card-header h2{font-size:20px}.database-row-card-body{display:flex;flex:1 1 auto;min-height:0;flex-direction:column;overflow-y:auto}.database-row-fields{padding:10px 18px 22px}.database-row-field{grid-template-columns:minmax(82px,105px) minmax(0,1fr);gap:9px}.database-activity-panel{border-top:1px solid var(--border-default);border-left:0;padding:14px 18px 32px}.database-dialog-backdrop{position:fixed;z-index:100;padding:10px;background:rgb(18 25 36 / 30%)}.database-column-dialog{max-height:calc(100% - 12px);padding:14px}.database-type-picker{grid-template-columns:1fr 1fr}}
 </style>

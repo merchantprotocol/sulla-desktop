@@ -16,7 +16,7 @@
       </button>
     </header>
 
-    <div class="spreadsheet-format-toolbar" role="toolbar" aria-label="Cell formatting and sheet layout">
+    <div v-if="!databaseTableActive" class="spreadsheet-format-toolbar" role="toolbar" aria-label="Cell formatting and sheet layout">
       <button type="button" @click="applyStyle({ bold: true })">Bold</button>
       <button type="button" @click="applyStyle({ bold: false })">Clear bold</button>
       <button type="button" @click="applyStyle({ italic: true })">Italic</button>
@@ -70,6 +70,7 @@
     </div>
 
     <SpreadsheetSortFilterToolbar
+      v-if="!databaseTableActive"
       :state="state.sortFilter"
       :disabled="state.loading || !activeSheet || activeSheetReadOnly"
       @sort="runSort"
@@ -77,7 +78,7 @@
       @refresh="controller.refreshSortFilter()"
     />
 
-    <div class="spreadsheet-structure-toolbar" role="toolbar" aria-label="Insert or remove spreadsheet rows and columns">
+    <div v-if="!databaseTableActive" class="spreadsheet-structure-toolbar" role="toolbar" aria-label="Insert or remove spreadsheet rows and columns">
       <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.insertRows()">Insert row above</button>
       <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.deleteRows()">Delete selected row(s)</button>
       <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.insertColumns()">Insert column left</button>
@@ -180,7 +181,6 @@
       </section>
       <div v-if="databaseTableActive && controller.sheetDatabase" class="spreadsheet-database-overlay">
         <SheetDatabaseGridPanel
-          :key="`${state.activeSheetId}:${state.databaseRevision}`"
           :database="controller.sheetDatabase!"
           :sheet-id="state.activeSheetId"
           :sheets="state.sheets"
