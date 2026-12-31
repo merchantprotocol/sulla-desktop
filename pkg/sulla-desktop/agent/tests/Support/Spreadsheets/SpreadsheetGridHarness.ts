@@ -125,6 +125,28 @@ type UniverWorkbook = { getActiveSheet(): UniverSheet; getActiveRange(): UniverR
  * Mounts the real SpreadsheetEditorShell (controller, Univer session, codecs, save scheduler) in
  * jsdom over an in-memory Files port, and drives it with DOM keyboard events the way a user does.
  */
+/**
+ * @univerjs/ui reaches LifecycleStages.Steady only after a fixed 3 s timer (STEADY_TIMEOUT) that
+ * waits for lazy plugin work. Waiting it out on every mount made the grid spec too slow for the CI
+ * shard budget. While a grid mounts, a timer of exactly that length fires on the next tick instead;
+ * every other timer keeps its real delay, and the patch is removed as soon as the grid is steady.
+ */
+class UniverSteadyTimerShortcut {
+  private static readonly steadyTimeoutMs = 3000;
+
+  install(): () => void {
+    const original = window.setTimeout;
+    const patched = ((handler: TimerHandler, timeout?: number, ...rest: unknown[]) =>
+      original(handler, timeout === UniverSteadyTimerShortcut.steadyTimeoutMs ? 0 : timeout, ...rest)) as typeof window.setTimeout;
+
+    window.setTimeout = patched;
+
+    return () => {
+      if (window.setTimeout === patched) window.setTimeout = original;
+    };
+  }
+}
+
 export class SpreadsheetGridHarness {
   readonly sessions: SpreadsheetUniverSession[] = [];
   wrapper: VueWrapper | undefined;
@@ -191,10 +213,16 @@ export class SpreadsheetGridHarness {
       new SpreadsheetSaveSchedulerFactory(),
       snapshot => { this.snapshot = snapshot; },
     );
-    await this.controller.open(this.host);
-    await this.settle();
-    if (!this.sessions.length) throw new Error(`grid did not open: ${ this.snapshot?.error }`);
-    await this.untilSteady();
+    const restoreTimers = new UniverSteadyTimerShortcut().install();
+
+    try {
+      await this.controller.open(this.host);
+      await this.settle();
+      if (!this.sessions.length) throw new Error(`grid did not open: ${ this.snapshot?.error }`);
+      await this.untilSteady();
+    } finally {
+      restoreTimers();
+    }
     await this.primeEditor();
 
     return this;
@@ -215,13 +243,19 @@ export class SpreadsheetGridHarness {
     });
     const { default: Shell } = await import('../../../../pages/files/spreadsheet/SpreadsheetEditorShell.vue');
 
-    this.wrapper = mount(Shell, {
-      attachTo: document.body,
-      props:    { tabId: 'tab-grid', documentFile: { fileId: 'file-grid', collectionId: 'collection-1', path: `Sheets/${ this.port.name }` } },
-    });
-    await this.settle();
-    if (!this.sessions.length) throw new Error(`grid did not open: ${ this.wrapper.text() }`);
-    await this.untilSteady();
+    const restoreTimers = new UniverSteadyTimerShortcut().install();
+
+    try {
+      this.wrapper = mount(Shell, {
+        attachTo: document.body,
+        props:    { tabId: 'tab-grid', documentFile: { fileId: 'file-grid', collectionId: 'collection-1', path: `Sheets/${ this.port.name }` } },
+      });
+      await this.settle();
+      if (!this.sessions.length) throw new Error(`grid did not open: ${ this.wrapper.text() }`);
+      await this.untilSteady();
+    } finally {
+      restoreTimers();
+    }
 
     return this;
   }
