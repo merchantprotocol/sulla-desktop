@@ -51,6 +51,8 @@ export interface SullaNetDevice {
   route?: 'direct' | 'cloud' | 'offline';
   lastSeen: string | null;
   isCurrentDevice?: boolean;
+  trustSource?: 'sulla-account' | 'lan-accepted' | 'code';
+  isOtherAccount?: boolean;
 }
 
 /** A peer advertised by the selected Tailscale backend. */

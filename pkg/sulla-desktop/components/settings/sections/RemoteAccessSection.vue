@@ -165,6 +165,32 @@ onBeforeUnmount(() => {
       <p class="sn-footnote">This Mac can't revoke itself. Use Turn off in the network card above.</p>
     </PrefCard>
 
+    <PrefCard
+      v-if="networkDevices.otherPeopleMacs.length"
+      title="Other people’s Macs"
+      subtitle="Linked directly from another Sulla account on your local network."
+    >
+      <div class="sn-device-list" role="list" aria-label="Other people’s Macs">
+        <div v-for="device in networkDevices.otherPeopleMacs" :key="device.deviceId" class="sn-device-row" role="listitem">
+          <span class="sn-device-icon" aria-hidden="true">
+            <svg viewBox="0 0 16 16"><path d="M3 3.5h10v7H3zM1.5 12.5h13" /></svg>
+          </span>
+          <div class="sn-device-main">
+            <b>{{ device.hostName }}</b>
+            <small>{{ networkDevices.presenceLabel(device) }}</small>
+          </div>
+          <span class="sn-route"><i :class="device.online ? 'online' : 'offline'" aria-hidden="true" />{{ networkDevices.routeLabel(device) }}</span>
+          <button
+            type="button"
+            class="sn-action danger"
+            :disabled="Boolean(networkDevices.busyDeviceId)"
+            :aria-label="`Remove ${device.hostName} from your Sulla network`"
+            @click="networkDevices.revokeDevice(device.deviceId)"
+          >Remove</button>
+        </div>
+      </div>
+    </PrefCard>
+
     <PrefCard title="Mobile Remote Access">
       <PrefRow title="Enable Remote Access on this Mac" :subtitle="toggleSubtitle">
         <PrefToggle

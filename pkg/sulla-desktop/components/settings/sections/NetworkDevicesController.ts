@@ -45,17 +45,26 @@ export class NetworkDevicesController {
   }
 
   get pendingDevices(): SullaNetDevice[] {
-    return this.devices.filter(device => device.approvalState === 'pending');
+    return this.devices.filter(device => device.approvalState === 'pending' && !device.isOtherAccount);
+  }
+
+  get accountApprovedDevices(): SullaNetDevice[] {
+    return this.devices.filter(device => device.approvalState === 'approved' && !device.isOtherAccount);
   }
 
   get approvedDevices(): SullaNetDevice[] {
-    return this.devices.filter(device => device.approvalState === 'approved');
+    return this.accountApprovedDevices;
+  }
+
+  get otherPeopleMacs(): SullaNetDevice[] {
+    return this.devices.filter(device => device.approvalState === 'approved' && device.isOtherAccount === true);
   }
 
   get approvalPrompt(): SullaNetDevice | null {
     if (!this.pendingToastDeviceId) return null;
 
-    return this.devices.find(device => device.deviceId === this.pendingToastDeviceId && device.approvalState === 'pending') ?? null;
+    return this.devices.find(device => device.deviceId === this.pendingToastDeviceId
+      && device.approvalState === 'pending' && !device.isOtherAccount) ?? null;
   }
 
   get approvalPromptSubtitle(): string {
@@ -116,7 +125,10 @@ export class NetworkDevicesController {
   async revokeDevice(deviceId: string): Promise<void> {
     const device = this.devices.find(candidate => candidate.deviceId === deviceId);
     if (!device || this.isCurrentDevice(device)) return;
-    if (!this.confirmAction(`Revoke ${device.hostName}? It will lose access to every device on your Sulla network.`)) return;
+    const confirmation = device.isOtherAccount
+      ? `Remove ${device.hostName} from your Sulla network?`
+      : `Revoke ${device.hostName}? It will lose access to every device on your Sulla network.`;
+    if (!this.confirmAction(confirmation)) return;
     await this.updateApproval(deviceId, TAILSCALE_IPC.revokeDevice, 'revoked');
   }
 
@@ -209,8 +221,10 @@ export class NetworkDevicesController {
     if (candidate) {
       const pendingDevice = { ...candidate, approvalState: 'pending' as const };
       this.devices = this.withDevice(pendingDevice);
-      this.dismissedDeviceIds.delete(pendingDevice.deviceId);
-      this.pendingToastDeviceId = pendingDevice.deviceId;
+      if (!pendingDevice.isOtherAccount) {
+        this.dismissedDeviceIds.delete(pendingDevice.deviceId);
+        this.pendingToastDeviceId = pendingDevice.deviceId;
+      }
     }
     void this.refresh();
   }
@@ -231,6 +245,9 @@ export class NetworkDevicesController {
     if (!validApproval && !pendingRequest) return null;
 
     const route = record.route === 'direct' || record.route === 'cloud' || record.route === 'offline' ? record.route : undefined;
+    const trustSource = record.trustSource === 'sulla-account' || record.trustSource === 'lan-accepted' || record.trustSource === 'code'
+      ? record.trustSource
+      : undefined;
 
     return {
       deviceId: record.deviceId,
@@ -243,6 +260,8 @@ export class NetworkDevicesController {
       ...(route ? { route } : {}),
       lastSeen: typeof record.lastSeen === 'string' ? record.lastSeen : null,
       ...(typeof record.isCurrentDevice === 'boolean' ? { isCurrentDevice: record.isCurrentDevice } : {}),
+      ...(trustSource ? { trustSource } : {}),
+      ...(typeof record.isOtherAccount === 'boolean' ? { isOtherAccount: record.isOtherAccount } : {}),
     };
   }
 
