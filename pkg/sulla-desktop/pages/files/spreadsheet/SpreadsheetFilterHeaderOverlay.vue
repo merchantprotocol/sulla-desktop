@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <div v-if="enabled" class="spreadsheet-filter-headers" aria-label="Column filters">
+  <div v-if="enabled" class="spreadsheet-filter-headers" :style="{ top:`${ headerTop ?? 0 }px` }" aria-label="Column filters">
     <div class="spreadsheet-filter-header-viewport">
       <div class="spreadsheet-filter-header-track" :style="{ transform:`translateX(-${ scrollLeft }px)` }">
         <div v-for="column in columns" :key="column.index" class="spreadsheet-filter-header-cell" :style="{ width:`${ column.width }px` }">
@@ -51,6 +51,7 @@ const props = defineProps<{
   controller:SpreadsheetEditorController;
   gridWidth:number;
   scrollLeft:number;
+  headerTop?:number;
 }>();
 const emit = defineEmits<{
   sort:[column:number, direction:SpreadsheetSortDirection];
@@ -108,7 +109,9 @@ function clear():void {
 .spreadsheet-filter-headers {
   position: absolute;
   z-index: 20;
-  inset: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   overflow: visible;
   pointer-events: none;
 }
