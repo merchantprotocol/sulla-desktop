@@ -49,7 +49,6 @@ export interface RemoteAccessServerOptions {
   getTailscaleStatus: () => TailscaleStatusSnapshot;
   getAppVersion:      () => string;
   onClientsChanged?:  (count: number) => void;
-  handleMacLinkUpgrade?: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
 }
 
 export type RemoteAccessMacLinkUpgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
@@ -65,9 +64,11 @@ export class RemoteAccessServer {
   private server: http.Server | null = null;
   private macPairingServer: http.Server | null = null;
   private readonly macPairingServers: http.Server[] = [];
+  private macPairingBoundHosts: string[] = [];
   private macPairingPort: number | null = null;
   private readonly routes: RemoteAccessRoutes;
-  private macLinkUpgradeHandler: RemoteAccessMacLinkUpgradeHandler | null = null;
+  /** Upgrade handler installed only on macPairingServers, never the PWA server. */
+  private macPairingLinkUpgradeHandler: RemoteAccessMacLinkUpgradeHandler | null = null;
   private listeningPort: number | null = null;
   private listeningHost: string | null = null;
   private unsubTabs: (() => void) | null = null;
@@ -76,7 +77,6 @@ export class RemoteAccessServer {
   private lastTabsBroadcastKey = '';
 
   constructor(private readonly options: RemoteAccessServerOptions) {
-    this.macLinkUpgradeHandler = options.handleMacLinkUpgrade ?? null;
     this.app = express();
     this.setupMiddleware();
     this.routes = new RemoteAccessRoutes({
@@ -118,8 +118,10 @@ export class RemoteAccessServer {
     this.routes.mountMacPairingRoutes(app);
     app.use((_req: Request, res: Response) => { res.status(404).json({ ok: false, error: 'Not found' }); });
 
-    const hosts = lanHosts.length ? lanHosts : ['0.0.0.0'];
+    if (lanHosts.length === 0) throw new Error('Could not find a LAN or Tailscale interface for the Mac pairing listener.');
+    const hosts = lanHosts;
     const listening: http.Server[] = [];
+    const boundHosts: string[] = [];
     for (const host of hosts) {
       const listener = http.createServer(app);
       listener.on('upgrade', (req, socket, head) => {
@@ -134,7 +136,13 @@ export class RemoteAccessServer {
           socket.destroy();
           return;
         }
-        this.handleUpgrade(req, socket, head);
+        const handler = this.macPairingLinkUpgradeHandler;
+        if (!handler) {
+          socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        handler(req, socket, head);
       });
       try {
         await new Promise<void>((resolve, reject) => {
@@ -145,6 +153,7 @@ export class RemoteAccessServer {
           });
         });
         listening.push(listener);
+        boundHosts.push(host);
       } catch {
         await new Promise<void>(resolve => listener.close(() => resolve()));
       }
@@ -153,14 +162,21 @@ export class RemoteAccessServer {
     const address = listening[0].address();
     this.macPairingServers.push(...listening);
     this.macPairingServer = listening[0];
+    this.macPairingBoundHosts = boundHosts;
     this.macPairingPort = typeof address === 'object' && address ? address.port : port;
     return this.macPairingPort;
+  }
+
+  getMacPairingAddresses(): string[] {
+    if (this.macPairingPort === null) return [];
+    return this.macPairingBoundHosts.map(host => `http://${host}:${this.macPairingPort}`);
   }
 
   async stopMacPairingListener(): Promise<void> {
     const servers = this.macPairingServers.splice(0);
     this.macPairingServer = null;
     this.macPairingPort = null;
+    this.macPairingBoundHosts = [];
     if (!servers.length) return;
     await Promise.all(servers.map(server => new Promise<void>(resolve => {
       server.close(() => resolve());
@@ -173,7 +189,7 @@ export class RemoteAccessServer {
   }
 
   setMacLinkUpgradeHandler(handler: RemoteAccessMacLinkUpgradeHandler | null): void {
-    this.macLinkUpgradeHandler = handler;
+    this.macPairingLinkUpgradeHandler = handler;
   }
 
   async start(port: number, host = '127.0.0.1'): Promise<number> {
@@ -315,21 +331,9 @@ export class RemoteAccessServer {
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const pathname = (req.url ?? '').split('?')[0];
     if (pathname === '/api/remote/v1/link') {
-      const tailnetLogin = this.header(req.headers['tailscale-user-login']);
-      if (Object.prototype.hasOwnProperty.call(req.headers, 'origin') ||
-          Object.prototype.hasOwnProperty.call(req.headers, 'cookie') ||
-          !this.isAllowedMacLinkHost(req.headers.host, tailnetLogin)) {
-        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      const handler = this.macLinkUpgradeHandler;
-      if (!handler) {
-        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      handler(req, socket, head);
+      // This listener is loopback-only and is never a MacLink endpoint.
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
       return;
     }
     if (pathname !== '/ws/remote/v1') {
@@ -387,24 +391,6 @@ export class RemoteAccessServer {
         this.options.onClientsChanged?.(this.clients.size);
       });
     });
-  }
-
-  private isAllowedMacLinkHost(header: string | undefined, tailnetLogin: string | null): boolean {
-    const port = this.macPairingPort ?? this.listeningPort;
-    if (port !== null && this.isAllowedLanHost(header, port)) return true;
-    if (!header || !tailnetLogin) return false;
-    try {
-      const parsed = new URL(`http://${header}`);
-      const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
-      return !parsed.username && !parsed.password && parsed.pathname === '/' && !parsed.search && !parsed.hash &&
-        host.endsWith('.ts.net');
-    } catch { return false }
-  }
-
-  private header(value: string | string[] | undefined): string | null {
-    const first = Array.isArray(value) ? value[0] : value;
-    const normalized = typeof first === 'string' ? first.trim() : '';
-    return normalized || null;
   }
 
   private selectLanHosts(): string[] {

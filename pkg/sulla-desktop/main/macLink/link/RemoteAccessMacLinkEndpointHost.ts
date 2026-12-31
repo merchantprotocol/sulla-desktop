@@ -38,7 +38,10 @@ export class RemoteAccessMacLinkEndpointHost implements MacLinkEndpointHost {
     const requestPath = (request.url ?? '').split('?')[0];
     const hasBrowserOrigin = Object.prototype.hasOwnProperty.call(request.headers, 'origin');
     const hasCookie = Object.prototype.hasOwnProperty.call(request.headers, 'cookie');
-    if (requestPath === path && !hasBrowserOrigin && !hasCookie) return true;
+    if (requestPath === path && !hasBrowserOrigin && !hasCookie) {
+      if (!this.isLoopbackAddress(request.socket.remoteAddress ?? '')) delete request.headers['tailscale-user-login'];
+      return true;
+    }
     socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return false;
@@ -49,6 +52,12 @@ export class RemoteAccessMacLinkEndpointHost implements MacLinkEndpointHost {
     if (!mounted) return;
     this.mounted = undefined;
     this.coordinator.setMacLinkUpgradeHandler(null);
+    for (const client of mounted.webSocketServer.clients) client.terminate();
     mounted.webSocketServer.close(() => undefined);
+  }
+
+  private isLoopbackAddress(address: string): boolean {
+    const normalized = address.trim().toLowerCase().replace(/^::ffff:/, '');
+    return normalized === '::1' || normalized === '127.0.0.1' || normalized.startsWith('127.');
   }
 }
