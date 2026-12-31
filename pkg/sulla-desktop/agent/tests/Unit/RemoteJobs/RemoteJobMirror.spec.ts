@@ -220,6 +220,38 @@ describe('parent mirror of a job running on another Mac', () => {
     expect(w.inboxStore.rows.every(row => row.done)).toBe(true);
   });
 
+  // Story: When the iMac hasn't allowed this Mac, the waiting parent is told why, once
+  // Asked: 2026-12-30 · Source: ACCEPTANCE line 18 (one-way per-peer grant)
+  // Catches: a not_granted rejection leaving the parent parked forever, or waking it on every resend
+  it('ends the mirror with not_granted and wakes the parent once', async() => {
+    const w = world(false);
+    await w.startMirror();
+    const rejection = { requestId: 'req-1', code: 'not_granted', message: 'This Mac has not been allowed to use that Mac.' };
+
+    await w.fromExecutor('job.rejected', rejection, 'rejected-1');
+    await w.fromExecutor('job.rejected', rejection, 'rejected-2');
+
+    expect(w.delivery.deliver).toHaveBeenCalledTimes(1);
+    expect(w.task().status).toBe('error');
+    expect(JSON.stringify([w.task(), w.job()])).toContain('not_granted');
+  });
+
+  // Story: When the iMac withdraws the grant mid-job, the waiting parent is woken once
+  // Asked: 2026-12-30 · Source: ACCEPTANCE line 18 (one-way per-peer grant)
+  // Catches: the lost notice and a later not_granted refusal each waking the parent
+  it('wakes the parent once when the grant is withdrawn and a later command is refused', async() => {
+    const w = world();
+    await w.startMirror();
+
+    await w.fromExecutor('job.state', {
+      remoteJobId: 'job-e', taskIndex: 0, status: 'lost', lifecycleStatus: 'lost', stateReason: 'grant withdrawn', at: AT,
+    }, 'lost-1');
+    await w.fromExecutor('job.rejected', { requestId: 'req-1', code: 'not_granted', message: 'not allowed' }, 'rejected-late');
+
+    expect(w.delivery.deliver).toHaveBeenCalledTimes(1);
+    expect(w.task().status).toBe('lost');
+  });
+
   // Story: Check-ins from the iMac reach the parent here, once each
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC9 and AC10
   // Catches: check-ins being dropped, or the parent being notified again on a resend

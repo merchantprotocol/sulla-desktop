@@ -42,9 +42,32 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
   let holdClaims: boolean;
   let duringClaim: (() => Promise<void>) | undefined;
   const cleanups: (() => void)[] = [];
+  /** Whether each paired Mac may use the executor Mac. undefined: its record has no grants field. */
+  let useThisMac: Map<string, boolean | undefined>;
+
+  /** Adds this Mac's one-way grant to the peer records the executor reads. Granted unless a test says otherwise. */
+  function withGrants(link: LoopbackMacLink) {
+    const read = link.peer.bind(link);
+    const list = link.peers.bind(link);
+    const decorate = (peer: any) => {
+      const allowed = useThisMac.has(peer.deviceId) ? useThisMac.get(peer.deviceId) : true;
+      return allowed === undefined ? peer : { ...peer, grants: { useThisMac: allowed } };
+    };
+    link.peer = id => { const peer = read(id); return peer && decorate(peer) };
+    link.peers = () => list().map(decorate);
+  }
+
+  /** What the link does after the human changes a paired Mac's permissions. */
+  const changeGrant = (deviceId: string, allowed: boolean) => {
+    useThisMac.set(deviceId, allowed);
+    (executor as any).emit({ type: 'peer-updated', peer: executor.peer(deviceId) });
+  };
 
   const save = (job: any) => database.query(
     'UPDATE agent_jobs SET tasks = $2::jsonb WHERE job_id = $1', [job.jobId, JSON.stringify(job.tasks)]);
+
+  /** The executor provider's job-change listener, as AgentStateService would call it. */
+  let jobChanged: ((previous: any, next: any) => void) | undefined;
 
   const jobs = {
     async createJob(tasks: any[], parentChannel: string, parentThreadId: string) {
@@ -62,7 +85,21 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
       stopped.push(`${ jobId }#${ taskIndex }`);
       await save(job);
     },
-    async stopJobCascade(jobId: string) { cascaded.push(jobId); for (let i = 0; i < stored.get(jobId).tasks.length; i++) await jobs.stopJobTask(jobId, i) },
+    // Same contract as JobStopService.stopCascade + AgentStateService.stopCascade: a settled job is left
+    // alone, and the attribution and reason are recorded on the job only, never on its tasks.
+    async stopJobCascade(jobId: string, principal?: { component?: string }, reason?: string) {
+      cascaded.push(jobId);
+      const job = stored.get(jobId);
+      if (!['running', 'parked'].includes(job.status)) return 'already-finished';
+      const previous = structuredClone(job);
+      Object.assign(job, { status: 'stopped', stoppedBy: { system: principal?.component }, stopReason: reason });
+      for (let i = 0; i < job.tasks.length; i++) {
+        if (['queued', 'running', 'parked'].includes(job.tasks[i].status)) await jobs.stopJobTask(jobId, i);
+      }
+      // Only the grant path needs the state forwarder to hear about the stop.
+      if (principal?.component === 'peer-grant-revoked') jobChanged?.(previous, job);
+      return 'stopped';
+    },
     async markTaskCompletionDelivered() {},
     // Same contract as AgentJobService: only a queued task can be claimed for launch.
     async claimQueuedRemoteTaskLaunch(jobId: string, taskIndex: number) {
@@ -88,7 +125,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
       links,
       executorRepository,
       processor,
-      states: { onJobChange: () => () => {} },
+      states: { onJobChange: (listener: typeof jobChanged) => { jobChanged = listener; return () => {} } },
       wrapUp: { request: async() => [] },
       delivery: { registerRemoteParentRouter: () => {} },
       recovery: { registerPendingCompletionSink: () => {} },
@@ -159,6 +196,8 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     duringClaim = undefined;
     parent = new LoopbackMacLink('P');
     executor = new LoopbackMacLink('E');
+    useThisMac = new Map();
+    withGrants(executor);
     LoopbackMacLink.connect(parent, executor);
     parent.handle('jobs', async(envelope: any) => { received.push({ type: envelope.type, id: envelope.id, body: envelope.body }) });
   });
@@ -268,6 +307,90 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
 
     await vi.waitFor(() => expect(stopped).toEqual(['exec-1#0']));
     expect(stored.get('exec-2').tasks[0].status).toBe('running');
+  });
+
+  // Story: A paired Mac can't run agents here until this Mac's owner allows it
+  // Asked: 2026-12-30 · Source: ACCEPTANCE line 18 (one-way per-peer grant)
+  // Catches: pairing alone, or a record saved without the grants field, letting a peer launch work here
+  it.each([['switched off', false], ['missing', undefined]])('rejects a spawn as not_granted when the grant is %s', async(_name, allowed) => {
+    useThisMac.set('P', allowed);
+    await boot();
+    await spawn('req-1');
+    await drained();
+
+    await vi.waitFor(() => expect(replies('job.rejected')).toHaveLength(1));
+    expect(replies('job.rejected')[0].body).toMatchObject({ requestId: 'req-1', code: 'not_granted' });
+    expect(replies('job.accepted')).toEqual([]);
+    expect(launched).toEqual([]);
+    expect(stored.size).toBe(0);
+  });
+
+  // Story: A paired Mac without the grant can't steer, stop or read back jobs here
+  // Asked: 2026-12-30 · Source: ACCEPTANCE line 18 (one-way per-peer grant)
+  // Catches: only spawn being gated, so message, stop or sync still reach a job
+  it('refuses message, stop and sync from a Mac that is not granted', async() => {
+    await boot();
+    await spawn('req-1');
+    await vi.waitFor(() => expect(launched).toHaveLength(1));
+    stored.get('exec-1').tasks[0].status = 'completed';
+    useThisMac.set('P', false);
+
+    await message(parent, 'm-1', 'req-1');
+    await stop(parent, 'stop-1', { remoteJobId: 'exec-1', requestId: 'req-1' } as any);
+    await deliver(parent, 'job.sync', {
+      v: 1, requestId: 'req-1', remoteJobId: 'exec-1', parentDeviceId: 'P', parentJobId: 'parent-job', parentTaskIndex: 0,
+    }, { id: 'sync-1' });
+    await drained();
+
+    expect(routed).toEqual([]);
+    expect(stopped).toEqual([]);
+    expect(replies('job.result')).toEqual([]);
+    expect(replies('job.sync')).toEqual([]);
+    expect(replies('job.rejected').length).toBeGreaterThan(0);
+    expect(replies('job.rejected').every(m => m.body.requestId === 'req-1' && m.body.code === 'not_granted')).toBe(true);
+  });
+
+  // Story: Switching a Mac's permission off stops what it is running here
+  // Asked: 2026-12-30 · Source: ACCEPTANCE line 18 (one-way per-peer grant)
+  // Catches: a revoked grant only blocking new spawns while the running agent carries on
+  it('stops the running job when the grant is revoked, tells the parent once, and refuses later commands', async() => {
+    await boot();
+    await spawn('req-1');
+    await vi.waitFor(() => expect(launched).toHaveLength(1));
+
+    changeGrant('P', false);
+    changeGrant('P', false);
+    await vi.waitFor(() => expect(stopped).toEqual(['exec-1#0']));
+
+    const lost = () => replies('job.state').filter(m => m.body.status === 'lost');
+    await vi.waitFor(() => expect(lost()).toHaveLength(1));
+    expect(lost()[0].body).toMatchObject({ remoteJobId: 'exec-1', stateReason: expect.stringContaining('withdrew its grant') });
+
+    await message(parent, 'm-after', 'req-1');
+    await spawn('req-2');
+    await drained();
+    expect(routed).toEqual([]);
+    expect(launched).toEqual(['exec-1']);
+    expect(replies('job.rejected').map(m => m.body.code)).toContain('not_granted');
+    expect(lost()).toHaveLength(1);
+    expect(replies('job.stopped')).toEqual([]);
+    expect(replies('job.result')).toEqual([]);
+  });
+
+  // Story: Letting the iMac use this Mac doesn't let this Mac use the iMac
+  // Asked: 2026-12-30 · Source: ACCEPTANCE line 18 (one-way per-peer grant)
+  // Catches: the grant being read from the sender's side, or treated as two-way
+  it('does not take the sender granting this Mac as permission in the other direction', async() => {
+    useThisMac.set('P', false);
+    const read = parent.peer.bind(parent);
+    parent.peer = id => { const peer = read(id); return peer && ({ ...peer, grants: { useThisMac: true } } as any) };
+    await boot();
+    await spawn('req-1');
+    await drained();
+
+    await vi.waitFor(() => expect(replies('job.rejected')).toHaveLength(1));
+    expect(replies('job.rejected')[0].body).toMatchObject({ code: 'not_granted' });
+    expect(launched).toEqual([]);
   });
 
   // Story: A check-in or result resent after a reconnect or restart shows up once here
