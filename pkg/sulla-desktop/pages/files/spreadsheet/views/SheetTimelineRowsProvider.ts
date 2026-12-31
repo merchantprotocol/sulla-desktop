@@ -46,8 +46,9 @@ export class SheetTimelineRowsProvider {
       .filter(column => !hidden.has(column.id));
     const dateColumns = columns.filter(column => column.type === 'date');
     const startColumn = dateColumns.find(column => column.id === view.dateColumnId) ?? dateColumns[0];
-    const endColumn = dateColumns.find(column => column.id === view.endDateColumnId && column.id !== startColumn?.id)
-      ?? dateColumns.find(column => column.id !== startColumn?.id);
+    const endColumn = dateColumns.find(column => column.id === view.endDateColumnId && (dateColumns.length === 1 || column.id !== startColumn?.id))
+      ?? dateColumns.find(column => column.id !== startColumn?.id)
+      ?? (dateColumns.length === 1 ? startColumn : undefined);
     const statusColumn = columns.find(column => column.id === view.groupByColumnId && column.type === 'status');
     const raw = startColumn && endColumn
       ? database.listRows(sheetId, { viewId:view.id, filters:view.filters }).flatMap(row => this.item(row, startColumn, endColumn))
