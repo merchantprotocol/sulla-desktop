@@ -46,6 +46,7 @@ export class OoxmlWorksheetPart {
   colCount = 0;
   private readonly columnNodes: OoxmlColumnNode[] = [];
   private readonly textCodec = new XmlTextCodec();
+  private readonly namespacePrefix: string;
   private sheetDataOpenEnd = -1;
   private sheetDataCloseStart = -1;
   private sheetDataSelfClosing = false;
@@ -60,6 +61,7 @@ export class OoxmlWorksheetPart {
   ) {
     this.originalBytes = new Uint8Array(bytes);
     this.xml = this.textCodec.decode(bytes);
+    this.namespacePrefix = this.readNamespacePrefix(this.xml, 'worksheet');
     this.parse();
     this.frozen = this.readFreeze();
   }
@@ -142,7 +144,8 @@ export class OoxmlWorksheetPart {
       const rowIndex = Number(rowText);
 
       if (this.rows.has(rowIndex)) continue;
-      const rowXml = `<row r="${ rowIndex }">${ values.sort((left, right) => left.address.col - right.address.col).map(item => this.serializeCell(item.cell, item.address, null)).join('') }</row>`;
+      const rowName = this.elementName('row');
+      const rowXml = `<${ rowName } r="${ rowIndex }">${ values.sort((left, right) => left.address.col - right.address.col).map(item => this.serializeCell(item.cell, item.address, null)).join('') }</${ rowName }>`;
       const later = [...this.rows.values()].filter(row => row.index > rowIndex).sort((left, right) => left.index - right.index)[0];
       const position = later?.start ?? this.sheetDataCloseStart;
       const existing = rowInsertions.get(position) ?? [];
@@ -320,9 +323,17 @@ export class OoxmlWorksheetPart {
       let opening = node.openingTag;
 
       opening = cell.styleRef === undefined ? this.removeAttribute(opening, 's') : this.setAttribute(opening, 's', String(cell.styleRef));
-      return `${ opening }${ node.raw.slice(node.openingTag.length) }`;
+      const raw = cell.value.kind === 'empty'
+        ? this.applyPatches(node.raw, this.childElementsOf(node.raw, 'c', 'v').map(value => ({ start: value.start, end: value.end, replacement: '' })))
+        : node.raw;
+      const content = raw.slice(node.openingTag.length);
+
+      if (cell.value.kind === 'empty' && cell.formula === undefined && content.trim() === `</${ node.closingName }>`)
+        return opening.replace(/\s*\/?>$/, '/>');
+
+      return `${ opening }${ content }`;
     }
-    const openingName = node ? /^<([^\s/>]+)/.exec(node.openingTag)?.[1] ?? 'c' : 'c';
+    const openingName = node ? /^<([^\s/>]+)/.exec(node.openingTag)?.[1] ?? this.elementName('c') : this.elementName('c');
     let opening = node?.openingTag ?? `<${ openingName } r="${ ref }"/>`;
 
     opening = this.setAttribute(opening, 'r', ref);
@@ -334,10 +345,15 @@ export class OoxmlWorksheetPart {
       if (cell.value.kind === 'text') type = 'str';
       if (cell.value.kind === 'boolean') type = 'b';
       if (cell.value.kind === 'error') type = 'e';
-      contents = `<f>${ StreamingXmlTokenizer.escapeText(this.formulas.toStored(cell.formula)) }</f>${ this.valueXml(cell.value) }`;
+      const formulaName = this.elementName('f');
+
+      contents = `<${ formulaName }>${ StreamingXmlTokenizer.escapeText(this.formulas.toStored(cell.formula)) }</${ formulaName }>${ this.valueXml(cell.value) }`;
     } else if (cell.value.kind === 'text') {
       type = 'inlineStr';
-      contents = `<is><t xml:space="preserve">${ StreamingXmlTokenizer.escapeText(cell.value.text) }</t></is>`;
+      const inlineName = this.elementName('is');
+      const textName = this.elementName('t');
+
+      contents = `<${ inlineName }><${ textName } xml:space="preserve">${ StreamingXmlTokenizer.escapeText(cell.value.text) }</${ textName }></${ inlineName }>`;
     } else {
       if (cell.value.kind === 'boolean') type = 'b';
       if (cell.value.kind === 'error') type = 'e';
@@ -347,32 +363,19 @@ export class OoxmlWorksheetPart {
     opening = opening.replace(/\s*\/\s*>$/, '>');
     const closing = `</${ node?.closingName ?? openingName }>`;
 
+    if (!contents) return opening.replace(/>$/, '/>');
     return `${ opening }${ contents }${ closing }`;
   }
 
   private valueXml(value: CellValue): string {
     switch (value.kind) {
-    case 'empty': return '<v></v>';
-    case 'text': return `<v>${ StreamingXmlTokenizer.escapeText(value.text) }</v>`;
-    case 'number': return `<v>${ StreamingXmlTokenizer.escapeText(value.raw ?? String(value.value)) }</v>`;
-    case 'date': return `<v>${ StreamingXmlTokenizer.escapeText(value.raw ?? String(value.serial)) }</v>`;
-    case 'boolean': return `<v>${ value.value ? '1' : '0' }</v>`;
-    case 'error': return `<v>${ StreamingXmlTokenizer.escapeText(value.code) }</v>`;
+    case 'empty': return '';
+    case 'text': return `<${ this.elementName('v') }>${ StreamingXmlTokenizer.escapeText(value.text) }</${ this.elementName('v') }>`;
+    case 'number': return `<${ this.elementName('v') }>${ StreamingXmlTokenizer.escapeText(value.raw ?? String(value.value)) }</${ this.elementName('v') }>`;
+    case 'date': return `<${ this.elementName('v') }>${ StreamingXmlTokenizer.escapeText(value.raw ?? String(value.serial)) }</${ this.elementName('v') }>`;
+    case 'boolean': return `<${ this.elementName('v') }>${ value.value ? '1' : '0' }</${ this.elementName('v') }>`;
+    case 'error': return `<${ this.elementName('v') }>${ StreamingXmlTokenizer.escapeText(value.code) }</${ this.elementName('v') }>`;
     }
-  }
-
-  private setAttribute(tag: string, name: string, value: string): string {
-    const escaped = StreamingXmlTokenizer.escapeAttribute(value);
-    const pattern = new RegExp(`(\\s${ name }\\s*=\\s*)([\"'])(.*?)\\2`);
-
-    if (pattern.test(tag)) return tag.replace(pattern, `$1"${ escaped }"`);
-    const close = /\s*\/?>$/.exec(tag)?.[0] ?? '>';
-
-    return `${ tag.slice(0, -close.length) } ${ name }="${ escaped }"${ close }`;
-  }
-
-  private removeAttribute(tag: string, name: string): string {
-    return tag.replace(new RegExp(`\\s${ name }\\s*=\\s*(?:"[^"]*"|'[^']*')`), '');
   }
 
   private applyPatches(xml: string, patches: Array<{ start: number; end: number; replacement: string }>): string {
@@ -468,7 +471,10 @@ export class OoxmlWorksheetPart {
       const insertAt = sheetFormat?.start ?? cols?.start ?? sheetData?.start ?? this.rootElement(xml)?.closeStart;
 
       if (insertAt === undefined) throw new Error('Worksheet is missing its root element');
-      const view = `<sheetViews><sheetView workbookViewId="0">${ pane }<selection pane="${ paneName }"/></sheetView></sheetViews>`;
+      const sheetViewsName = this.elementName('sheetViews');
+      const sheetViewName = this.elementName('sheetView');
+      const selectionName = this.elementName('selection');
+      const view = `<${ sheetViewsName }><${ sheetViewName } workbookViewId="0">${ pane }<${ selectionName } pane="${ paneName }"/></${ sheetViewName }></${ sheetViewsName }>`;
 
       return `${ xml.slice(0, insertAt) }${ view }${ xml.slice(insertAt) }`;
     }
@@ -476,12 +482,15 @@ export class OoxmlWorksheetPart {
     let sheetView = sheetViewsChildren[0];
 
     if (!sheetView) {
-      const view = shouldFreeze ? `<sheetView workbookViewId="0">${ pane }<selection pane="${ paneName }"/></sheetView>` : '';
+      const sheetViewName = this.elementName('sheetView');
+      const selectionName = this.elementName('selection');
+      const view = shouldFreeze ? `<${ sheetViewName } workbookViewId="0">${ pane }<${ selectionName } pane="${ paneName }"/></${ sheetViewName }>` : '';
 
       return shouldFreeze ? this.replaceElementContent(xml, views, view) : xml;
     }
     if (sheetView.selfClosing) {
-      const view = this.expandElement(sheetView, `${ pane }${ shouldFreeze ? `<selection pane="${ paneName }"/>` : '' }`);
+      const selection = shouldFreeze ? `<${ this.elementName('selection') } pane="${ paneName }"/>` : '';
+      const view = this.expandElement(sheetView, `${ pane }${ selection }`);
 
       return this.replaceSpan(xml, sheetView.start, sheetView.end, view);
     }
@@ -500,7 +509,7 @@ export class OoxmlWorksheetPart {
         const first = selections[0];
         patches.push({ start: first.start, end: first.end, replacement: this.setAttribute(first.openTag, 'pane', paneName) });
         for (const extra of selections.slice(1)) patches.push({ start: extra.start, end: extra.end, replacement: '' });
-      } else patches.push({ start: relativeView.closeStart, end: relativeView.closeStart, replacement: `<selection pane="${ paneName }"/>` });
+      } else patches.push({ start: relativeView.closeStart, end: relativeView.closeStart, replacement: `<${ this.elementName('selection') } pane="${ paneName }"/>` });
     } else {
       for (const selection of selections) patches.push({ start: selection.start, end: selection.end, replacement: this.removeAttribute(selection.openTag, 'pane') });
     }
@@ -516,7 +525,6 @@ export class OoxmlWorksheetPart {
     const records: Array<{ min: number; xml: string }> = [];
 
     for (const node of this.columnNodes) {
-      if (!node.selfClosing) throw new Error('Non-empty OOXML column definitions cannot be patched safely');
       const edits = targets.filter(([col]) => col + 1 >= node.min && col + 1 <= node.max);
       let cursor = node.min;
 
@@ -536,7 +544,7 @@ export class OoxmlWorksheetPart {
       if (consumed.has(col)) continue;
       const oneBased = col + 1;
 
-      records.push({ min: oneBased, xml: `<col min="${ oneBased }" max="${ oneBased }" width="${ this.toExcelWidth(width) }" customWidth="1"/>` });
+      records.push({ min: oneBased, xml: `<${ this.elementName('col') } min="${ oneBased }" max="${ oneBased }" width="${ this.toExcelWidth(width) }" customWidth="1"/>` });
     }
     records.sort((left, right) => left.min - right.min);
     const columns = records.map(record => record.xml).join('');
@@ -548,11 +556,17 @@ export class OoxmlWorksheetPart {
 
       return this.replaceSpan(xml, openEnd, closeStart, columns);
     }
-    if (container?.selfClosing) return this.replaceSpan(xml, container.start, container.end, `<cols>${ columns }</cols>`);
+    if (container?.selfClosing) {
+      const colsName = this.elementName('cols');
+
+      return this.replaceSpan(xml, container.start, container.end, `<${ colsName }>${ columns }</${ colsName }>`);
+    }
     const sheetData = this.childElementsOf(xml, 'worksheet', 'sheetData')[0];
 
     if (!sheetData) throw new Error('Worksheet is missing its sheetData element');
-    return `${ xml.slice(0, sheetData.start) }<cols>${ columns }</cols>${ xml.slice(sheetData.start) }`;
+    const colsName = this.elementName('cols');
+
+    return `${ xml.slice(0, sheetData.start) }<${ colsName }>${ columns }</${ colsName }>${ xml.slice(sheetData.start) }`;
   }
 
   private columnRange(source: string, min: number, max: number): string {
@@ -568,7 +582,7 @@ export class OoxmlWorksheetPart {
       'state="frozen"',
     ];
 
-    return `<pane ${ attrs.join(' ') }/>`;
+    return `<${ this.elementName('pane') } ${ attrs.join(' ') }/>`;
   }
 
   private childElementsOf(xml: string, parentName: string, childName: string): OoxmlElement[] {
@@ -640,6 +654,31 @@ export class OoxmlWorksheetPart {
     const token = new StreamingXmlTokenizer(tag).next();
 
     return token?.kind === 'start' ? token.attributes : {};
+  }
+
+  private elementName(localName: string): string {
+    return this.namespacePrefix ? `${ this.namespacePrefix }:${ localName }` : localName;
+  }
+
+  private readNamespacePrefix(xml: string, expectedRoot: string): string {
+    const tokenizer = new StreamingXmlTokenizer(xml);
+    let token: XmlToken | null;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind !== 'start') continue;
+      if (token.localName !== expectedRoot) throw new Error(`OOXML part root must be ${ expectedRoot }`);
+      const separator = token.name.lastIndexOf(':');
+      const prefix = separator < 0 ? '' : token.name.slice(0, separator);
+      const namespace = token.attributes[prefix ? `xmlns:${ prefix }` : 'xmlns'];
+
+      if (namespace !== 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+        && namespace !== 'http://purl.oclc.org/ooxml/spreadsheetml/main') {
+        throw new Error(`OOXML ${ expectedRoot } root has no supported SpreadsheetML namespace declaration`);
+      }
+      return prefix;
+    }
+
+    throw new Error(`OOXML part is missing its ${ expectedRoot } root`);
   }
 
   private setAttribute(tag: string, name: string, value: string): string {
