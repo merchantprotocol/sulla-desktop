@@ -15,6 +15,7 @@ import type { RequestAuditLog } from '../Http/RequestAuditLog.js';
 import type { IndexingQueue } from '../indexing.js';
 import type { FileWriteRepository } from '../Repositories/FileWriteRepository.js';
 import type { VersionRestoreRepository } from '../Repositories/VersionRestoreRepository.js';
+import type { LiveTextCoordinator } from '../Services/LiveTextCoordinator.js';
 import type { VersionWriter } from '../Services/VersionWriter.js';
 import { lockStoredNamespace } from '../storedNamespace.js';
 import type { OperationAccessFactory } from './TrashRoutes.js';
@@ -34,6 +35,7 @@ export class FileWriteRoutes {
     private readonly transactions:TransactionRunner,
     private readonly writes:FileWriteRepository,
     private readonly restores:VersionRestoreRepository,
+    private readonly live:LiveTextCoordinator,
     private readonly audit:RequestAuditLog,
     private readonly operationAccess:OperationAccessFactory,
     private readonly indexer?:IndexingQueue,
@@ -138,6 +140,7 @@ export class FileWriteRoutes {
         await this.audit.record(request, 'version-restore', { ...file, current_version_id: version.id }, {}, client);
         return version;
       });
+      await this.live.adoptVersion(request,file.id,file.current_version_id,version.id,'restore');
       response.json({ ok: true, versionId: version.id });
     } catch (error) { next(error) } });
   }

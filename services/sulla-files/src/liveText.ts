@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import * as A from '@automerge/automerge';
 import { editTextDocument, type TextDocument } from './automergeText.js';
 
-export type LiveEvent = { type:'sync'; message:string } | { type:'presence'; peers:{id:string;name:string;kind:string}[] } | {type:'error';error:string};
+export type LiveEvent = { type:'sync'; message:string } | { type:'presence'; peers:{id:string;name:string;kind:string}[] } | {type:'remote-edit';writer:{name:string;kind:string};headsBefore:string[];headsAfter:string[]} | {type:'error';error:string};
 type Peer = { id:string; name:string; kind:string; owner:string; editable:boolean; state:A.SyncState; touched:number; send?:(event:LiveEvent)=>void };
 type Session = { lineage:string; anchor:string[]; document:A.Doc<TextDocument>; persisted:string; peers:Map<string,Peer>; timer?:ReturnType<typeof setTimeout>; persist: (doc:A.Doc<TextDocument>)=>Promise<void>; writers?:Map<string,{id:string;name:string;kind:string;expires:number}>; flushing?:Promise<void> };
 const heads = (doc:A.Doc<TextDocument>) => A.getHeads(doc).join(',');
@@ -59,7 +59,8 @@ export class LiveTextSessions {
     return p.send?null:reply;
   }
   /** Called only after a content/mount/upload transaction commits. Merge preserves in-flight editor changes. */
-  adopt(id:string,document:A.Doc<TextDocument>,writer?:{name:string;kind:string}){const s=this.sessions.get(id);if(!s||!this.compatible(id, document))return;if(writer){s.writers??=new Map();s.writers.set(writer.name,{...writer,id:`writer:${writer.name}`,expires:Date.now()+5_000});this.presence(s);setTimeout(()=>this.presence(s),5_100).unref();}s.document=A.merge(s.document,A.clone(document));this.changed(s);for(const p of s.peers.values())this.send(s,p);}
+  adopt(id:string,document:A.Doc<TextDocument>,writer?:{name:string;kind:string;remote?:boolean}){const s=this.sessions.get(id);if(!s||!this.compatible(id, document))return;if(writer){s.writers??=new Map();s.writers.set(writer.name,{...writer,id:`writer:${writer.name}`,expires:Date.now()+5_000});this.presence(s);setTimeout(()=>this.presence(s),5_100).unref();}const headsBefore=A.getHeads(s.document);const merged=A.merge(s.document,A.clone(document));const headsAfter=A.getHeads(merged);s.document=merged;this.changed(s);for(const p of s.peers.values())this.send(s,p);if(writer?.remote&&headsBefore.join(',')!==headsAfter.join(',')){const event:LiveEvent={type:'remote-edit',writer:{name:writer.name,kind:writer.kind},headsBefore,headsAfter};for(const p of s.peers.values())p.send?.(event);}}
+  hasOwner(id:string,owner:string):boolean{return [...(this.sessions.get(id)?.peers.values()??[])].some(peer=>peer.owner===owner)}
   edit(id:string,text:string){const s=this.required(id);s.document=editTextDocument(s.document,text);this.changed(s);for(const p of s.peers.values())this.send(s,p);}
   private changed(s:Session){clearTimeout(s.timer);s.timer=setTimeout(()=>void this.flushSession(s).catch(error=>{for(const p of s.peers.values())p.send?.({type:'error',error:String(error)});if ([...this.sessions.values()].includes(s)) this.changed(s);}),this.delay).unref();}
   private message(s:Session,p:Peer){const [state,message]=A.generateSyncMessage(s.document,p.state);p.state=state;return message?Buffer.from(message).toString('base64'):null;}

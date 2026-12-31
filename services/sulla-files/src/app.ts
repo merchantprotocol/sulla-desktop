@@ -331,7 +331,7 @@ export class FilesApplication {
     collectionSync.registerListing(app);
     const agentFiles = new AgentFileRoutes(db, config, store, accessGate, new AgentFileRepository(db, FILE_COLUMNS_SQL), requestAudit);
     agentFiles.registerQuery(app);
-    new AgentWriteRoutes(db, config, store, accessGate, versionWriter, transactions, new AgentWriteRepository(db), requestAudit).register(app);
+    new AgentWriteRoutes(db, config, store, accessGate, versionWriter, transactions, new AgentWriteRepository(db), liveText, requestAudit).register(app);
     agentFiles.register(app);
     collectionSync.register(app);
     new ChunkRoutes(config, store, accessGate, new ChunkAccessRepository(db), actorScope).register(app);
@@ -339,7 +339,7 @@ export class FilesApplication {
 
     new FolderGuidanceRoutes(accessGate, new FolderGuidanceRepository(db), new CollectionSettingsRepository(db), transactions, requestAudit).register(app);
     const fileWriteRows = new FileWriteRepository(db);
-    const fileWrites = new FileWriteRoutes(db, accessGate, versionWriter, transactions, fileWriteRows, new VersionRestoreRepository(db), requestAudit, operationAccess, indexer);
+    const fileWrites = new FileWriteRoutes(db, accessGate, versionWriter, transactions, fileWriteRows, new VersionRestoreRepository(db), liveText, requestAudit, operationAccess, indexer);
     fileWrites.registerCreateAndRemove(app);
     new FileFeedRoutes(accessGate, core.filesFeed).register(app);
     new FileListingRoutes(accessGate, new FileListingRepository(db, FILE_COLUMNS_SQL), new FileListingQuery()).register(app);

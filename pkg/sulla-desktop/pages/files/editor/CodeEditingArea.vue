@@ -85,6 +85,7 @@ function build():void {
     extensions,
     props.live,
     readOnlyCompartment,
+    undefined,
     snapshotDebounce,
   );
 }
