@@ -53,6 +53,14 @@
       >
         Waiting for the first Slack event to verify this workspace
       </p>
+      <p
+        v-if="status?.workspaceRegistered && !status.lastRegistrationError"
+        role="status"
+        data-testid="slack-routing-registration-status"
+        class="rounded-lg border border-[var(--status-success)] bg-[var(--status-success-soft)] px-4 py-3 text-sm font-medium text-[var(--status-success)]"
+      >
+        Registered with Sulla Cloud
+      </p>
       <div
         v-if="status?.lastRegistrationError"
         role="alert"
@@ -61,6 +69,13 @@
       >
         {{ registrationErrorMessage }}
       </div>
+      <p
+        v-if="registrationErrorCode"
+        data-testid="slack-routing-registration-error-code"
+        class="text-xs text-[var(--text-muted)]"
+      >
+        Error code: <code class="font-mono">{{ registrationErrorCode }}</code>
+      </p>
 
       <fieldset
         :disabled="saving"
@@ -404,7 +419,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, toRaw } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, toRaw } from 'vue';
 
 import { SlackRoutingConfig } from './SlackRoutingConfig';
 import { SlackRoutingSettingsClient } from './SlackRoutingSettingsClient';
@@ -443,6 +458,17 @@ const registrationErrorMessage = computed(() => {
     case 'secret_store_unavailable': return 'Sulla Cloud is temporarily unavailable, try again shortly';
     default: return error ? 'Slack registration failed. Try reconnecting Slack or check the Slack setup.' : '';
   }
+});
+
+/** Known registrar codes are shown verbatim for diagnosis; unknown remote codes stay hidden. */
+const KNOWN_REGISTRATION_ERROR_CODES = new Set([
+  'workspace_claimed', 'ownership_mismatch', 'slack_verification_unavailable', 'verification_unavailable', 'registration_failed',
+  'account_list_failed', 'missing_team_id', 'missing_bot_id', 'missing_app_id', 'signing_secret_missing', 'invalid_signing_secret',
+  'secret_store_unavailable',
+]);
+const registrationErrorCode = computed(() => {
+  const error = status.value?.lastRegistrationError;
+  return error && KNOWN_REGISTRATION_ERROR_CODES.has(error) ? error : '';
 });
 
 /** Empty slug = Sulla's default agent, always first. */
@@ -500,7 +526,12 @@ async function save() {
   }
 }
 
+function refreshRegistrationStatus(): void {
+  void client.status().then(nextStatus => { status.value = nextStatus; }).catch(() => { /* Keep the last known status. */ });
+}
+
 onMounted(async() => {
+  ipcRenderer.on('slack-routing:status-changed', refreshRegistrationStatus);
   try {
     const [loaded, agentList, channelList, userList, intakeStatus] = await Promise.all([client.load(), client.listAgents(), client.listChannels(), client.listUsers(), client.status()]);
     Object.assign(state, loaded);
@@ -514,6 +545,8 @@ onMounted(async() => {
     loading.value = false;
   }
 });
+
+onBeforeUnmount(() => ipcRenderer.removeListener('slack-routing:status-changed', refreshRegistrationStatus));
 </script>
 
 <style scoped>

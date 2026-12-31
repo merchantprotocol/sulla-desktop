@@ -9,6 +9,7 @@ const f = vi.hoisted(() => ({
   lifecycle:          null as any,
   createHumanSession: null as any,
   info:               vi.fn(),
+  viewChange:         vi.fn(),
 }));
 
 vi.mock('electron', () => {
@@ -25,6 +26,7 @@ vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: () => undefi
 vi.mock('@pkg/main/vaultTls', () => ({ configureVaultPinnedSession: () => Promise.resolve(), VAULT_HTTPS_ORIGIN: 'https://vault.test' }));
 vi.mock('@pkg/window', () => ({ getWindow: () => null }));
 vi.mock('@pkg/agent/services/VaultKeyService', () => ({ getVaultKeyService: () => ({ refreshMasterCache: () => Promise.resolve() }) }));
+vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => ({ notifyVaultViewChange: f.viewChange }) }));
 vi.mock('@pkg/agent/services/DesktopVaultClient', () => ({ getDesktopVaultClient: () => ({ createHumanSession: (...args: unknown[]) => f.createHumanSession(...args) }) }));
 // The handler reads the process singleton; each test gets its own real manager.
 vi.mock('@pkg/agent/services/ServiceLifecycleManager', async(importOriginal) => {
@@ -98,6 +100,7 @@ function registerVault(options: { initMs?: number; fails?: boolean } = {}): void
 beforeEach(async() => {
   vi.useFakeTimers();
   f.info.mockReset();
+  f.viewChange.mockReset();
   f.lifecycle = new ServiceLifecycleManager();
   f.createHumanSession = vi.fn(() => Promise.resolve({ url: 'https://vault.test/vault/index.html', expiresAt: 4_102_444_800_000 }));
   await registerHandlers();
@@ -143,6 +146,37 @@ describe('opening the vault view during a cold start', () => {
     await promise;
     expect(outcome.value).toMatchObject({ state: 'opened' });
     expect(views.shown).toEqual(['vault-tab /vault/index.html']);
+  });
+
+  it('signals Slack editor open and hide so the main runtime can recheck credential revisions', async() => {
+    // risk: the isolated Vault view write must wake Slack registration even when it bypasses main-process setters
+    registerVault();
+    await vi.advanceTimersByTimeAsync(0);
+    const { promise } = open('vault-tab', trusted, { integrationId: 'slack', accountId: 'workspace-account' });
+    await promise;
+    expect(f.viewChange).toHaveBeenCalledWith({
+      integrationId: 'slack', accountId: 'workspace-account', viewId: '1:vault-tab', action: 'opened',
+    });
+
+    await handlers.get('vault:view-hide')!(trusted, 'vault-tab');
+
+    expect(f.viewChange).toHaveBeenLastCalledWith({
+      integrationId: 'slack', accountId: 'workspace-account', viewId: '1:vault-tab', action: 'hidden',
+    });
+  });
+
+  it('signals a Slack view hidden when its owner disappears without vault:view-hide', async() => {
+    // risk: renderer reload/crash must not leave the revision watcher permanently active
+    registerVault();
+    await vi.advanceTimersByTimeAsync(0);
+    const { promise } = open('vault-tab', trusted, { integrationId: 'slack', accountId: 'workspace-account' });
+    await promise;
+    views.hide('vault-tab', vaultWindow);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(f.viewChange).toHaveBeenLastCalledWith({
+      integrationId: 'slack', accountId: 'workspace-account', viewId: '1:vault-tab', action: 'hidden',
+    });
   });
 
   it('gives up honestly after the bounded 90s budget when the vault never becomes ready', async() => {

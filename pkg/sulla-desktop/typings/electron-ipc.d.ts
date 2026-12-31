@@ -247,7 +247,7 @@ export interface IpcMainEvents {
   // #endregion
 
   // #region Integration relay (renderer → main)
-  'integration-value-changed': (payload: { integration_id: string; property: string; action: string }) => void;
+  'integration-value-changed': (payload: { integration_id: string; account_id?: string; property: string; action: string }) => void;
   // #endregion
 
   // #region IPC Message Bus
@@ -1604,6 +1604,7 @@ export interface IpcMainInvokeEvents {
  * process, i.e. webContents.send() -> ipcRenderer.on().
  */
 export interface IpcRendererEvents {
+  'slack-routing:status-changed': () => void;
   'mac-link:changed': (peers: import('@pkg/main/macLink/pairing/MacPairingService').PeerView[]) => void;
   'tailscale:status-changed': (status: import('@pkg/shared/tailscale').TailnetStatus) => void;
   'tailscale:devices-changed': (devices: import('@pkg/shared/tailscale').SullaNetDevice[]) => void;
