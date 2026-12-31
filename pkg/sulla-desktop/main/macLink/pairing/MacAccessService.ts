@@ -480,7 +480,8 @@ export class MacAccessService {
       httpsPort: Number(target.port || this.linkPort()),
       addresses: [target.origin],
       pairedAt: this.now(),
-      epoch: activeExisting?.epoch ?? hostEpoch,
+      // The host signs its current epoch; adopting it keeps both sides on one epoch even if a stale active record survived.
+      epoch: hostEpoch,
       trustSource: sameAccount ? 'sulla-account' : 'lan-accepted',
       trustSources: [...new Set([...(activeExisting?.trustSources ?? []), 'lan-accepted' as const, ...(sameAccount ? ['sulla-account' as const] : [])])],
       grants: { useThisMac: grantSources.useThisMac.length > 0, thisMacCanUse: grantSources.thisMacCanUse.length > 0 },
@@ -489,7 +490,7 @@ export class MacAccessService {
     };
     try {
       if (existing && !existing.revokedAt) await this.directory.update(request.hostDeviceId, {
-        trustSources: record.trustSources, grants: record.grants, grantSources: record.grantSources,
+        epoch: hostEpoch, trustSources: record.trustSources, grants: record.grants, grantSources: record.grantSources,
       });
       else await this.directory.add(record);
     } catch (error) {
