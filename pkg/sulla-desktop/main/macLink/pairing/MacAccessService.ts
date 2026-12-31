@@ -177,7 +177,15 @@ export class MacAccessService {
     const responseSignature = await this.protocol.sign(MacAccessProtocol.response(transcriptFields));
     const epoch = this.protocol.epoch(MacAccessProtocol.request(transcriptFields));
     if (existing && existing.publicKey === request.publicKey && !existing.revokedAt && existing.grants.useThisMac) {
-      await this.directory.update(request.deviceId, { epoch });
+      const grantSources = {
+        useThisMac: [...new Set([...existing.grantSources.useThisMac, 'lan-accepted' as const])],
+        thisMacCanUse: [...existing.grantSources.thisMacCanUse],
+      };
+      await this.directory.update(request.deviceId, {
+        trustSources: [...new Set([...existing.trustSources, 'lan-accepted' as const])],
+        grants: { useThisMac: grantSources.useThisMac.length > 0, thisMacCanUse: grantSources.thisMacCanUse.length > 0 },
+        grantSources,
+      });
       this.pending.acceptIncoming(request.deviceId);
       return {
         ok: true,
@@ -223,7 +231,7 @@ export class MacAccessService {
     };
   }
 
-  async status(input: unknown, sourceAddress: string): Promise<{ ok: boolean; hostDeviceId?: string; deviceId?: string; nonce?: string; state?: MacAccessState; sig?: string }> {
+  async status(input: unknown, sourceAddress: string): Promise<{ ok: boolean; hostDeviceId?: string; deviceId?: string; nonce?: string; state?: MacAccessState; epoch?: string; sig?: string }> {
     const source = this.normalizeSource(sourceAddress);
     if (!source || !this.isLanAddress(source) || !input || typeof input !== 'object') return { ok: false };
     const row = input as Record<string, unknown>;
@@ -237,8 +245,10 @@ export class MacAccessService {
     if (!this.protocol.verify(publicKey, MacAccessProtocol.statusRequest(row.deviceId, row.nonce, hostDeviceId), row.sig)) return { ok: false };
     const accepted = !!peer && !peer.revokedAt && peer.publicKey === publicKey && peer.grants.useThisMac;
     const state: MacAccessState = accepted ? 'accepted' : pending?.state === 'accepted' ? 'rejected' : pending?.state ?? 'pending';
-    const sig = await this.protocol.sign(MacAccessProtocol.statusResponse(row.deviceId, row.nonce, state, hostDeviceId));
-    return { ok: true, hostDeviceId, deviceId: row.deviceId, nonce: row.nonce, state, sig };
+    const epoch = accepted ? peer.epoch : pending?.epoch ?? peer?.epoch;
+    if (!epoch) return { ok: false };
+    const sig = await this.protocol.sign(MacAccessProtocol.statusResponse(row.deviceId, row.nonce, state, hostDeviceId, epoch));
+    return { ok: true, hostDeviceId, deviceId: row.deviceId, nonce: row.nonce, state, epoch, sig };
   }
 
   async accept(deviceId: string): Promise<{ ok: boolean; reason?: string }> {
@@ -291,8 +301,7 @@ export class MacAccessService {
         isOtherAccount: !sameAccount,
       };
       if (activeExisting) await this.directory.update(deviceId, {
-        trustSource: record.trustSource, trustSources: record.trustSources,
-        grants: record.grants, grantSources: record.grantSources, isOtherAccount: record.isOtherAccount, epoch: record.epoch,
+        trustSources: record.trustSources, grants: record.grants, grantSources: record.grantSources,
       });
       else await this.directory.add(record);
       this.pending.acceptIncoming(deviceId);
@@ -417,8 +426,9 @@ export class MacAccessService {
       const result = await this.http.request(new URL('/api/remote/v1/mac-access/status', pending.targetAddress!).toString(), 'POST', { deviceId: localDeviceId, nonce, sig }, undefined, 8_000);
       const row = result.body && typeof result.body === 'object' ? result.body as Record<string, unknown> : {};
       if (result.status < 200 || result.status >= 300 || row.ok !== true || row.deviceId !== localDeviceId || row.hostDeviceId !== pending.hostDeviceId ||
-          row.nonce !== nonce || (row.state !== 'pending' && row.state !== 'accepted' && row.state !== 'rejected') || typeof row.sig !== 'string' ||
-          !this.protocol.verify(pending.hostPublicKey, MacAccessProtocol.statusResponse(localDeviceId, nonce, row.state, pending.hostDeviceId), row.sig)) {
+          row.nonce !== nonce || (row.state !== 'pending' && row.state !== 'accepted' && row.state !== 'rejected') ||
+          typeof row.epoch !== 'string' || !row.epoch || typeof row.sig !== 'string' ||
+          !this.protocol.verify(pending.hostPublicKey, MacAccessProtocol.statusResponse(localDeviceId, nonce, row.state, pending.hostDeviceId, row.epoch), row.sig)) {
         this.schedulePoll(deviceId);
         return;
       }
@@ -428,7 +438,7 @@ export class MacAccessService {
         this.schedulePoll(deviceId);
         return;
       }
-      if (state === 'accepted') await this.pinAcceptedHost(pending);
+      if (state === 'accepted') await this.pinAcceptedHost(pending, row.epoch);
       this.pending.dropOutgoing(deviceId);
     } catch (error) {
       this.emit({ type: 'access-status', deviceId, state: 'error', message: error instanceof Error ? error.message : 'Could not check the Mac access request.' });
@@ -436,7 +446,7 @@ export class MacAccessService {
     }
   }
 
-  private async pinAcceptedHost(request: PendingPeerRequest): Promise<void> {
+  private async pinAcceptedHost(request: PendingPeerRequest, hostEpoch: string): Promise<void> {
     const priorPeer = this.directory.get(request.hostDeviceId);
     if (priorPeer && priorPeer.publicKey !== request.hostPublicKey) {
       this.emit({ type: 'key-mismatch', deviceId: request.hostDeviceId, displayName: request.displayName,
@@ -469,7 +479,7 @@ export class MacAccessService {
       httpsPort: Number(target.port || this.auth.getConfig().localPort),
       addresses: [target.origin],
       pairedAt: this.now(),
-      epoch: request.epoch,
+      epoch: activeExisting?.epoch ?? hostEpoch,
       trustSource: sameAccount ? 'sulla-account' : 'lan-accepted',
       trustSources: [...new Set([...(activeExisting?.trustSources ?? []), 'lan-accepted' as const, ...(sameAccount ? ['sulla-account' as const] : [])])],
       grants: { useThisMac: grantSources.useThisMac.length > 0, thisMacCanUse: grantSources.thisMacCanUse.length > 0 },
@@ -478,8 +488,7 @@ export class MacAccessService {
     };
     try {
       if (existing && !existing.revokedAt) await this.directory.update(request.hostDeviceId, {
-        trustSource: record.trustSource, trustSources: record.trustSources,
-        grants: record.grants, grantSources: record.grantSources, isOtherAccount: record.isOtherAccount, epoch: record.epoch,
+        trustSources: record.trustSources, grants: record.grants, grantSources: record.grantSources,
       });
       else await this.directory.add(record);
     } catch (error) {
