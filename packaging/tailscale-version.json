@@ -1,5 +1,7 @@
 {
   "version": "v1.106.8",
   "commit": "0b1472be1ee128b85c6214f3076941d7ac5f877e",
-  "goVersion": "1.27.4"
+  "goVersion": "1.27.4",
+  "goModuleSum": "h1:bb6JzjVaZep7yubUtNWRtkZuuTHkznY0Q6L5qxzbhp8=",
+  "goModSum": "h1:08g+sbSF/Fp0Ax7W+vbaiuGBdoy9U8V+9v3ipvgUodU="
 }
