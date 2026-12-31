@@ -12,19 +12,30 @@ export interface PluginIntegrationPanelWebview extends HTMLElement {
 }
 
 /**
- * Builds an isolated guest shell around the CSP-wrapped panel document. Electron webviews do not
- * expose an iframe WindowProxy to the embedder, so the shell preserves that boundary: it forwards
- * host messages to its one sandboxed child and queues only messages whose source is that child.
+ * Builds one isolated shell per webview around the CSP-wrapped panel document. Its transport can
+ * execute only in the owning guest, and the shell queues bounded messages only from its child frame.
  */
 export class PluginIntegrationPanelGuestDocument {
   static readonly BRIDGE_GLOBAL = '__sullaIntegrationPanelGuestBridge';
   static readonly MAX_MESSAGE_JSON_LENGTH = 70_000;
+  static readonly MAX_MESSAGE_BYTES = 64 * 1024;
+  static readonly MAX_QUEUE_LENGTH = 100;
   static readonly MAX_MESSAGES_PER_DRAIN = 10;
 
   static isWithinMessageSizeLimit(message: unknown): boolean {
     try {
       const serialized = JSON.stringify(message);
       return typeof serialized === 'string' && serialized.length <= PluginIntegrationPanelGuestDocument.MAX_MESSAGE_JSON_LENGTH;
+    } catch {
+      return false;
+    }
+  }
+
+  static isWithinMessageByteLimit(message: unknown): boolean {
+    try {
+      const serialized = JSON.stringify(message);
+      return typeof serialized === 'string'
+        && new Blob([serialized]).size <= PluginIntegrationPanelGuestDocument.MAX_MESSAGE_BYTES;
     } catch {
       return false;
     }
@@ -38,6 +49,7 @@ export class PluginIntegrationPanelGuestDocument {
         const pending = [];
         const messages = [];
         let panelReady = false;
+        const maxQueueLength = ${ JSON.stringify(PluginIntegrationPanelGuestDocument.MAX_QUEUE_LENGTH) };
         class PluginIntegrationPanelGuestMessagePolicy {
           static rebuild(data) {
             if (!data || typeof data.type !== 'string') return null;
@@ -55,6 +67,14 @@ export class PluginIntegrationPanelGuestDocument {
             }
           }
 
+          static isKnownHostMessage(data) {
+            return !!data && typeof data.type === 'string' && [
+              'sulla-integration-panel:init',
+              'sulla-integration-panel:settings',
+              'sulla-integration-panel:settings-error',
+            ].includes(data.type);
+          }
+
           static isWithinSizeLimit(message) {
             try {
               const serialized = JSON.stringify(message);
@@ -63,10 +83,26 @@ export class PluginIntegrationPanelGuestDocument {
               return false;
             }
           }
+
+          static isWithinByteLimit(message) {
+            try {
+              const serialized = JSON.stringify(message);
+              return typeof serialized === 'string'
+                && new Blob([serialized]).size <= ${ JSON.stringify(PluginIntegrationPanelGuestDocument.MAX_MESSAGE_BYTES) };
+            } catch {
+              return false;
+            }
+          }
         }
         const bridge = {
           receive(message) {
-            if (!panelReady || !panel.contentWindow) { pending.push(message); return; }
+            if (!PluginIntegrationPanelGuestMessagePolicy.isKnownHostMessage(message)) { console.warn('[IntegrationPanelGuest] dropped bridge message: unknown host message type'); return; }
+            if (!PluginIntegrationPanelGuestMessagePolicy.isWithinSizeLimit(message) || !PluginIntegrationPanelGuestMessagePolicy.isWithinByteLimit(message)) { console.warn('[IntegrationPanelGuest] dropped bridge message: host message exceeded size limit'); return; }
+            if (!panelReady || !panel.contentWindow) {
+              if (pending.length >= maxQueueLength) { console.warn('[IntegrationPanelGuest] dropped bridge message: host message queue is full'); return; }
+              pending.push(message);
+              return;
+            }
             panel.contentWindow.postMessage(message, '*');
           },
           drain() {
@@ -84,10 +120,12 @@ export class PluginIntegrationPanelGuestDocument {
           while (pending.length) panel.contentWindow.postMessage(pending.shift(), '*');
         });
         window.addEventListener('message', event => {
-          if (event.source !== panel.contentWindow) return;
-          if (messages.length >= 100) return;
+          if (event.source !== panel.contentWindow) { console.warn('[IntegrationPanelGuest] dropped bridge message: unverified message source'); return; }
+          if (!PluginIntegrationPanelGuestMessagePolicy.isWithinSizeLimit(event.data) || !PluginIntegrationPanelGuestMessagePolicy.isWithinByteLimit(event.data)) { console.warn('[IntegrationPanelGuest] dropped bridge message: panel message exceeded size limit'); return; }
           const message = PluginIntegrationPanelGuestMessagePolicy.rebuild(event.data);
-          if (!message || !PluginIntegrationPanelGuestMessagePolicy.isWithinSizeLimit(message)) return;
+          if (!message) { console.warn('[IntegrationPanelGuest] dropped bridge message: unknown or invalid panel message'); return; }
+          if (!PluginIntegrationPanelGuestMessagePolicy.isWithinSizeLimit(message) || !PluginIntegrationPanelGuestMessagePolicy.isWithinByteLimit(message)) { console.warn('[IntegrationPanelGuest] dropped bridge message: panel message exceeded size limit'); return; }
+          if (messages.length >= maxQueueLength) { console.warn('[IntegrationPanelGuest] dropped bridge message: panel message queue is full'); return; }
           messages.push(message);
         });
         panel.srcdoc = ${ panelHtmlLiteral };
@@ -103,7 +141,16 @@ export class PluginIntegrationPanelGuestTransport implements PanelBridgeTarget {
   constructor(private readonly guest: () => PluginIntegrationPanelWebview | null) {}
 
   postMessage(message: unknown, _targetOrigin: string): void {
+    if (!PluginIntegrationPanelGuestDocument.isWithinMessageSizeLimit(message)
+      || !PluginIntegrationPanelGuestDocument.isWithinMessageByteLimit(message)) {
+      console.warn('[IntegrationPanelGuest] dropped bridge message: host message exceeded size limit');
+      return;
+    }
     const source = JSON.stringify(message);
+    if (typeof source !== 'string') {
+      console.warn('[IntegrationPanelGuest] dropped bridge message: invalid host message');
+      return;
+    }
     void this.execute(`window[${ JSON.stringify(PluginIntegrationPanelGuestDocument.BRIDGE_GLOBAL) }]?.receive(${ source })`);
   }
 
@@ -111,7 +158,8 @@ export class PluginIntegrationPanelGuestTransport implements PanelBridgeTarget {
     const messages = await this.execute(`window[${ JSON.stringify(PluginIntegrationPanelGuestDocument.BRIDGE_GLOBAL) }]?.drain() ?? []`);
     return Array.isArray(messages)
       ? messages.slice(0, PluginIntegrationPanelGuestDocument.MAX_MESSAGES_PER_DRAIN)
-        .filter(message => PluginIntegrationPanelGuestDocument.isWithinMessageSizeLimit(message))
+        .filter(message => PluginIntegrationPanelGuestDocument.isWithinMessageSizeLimit(message)
+          && PluginIntegrationPanelGuestDocument.isWithinMessageByteLimit(message))
       : [];
   }
 
