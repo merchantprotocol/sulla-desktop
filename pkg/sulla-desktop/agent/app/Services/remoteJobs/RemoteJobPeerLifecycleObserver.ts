@@ -6,6 +6,7 @@ import type { MacLink, MacLinkEvent } from '../../../../main/macLink/MacLinkCont
 import { MacLinkPort } from './MacLinkPort';
 import type { AgentJobRemoteLinkRepository, RemoteJobLinkState } from '../../Repositories/AgentJobRemoteLinkRepository';
 import type { RemoteJobStopHandler } from './RemoteJobStopHandler';
+import { RemoteJobPeerGrant } from './RemoteJobPeerGrant';
 
 /** Mirrors authenticated link liveness into job links and stops remote-owned work on revocation. */
 export class RemoteJobPeerLifecycleObserver {
@@ -14,8 +15,9 @@ export class RemoteJobPeerLifecycleObserver {
 
   constructor(
     private readonly links: Pick<AgentJobRemoteLinkRepository, 'setLinkState'>,
-    private readonly stops: Pick<RemoteJobStopHandler, 'peerRevoked' | 'revokeStaleBindings'>,
+    private readonly stops: Pick<RemoteJobStopHandler, 'peerRevoked' | 'peerGrantRevoked' | 'revokeStaleBindings'>,
     private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkPort.instance(),
+    private readonly peerGrant: Pick<RemoteJobPeerGrant, 'allowsJobs'> = new RemoteJobPeerGrant(linkSource),
   ) {}
 
   start(): void {
@@ -44,6 +46,7 @@ export class RemoteJobPeerLifecycleObserver {
     if (event.type === 'peer-added' || event.type === 'peer-updated') {
       await this.stops.revokeStaleBindings(event.peer.deviceId);
       await this.links.setLinkState(event.peer.deviceId, this.state(event.peer.route));
+      if (!this.peerGrant.allowsJobs(event.peer.deviceId)) await this.stops.peerGrantRevoked(event.peer.deviceId);
       return;
     }
     if (event.type === 'route-changed') {

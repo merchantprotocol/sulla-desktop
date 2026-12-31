@@ -21,6 +21,7 @@ import { RemoteJobExecutorRepository, type RemoteJobExecutorRepositoryPort } fro
 import type { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
 import { RemoteJobPeerLifecycleObserver } from './RemoteJobPeerLifecycleObserver';
 import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
+import { RemoteJobPeerGrant } from './RemoteJobPeerGrant';
 import { RemoteJobStateForwarder } from './RemoteJobStateForwarder';
 import { RemoteJobStopHandler } from './RemoteJobStopHandler';
 import { RemoteParentCompletionRouter } from './RemoteParentCompletionRouter';
@@ -54,6 +55,7 @@ export class RemoteJobServiceProvider {
   private readonly processor: RemoteJobInboxProcessor;
   private readonly states: RemoteJobStateForwarder;
   private readonly peers: RemoteJobPeerLifecycleObserver;
+  private readonly peerGrant: RemoteJobPeerGrant;
   private readonly link: MacLink | (() => MacLink);
   private readonly executorRepository: RemoteJobExecutorRepositoryPort;
   private readonly stops: RemoteJobStopHandler;
@@ -66,11 +68,14 @@ export class RemoteJobServiceProvider {
     this.link = link;
     const now = dependencies.now ?? Date.now;
     const authorization = new RemoteJobPeerAuthorization(link);
+    const peerGrant = new RemoteJobPeerGrant(link);
+    this.peerGrant = peerGrant;
     this.links = dependencies.links ?? new AgentJobRemoteLinkRepository();
     const executorRepository = dependencies.executorRepository ?? new RemoteJobExecutorRepository();
     this.executorRepository = executorRepository;
     this.processor = dependencies.processor;
     this.sender = new RemoteJobEnvelopeSender(link);
+    const peerName = (peerDeviceId: string): string => (typeof link === 'function' ? link() : link).peer(peerDeviceId)?.name ?? peerDeviceId;
     const stops = new RemoteJobStopHandler(
       dependencies.jobs,
       this.links,
@@ -79,6 +84,8 @@ export class RemoteJobServiceProvider {
       now,
       binding => authorization.isCurrent(binding),
       dependencies.cascades,
+      peerGrant,
+      peerName,
     );
     this.stops = stops;
     this.checkinForwarder = new RemoteCheckinForwarder(this.links, this.sender);
@@ -97,7 +104,7 @@ export class RemoteJobServiceProvider {
       this.sender,
       dependencies.agentResolver,
       now,
-      peerDeviceId => (typeof link === 'function' ? link() : link).peer(peerDeviceId)?.name ?? peerDeviceId,
+      peerName,
       peerDeviceId => (typeof link === 'function' ? link() : link).peer(peerDeviceId) !== undefined,
       binding => authorization.isCurrent(binding),
       {
@@ -109,8 +116,10 @@ export class RemoteJobServiceProvider {
           }
         },
       },
+      undefined,
+      peerGrant,
     );
-    this.peers = new RemoteJobPeerLifecycleObserver(this.links, stops, link);
+    this.peers = new RemoteJobPeerLifecycleObserver(this.links, stops, link, peerGrant);
   }
 
   async start(): Promise<void> {
@@ -135,6 +144,7 @@ export class RemoteJobServiceProvider {
       }
       await this.stops.revokeStaleBindings(peerDeviceId);
       await this.links.setLinkState(peerDeviceId, peer.online && peer.route !== 'offline' ? peer.route : 'down');
+      if (!this.peerGrant.allowsJobs(peerDeviceId)) await this.stops.peerGrantRevoked(peerDeviceId);
     }
     await this.sweepCheckins(peerDeviceIds);
     this.activeLink = link;

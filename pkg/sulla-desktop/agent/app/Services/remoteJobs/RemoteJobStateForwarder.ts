@@ -43,17 +43,22 @@ export class RemoteJobStateForwarder {
       const link = await this.links.findByLocalTask(next.jobId, taskIndex);
       if (!link || link.role !== 'executor' || link.peerDeviceId !== parent.deviceId) continue;
       const at = new Date(this.now()).toISOString();
+      const stoppedBy = task.stoppedBy ?? next.stoppedBy;
+      const component = stoppedBy && typeof stoppedBy === 'object' && 'system' in stoppedBy ? stoppedBy.system : '';
+      const grantWithdrawn = component === 'peer-grant-revoked';
+      const taskStateReason = (task as AgentJob['tasks'][number] & { stateReason?: string }).stateReason;
+      const stateReason = grantWithdrawn ? next.stopReason ?? task.stopReason : taskStateReason;
       const stateId = this.ids.create(`${ next.jobId }:${ taskIndex }:state:${ task.status }:${ next.status }:${ at }`);
       try {
         await this.sender.send(link.peerDeviceId, 'job.state', {
           v: 1,
           remoteJobId: next.jobId,
           taskIndex,
-          status: task.status,
-          lifecycleStatus: next.status,
+          status: grantWithdrawn ? 'lost' : task.status,
+          lifecycleStatus: grantWithdrawn ? 'lost' : next.status,
           ...(task.wakeAt !== undefined ? { wakeAt: new Date(task.wakeAt).toISOString() } : {}),
           ...(task.waitReason ? { waitReason: task.waitReason } : {}),
-          ...((task as AgentJob['tasks'][number] & { stateReason?: string }).stateReason ? { stateReason: (task as AgentJob['tasks'][number] & { stateReason?: string }).stateReason } : {}),
+          ...(stateReason ? { stateReason } : {}),
           at,
         }, { id: stateId });
       } catch (error) {
@@ -94,7 +99,7 @@ export class RemoteJobStateForwarder {
     const component = stoppedBy && typeof stoppedBy === 'object' && 'system' in stoppedBy ? stoppedBy.system : '';
     // Revocation closes the link before local stop completes, so no authorized receipt can be sent.
     // The parent mirror's peer-revoked handler marks the task lost and delivers its terminal wake instead.
-    if (component === 'peer-revoked') return;
+    if (component === 'peer-revoked' || component === 'peer-grant-revoked') return;
     if (component.startsWith('remote-job-stop:')) return;
     const wrapUp = component.startsWith('remote-wrap-up:');
     const stoppedAt = job.tasks[taskIndex].finishedAt ?? this.now();

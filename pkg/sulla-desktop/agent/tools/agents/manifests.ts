@@ -271,7 +271,7 @@ export const agentToolManifests: ToolManifest[] = [
   },
   {
     name:        'list_paired_macs',
-    description: 'List this Mac and paired Macs with deviceId, exact name, self, online, current route and last-seen time. Use agents/list_paired_macs to get a deviceId or exact name for spawn_agent task.targetDevice; revoked and unpaired devices are not listed.',
+    description: "List this Mac and paired Macs with deviceId, exact name, self, online, current route, last-seen time, and allowsYouToRun. This Mac cannot see a peer's grant: Launch may be refused if that Mac hasn't allowed this one. Use agents/list_paired_macs to get a deviceId or exact name for spawn_agent task.targetDevice; revoked and unpaired devices are not listed.",
     category:    'agents',
     schemaDef:   {},
     operationTypes: ['read'],

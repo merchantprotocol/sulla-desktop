@@ -7,13 +7,14 @@ import type { AgentJob } from '../../../tools/agents/jobRegistry';
 import type { AgentJobService } from '../AgentJobService';
 import type { JobWrapUpService } from '../JobWrapUpService';
 import type { RemoteJobInboxRecord } from '../../Repositories/RemoteJobInboxRepository';
-import type { RemoteJobStopBody, RemoteJobStoppedBody } from './RemoteJobProtocol';
+import type { RemoteJobRejectedBody, RemoteJobStopBody, RemoteJobStoppedBody } from './RemoteJobProtocol';
 import { RemoteJobProtocol } from './RemoteJobProtocol';
 import type { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
 import { RemoteJobPrincipal } from './RemoteJobPrincipal';
 import { RemoteParentThreadId } from './RemoteParentThreadId';
 import type { RemoteJobPeerBinding } from './RemoteJobPeerAuthorization';
+import { RemoteJobPeerGrant } from './RemoteJobPeerGrant';
 
 type RemoteStopJobStore = Pick<AgentJobService, 'getJob' | 'stopJobTask' | 'stopJobCascade'>;
 type RemoteStopLinkStore = Pick<AgentJobRemoteLinkRepository, 'findByRequest' | 'listForPeer'>;
@@ -21,6 +22,7 @@ type RemoteStopCascadeStore = { cascadeJobs(jobId: string): Promise<AgentJob[]> 
 
 /** Authorizes executor stops at the parent-device link before invoking the existing local stop/wrap-up services. */
 export class RemoteJobStopHandler {
+  static readonly GRANT_WITHDRAWN_REASON = 'The executor Mac withdrew its grant allowing this Mac to use it.';
   private readonly ids = new RemoteJobEnvelopeId();
   private readonly parents = new RemoteParentThreadId();
 
@@ -32,10 +34,16 @@ export class RemoteJobStopHandler {
     private readonly now: () => number = Date.now,
     private readonly isPairBindingCurrent: (binding: RemoteJobPeerBinding) => boolean = () => false,
     private readonly cascades?: RemoteStopCascadeStore,
+    private readonly peerGrant: Pick<RemoteJobPeerGrant, 'allowsJobs'> = new RemoteJobPeerGrant(),
+    private readonly peerName: (deviceId: string) => string = deviceId => deviceId,
   ) {}
 
   async handle(record: RemoteJobInboxRecord): Promise<void> {
     if (!this.isPairBindingCurrent(record)) return;
+    if (!this.peerGrant.allowsJobs(record.peerDeviceId)) {
+      await this.rejectNotGranted(record);
+      return;
+    }
     if (!RemoteJobProtocol.validate(record.type, record.body)) return;
     const body = record.body as RemoteJobStopBody;
     if (body.parentDeviceId !== record.peerDeviceId) {
@@ -48,7 +56,7 @@ export class RemoteJobStopHandler {
       // The durable inbox row itself is the requestId tombstone. A later spawn checks it.
       return;
     }
-    if (!link || !this.isPairBindingCurrent(link) || link.peerEpoch !== record.peerEpoch ||
+    if (!link || !this.isAuthorized(record) || !this.isPairBindingCurrent(link) || link.peerEpoch !== record.peerEpoch ||
       link.peerKeyFingerprint !== record.peerKeyFingerprint || link.peerPairedAt !== record.peerPairedAt ||
       parent?.deviceId !== record.peerDeviceId || !new RemoteJobPrincipal(link.peerDeviceId).authorizes(link, record.peerDeviceId)) {
       console.warn('[RemoteJobStopHandler] dropped stop for a job without a matching remote parent.');
@@ -75,21 +83,46 @@ export class RemoteJobStopHandler {
   }
 
   async peerRevoked(peerDeviceId: string): Promise<void> {
-    const links = (await this.links.listForPeer(peerDeviceId)).filter(link => link.role === 'executor');
-    for (const link of links) {
-      await this.stopRevokedLink(link);
-    }
+    await this.stopPeerJobs(peerDeviceId, 'Parent device was revoked.', 'peer-revoked');
+  }
+
+  async peerGrantRevoked(peerDeviceId: string): Promise<void> {
+    await this.stopPeerJobs(peerDeviceId, RemoteJobStopHandler.GRANT_WITHDRAWN_REASON, 'peer-grant-revoked');
   }
 
   async revokeStaleBindings(peerDeviceId: string): Promise<void> {
     const links = (await this.links.listForPeer(peerDeviceId)).filter(link => link.role === 'executor' && !this.isPairBindingCurrent(link));
-    for (const link of links) await this.stopRevokedLink(link);
+    for (const link of links) await this.stopRevokedLink(link, 'Parent device was revoked.', 'peer-revoked');
   }
 
-  private async stopRevokedLink(link: AgentJobRemoteLink): Promise<void> {
-    const principal = { kind: 'system', component: 'peer-revoked' } as const;
-    await this.jobs.stopJobTask(link.localJobId, link.localTaskIndex, principal, 'Parent device was revoked.').catch(error => {
+  private async stopPeerJobs(peerDeviceId: string, reason: string, component: string): Promise<void> {
+    const links = (await this.links.listForPeer(peerDeviceId)).filter(link => link.role === 'executor');
+    for (const link of links) await this.stopRevokedLink(link, reason, component);
+  }
+
+  private async stopRevokedLink(link: AgentJobRemoteLink, reason: string, component: string): Promise<void> {
+    const principal = { kind: 'system', component } as const;
+    await this.jobs.stopJobCascade(link.localJobId, principal, reason).catch(error => {
       console.warn(`[RemoteJobStopHandler] revoke stop failed for ${ link.localJobId }#${ link.localTaskIndex }:`, error);
+    });
+  }
+
+  private isAuthorized(record: RemoteJobInboxRecord): boolean {
+    return this.isPairBindingCurrent(record) && this.peerGrant.allowsJobs(record.peerDeviceId);
+  }
+
+  private async rejectNotGranted(record: RemoteJobInboxRecord): Promise<void> {
+    const parsed = RemoteJobProtocol.parse(record.type, record.body);
+    if (!parsed || !('requestId' in parsed)) return;
+    const name = this.peerName(record.peerDeviceId).trim() || record.peerDeviceId;
+    const body: RemoteJobRejectedBody = {
+      v: 1,
+      requestId: parsed.requestId,
+      code: 'not_granted',
+      message: `This Mac hasn't allowed ${ name } to use it. Allow it in Settings on this Mac.`,
+    };
+    await this.sender.send(record.peerDeviceId, 'job.rejected', body, {
+      id: this.ids.create(`${ record.peerDeviceId }:${ body.requestId }:rejected:not_granted`),
     });
   }
 
