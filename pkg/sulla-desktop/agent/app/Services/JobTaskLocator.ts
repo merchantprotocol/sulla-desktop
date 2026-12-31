@@ -6,6 +6,7 @@ import { AgentJobRepository } from '../Repositories/AgentJobRepository';
 import { JobRecoveryService } from './JobRecoveryService';
 import { JobRuntimeRegistry } from './JobRuntimeRegistry';
 import type { AgentJob } from '../../tools/agents/jobRegistry';
+import { RemoteParentThreadId } from './remoteJobs/RemoteParentThreadId';
 
 /**
  * Resolves which job task owns a delegated thread, and how deep that
@@ -13,6 +14,8 @@ import type { AgentJob } from '../../tools/agents/jobRegistry';
  * job lifecycle (create/park/resume/complete) stays its own class.
  */
 export class JobTaskLocator extends Service {
+  private readonly remoteParents = new RemoteParentThreadId();
+
   constructor(
     private readonly repository: AgentJobRepository,
     private readonly runtime: JobRuntimeRegistry,
@@ -24,7 +27,7 @@ export class JobTaskLocator extends Service {
    * miss (a tab child after a restart) reads the persisted row.
    */
   async findTaskByThread(threadId: string): Promise<{ job: AgentJob; taskIndex: number } | undefined> {
-    if (!threadId) return undefined;
+    if (!threadId || this.remoteParents.isRemote(threadId)) return undefined;
     const cached = this.findCachedTaskByThread(threadId);
     if (cached) return cached;
     await this.recovery.ensureHydrated();
@@ -55,6 +58,7 @@ export class JobTaskLocator extends Service {
     let current: AgentJob | undefined = job;
     const seen = new Set<string>();
     while (current?.parentThreadId && !seen.has(current.parentThreadId)) {
+      if (this.remoteParents.isRemote(current.parentThreadId)) return false;
       if (current.parentThreadId === callerThreadId) return true;
       if (current.parentJobDetached) return false;
       seen.add(current.parentThreadId);
