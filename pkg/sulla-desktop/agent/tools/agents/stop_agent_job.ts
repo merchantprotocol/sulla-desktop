@@ -13,10 +13,10 @@ import { safeFinishDelegationByRef } from '../../database/models/AgentDelegation
 import { StopPrincipal, type StopPrincipalValue } from '../../app/ValueObjects/StopPrincipal';
 import type { AgentJob } from './jobRegistry';
 import type { AgentJobService } from '../../app/Services/AgentJobService';
-import type { AgentJobRemoteLinkRepository } from '../../app/Services/remoteJobs/AgentJobRemoteLinkRepository';
+import type { AgentJobRemoteLinkRepository } from '../../app/Repositories/AgentJobRemoteLinkRepository';
 import { RemoteMirrorAbortScope } from '../../app/Services/remoteJobs/RemoteMirrorAbortScope';
 import type { JobRuntimeRegistry } from '../../app/Services/JobRuntimeRegistry';
-import { MacLinkRegistry } from '../../../main/macLink/MacLinkRegistry';
+import { MacLinkPort } from '../../app/Services/remoteJobs/MacLinkPort';
 
 export interface StopAgentJobOptions { taskIndex?: number; mode?: 'hard' | 'wrap_up'; gracePeriodSeconds?: number }
 
@@ -91,7 +91,7 @@ class RemoteStopFollowThrough {
     for (const link of mirrorLinks) {
       const current = this.runtime.abortScopes.get(link.localJobId);
       const scope = current instanceof RemoteMirrorAbortScope ? current : new RemoteMirrorAbortScope(
-        link.localJobId, link.localTaskIndex, this.links, () => MacLinkRegistry.instance(),
+        link.localJobId, link.localTaskIndex, this.links, () => MacLinkPort.instance(),
       );
       if (!(current instanceof RemoteMirrorAbortScope)) this.runtime.abortScopes.set(link.localJobId, scope);
       try { await scope.requestStop(plan.taskIndex === undefined ? undefined : link.localTaskIndex) }
@@ -162,7 +162,7 @@ export async function stopAgentJob(jobId: string, principal: StopPrincipalValue 
     : await stopJobTask(jobId, taskIndex, principal, reason);
 
   switch (outcome) {
-  case 'stopped':
+  case 'stopped': {
     const remoteStopWarning = await remoteStops.queue(remoteStopPlan);
     // A tab child runs as a desktop chat, not under the job's abort signal:
     // stop its live turn directly and close its delegation record.
@@ -192,6 +192,7 @@ export async function stopAgentJob(jobId: string, principal: StopPrincipalValue 
       successBoolean: true,
       responseString: `Stop requested for job "${ jobId }"${ taskIndex === undefined ? '' : ` task ${ taskIndex }`}. The targeted sub-agent(s) will unwind at their next step.${ remoteStopWarning ? ` Warning: ${ remoteStopWarning }` : '' }`,
     };
+  }
   case 'forbidden':
     return { successBoolean: false, responseString: `Cannot stop job "${ jobId }": it is owned by ${ job?.parentAgentId ?? job?.parentChannel ?? 'another agent' }. Only its owner, an ancestor, or the human can stop it.` };
   case 'already-finished': {

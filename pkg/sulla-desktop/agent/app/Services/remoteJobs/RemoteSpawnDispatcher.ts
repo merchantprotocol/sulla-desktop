@@ -5,7 +5,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import { MacLinkPort } from './MacLinkPort';
 import { normalizeContract } from '../../../tools/agents/contract';
 import type { AgentJob, AgentJobResult, AgentJobTask } from '../../../tools/agents/jobRegistry';
 import type { AgentJobService } from '../AgentJobService';
@@ -43,7 +43,7 @@ export class RemoteSpawnDispatcher {
   private readonly createId: () => string;
 
   constructor(private readonly dependencies: RemoteSpawnDispatcherDependencies) {
-    this.linkSource = dependencies.link ?? (() => MacLinkRegistry.instance());
+    this.linkSource = dependencies.link ?? (() => MacLinkPort.instance());
     this.codec = dependencies.codec ?? new RemoteJobPayloadCodec();
     this.now = dependencies.now ?? Date.now;
     this.createId = dependencies.createId ?? randomUUID;

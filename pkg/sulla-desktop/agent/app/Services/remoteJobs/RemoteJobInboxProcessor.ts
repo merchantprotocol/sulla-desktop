@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { RemoteJobInboxRepository, type RemoteJobInboxRecord } from './RemoteJobInboxRepository';
+import { RemoteJobInboxRepository, type RemoteJobInboxRecord } from '../../Repositories/RemoteJobInboxRepository';
 import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
 import { RemoteJobProtocol, type RemoteJobResultBody } from './RemoteJobProtocol';
 

@@ -5,7 +5,7 @@
 
 import { hostname } from 'node:os';
 import type { LinkPeer, MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import { MacLinkPort } from './MacLinkPort';
 
 export interface RemoteDeviceSummary {
   deviceId: string; name: string; self: boolean; online: boolean; route: 'direct' | 'cloud' | 'offline';
@@ -16,7 +16,7 @@ export type MacLinkSource = MacLink | (() => MacLink);
 
 /** Resolves only the local Mac or currently paired peers exposed by MacLink. */
 export class RemoteDeviceDirectory {
-  constructor(private readonly linkSource: MacLinkSource = () => MacLinkRegistry.instance(), private readonly selfName: () => string = () => hostname().split('.')[0] || 'This Mac') {}
+  constructor(private readonly linkSource: MacLinkSource = () => MacLinkPort.instance(), private readonly selfName: () => string = () => hostname().split('.')[0] || 'This Mac') {}
 
   list(): RemoteDeviceSummary[] {
     const link = this.link();

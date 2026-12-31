@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { LinkSendOptions, MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import { MacLinkPort } from './MacLinkPort';
 import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
 import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
 import type { RemoteJobMessageType } from './RemoteJobProtocol';
@@ -16,7 +16,7 @@ export interface RemoteJobSendOptions {
 /** Encodes every egress through the protocol allowlist and persists every part before returning. */
 export class RemoteJobEnvelopeSender {
   constructor(
-    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance(),
+    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkPort.instance(),
     private readonly codec: RemoteJobPayloadCodec = new RemoteJobPayloadCodec(),
     private readonly ids: RemoteJobEnvelopeId = new RemoteJobEnvelopeId(),
   ) {}

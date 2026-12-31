@@ -4,8 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { LinkEnvelope, MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
-import { RemoteJobInboxRepository } from './RemoteJobInboxRepository';
+import { MacLinkPort } from './MacLinkPort';
+import { RemoteJobInboxRepository } from '../../Repositories/RemoteJobInboxRepository';
 import { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
 import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
 
@@ -17,7 +17,7 @@ export class RemoteJobInbox {
 
   constructor(
     private readonly repository: Pick<RemoteJobInboxRepository, 'insert'> = new RemoteJobInboxRepository(),
-    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance(),
+    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkPort.instance(),
     private readonly now: () => number = Date.now,
     private readonly authorization = new RemoteJobPeerAuthorization(linkSource),
   ) {}

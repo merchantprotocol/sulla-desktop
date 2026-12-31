@@ -2,18 +2,18 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { AgentJobRemoteLink, AgentJobRemoteLinkRepository } from './AgentJobRemoteLinkRepository';
+import type { AgentJobRemoteLink, AgentJobRemoteLinkRepository } from '../../Repositories/AgentJobRemoteLinkRepository';
 import type { AgentJob, AgentJobTask, CreateJobOptions } from '../../../tools/agents/jobRegistry';
 import { MAX_SUBAGENT_DEPTH } from '../../../tools/agents/jobRegistry';
 import type { AgentJobService } from '../AgentJobService';
 import type { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
-import type { RemoteJobInboxRecord } from './RemoteJobInboxRepository';
+import type { RemoteJobInboxRecord } from '../../Repositories/RemoteJobInboxRepository';
 import type { RemoteJobSpawnBody, RemoteJobMessageBody, RemoteJobAcceptedBody, RemoteJobRejectedBody, RemoteJobSyncBody } from './RemoteJobProtocol';
 import { RemoteJobProtocol } from './RemoteJobProtocol';
 import type { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
 import { RemoteParentThreadId } from './RemoteParentThreadId';
-import type { RemoteJobExecutorRepositoryPort } from './RemoteJobExecutorRepository';
+import type { RemoteJobExecutorRepositoryPort } from '../../Repositories/RemoteJobExecutorRepository';
 import { RemoteJobPrincipal } from './RemoteJobPrincipal';
 import type { RemoteJobStopHandler } from './RemoteJobStopHandler';
 import { normalizeContract, assertContractSchema } from '../../../tools/agents/contract';

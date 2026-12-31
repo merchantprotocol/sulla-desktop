@@ -45,11 +45,11 @@ import { NoopCustodyChangeNotifier } from '../Services/JobCustodyTypes';
 import { AgentWorkSleepPrevention, type AgentWorkPowerHold } from '../Services/AgentWorkSleepPrevention';
 import { LazySleepPreventionHold } from '../Services/LazySleepPreventionHold';
 import { SettledAgentWorkCleanup, type SettledRunActivity } from '../Services/SettledAgentWorkCleanup';
-import { MacLinkRegistry } from '../../../main/macLink/MacLinkRegistry';
-import { AgentJobRemoteLinkRepository } from '../Services/remoteJobs/AgentJobRemoteLinkRepository';
+import { MacLinkPort } from '../Services/remoteJobs/MacLinkPort';
+import { AgentJobRemoteLinkRepository } from '../Repositories/AgentJobRemoteLinkRepository';
 import { RemoteJobInbox } from '../Services/remoteJobs/RemoteJobInbox';
 import { RemoteJobInboxProcessor } from '../Services/remoteJobs/RemoteJobInboxProcessor';
-import { RemoteJobInboxRepository } from '../Services/remoteJobs/RemoteJobInboxRepository';
+import { RemoteJobInboxRepository } from '../Repositories/RemoteJobInboxRepository';
 import { RemoteJobMirror } from '../Services/remoteJobs/RemoteJobMirror';
 import type { RemoteJobServiceProvider } from '../Services/remoteJobs/RemoteJobServiceProvider';
 
@@ -162,7 +162,7 @@ export class AgentJobServiceProvider {
       import('./AgentCompletionServiceProvider'),
       import('../../services/AgentDefinitionService'),
     ]);
-    const link = () => MacLinkRegistry.instance();
+    const link = () => MacLinkPort.instance();
     if (!this.remoteJobMirror) {
       const inbox = new RemoteJobInbox(new RemoteJobInboxRepository(), link);
       this.remoteJobMirror = new RemoteJobMirror({
