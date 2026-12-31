@@ -211,7 +211,7 @@
           @open-row="openDatabaseRow"
         />
         <div v-else class="spreadsheet-database-view-unavailable" role="status">
-          This view is registered by its view module but is not available in this build.
+          This view type is not registered in this build yet.
         </div>
         <SheetDatabaseViewRowCard
           v-if="openDatabaseRowId && controller.sheetDatabase"
@@ -369,7 +369,11 @@ onMounted(() => {
     gridWidth.value = gridRoot.value.clientWidth;
     resizeObserver = new ResizeObserver(() => { measureGridFrame(); });
     resizeObserver.observe(gridRoot.value);
-    void controller.open(gridRoot.value).then(() => { measureGridFrame(); });
+    void controller.open(gridRoot.value).then(() => {
+      measureGridFrame();
+      const firstVisibleSheet = visibleSheets.value[0];
+      if (firstVisibleSheet && firstVisibleSheet.id !== state.value.activeSheetId) controller.activateSheet(firstVisibleSheet.id);
+    });
   }
 });
 
@@ -425,6 +429,13 @@ watch(() => state.value.activeSheetId, () => {
   headerScrollLeft.value = 0;
   activeDatabaseViewId.value = '';
   closeDatabaseRow();
+});
+
+watch(() => state.value.databaseRevision, () => {
+  const viewId = activeDatabaseViewId.value;
+  if (viewId && !controller.sheetDatabase?.schema().views.some(view => view.id === viewId && view.sheetId === state.value.activeSheetId)) {
+    activeDatabaseViewId.value = '';
+  }
 });
 
 function selectDatabaseView(viewId:string):void {

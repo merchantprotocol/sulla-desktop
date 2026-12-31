@@ -13,7 +13,7 @@ export interface SheetBoardWindow {
 /** Fixed-height card window keeps thousands of rows cheap to paint and scroll. */
 export class SheetBoardVirtualizer {
   constructor(
-    readonly rowHeight = 132,
+    readonly rowHeight = 152,
     readonly overscan = 4,
   ) {}
 

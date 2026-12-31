@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <div class="sheet-view-row-card-backdrop" @click.self="emit('close')">
+  <div class="sheet-view-row-card-backdrop" @click.self="emit('close')" @keydown.esc.stop="emit('close')">
     <section class="sheet-view-row-card" role="dialog" aria-modal="true" :aria-label="`Row details: ${title}`">
       <header class="sheet-view-row-card-header">
         <div>
@@ -29,6 +29,7 @@
                 :database="database"
                 @commit="saveCell(column, $event)"
               />
+              <SheetDatabaseCellView v-else-if="column.type === 'rollup'" :column="column" :value="row.values[column.id]" @open-row="openLinkedRow" />
               <button v-else type="button" class="sheet-view-row-value-button" @click="editingColumnId = column.id">
                 <SheetDatabaseCellView :column="column" :value="row.values[column.id]" @open-row="openLinkedRow" />
               </button>
@@ -60,6 +61,7 @@ import SheetDatabaseCellEditor from '../database/SheetDatabaseCellEditor.vue';
 import SheetDatabaseCellView from '../database/SheetDatabaseCellView.vue';
 import { SheetDatabaseCellPresenter } from '../database/SheetDatabaseCellPresenter';
 import { SheetDatabaseUiController } from '../database/SheetDatabaseUiController';
+import { SheetViewColumnPolicy } from './SheetViewColumnPolicy';
 
 import type { SheetDatabase, SheetDbActor, SheetDbActivityEntry, SheetDbColumn, SheetDbCellValue } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
@@ -76,13 +78,14 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close:[] }>();
 const presenter = new SheetDatabaseCellPresenter();
+const columnPolicy = new SheetViewColumnPolicy();
 const activeSheetId = ref(props.sheetId);
 const activeRowId = ref(props.rowId);
 const editingColumnId = ref('');
 const controller = computed(() => new SheetDatabaseUiController(props.database, activeSheetId.value, props.actor, props.applyOperations));
 const row = computed(() => { void props.revision; return props.database.getRow(activeSheetId.value, activeRowId.value); });
 const table = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === activeSheetId.value); });
-const columns = computed(() => table.value?.columns ?? []);
+const columns = computed(() => columnPolicy.visible(table.value?.columns ?? []));
 const title = computed(() => {
   const column = columns.value.find(candidate => candidate.primary) ?? columns.value[0];
   const value = column && row.value ? row.value.values[column.id] : undefined;
@@ -119,8 +122,8 @@ function sheetName(sheetId:string):string {
 
 function linkedLabel(sheetId:string, rowId:string):string {
   const target = props.database.getRow(sheetId, rowId);
-  const column = props.database.schema().tables.find(candidate => candidate.sheetId === sheetId)?.columns.find(candidate => candidate.primary)
-    ?? props.database.schema().tables.find(candidate => candidate.sheetId === sheetId)?.columns[0];
+  const targetColumns = columnPolicy.visible(props.database.schema().tables.find(candidate => candidate.sheetId === sheetId)?.columns ?? []);
+  const column = targetColumns.find(candidate => candidate.primary) ?? targetColumns[0];
   const value = column && target ? target.values[column.id] : undefined;
   return column && value ? presenter.text(value, column) || `Row ${(target?.rowIndex ?? 0) + 1}` : 'Linked row';
 }

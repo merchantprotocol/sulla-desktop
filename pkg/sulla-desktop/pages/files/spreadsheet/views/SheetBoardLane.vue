@@ -75,17 +75,20 @@ function forwardMove(rowId:string, option:SheetDbStatusOption):void {
 }
 
 onMounted(() => refreshWindow());
-watch(() => props.rows.length, () => refreshWindow());
+watch(() => props.rows.length, () => {
+  if (scrollRoot.value) scrollRoot.value.scrollTop = 0;
+  refreshWindow();
+});
 </script>
 
 <style scoped>
-.sheet-board-lane{display:flex;flex:0 0 252px;min-width:0;height:100%;flex-direction:column;border:1px solid var(--border-default);border-radius:10px;background:color-mix(in srgb,var(--bg-surface-hover) 52%,var(--bg-surface))}
+.sheet-board-lane{display:flex;flex:0 0 206px;min-width:0;height:100%;flex-direction:column;border:1px solid var(--border-default);border-radius:10px;background:color-mix(in srgb,var(--bg-surface-hover) 52%,var(--bg-surface))}
 .sheet-board-lane-header{display:flex;flex:0 0 auto;align-items:center;gap:9px;padding:10px 11px}
 .sheet-board-status-pill{display:inline-flex;max-width:calc(100% - 45px);align-items:center;gap:6px;overflow:hidden;border-radius:999px;padding:4px 9px;color:var(--text-primary);background:color-mix(in srgb,var(--lane-color) 14%,var(--bg-surface));font-size:12px;font-weight:600;text-overflow:ellipsis;white-space:nowrap}
 .sheet-board-status-pill span{width:7px;height:7px;flex:0 0 auto;border-radius:50%;background:var(--lane-color)}
 .sheet-board-lane-count{color:var(--text-secondary);font-size:11px;font-variant-numeric:tabular-nums}
 .sheet-board-lane-scroll{min-height:0;flex:1;overflow-y:auto;overscroll-behavior:contain;padding:2px 8px 8px}
-.sheet-board-virtual-item{height:132px;box-sizing:border-box;padding-bottom:8px}
+.sheet-board-virtual-item{height:152px;box-sizing:border-box;padding-bottom:8px}
 .sheet-board-lane-empty{margin:20px 4px;color:var(--text-secondary);font-size:12px;text-align:center}
 @media(max-width:600px){.sheet-board-lane{flex-basis:min(84vw,340px);scroll-snap-align:start}}
 </style>

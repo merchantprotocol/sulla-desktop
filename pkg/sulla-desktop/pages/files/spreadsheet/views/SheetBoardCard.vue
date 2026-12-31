@@ -45,8 +45,8 @@ const emit = defineEmits<{
 const hidden = computed(() => new Set(props.hiddenColumnIds));
 const primaryColumn = computed(() => props.columns.find(column => column.primary) ?? props.columns[0]);
 const detailColumns = computed(() => props.columns
-  .filter(column => column.id !== primaryColumn.value?.id && column.id !== props.statusColumnId && !hidden.value.has(column.id))
-  .slice(0, 3));
+  .filter(column => column.id !== primaryColumn.value?.id && !hidden.value.has(column.id))
+  .slice(0, 5));
 const title = computed(() => {
   const column = primaryColumn.value;
   const value = column ? props.row.values[column.id] : undefined;
@@ -74,7 +74,7 @@ function moveFromMenu(event:Event):void {
 </script>
 
 <style scoped>
-.sheet-board-card{position:relative;display:flex;height:124px;box-sizing:border-box;flex-direction:column;overflow:hidden;border:1px solid var(--border-default);border-radius:9px;background:var(--bg-surface);box-shadow:0 2px 5px rgb(20 31 45 / 5%)}
+.sheet-board-card{position:relative;display:flex;height:144px;box-sizing:border-box;flex-direction:column;overflow:hidden;border:1px solid var(--border-default);border-radius:9px;background:var(--bg-surface);box-shadow:0 2px 5px rgb(20 31 45 / 5%)}
 .sheet-board-card:hover{border-color:var(--border-focus);box-shadow:0 4px 12px rgb(20 31 45 / 9%)}
 .sheet-board-card-open{display:flex;min-width:0;flex:1;flex-direction:column;align-items:stretch;gap:5px;overflow:hidden;border:0;padding:9px 10px 4px;color:var(--text-primary);background:transparent;text-align:left;cursor:pointer}
 .sheet-board-card-open strong{display:-webkit-box;overflow:hidden;font-size:13px;font-weight:600;line-height:1.35;text-overflow:ellipsis;-webkit-box-orient:vertical;-webkit-line-clamp:2}

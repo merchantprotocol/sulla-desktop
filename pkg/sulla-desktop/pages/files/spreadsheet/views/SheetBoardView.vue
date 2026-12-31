@@ -52,13 +52,15 @@ import type { SheetViewComponentProps } from './SheetViewRegistry';
 import SheetBoardLane from './SheetBoardLane.vue';
 import { SheetBoardController } from './SheetBoardController';
 import { SheetBoardRowsProvider } from './SheetBoardRowsProvider';
+import { SheetViewColumnPolicy } from './SheetViewColumnPolicy';
 
 const props = defineProps<SheetViewComponentProps>();
 const emit = defineEmits<{ 'open-row':[sheetId:string, rowId:string] }>();
 const rowsProvider = new SheetBoardRowsProvider();
+const columnPolicy = new SheetViewColumnPolicy();
 const snapshot = computed(() => { void props.revision; return rowsProvider.load(props.database, props.sheetId, props.view); });
 const table = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === props.sheetId); });
-const columns = computed(() => table.value?.columns ?? []);
+const columns = computed(() => columnPolicy.visible(table.value?.columns ?? []));
 const statusColumns = computed(() => columns.value.filter(column => column.type === 'status'));
 const statusColumn = computed(() => snapshot.value.statusColumn);
 const statusOptions = computed(() => statusColumn.value?.options.statusOptions ?? []);
@@ -68,7 +70,7 @@ const totalRows = computed(() => snapshot.value.lanes.reduce((count, lane) => co
 function moveRow(rowId:string, option:import('@pkg/shared/spreadsheet/database/SheetDatabaseContracts').SheetDbStatusOption):void {
   const columnId = statusColumn.value?.id;
   if (!columnId) return;
-  new SheetBoardController(props.sheetId, columnId, props.applyOperations).move(rowId, option);
+  new SheetBoardController(props.database, props.sheetId, columnId, props.applyOperations).move(rowId, option);
 }
 
 function changeGroupColumn(event:Event):void {

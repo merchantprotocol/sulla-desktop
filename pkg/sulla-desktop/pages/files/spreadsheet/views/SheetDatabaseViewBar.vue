@@ -18,8 +18,8 @@
       >{{ viewIcon(view.kind) }} {{ view.name }}</button>
       <div class="sheet-view-create-wrap">
         <button type="button" class="sheet-view-add" :aria-expanded="createMenuOpen" @click="createMenuOpen = !createMenuOpen">＋ View</button>
-        <div v-if="createMenuOpen" class="sheet-view-menu" role="menu" aria-label="Create a view">
-          <button v-for="kind in viewKinds" :key="kind" type="button" role="menuitem" @click="createView(kind)">{{ viewIcon(kind) }} {{ titleFor(kind) }}</button>
+        <div v-if="createMenuOpen" class="sheet-view-menu" role="group" aria-label="Create a view">
+          <button v-for="kind in viewKinds" :key="kind" type="button" @click="createView(kind)">{{ viewIcon(kind) }} {{ titleFor(kind) }}</button>
         </div>
       </div>
     </nav>
@@ -90,6 +90,7 @@
 import { computed, ref } from 'vue';
 
 import { SheetViewController } from './SheetViewController';
+import { SheetViewColumnPolicy } from './SheetViewColumnPolicy';
 
 import type { SheetDatabase, SheetDbFilter, SheetDbView, SheetDbViewKind } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetViewOperationRunner } from './SheetViewRegistry';
@@ -109,13 +110,15 @@ const editingViewId = ref('');
 const draftFilters = ref<SheetDbFilter[]>([]);
 const draftSort = ref<NonNullable<SheetDbView['sort']>>([]);
 const draftHidden = ref<string[]>([]);
+const columnPolicy = new SheetViewColumnPolicy();
 const controller = computed(() => new SheetViewController(props.database, props.sheetId, props.applyOperations));
 const views = computed(() => { void props.revision; return controller.value.views(); });
 const selectedView = computed(() => views.value.find(view => view.id === props.activeViewId));
 const editingView = computed(() => views.value.find(view => view.id === editingViewId.value));
 const columns = computed(() => {
   void props.revision;
-  return props.database.schema().tables.find(table => table.sheetId === props.sheetId)?.columns ?? [];
+  const columns = props.database.schema().tables.find(table => table.sheetId === props.sheetId)?.columns ?? [];
+  return columnPolicy.visible(columns);
 });
 
 function createView(kind:SheetDbViewKind):void {

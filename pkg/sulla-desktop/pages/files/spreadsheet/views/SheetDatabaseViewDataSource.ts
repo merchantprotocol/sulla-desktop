@@ -17,31 +17,35 @@ import type {
 } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SpreadsheetDocument, SpreadsheetEdit } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 
+import { SheetViewColumnPolicy } from './SheetViewColumnPolicy';
+
 /** Adds a saved view's filters, order and hidden fields to the existing database read path. */
 export class SheetDatabaseViewDataSource implements SheetDatabase {
+  private readonly columnPolicy = new SheetViewColumnPolicy();
+
   constructor(
     private readonly source:SheetDatabase,
-    private readonly view:SheetDbView,
+    private readonly view?:SheetDbView,
   ) {}
 
   get document():SpreadsheetDocument { return this.source.document; }
 
   schema():SheetDbSchema {
     const schema = this.source.schema();
-    const hidden = new Set(this.view.hiddenColumnIds ?? []);
-    if (!hidden.size) return schema;
+    const hidden = new Set(this.view?.hiddenColumnIds ?? []);
     return {
       ...schema,
-      tables:schema.tables.map(table => table.sheetId === this.view.sheetId
-        ? { ...table, columns:table.columns.filter(column => !hidden.has(column.id)) }
-        : table),
+      tables:schema.tables.map(table => ({
+        ...table,
+        columns:this.columnPolicy.visible(table.columns).filter(column => table.sheetId !== this.view?.sheetId || !hidden.has(column.id)),
+      })),
     };
   }
 
   isTable(sheetId:string):boolean { return this.source.isTable(sheetId); }
 
   listRows(sheetId:string, options:SheetDbListOptions = {}):SheetDbRow[] {
-    if (sheetId !== this.view.sheetId) return this.source.listRows(sheetId, options);
+    if (!this.view || sheetId !== this.view.sheetId) return this.source.listRows(sheetId, options);
     return this.source.listRows(sheetId, {
       ...options,
       viewId:options.viewId ?? this.view.id,
@@ -50,7 +54,7 @@ export class SheetDatabaseViewDataSource implements SheetDatabase {
   }
 
   countRows(sheetId:string, options:SheetDbListOptions = {}):number {
-    if (sheetId !== this.view.sheetId) return this.source.countRows(sheetId, options);
+    if (!this.view || sheetId !== this.view.sheetId) return this.source.countRows(sheetId, options);
     return this.source.countRows(sheetId, {
       ...options,
       viewId:options.viewId ?? this.view.id,
