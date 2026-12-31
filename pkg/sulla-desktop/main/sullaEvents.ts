@@ -864,7 +864,7 @@ export function initSullaEvents(): void {
   // Integration value change relay — renderer → main process
   // ─────────────────────────────────────────────────────────────
 
-  ipcMainProxy.on('integration-value-changed', async(_event: unknown, payload: { integration_id: string; property: string; action: string }) => {
+  ipcMainProxy.on('integration-value-changed', async(_event: unknown, payload: { integration_id: string; account_id?: string; property: string; action: string }) => {
     console.log(`[Sulla] Integration value ${ payload.action }: ${ payload.integration_id }/${ payload.property }`);
 
     // Notify main-process IntegrationService subscribers
@@ -872,7 +872,7 @@ export function initSullaEvents(): void {
       const { getIntegrationService } = await import('@pkg/agent/services/IntegrationService');
       const service = getIntegrationService();
       // Re-read the value from DB so main-process callbacks get the current data
-      const value = await service.getIntegrationValue(payload.integration_id, payload.property);
+      const value = await service.getIntegrationValue(payload.integration_id, payload.property, payload.account_id);
       if (value) {
         // Fire the main-process onValueChange callbacks
         (service as any).notifyValueChange(value, payload.action);

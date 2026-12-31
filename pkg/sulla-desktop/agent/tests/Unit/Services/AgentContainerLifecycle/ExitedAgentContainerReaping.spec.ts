@@ -507,15 +507,38 @@ describe('terminal jobs wait their grace, then need a clean receipt', () => {
     expect(result.skippedCounts['job-record-missing-too-young']).toBe(1);
   });
 
-  // risk: data loss — blocked/lost records can still be resumed or acted on and are not terminal states.
-  it.each([['blocked', BLOCKED, 'task-not-terminal'], ['lost', LOST, 'job-not-terminal']] as const)('keeps a %s task even after 30 h', async(_label, state, reason) => {
+  // risk: recovery data loss — a returned-blocked container becomes reapable after its longer recovery grace.
+  it('reaps a returned-blocked container after recovery grace', async() => {
+    const settings = { ...SETTINGS, terminalGraceMs: HOUR, recoveryGraceMs: 6 * HOUR };
+    docker.addClean(generation('blocked-done', 'agent-job-blocked-done', 7 * HOUR), BLOCKED);
+
+    const result = await pruner(docker, settings).runScheduledPass();
+
+    expect(docker.removed).toEqual(['blocked-done']);
+    expect(result.removed[0]).toMatchObject({ reason: 'finished' });
+  });
+
+  // risk: recovery data loss — the returned-blocked task is not removed on the shorter completed grace.
+  it('keeps a returned-blocked container inside recovery grace', async() => {
+    const settings = { ...SETTINGS, terminalGraceMs: HOUR, recoveryGraceMs: 6 * HOUR };
+    docker.addClean(generation('blocked-young', 'agent-job-blocked-young', 2 * HOUR), BLOCKED);
+
+    const result = await pruner(docker, settings).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['finished-grace-not-met']).toBe(1);
+  });
+
+  // risk: data loss — a lost job rollup is not terminal and still can be resumed or acted on.
+  it('keeps a lost job even after 30 h', async() => {
+    const state = LOST;
     docker.addClean(generation('still-open', 'agent-job-open', 30 * HOUR), state);
 
     const result = await pruner(docker).runScheduledPass();
 
     expect(docker.removed).toEqual([]);
     expect(docker.containers.has('still-open')).toBe(true);
-    expect(result.skippedCounts[reason]).toBe(1);
+    expect(result.skippedCounts['job-not-terminal']).toBe(1);
   });
 
   // risk: data loss — pressure shortens the six-hour terminal grace to one hour but never removes immediately.
@@ -525,6 +548,29 @@ describe('terminal jobs wait their grace, then need a clean receipt', () => {
 
     expect(policy.assess(candidate, COMPLETED, NOW, 'timer')).toMatchObject({ action: 'keep', reason: 'finished-grace-not-met' });
     expect(policy.assess(candidate, COMPLETED, NOW, 'low-disk')).toMatchObject({ action: 'remove', reason: 'low-disk' });
+  });
+
+  // risk: recovery data loss — a returned-blocked task is terminal only with its terminal job and must get recovery, not completion, grace.
+  it('reaps a returned-blocked task only after the recovery grace', () => {
+    const policy = new AgentContainerLifecyclePolicy({ ...SETTINGS, terminalGraceMs: HOUR, recoveryGraceMs: 6 * HOUR });
+    const withinRecoveryGrace = generation('blocked-young', 'agent-job-blocked', 2 * HOUR);
+    const pastRecoveryGrace = generation('blocked-old', 'agent-job-blocked', 7 * HOUR);
+
+    expect(policy.assess(withinRecoveryGrace, BLOCKED, NOW, 'timer'))
+      .toMatchObject({ action: 'keep', reason: 'finished-grace-not-met' });
+    expect(policy.assess(pastRecoveryGrace, BLOCKED, NOW, 'timer'))
+      .toMatchObject({ action: 'remove', state: 'finished', reason: 'finished' });
+  });
+
+  // risk: data loss — returned-blocked work remains protected while the job is parked or nonterminal.
+  it.each([
+    ['parked', { status: 'found', jobStatus: 'parked', taskStatus: 'blocked' }, 'job-parked'],
+    ['running', { status: 'found', jobStatus: 'running', taskStatus: 'blocked' }, 'job-not-terminal'],
+  ] as const)('keeps a blocked task when its job is %s', (_label, evidence, reason) => {
+    const policy = new AgentContainerLifecyclePolicy(SETTINGS);
+
+    expect(policy.assess(generation('blocked-open', 'agent-job-blocked-open', 30 * HOUR), evidence, NOW, 'timer'))
+      .toMatchObject({ action: 'keep', reason });
   });
 
   // risk: disk full — L2: free space exactly at the trigger is low disk for the pass too, as it is for the scheduler that started it

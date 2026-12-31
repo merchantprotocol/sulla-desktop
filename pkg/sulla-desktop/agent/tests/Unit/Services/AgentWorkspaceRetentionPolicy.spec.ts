@@ -73,6 +73,13 @@ describe('AgentWorkspaceRetentionPolicy', () => {
     expect(policy.assess(candidate({ owner: expiredOwner }), NOW, 'timer')).toMatchObject({ remove: true, reason: 'eligible' });
   });
 
+  // risk: recovery semantics — blocked task sessions stay reopenable for the existing retention window.
+  it('keeps a blocked task inside its existing reopen window', () => {
+    const owner = { kind: 'delegated' as const, tasks: [task({ taskStatus: 'blocked', finishedAtMs: NOW - HOUR })] };
+
+    expect(policy.assess(candidate({ owner }), NOW, 'timer')).toMatchObject({ remove: false, reason: 'reopen-window' });
+  });
+
   // Story: Failed and stopped agents leave no orphan workspace after the safety grace period
   // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, L1/L3
   // Catches: terminal, non-reopenable work accumulating forever after its container is gone
@@ -81,6 +88,21 @@ describe('AgentWorkspaceRetentionPolicy', () => {
 
     expect(policy.assess(candidate({ owner, newestMtimeMs: NOW - HOUR }), NOW, 'timer'))
       .toMatchObject({ remove: true, reason: 'eligible', jobId: 'job-1', taskIndex: 0 });
+  });
+
+  // risk: orphan retention — both spellings of cancellation remain terminal for workspace cleanup.
+  it.each(['cancelled', 'canceled'])('removes a workspace for a %s job', jobStatus => {
+    const owner = { kind: 'delegated' as const, tasks: [task({ jobStatus, taskStatus: 'failed', finishedAtMs: NOW - HOUR })] };
+
+    expect(policy.assess(candidate({ owner, newestMtimeMs: NOW - HOUR }), NOW, 'timer'))
+      .toMatchObject({ remove: true, reason: 'eligible' });
+  });
+
+  // risk: recovery semantics — workspace task vocabulary stays unchanged by container terminal classification.
+  it.each(['cancelled', 'canceled'])('keeps a workspace with a %s task status as unknown', taskStatus => {
+    const owner = { kind: 'delegated' as const, tasks: [task({ taskStatus, finishedAtMs: NOW - HOUR })] };
+
+    expect(policy.assess(candidate({ owner }), NOW, 'timer')).toMatchObject({ remove: false, reason: 'task-not-terminal' });
   });
 
   // Story: Cleanup fails closed when durable ownership cannot be proven so that database outages cannot destroy agent work

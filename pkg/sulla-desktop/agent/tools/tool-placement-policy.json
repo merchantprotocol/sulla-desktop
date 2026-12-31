@@ -49,6 +49,7 @@
     "slack": "slack"
   },
   "desktopOnly": [
+    "agents/list_paired_devices",
     "agents/list_paired_macs",
     "birch/birch_call",
     "birch/birch_list_accounts",
@@ -76,6 +77,7 @@
     "workflow/find_repeated_tasks"
   ],
   "notRelayable": [
+    "agents/list_paired_devices",
     "agents/list_paired_macs",
     "browser/agent_storage",
     "browser/eval_js",

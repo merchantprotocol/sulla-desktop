@@ -37,7 +37,7 @@ export class RemoteJobInbox {
           return;
         }
         const binding = this.authorization.capture(envelope);
-        if (!binding) throw new Error('Jobs-channel envelope no longer belongs to a currently paired Mac.');
+        if (!binding) throw new Error('Jobs-channel envelope no longer belongs to a currently paired device.');
         await this.persistBeforeAck(envelope, binding);
         processor.wake();
       };

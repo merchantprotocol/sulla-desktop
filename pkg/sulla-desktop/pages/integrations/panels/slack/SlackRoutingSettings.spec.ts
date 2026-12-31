@@ -12,7 +12,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import SlackRoutingSettings from './SlackRoutingSettings.vue';
 
 const invoke = vi.fn();
-vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: (...args: unknown[]) => invoke(...args) } }));
+const ipcEvents = vi.hoisted(() => ({ on: vi.fn(), removeListener: vi.fn() }));
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: {
+  invoke: (...args: unknown[]) => invoke(...args),
+  on: (...args: unknown[]) => ipcEvents.on(...args),
+  removeListener: (...args: unknown[]) => ipcEvents.removeListener(...args),
+} }));
 vi.mock('@pkg/composables/useTheme', async() => {
   const { ref } = await import('vue');
   return { useTheme: () => ({ isDark: ref(false) }) };
@@ -23,6 +28,8 @@ const stored = { channels: [{ channelId: 'C1', channelName: 'factory', agentId: 
 describe('Slack Routing tab', () => {
   beforeEach(() => {
     invoke.mockReset();
+    ipcEvents.on.mockClear();
+    ipcEvents.removeListener.mockClear();
     invoke.mockImplementation(async(channel: string, key?: string) => {
       if (channel === 'sulla-settings-get') {
         if (key === 'channels.slack.routing') return stored;
@@ -121,6 +128,35 @@ describe('Slack Routing tab', () => {
     await flushPromises();
 
     expect(wrapper.get('[data-testid="slack-routing-claim-status"]').text()).toBe('Waiting for the first Slack event to verify this workspace');
+  });
+
+  it('re-reads live registration status when main broadcasts a change', async() => {
+    // risk: a freshly saved signing secret must update the visible status without leaving the Routing tab
+    let registrationError: string | undefined;
+    let workspaceRegistered = false;
+    const base = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async(channel: string, ...args: unknown[]) => channel === 'slack-routing:status'
+      ? { signingSecretConfigured: registrationError !== 'signing_secret_missing', workspaceRegistered, lastRegistrationError: registrationError }
+      : base(channel, ...args));
+    const wrapper = mount(SlackRoutingSettings);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="slack-routing-registration-error"]').exists()).toBe(false);
+
+    registrationError = 'ownership_mismatch';
+    const listener = ipcEvents.on.mock.calls.find(([channel]) => channel === 'slack-routing:status-changed')?.[1] as (() => void) | undefined;
+    expect(listener).toBeDefined();
+    listener?.();
+    await flushPromises();
+    expect(wrapper.get('[data-testid="slack-routing-registration-error"]').text()).toBe("This Slack bot doesn't belong to that workspace or app");
+    expect(wrapper.get('[data-testid="slack-routing-registration-error-code"] code').text()).toBe('ownership_mismatch');
+
+    registrationError = undefined;
+    workspaceRegistered = true;
+    listener?.();
+    await flushPromises();
+    expect(wrapper.get('[data-testid="slack-routing-registration-status"]').text()).toBe('Registered with Sulla Cloud');
+    wrapper.unmount();
+    expect(ipcEvents.removeListener).toHaveBeenCalledWith('slack-routing:status-changed', listener);
   });
 
   // Story: a person registering a Slack workspace is told what went wrong for each failure so they can fix it

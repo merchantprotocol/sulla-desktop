@@ -4,6 +4,7 @@
 
 import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
 import { AgentContainerParkedJobRule } from './AgentContainerParkedJobRule';
+import { AgentTaskTerminalStatusRule } from './AgentTaskTerminalStatusRule';
 import {
   DEFAULT_AGENT_CONTAINER_LOW_DISK_GRACE_MS,
   DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS,
@@ -42,6 +43,7 @@ export class AgentContainerPruneEligibilityPolicy {
     private readonly terminalGraceMs = Math.min(DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS, retentionMs),
     private readonly recoveryGraceMs = Math.min(DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS, retentionMs),
     private readonly lowDiskGraceMs = DEFAULT_AGENT_CONTAINER_LOW_DISK_GRACE_MS,
+    private readonly terminalStatusRule = new AgentTaskTerminalStatusRule(),
   ) {}
 
   assess(
@@ -79,19 +81,19 @@ export class AgentContainerPruneEligibilityPolicy {
     if (this.parkedRule.isParked(evidence)) {
       return this.skip('job-parked', jobId, taskIndex);
     }
-    if (!['completed', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.jobStatus)) {
+    if (!this.terminalStatusRule.isTerminalJobStatus(evidence.jobStatus)) {
       return this.skip('job-not-terminal', jobId, taskIndex);
     }
-    if (!['completed', 'error', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.taskStatus)) {
+    if (!this.terminalStatusRule.isTerminalTaskStatus(evidence.jobStatus, evidence.taskStatus)) {
       return this.skip('task-not-terminal', jobId, taskIndex);
     }
-    const completed = evidence.jobStatus === 'completed' && evidence.taskStatus === 'completed';
+    const completed = this.terminalStatusRule.isCompleted(evidence.jobStatus, evidence.taskStatus);
     const regularGrace = completed ? this.terminalGraceMs : this.recoveryGraceMs;
     const requiredAge = path === 'pressure' ? Math.min(regularGrace, this.lowDiskGraceMs) : regularGrace;
     if (ageMs < requiredAge) {
-      const failed = ['failed', 'error', 'cancelled', 'canceled'].includes(evidence.jobStatus) || ['failed', 'error', 'cancelled', 'canceled'].includes(evidence.taskStatus);
-      const stopped = evidence.jobStatus === 'stopped' || evidence.taskStatus === 'stopped';
-      const state = failed ? 'failed' : stopped ? 'stopped' : 'finished';
+      const state = this.terminalStatusRule.isFailed(evidence.jobStatus, evidence.taskStatus)
+        ? 'failed'
+        : this.terminalStatusRule.isStopped(evidence.jobStatus, evidence.taskStatus) ? 'stopped' : 'finished';
       return this.skip(`${ path === 'pressure' ? 'low-disk' : state }-grace-not-met`, jobId, taskIndex);
     }
 

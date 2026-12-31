@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { DEFAULT_AGENT_CONTAINER_RETENTION_MS } from './AgentContainerPruneConfig';
+import { AgentTaskTerminalStatusRule } from './AgentTaskTerminalStatusRule';
 
 import type {
   AgentContainerPrunePath,
@@ -20,13 +21,11 @@ export const AGENT_WORKSPACE_MISSING_JOB_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
  * delegated job's directory is ever removable; every other owner is kept.
  */
 export class AgentWorkspaceRetentionPolicy {
-  private static readonly REOPENABLE_TASK_STATUSES: ReadonlySet<string> = new Set(['completed', 'blocked']);
-  private static readonly TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set(['completed', 'blocked', 'error', 'stopped', 'lost', 'failed']);
-  private static readonly TERMINAL_JOB_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'stopped']);
   constructor(
     private readonly retentionMs = DEFAULT_AGENT_CONTAINER_RETENTION_MS,
     private readonly launchGraceMs = AGENT_WORKSPACE_LAUNCH_GRACE_MS,
     private readonly missingJobAgeMs = AGENT_WORKSPACE_MISSING_JOB_AGE_MS,
+    private readonly terminalStatusRule = new AgentTaskTerminalStatusRule(),
   ) {}
 
   assess(candidate: AgentWorkspaceCandidate, now: number, _path: AgentContainerPrunePath): AgentWorkspaceRetentionDecision {
@@ -54,13 +53,13 @@ export class AgentWorkspaceRetentionPolicy {
     const primary = this.primaryTask(owner.tasks);
     if (!primary) return this.keep('owner-unknown');
     for (const task of owner.tasks) {
-      if (!AgentWorkspaceRetentionPolicy.TERMINAL_JOB_STATUSES.has(task.jobStatus)) return this.keep('job-not-terminal', task.jobId, task.taskIndex);
-      if (!AgentWorkspaceRetentionPolicy.TERMINAL_TASK_STATUSES.has(task.taskStatus)) return this.keep('task-not-terminal', task.jobId, task.taskIndex);
+      if (!this.terminalStatusRule.isTerminalJobStatus(task.jobStatus)) return this.keep('job-not-terminal', task.jobId, task.taskIndex);
+      if (!this.terminalStatusRule.isWorkspaceTerminalTaskStatus(task.taskStatus)) return this.keep('task-not-terminal', task.jobId, task.taskIndex);
     }
 
     // Completed/blocked tasks can be reopened; keep their sessions for the container retention window
     // on both paths. Session homes are small, so disk pressure is no reason to break a reopen.
-    if (owner.tasks.some(task => AgentWorkspaceRetentionPolicy.REOPENABLE_TASK_STATUSES.has(task.taskStatus))) {
+    if (owner.tasks.some(task => this.terminalStatusRule.isWorkspaceReopenableTaskStatus(task.taskStatus))) {
       // A missing finish time falls back to the directory's last write, the latest evidence of work.
       const finishedAtMs = Math.max(...owner.tasks.map(task => task.finishedAtMs ?? mtime));
       if (now - finishedAtMs < this.retentionMs) return this.keep('reopen-window', primary.jobId, primary.taskIndex);

@@ -63,6 +63,7 @@ import { AgentContainerLifecyclePolicy } from './AgentContainerLifecyclePolicy';
 import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from './AgentContainerLifecycleTypes';
 import { AgentContainerRemover } from './AgentContainerRemover';
 import { AgentContainerRecoveryBackup } from './AgentContainerRecoveryBackup';
+import { AgentContainerRecoveryBackupRetention } from './AgentContainerRecoveryBackupRetention';
 
 /** Main-process composition root. Behavior remains injectable in the component classes. */
 export class AgentContainerPruneRuntimeFactory {
@@ -117,12 +118,13 @@ export class AgentContainerPruneRuntimeFactory {
       stoppedProbe: this.stoppedContainerGitProbe(),
     });
     const stoppedProbe = this.stoppedContainerGitProbe();
+    const recoveryBackup = new AgentContainerRecoveryBackup(this.guestScript, stoppedProbe);
     const remover = new AgentContainerRemover({
       inventory,
       gate: AgentWorkspaceRemovalGateRegistry.shared(),
       logger: this.logger,
       gitSafety,
-      recoveryBackup: new AgentContainerRecoveryBackup(this.guestScript, stoppedProbe),
+      recoveryBackup,
       recoveryBackupBackoff: this.recoveryBackupBackoffStore(),
     });
 
@@ -141,6 +143,7 @@ export class AgentContainerPruneRuntimeFactory {
       lock,
       logger: this.logger,
       config,
+      recoveryBackupRetention: new AgentContainerRecoveryBackupRetention(this.guestScript, recoveryBackup, this.logger),
       workspaces: this.createWorkspaceSweeper(config, inventory, hasher, remover),
       lifecycle: this.createLifecycle(config, remover, lifecycle),
       liveness: new AgentContainerOwnerLivenessGuard(this.ownerLiveness()),

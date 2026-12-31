@@ -41,3 +41,34 @@ describe('IntegrationService active-account cache', () => {
     await expect(service.getActiveAccountId('mail')).rejects.toThrow('No local vault account is configured for mail');
   });
 });
+
+describe('IntegrationService credential change signal', () => {
+  it('publishes only account/property metadata for container-vault credential saves', async() => {
+    // risk: registration hooks must react to writes without receiving a secret value
+    const service = new IntegrationService();
+    const changes: unknown[] = [];
+    const unsubscribe = service.onCredentialChange(change => changes.push(change));
+
+    service.notifyCredentialChanges('slack', 'workspace-account', ['signing_secret', 'bot_token']);
+
+    expect(changes).toEqual([
+      { integrationId: 'slack', accountId: 'workspace-account', property: 'signing_secret' },
+      { integrationId: 'slack', accountId: 'workspace-account', property: 'bot_token' },
+    ]);
+    expect(JSON.stringify(changes)).not.toContain('TEST_SIGNING_SECRET_SENTINEL');
+    unsubscribe();
+    service.notifyCredentialChange('slack', 'workspace-account', 'signing_secret');
+    expect(changes).toHaveLength(2);
+  });
+
+  it('uses Vault item revision because signing_secret is unavailable to Desktop in container mode', async() => {
+    // risk: secret-free metadata must still distinguish a changed Vault credential from a cached registration
+    const service = new IntegrationService();
+    vi.spyOn(service as any, 'getLocalMetadata').mockResolvedValue({
+      accounts: [{ accountId: 'workspace-account', revision: 12 }],
+    });
+
+    await expect(service.getIntegrationValue('slack', 'signing_secret', 'workspace-account')).rejects.toThrow('unsupported_secret_egress');
+    await expect(service.getIntegrationAccountRevision('slack', 'workspace-account')).resolves.toBe(12);
+  });
+});
