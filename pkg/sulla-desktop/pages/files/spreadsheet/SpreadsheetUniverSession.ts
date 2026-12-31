@@ -3,9 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { SheetValueChangeType, type ISheetValueChangedEventParams } from '@univerjs/preset-sheets-core';
+import { SheetValueChangeType } from '@univerjs/preset-sheets-core';
+import type { ISheetValueChangedEventParams } from '@univerjs/sheets/lib/types/facade/f-event';
 import { createUniver, LocaleType } from '@univerjs/presets';
-import SheetsCoreEnUS from '@univerjs/preset-sheets-core/locales/en-US';
+import SheetsCoreEnUS from '@univerjs/preset-sheets-core/lib/es/locales/en-US';
 import '@univerjs/preset-sheets-core/lib/index.css';
 
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';

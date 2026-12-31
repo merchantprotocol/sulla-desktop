@@ -88,7 +88,7 @@ export class FilesBrowserCreation {
 
     let settle:(value:string | null) => void = () => undefined;
     const answer = new Promise<string | null>(resolve => { settle = resolve });
-    const prompt = { title:'New spreadsheet', label:'Name', confirm:'Create', value:'Untitled spreadsheet', allowEmpty:false, spreadsheet:true, format:'xlsx' as 'csv' | 'xlsx', resolve:settle };
+    const prompt:FilesNamePromptState = { title:'New spreadsheet', label:'Name', confirm:'Create', value:'Untitled spreadsheet', allowEmpty:false, spreadsheet:true, format:'xlsx', resolve:settle };
     this.namePrompt.value?.resolve(null);
     this.namePrompt.value = prompt;
     await nextTick();

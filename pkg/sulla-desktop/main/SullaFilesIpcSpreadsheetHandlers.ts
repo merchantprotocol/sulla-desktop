@@ -81,7 +81,7 @@ export class SullaFilesIpcSpreadsheetHandlers {
         'content-type':input.mime || 'application/octet-stream',
         'x-sulla-expected-bytes':String(input.data.byteLength),
       },
-      body:Buffer.from(input.data.buffer, input.data.byteOffset, input.data.byteLength),
+      body:Buffer.from(input.data),
     });
     const result = await response.json().catch(() => ({})) as {
       error?:unknown;

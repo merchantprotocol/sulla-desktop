@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { deflateRawSync, inflateRawSync } from 'fflate';
+import { deflateSync, inflateSync } from 'fflate';
 import { OoxmlCrc32 } from './OoxmlCrc32';
 
 interface ZipEntry {
@@ -67,7 +67,7 @@ export class OoxmlZipWriter {
 
     if (!entry) throw new OoxmlZipCorruptError(`Missing ZIP part ${ name }`);
     if (entry.method !== 0 && entry.method !== 8) throw new OoxmlZipCorruptError(`Unsupported ZIP compression method ${ entry.method } for ${ name }`);
-    const content = entry.method === 8 ? inflateRawSync(entry.compressed) : new Uint8Array(entry.compressed);
+    const content = entry.method === 8 ? inflateSync(entry.compressed) : new Uint8Array(entry.compressed);
 
     if (content.length !== entry.size || this.checksum.calculate(content) !== entry.crc) throw new OoxmlZipCorruptError(`Corrupt ZIP data for ${ name }`);
 
@@ -216,7 +216,7 @@ export class OoxmlZipWriter {
   private writeChangedLocal(entry: ZipEntry, content: Uint8Array): Uint8Array {
     const headerLength = 30 + this.readU16(entry.localOffset + 26) + this.readU16(entry.localOffset + 28);
     const header = entry.localRecord.slice(0, headerLength);
-    const compressed = deflateRawSync(content);
+    const compressed = deflateSync(content);
     const checksum = this.checksum.calculate(content);
     const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
 
@@ -232,7 +232,7 @@ export class OoxmlZipWriter {
   private writeChangedCentral(source: Uint8Array, offset: number, content: Uint8Array): Uint8Array {
     const central = new Uint8Array(source);
     const view = new DataView(central.buffer, central.byteOffset, central.byteLength);
-    const compressed = deflateRawSync(content);
+    const compressed = deflateSync(content);
 
     view.setUint16(8, view.getUint16(8, true) & ~0x0008, true);
     view.setUint16(10, 8, true);
@@ -254,7 +254,7 @@ export class OoxmlZipWriter {
 
   private writeNewLocal(name: string, content: Uint8Array): Uint8Array {
     const nameBytes = new TextEncoder().encode(name);
-    const compressed = deflateRawSync(content);
+    const compressed = deflateSync(content);
     const header = new Uint8Array(30 + nameBytes.length);
     const view = new DataView(header.buffer);
 
@@ -273,7 +273,7 @@ export class OoxmlZipWriter {
 
   private writeNewCentral(name: string, content: Uint8Array, offset: number): Uint8Array {
     const nameBytes = new TextEncoder().encode(name);
-    const compressed = deflateRawSync(content);
+    const compressed = deflateSync(content);
     const central = new Uint8Array(46 + nameBytes.length);
     const view = new DataView(central.buffer);
 
