@@ -77,7 +77,7 @@ const KEYWORDS: Record<PreferencesSectionId, string> = {
   workflows:   'workers concurrency',
   extensions:  'permissions hooks integrations use cases activity grants',
   account:     'profile email cloud sign in remote access phone servers master password vault passwords',
-  remote:      'tailscale remote pwa mobile phone qr tabs serve tailnet https',
+  remote:      'sulla network remote pwa mobile devices phone cloud direct',
   files:       'folders sync finder backups exclusions',
   security:    'host access telemetry usage sandbox vault password encryption approvals rules audit',
   threat:      'security threat proxy malware phishing url link injection allowlist safe browsing virustotal fail open reputation traffic log',
@@ -238,6 +238,7 @@ onBeforeUnmount(() => {
             :is="sectionComponent"
             v-else
             @go="go"
+            @open-account-settings="go('account')"
           />
         </div>
       </main>

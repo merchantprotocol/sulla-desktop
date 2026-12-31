@@ -19,7 +19,7 @@ import type { TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
 export const CHROME_PATH = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 export const HAS_CHROME = fs.existsSync(CHROME_PATH);
 export const SCREENSHOT_DIR = process.env.PWA_QA_SCREENSHOT_DIR || '';
-export const QA_TAILSCALE_DNS = 'seths-mac.tail1234.ts.net';
+export const QA_TAILSCALE_DNS = 'seths-mac.acct-test.n.sulladesktop.com';
 export const QA_TAILSCALE_LOGIN = 'seth@example.com';
 
 class TailscaleServeTestProxy {
@@ -176,8 +176,8 @@ export function defaultTailscaleSnapshot(): TailscaleStatusSnapshot {
     binaryPath:         '/usr/local/bin/tailscale',
     backendState:       'Running',
     connected:          true,
-    dnsName:            'seths-mac.tail1234.ts.net',
-    tailnetName:        'seth.ts.net',
+    dnsName:            'seths-mac.acct-test.n.sulladesktop.com',
+    tailnetName:        'acct-test',
     tailscaleIp:        '100.64.0.12',
     tailscaleUserLogin: 'seth@example.com',
     authUrl:            null,
@@ -186,7 +186,7 @@ export function defaultTailscaleSnapshot(): TailscaleStatusSnapshot {
     servePort:          8443,
     serveTarget:        'http://127.0.0.1:6125',
     serveConflict:      null,
-    serveUrl:           'https://seths-mac.tail1234.ts.net:8443',
+    serveUrl:           'https://seths-mac.acct-test.n.sulladesktop.com:8443',
     reachabilityOk:     true,
     reachabilityError:  null,
     checkedAt:          new Date().toISOString(),
