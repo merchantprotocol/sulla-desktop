@@ -9,6 +9,7 @@ import '../../Support/TestHomeEnv';
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { JobWrapUpService } from '../../../app/Services/JobWrapUpService';
 import { RemoteJobInbox } from '../../../app/Services/remoteJobs/RemoteJobInbox';
 import { RemoteJobInboxProcessor } from '../../../app/Services/remoteJobs/RemoteJobInboxProcessor';
 import type { RemoteJobInboxRecord } from '../../../app/Services/remoteJobs/RemoteJobInboxRepository';
@@ -290,5 +291,51 @@ describe('parent mirror of a job running on another Mac', () => {
     expect(w.task().status).toBe('lost');
     expect(w.task().stateReason).toMatch(/revoked/);
     expect(w.runtime.abortScopes.has('mirror-job')).toBe(false);
+  });
+
+  // Story: A wrap-up asked here reaches the remote agent, and it is stopped if it never returns
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC9 (stop including wrap_up)
+  // Catches: the wrap-up never leaving this Mac, or the grace timer never starting for a remote job
+  it('delivers a wrap-up to the iMac and stops the job there when the grace period ends', async() => {
+    const w = world();
+    const mirror = await w.startMirror();
+    let expire: (() => void) | undefined;
+    const wrapUp = new JobWrapUpService(
+      { stopTask: async(_j: string, index: number) => { w.runtime.abortScopes.get('mirror-job').abortTask(index); return 'stopped' } } as any,
+      { send: async(input: any) => {
+        await input.onQueued({ id: 'wrap-1', taskIndex: 0, threadId: '' });
+        await mirror.sendMessage(input.jobId, 0, { id: 'wrap-1', message: input.message } as any, 'manager');
+      } },
+      { schedule: (_ms, callback) => { expire = callback; return 0 as any }, cancel: () => {} },
+    );
+    // The provider wires delivery acknowledgements to the wrap-up timer the same way.
+    w.messaging.markMessagesDelivered.mockImplementation((async(ids: string[], threadId: string) => wrapUp.messagesConsumed(ids, threadId)) as any);
+
+    await wrapUp.request('mirror-job', [0], { kind: 'human' } as any, 'enough', 120, 'return what you have');
+    await settle();
+
+    expect(w.sent('job.message').map(e => (e.body as any).text)).toEqual(['return what you have']);
+    expect(w.sent('job.stop')).toHaveLength(0);
+    expire!();
+    await vi.waitFor(() => expect(w.sent('job.stop')).toHaveLength(1));
+  });
+
+  // Story: Stopping a remote agent hands back what it had finished
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC9 and AC11
+  // Catches: the partial output from the iMac being thrown away, or waking the parent as a completed job
+  it('keeps the partial result the iMac returns after a stop', async() => {
+    const w = world();
+    await w.startMirror();
+    w.runtime.abortScopes.get('mirror-job').abortTask(0);
+    await vi.waitFor(() => expect(w.sent('job.stop')).toHaveLength(1));
+    await w.fromExecutor('job.stopped', {
+      stopId: w.link.stopId, remoteJobId: 'job-e', requestId: 'req-1', receivedAt: AT, stoppedAt: AT, partial: true,
+    });
+
+    await w.fromExecutor('job.result', { ...result, summary: 'got halfway', output: { rows: 7 } }, 'partial-1');
+
+    expect(w.job().results).toEqual([expect.objectContaining({ status: 'stopped', output: 'got halfway', result: { rows: 7 } })]);
+    expect(w.task().status).toBe('stopped');
+    expect(w.delivery.deliver).not.toHaveBeenCalled();
   });
 });
