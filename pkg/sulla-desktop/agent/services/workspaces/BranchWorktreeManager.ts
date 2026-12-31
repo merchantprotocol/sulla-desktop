@@ -10,7 +10,7 @@ import { SharedWorkspaceLayout } from './SharedWorkspaceLayout';
 import { KeyedSerialQueue, type WorkspaceResetGate } from './WorkspaceConcurrency';
 import type { WorkspaceContainerShell } from './WorkspaceContainerShell';
 import type { WorkspaceOriginRefresher } from './WorkspaceOriginRefresher';
-import { SESSION_WORKTREE_PERMISSIONS } from './SharedWorkspaceSession';
+import { SHARED_GIT_PERMISSIONS, SESSION_WORKTREE_PERMISSIONS, WORKTREE_GIT_SECURITY } from './SharedWorkspaceSession';
 import type {
   AttachedWorktree, BranchOriginSync, DetachReport, SharedWorkspace, WorktreeLocalState,
 } from './SharedWorkspaceTypes';
@@ -97,28 +97,31 @@ export class BranchWorktreeManager {
       const path = layout.readOnlyWorktreePath(branch);
       await this.deps.shell.script(workspace.containerName, 'sulla-ws-attach-ro', [
         'set -eu',
-        'main="$1"; wt="$2"; branch="$3"; tree_permissions="$4"; gd="$main/.git/worktrees/$(basename "$wt")"; gitdir="$gd/gitdir"',
-        'git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" show-ref --verify --quiet "refs/remotes/origin/$branch" || { echo "Branch $branch is not on origin" >&2; exit 3; }',
+        'main="$1"; wt="$2"; branch="$3"; tree_permissions="$4"; git_permissions="$5"',
+        WORKTREE_GIT_SECURITY,
+        'git_main() { env -i HOME=/tmp PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -c safe.directory="$main" -c safe.directory="$main/.git" -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= -c core.attributesFile=/dev/null -C "$main" "$@"; }',
+        'git_main show-ref --verify --quiet "refs/remotes/origin/$branch" || { echo "Branch $branch is not on origin" >&2; exit 3; }',
         '[ ! -L "$wt" ] || { echo "Refusing to inspect a symlink worktree path" >&2; exit 73; }',
         'assert_configs() { [ -d "$main/.git" ] && [ ! -L "$main/.git" ] && [ -f "$main/.git/config" ] && [ ! -L "$main/.git/config" ] || exit 73; chown 0:0 "$main/.git/config"; chmod 0644 "$main/.git/config"; if [ -e "$gd/config.worktree" ] || [ -L "$gd/config.worktree" ]; then [ -f "$gd/config.worktree" ] && [ ! -L "$gd/config.worktree" ] || exit 73; chown 0:0 "$gd/config.worktree"; chmod 0644 "$gd/config.worktree"; fi; }',
         'rebase_tree() { uid=$(stat -c %u "$main"); gid=$(stat -c %g "$main"); node -e "$tree_permissions" "$wt" "$uid" "$gid" shared; }',
+        'prepare_new() { base_uid=$(stat -c %u "$main"); base_gid=$(stat -c %g "$main"); admin_uid=$(stat -c %u "$gd"); [ "$admin_uid" = "$base_uid" ] || [ "$admin_uid" = 0 ] || exit 73; node -e "$git_permissions" base "$main/.git" "$base_uid" "$base_uid" "$base_gid" "$wt"; [ "$(stat -c %u "$gd")" = "$base_uid" ] || exit 73; node -e "$tree_permissions" "$wt" "$base_uid" "$base_gid" shared; resolve_admin || exit 73; }',
         'if [ -e "$wt" ]; then',
-        '  if [ -d "$gd" ] && [ ! -L "$gd" ] && [ -f "$gitdir" ] && [ ! -L "$gitdir" ] && [ "$(cat "$gitdir")" = "$wt/.git" ]; then',
-        '    if probe=$(git --git-dir="$gd" --work-tree="$wt" -c core.fsmonitor=false -c core.hooksPath=/dev/null rev-parse --is-inside-work-tree 2>&1); then',
-        '      git --git-dir="$gd" --work-tree="$wt" -c core.fsmonitor=false -c core.hooksPath=/dev/null checkout --quiet --force --detach "origin/$branch"',
-        '      assert_configs; rebase_tree; exit 0',
-        '    fi',
-        '    case "$probe" in *"dubious ownership"*) echo "Refusing to remove existing worktree $wt after Git rejected its ownership: $probe" >&2; exit 73;; esac',
-        '  fi',
-        '  rm -rf -- "$wt"',
-        // A crash during `worktree add` leaves its registration locked ("initializing"); unlock so prune drops it.
-        '  git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" worktree unlock "$wt" 2>/dev/null || true',
+        '  resolve_admin || { echo "Refusing to replace unrecognized worktree $wt" >&2; exit 73; }',
+        '  git_worktree rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "Refusing to replace uninspectable worktree $wt" >&2; exit 73; }',
+        '  git_worktree checkout --quiet --force --detach "origin/$branch"',
+        '  assert_configs; rebase_tree; exit 0',
         'fi',
-        'git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" worktree prune 2>/dev/null || true',
+        // A crash during `worktree add` leaves its registration locked ("initializing"); unlock so prune drops it.
+        'git_main worktree unlock "$wt" 2>/dev/null || true',
+        'git_main worktree prune 2>/dev/null || true',
         'mkdir -p "$(dirname "$wt")"',
-        'git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" worktree add --quiet --detach "$wt" "origin/$branch"',
-        'rebase_tree; assert_configs',
-      ].join('\n'), [workspace.checkoutPath, path, branch, SESSION_WORKTREE_PERMISSIONS], { ...this.gitOptions(layout), asRoot: true });
+        'git_main worktree add --quiet --detach --no-checkout "$wt" "origin/$branch"',
+        'resolve_admin || { echo "New worktree failed admin-directory validation" >&2; exit 73; }',
+        'prepare_new',
+        'git_optional_locks=1; git_worktree reset --hard HEAD',
+        'assert_configs',
+      ].join('\n'), [workspace.checkoutPath, path, branch, SESSION_WORKTREE_PERMISSIONS, SHARED_GIT_PERMISSIONS], { ...this.gitOptions(layout), asRoot: true });
+      await this.registerSafeWorktreePaths(workspace, path);
       const dependencies = await this.deps.store.linkSharedModules(workspace, path);
       return { workspace, branch, path, readOnly: true, dependencies };
     });
@@ -137,7 +140,7 @@ export class BranchWorktreeManager {
       await this.deps.shell.script(attached.workspace.containerName, 'sulla-ws-detach-ro', [
         'main="$1"; wt="$2"',
         '[ ! -L "$wt" ] || { echo "Refusing to remove a symlink worktree path" >&2; exit 73; }',
-        'git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" worktree remove --force "$wt" 2>/dev/null || { [ ! -L "$wt" ] || exit 73; rm -rf -- "$wt"; }',
+        'git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" worktree remove --force "$wt"',
         'git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" worktree prune',
       ].join('\n'), [attached.workspace.checkoutPath, attached.path], { ...this.gitOptions(layout), asRoot: true });
       return true;
@@ -190,15 +193,18 @@ export class BranchWorktreeManager {
     try {
       const output = await this.deps.shell.script(workspace.containerName, 'sulla-ws-local-state', [
         'set -eu',
-        'wt="$1"; main="$2"; gd="$main/.git/worktrees/$(basename "$wt")"; gitdir="$gd/gitdir"',
+        'wt="$1"; main="$2"',
+        WORKTREE_GIT_SECURITY,
         'if [ ! -e "$wt" ] && [ ! -L "$wt" ]; then echo missing; exit 0; fi',
-        '[ ! -L "$wt" ] || { echo unknown; exit 0; }',
-        '[ -d "$gd" ] && [ ! -L "$gd" ] && [ -f "$gitdir" ] && [ ! -L "$gitdir" ] && [ "$(cat "$gitdir")" = "$wt/.git" ] || { echo unknown; exit 0; }',
-        'if probe=$(git --git-dir="$gd" --work-tree="$wt" -c core.fsmonitor=false -c core.hooksPath=/dev/null rev-parse --is-inside-work-tree 2>&1); then :; else echo unknown; exit 0; fi',
-        'case "$probe" in *"could not open directory"*|*"Permission denied"*|*"fatal:"*|*"dubious ownership"*) echo unknown; exit 0;; esac',
-        'if n=$(git --git-dir="$gd" --work-tree="$wt" -c core.fsmonitor=false -c core.hooksPath=/dev/null rev-list --count HEAD --not --remotes=origin 2>&1); then :; else echo unknown; exit 0; fi',
-        'if s=$(GIT_OPTIONAL_LOCKS=0 git --git-dir="$gd" --work-tree="$wt" -c core.fsmonitor=false -c core.hooksPath=/dev/null status --porcelain 2>&1); then :; else echo unknown; exit 0; fi',
-        'case "$s" in *"could not open directory"*|*"Permission denied"*|*"fatal:"*|*"dubious ownership"*) echo unknown; exit 0;; esac',
+        'if ! resolve_admin; then echo unknown; exit 0; fi',
+        'err=$(mktemp)',
+        "trap 'rm -f -- \"$err\"' EXIT",
+        'if probe=$(git_worktree rev-parse --is-inside-work-tree 2>"$err"); then :; else echo unknown; exit 0; fi',
+        "if grep -Eiq 'could not open directory|Permission denied|fatal:|dubious ownership' \"$err\"; then echo unknown; exit 0; fi",
+        'if n=$(git_worktree rev-list --count HEAD --not --remotes=origin 2>"$err"); then :; else echo unknown; exit 0; fi',
+        "if grep -Eiq 'could not open directory|Permission denied|fatal:|dubious ownership' \"$err\"; then echo unknown; exit 0; fi",
+        'if s=$(git_worktree status --porcelain 2>"$err"); then :; else echo unknown; exit 0; fi',
+        "if grep -Eiq 'could not open directory|Permission denied|fatal:|dubious ownership' \"$err\"; then echo unknown; exit 0; fi",
         'if [ -n "$s" ]; then d=dirty; else d=clean; fi',
         'echo "$n $d"',
       ].join('\n'), [path, workspace.checkoutPath], { timeoutMs: this.gitTimeoutMs, asRoot: true });
@@ -247,7 +253,7 @@ export class BranchWorktreeManager {
         await this.deps.shell.script(workspace.containerName, 'sulla-ws-detach', [
           'main="$1"; wt="$2"',
           '[ ! -L "$wt" ] || { echo "Refusing to remove a symlink worktree path" >&2; exit 73; }',
-          'git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" worktree remove --force "$wt" 2>/dev/null || { [ ! -L "$wt" ] || exit 73; rm -rf -- "$wt"; }',
+          'git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" worktree remove --force "$wt"',
           'git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" worktree prune',
         ].join('\n'), [workspace.checkoutPath, path], { ...this.gitOptions(layout), asRoot: true });
       }
@@ -259,9 +265,12 @@ export class BranchWorktreeManager {
   private async isWorktreeOn(workspace: SharedWorkspace, path: string, branch: string): Promise<boolean> {
     const output = await this.deps.shell.script(workspace.containerName, 'sulla-ws-worktree-on', [
       'set -eu',
-      'main="$1"; wt="$2"; branch="$3"; gd="$main/.git/worktrees/$(basename "$wt")"; gitdir="$gd/gitdir"',
-      '[ ! -L "$wt" ] && [ -d "$wt" ] && [ -d "$gd" ] && [ ! -L "$gd" ] && [ -f "$gitdir" ] && [ ! -L "$gitdir" ] && [ "$(cat "$gitdir")" = "$wt/.git" ] || { echo no; exit 0; }',
-      'if head=$(git --git-dir="$gd" --work-tree="$wt" -c core.fsmonitor=false -c core.hooksPath=/dev/null symbolic-ref --short -q HEAD 2>/dev/null); then [ "$head" = "$branch" ] && echo yes || echo no; else echo no; fi',
+      'main="$1"; wt="$2"; branch="$3"',
+      WORKTREE_GIT_SECURITY,
+      'if [ ! -e "$wt" ] && [ ! -L "$wt" ]; then echo no; exit 0; fi',
+      '[ ! -L "$wt" ] || { echo "Refusing to inspect a symlink worktree path" >&2; exit 73; }',
+      'resolve_admin || { echo "Refusing to inspect unrecognized worktree metadata" >&2; exit 73; }',
+      'if head=$(git_worktree symbolic-ref --short -q HEAD 2>/dev/null); then [ "$head" = "$branch" ] && echo yes || echo no; else echo no; fi',
     ].join('\n'), [workspace.checkoutPath, path, branch], { asRoot: true });
     return output.trim() === 'yes';
   }
@@ -278,8 +287,8 @@ export class BranchWorktreeManager {
    *
    * A local branch that origin has moved ahead of is fast-forwarded before
    * its worktree is created; a diverged one is left alone and reported. A
-   * worktree directory git no longer recognises (crash during `worktree
-   * add`) holds no commits and is rebuilt.
+   * existing worktree path whose gitfile/admin/back-pointer cannot be
+   * validated is left untouched and fails closed; its contents may be user work.
    */
   private async addWorktree(layout: SharedWorkspaceLayout, workspace: SharedWorkspace, branch: string,
     options: AttachOptions, cleanLocks: boolean): Promise<{ path: string; originSync?: BranchOriginSync }> {
@@ -293,10 +302,11 @@ export class BranchWorktreeManager {
     }
     const output = await this.deps.shell.script(workspace.containerName, 'sulla-ws-attach', [
       'set -eu',
-      'main="$1"; wt="$2"; branch="$3"; base="$4"; clean="$5"; tree_permissions="$6"; shift 6; gd="$main/.git/worktrees/$(basename "$wt")"; gitdir="$gd/gitdir"',
-      'git_main() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$main" "$@"; }',
-      'git_worktree() { git --git-dir="$gd" --work-tree="$wt" -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }',
+      'main="$1"; wt="$2"; branch="$3"; base="$4"; clean="$5"; tree_permissions="$6"; git_permissions="$7"; shift 7',
+      WORKTREE_GIT_SECURITY,
+      'git_main() { env -i HOME=/tmp PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -c safe.directory="$main" -c safe.directory="$main/.git" -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= -c core.attributesFile=/dev/null -C "$main" "$@"; }',
       'assert_configs() { [ -d "$main/.git" ] && [ ! -L "$main/.git" ] && [ -f "$main/.git/config" ] && [ ! -L "$main/.git/config" ] || exit 73; chown 0:0 "$main/.git/config"; chmod 0644 "$main/.git/config"; if [ -e "$gd/config.worktree" ] || [ -L "$gd/config.worktree" ]; then [ -f "$gd/config.worktree" ] && [ ! -L "$gd/config.worktree" ] || exit 73; chown 0:0 "$gd/config.worktree"; chmod 0644 "$gd/config.worktree"; fi; }',
+      'prepare_new() { base_uid=$(stat -c %u "$main"); base_gid=$(stat -c %g "$main"); admin_uid=$(stat -c %u "$gd"); [ "$admin_uid" = "$base_uid" ] || [ "$admin_uid" = 0 ] || exit 73; node -e "$git_permissions" base "$main/.git" "$base_uid" "$base_uid" "$base_gid" "$wt"; [ "$(stat -c %u "$gd")" = "$base_uid" ] || exit 73; node -e "$tree_permissions" "$wt" "$base_uid" "$base_gid" shared; resolve_admin || exit 73; }',
       'created=no',
       // Prints current|ahead|behind|diverged|none for refs/heads/$branch vs origin/$branch.
       'relation() {',
@@ -309,35 +319,29 @@ export class BranchWorktreeManager {
       '}',
       '[ ! -L "$wt" ] || { echo "Refusing to inspect a symlink worktree path" >&2; exit 73; }',
       'if [ -e "$wt" ]; then',
-      '  probe="not a registered worktree"',
-      '  if [ -d "$gd" ] && [ ! -L "$gd" ] && [ -f "$gitdir" ] && [ ! -L "$gitdir" ] && [ "$(cat "$gitdir")" = "$wt/.git" ]; then',
-      '    if probe=$(git_worktree rev-parse --is-inside-work-tree 2>&1); then',
-      '      head=$(git_worktree symbolic-ref --short -q HEAD || true)',
-      '      [ "$head" = "$branch" ] || { echo "Worktree $wt is on ${head:-a detached HEAD}, not $branch" >&2; exit 4; }',
-      '      if [ "$clean" = yes ]; then',
-      '        busy=no',
+      '  resolve_admin || { echo "Refusing to replace unrecognized worktree $wt" >&2; exit 73; }',
+      '  git_worktree rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "Refusing to replace uninspectable worktree $wt" >&2; exit 73; }',
+      '  head=$(git_worktree symbolic-ref --short -q HEAD || true)',
+      '  [ "$head" = "$branch" ] || { echo "Worktree $wt is on ${head:-a detached HEAD}, not $branch" >&2; exit 4; }',
+      '  if [ "$clean" = yes ]; then',
+      '    busy=no',
       // Any git process whose cwd is inside this worktree still owns its locks.
-      '        for p in /proc/[0-9]*; do',
-      '          [ "$(cat "$p/comm" 2>/dev/null)" = git ] || continue',
-      '          case "$(readlink "$p/cwd" 2>/dev/null)" in "$wt"|"$wt"/*) busy=yes;; esac',
-      '        done',
-      '        if [ "$busy" = no ]; then',
-      `          find "$gd" -maxdepth 1 \\( -name index.lock -o -name HEAD.lock \\) -mmin +${ STALE_GIT_LOCK_MINUTES } -exec rm -f -- {} +`,
-      '        fi',
-      '      fi',
-      // Resumed worktree: never moved (it may hold uncommitted work); report where it stands.
-      '      r=$(relation); [ "$r" = none ] && r=new; echo "sync=$r"; assert_configs; echo "created=no"; exit 0',
+      '    for p in /proc/[0-9]*; do',
+      '      [ "$(cat "$p/comm" 2>/dev/null)" = git ] || continue',
+      '      case "$(readlink "$p/cwd" 2>/dev/null)" in "$wt"|"$wt"/*) busy=yes;; esac',
+      '    done',
+      '    if [ "$busy" = no ]; then',
+      `      setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin find "$gd" -maxdepth 1 \\( -name index.lock -o -name HEAD.lock \\) -mmin +${ STALE_GIT_LOCK_MINUTES } -delete`,
       '    fi',
       '  fi',
-      '  case "$probe" in *"dubious ownership"*) echo "Refusing to remove existing worktree $wt after Git rejected its ownership: $probe" >&2; exit 73;; esac',
-      '  rm -rf -- "$wt"',
-      // A crash during `worktree add` leaves its registration locked ("initializing"); unlock so prune drops it.
-      '  git_main worktree unlock "$wt" 2>/dev/null || true',
+      // Resumed worktree: never moved (it may hold uncommitted work); report where it stands.
+      '  r=$(relation); [ "$r" = none ] && r=new; echo "sync=$r"; assert_configs; echo "created=no"; exit 0',
       'fi',
+      // A crash can leave a locked registration after its path is absent; only then unlock and prune it.
+      'git_main worktree unlock "$wt" 2>/dev/null || true',
       'created=yes',
       'git_main worktree prune 2>/dev/null || true',
       'mkdir -p "$(dirname "$wt")"',
-      'checkout=""; [ "$#" -gt 0 ] && checkout="--no-checkout"',
       'if git_main show-ref --verify --quiet "refs/heads/$branch"; then',
       '  r=$(relation)',
       // Not checked out anywhere (its worktree is gone), so moving the ref cannot touch any files.
@@ -347,22 +351,25 @@ export class BranchWorktreeManager {
       '    r=fast-forwarded',
       '  fi',
       '  [ "$r" = none ] && r=new',
-      '  git_main worktree add --quiet $checkout "$wt" "$branch"',
+      '  git_main worktree add --quiet --no-checkout "$wt" "$branch"',
       'elif git_main show-ref --verify --quiet "refs/remotes/origin/$branch"; then',
       '  r=from-origin',
-      '  git_main worktree add --quiet $checkout --track -b "$branch" "$wt" "origin/$branch"',
+      '  git_main worktree add --quiet --no-checkout --track -b "$branch" "$wt" "origin/$branch"',
       'else',
       '  r=new',
       '  if [ -z "$base" ]; then start=$(git_main symbolic-ref -q --short refs/remotes/origin/HEAD || echo origin/main); else start="origin/$base"; fi',
-      '  git_main worktree add --quiet $checkout --no-track -b "$branch" "$wt" "$start"',
+      '  git_main worktree add --quiet --no-checkout --no-track -b "$branch" "$wt" "$start"',
       'fi',
-      'if [ "$#" -gt 0 ]; then git_worktree sparse-checkout set --cone "$@"; git_worktree read-tree -mu HEAD; fi',
-      'if [ "$created" = yes ]; then uid=$(stat -c %u "$main"); gid=$(stat -c %g "$main"); node -e "$tree_permissions" "$wt" "$uid" "$gid" shared; fi',
+      'resolve_admin || { echo "New worktree failed admin-directory validation" >&2; exit 73; }',
+      'prepare_new',
+      'git_optional_locks=1',
+      'if [ "$#" -gt 0 ]; then git_main config extensions.worktreeConfig true; git_worktree sparse-checkout set --cone "$@"; git_worktree read-tree -mu HEAD; else git_worktree reset --hard HEAD; fi',
       'assert_configs',
       'echo "sync=$r"',
       'echo "created=$created"',
-    ].join('\n'), [workspace.checkoutPath, path, branch, options.base ?? '', cleanLocks ? 'yes' : 'no', SESSION_WORKTREE_PERMISSIONS, ...(options.sparse ?? [])],
+    ].join('\n'), [workspace.checkoutPath, path, branch, options.base ?? '', cleanLocks ? 'yes' : 'no', SESSION_WORKTREE_PERMISSIONS, SHARED_GIT_PERMISSIONS, ...(options.sparse ?? [])],
     { ...this.gitOptions(layout), asRoot: true });
+    await this.registerSafeWorktreePaths(workspace, path);
     const reported = /^sync=(\S+)$/m.exec(output)?.[1];
     return { path, originSync: reported && this.originSyncValues.has(reported) ? reported as BranchOriginSync : undefined };
   }
@@ -381,14 +388,18 @@ export class BranchWorktreeManager {
     const mirror = `${ CONTAINER_GIT_CACHE_ROOT }/${ layout.owner }/${ layout.name }.git`;
     await this.deps.shell.script(workspace.containerName, 'sulla-ws-safe-worktree', [
       'set -eu',
-      'main="$1"; wt="$2"; mirror="$3"; cfg=/etc/gitconfig',
+      'main="$1"; wt="$2"; mirror="$3"; cfg=/etc/gitconfig; gd=""',
+      '[ ! -L "$main" ] && [ ! -L "$wt" ] || exit 73',
+      'main=$(realpath -e -- "$main"); wt=$(realpath -m -- "$wt")',
+      WORKTREE_GIT_SECURITY,
+      'if [ -e "$wt" ] || [ -L "$wt" ]; then resolve_admin || { echo "Refusing to trust unrecognized worktree metadata" >&2; exit 73; }; fi',
       '[ ! -L "$cfg" ]',
       '[ -e "$cfg" ] || install -m 0644 -o 0 -g 0 /dev/null "$cfg"',
       'chown 0:0 "$cfg"; chmod 0644 "$cfg"',
-      'git_dir=$(git -c safe.directory="$main" -C "$main" rev-parse --git-common-dir)',
-      'case "$git_dir" in /*) ;; *) git_dir="$main/$git_dir" ;; esac',
-      '[ "$git_dir" = "$main/.git" ]',
-      'for safe in "$mirror" "$main" "$main/.git" "$wt" "$git_dir/worktrees/$(basename "$wt")"; do if ! git config --system --get-all safe.directory 2>/dev/null | grep -Fqx "$safe"; then git config --system --add safe.directory "$safe"; fi; done',
+      '[ -d "$main/.git" ] && [ ! -L "$main/.git" ]',
+      'git_dir=$(realpath -e -- "$main/.git")',
+      'for safe in "$mirror" "$main" "$git_dir" "$wt"; do if ! git config --system --get-all safe.directory 2>/dev/null | grep -Fqx "$safe"; then git config --system --add safe.directory "$safe"; fi; done',
+      'if [ -n "$gd" ] && ! git config --system --get-all safe.directory 2>/dev/null | grep -Fqx "$gd"; then git config --system --add safe.directory "$gd"; fi',
       'chown 0:0 "$cfg"; chmod 0644 "$cfg"',
     ].join('\n'), [main, worktreePath, mirror], { asRoot: true });
   }

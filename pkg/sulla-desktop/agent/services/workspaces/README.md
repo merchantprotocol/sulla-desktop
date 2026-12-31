@@ -56,7 +56,11 @@ agent works on. This folder holds the core classes; the launcher,
    workspace. The main checkout is detached so every branch is free.
 3. **Attach** (`BranchWorktreeManager.attach(workspace, branch, jobId)`):
    take the writer lease, refresh origin refs (`WorkspaceOriginRefresher`,
-   outside any lock), then under `git.lock` only `git worktree add` at
+   outside any lock), then under `git.lock` add the worktree without checkout;
+   after its admin dir is resolved and prepared for the base owner, checkout
+   and sparse-checkout commands run as that owner. Attach paths resolve the
+   admin dir from the validated `.git` gitfile, never from the basename. An
+   existing path with invalid metadata is preserved and fails closed. Add at
    `<root>/wt/<branch-slug>` (existing local branch, fast-forwarded first
    when origin is strictly ahead, left alone and reported `diverged` when
    both moved; else tracked from origin; else new from `base`/origin's
@@ -117,9 +121,15 @@ reasserts the protected config/ref-file modes. Only `objects`, `refs`, and
 `logs` are group-shared (`02770` directories, `0660` regular files), while
 `.git/worktrees` is base-owned `02750` and each worktree admin directory is
 session-owned `02750` (`config.worktree`, when present, stays root-owned).
-The protected common config sets `push.default=current`,
-`push.autoSetupRemote=false`, and `fetch.prune=true`, so plain `git push`
-does not try to lock the shared config.
+Each admin directory is resolved from the worktree's validated `.git` gitfile
+and checked against its `gitdir` back-pointer and `commondir`; it is not
+guessed from the worktree basename. Git commands that inspect or change a
+worktree run as that worktree's owner with the common dir and configuration
+environment pinned explicitly. The protected common config sets
+`push.default=current` and `push.autoSetupRemote=false`, and removes any old
+`fetch.prune` value. The root `WorkspaceOriginRefresher` alone runs
+`fetch --prune` and packs refs; sessions must not run `fetch --prune` or
+`branch -d`, because packed refs and common refs are root-owned/read-only.
 
 **Image.** The in-container `sulla` CLI reads `SULLA_AGENT_SESSION_DIR` from
 its own environment or, when an agent shell scrubbed it (Codex), from the
@@ -420,9 +430,10 @@ running ones to drain.
   that takes the lease over (no lease, or a lease of a job the probe reports
   dead; never a job re-acquiring its own lease) an `index.lock`/`HEAD.lock`
   older than a minute is removed, unless a git process is still running in
-  that worktree. A worktree left
-  half-created by a crash during `worktree add` is unlocked, pruned and
-  rebuilt; a killed clone leaves only `main.tmp/`, discarded next ensure.
+  that worktree. A stale registration whose worktree path is absent is
+  unlocked and pruned. An existing partial path with invalid gitfile/admin
+  metadata is preserved and fails closed rather than being wiped; a killed
+  clone leaves only `main.tmp/`, discarded next ensure.
 - **150 agents joining within 10 s**: one in-flight ensure per repo per
   process, plus `ensure.lock` and re-checks inside it across processes:
   exactly one container, one clone, one install (the install re-checks its

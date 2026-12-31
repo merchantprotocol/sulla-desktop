@@ -7,6 +7,7 @@ import type { BranchWorktreeManager } from './BranchWorktreeManager';
 import type { BranchWriterLeases } from './BranchWriterLeases';
 import { WorkspaceResetImageUnavailableError } from './SharedWorkspaceErrors';
 import { SHARED_WORKSPACES_ROOT, SharedWorkspaceLayout } from './SharedWorkspaceLayout';
+import { WORKTREE_GIT_SECURITY } from './SharedWorkspaceSession';
 import type { SharedWorkspaceRegistry } from './SharedWorkspaceRegistry';
 import type { WorkspaceResetGate } from './WorkspaceConcurrency';
 import type { WorkspaceContainerShell } from './WorkspaceContainerShell';
@@ -157,16 +158,25 @@ export class WorkspaceReset {
     const base = `${ layout.rescueDir }/${ stamp }/${ layout.branchSlug(state.branch) }`;
     const output = await this.deps.shell.script(layout.containerName, 'sulla-ws-rescue', [
       'set -eu',
-      'wt="$1"; branch="$2"; base="$3"; main="$4"; gd="$main/.git/worktrees/$(basename "$wt")"; gitdir="$gd/gitdir"',
-      '[ ! -L "$wt" ] && [ -d "$wt" ] && [ -d "$gd" ] && [ ! -L "$gd" ] && [ -f "$gitdir" ] && [ ! -L "$gitdir" ] && [ "$(cat "$gitdir")" = "$wt/.git" ] || exit 73',
-      'git_worktree() { git --git-dir="$gd" --work-tree="$wt" -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }',
+      'wt="$1"; branch="$2"; base="$3"; main="$4"',
+      WORKTREE_GIT_SECURITY,
+      'resolve_admin || exit 73',
+      'tmp=$(mktemp -d /tmp/sulla-ws-rescue.XXXXXXXX)',
+      "trap 'rm -rf -- \"$tmp\"' EXIT",
+      'chown "$owner_uid:$owner_gid" "$tmp"; chmod 0700 "$tmp"',
       'mkdir -p "$(dirname "$base")"',
-      'if [ -n "$(git_worktree rev-list -1 HEAD --not --remotes=origin)" ]; then',
-      '  git_worktree bundle create --quiet "$base.bundle" HEAD "refs/heads/$branch" --not --remotes=origin && echo bundle',
+      'if unpushed=$(git_worktree rev-list -1 HEAD --not --remotes=origin); then :; else echo "Could not inspect unpushed commits for $wt" >&2; exit 73; fi',
+      'if [ -n "$unpushed" ]; then',
+      '  git_worktree bundle create --quiet "$tmp/bundle" HEAD "refs/heads/$branch" --not --remotes=origin',
+      '  install -m 0600 -o 0 -g 0 "$tmp/bundle" "$base.bundle"; echo bundle',
       'fi',
-      'if ! git_worktree diff --quiet HEAD; then git_worktree diff HEAD --binary > "$base.patch"; echo patch; fi',
-      'if [ -n "$(git_worktree ls-files --others --exclude-standard | head -1)" ]; then',
-      '  git_worktree ls-files -z --others --exclude-standard | tar -C "$wt" --null -T - -czf "$base-untracked.tgz" && echo untracked',
+      'if git_worktree diff --quiet HEAD; then diff_status=0; else diff_status=$?; fi',
+      '[ "$diff_status" -le 1 ] || { echo "Could not inspect tracked changes for $wt" >&2; exit 73; }',
+      'if [ "$diff_status" -eq 1 ]; then git_worktree diff HEAD --binary > "$tmp/patch"; install -m 0600 -o 0 -g 0 "$tmp/patch" "$base.patch"; echo patch; fi',
+      'git_worktree ls-files -z --others --exclude-standard > "$tmp/untracked.list" || { echo "Could not inspect untracked files for $wt" >&2; exit 73; }',
+      'if [ -s "$tmp/untracked.list" ]; then',
+      '  tar -C "$wt" --null -T "$tmp/untracked.list" -czf "$tmp/untracked.tgz"',
+      '  install -m 0600 -o 0 -g 0 "$tmp/untracked.tgz" "$base-untracked.tgz"; echo untracked',
       'fi',
     ].join('\n'), [state.path, state.branch, base, layout.checkoutPath], { timeoutMs: 10 * 60_000, asRoot: true });
     const made = new Set(output.split('\n').map(line => line.trim()));
