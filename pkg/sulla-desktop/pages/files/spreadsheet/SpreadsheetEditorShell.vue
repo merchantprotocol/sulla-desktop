@@ -213,7 +213,7 @@
         <div v-else class="spreadsheet-database-view-unavailable" role="status">
           This view type is not registered in this build yet.
         </div>
-        <SheetDatabaseViewRowCard
+        <SheetDatabaseRowCard
           v-if="openDatabaseRowId && controller.sheetDatabase"
           :database="controller.sheetDatabase!"
           :sheet-id="openDatabaseSheetId"
@@ -241,7 +241,7 @@ import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvide
 import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
 import SheetDatabaseGridPanel from './database/SheetDatabaseGridPanel.vue';
 import SheetDatabaseViewBar from './views/SheetDatabaseViewBar.vue';
-import SheetDatabaseViewRowCard from './views/SheetDatabaseViewRowCard.vue';
+import SheetDatabaseRowCard from './database/SheetDatabaseRowCard.vue';
 import SheetBoardView from './views/SheetBoardView.vue';
 import { SheetDatabaseViewDataSource } from './views/SheetDatabaseViewDataSource';
 import { SheetViewRegistry } from './views/SheetViewRegistry';
