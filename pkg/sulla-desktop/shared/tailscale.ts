@@ -17,6 +17,9 @@ export interface TailnetNode {
   ips: string[];
 }
 
+/** Approval state owned by Sulla Cloud, not the networking backend. */
+export type TailnetApprovalState = 'signed_out' | 'waiting_for_cloud' | 'pending_approval' | 'approved' | 'denied' | 'revoked';
+
 /** Stable main-process status shared with Settings and Remote Access callers. */
 export interface TailnetStatus {
   mode: TailnetMode;
@@ -29,6 +32,27 @@ export interface TailnetStatus {
   userLogin: string | null;
   httpsCertsEnabled: boolean;
   version: string;
+  /** Additive Sulla Cloud fields; omitted by older main-process builds. */
+  deviceId?: string | null;
+  approvalState?: TailnetApprovalState;
+  pendingCount?: number;
+  lastError?: string | null;
+}
+
+/** Device membership and route information returned by Sulla Cloud. */
+export interface SullaNetDevice {
+  deviceId: string;
+  nodeId?: string;
+  hostName: string;
+  deviceType: 'mac' | 'phone' | 'other';
+  os?: string;
+  approvalState: 'pending' | 'approved' | 'denied' | 'revoked';
+  online: boolean;
+  route?: 'direct' | 'cloud' | 'offline';
+  lastSeen: string | null;
+  isCurrentDevice?: boolean;
+  trustSource?: 'sulla-account' | 'lan-accepted' | 'code';
+  isOtherAccount?: boolean;
 }
 
 /** A peer advertised by the selected Tailscale backend. */
@@ -67,4 +91,10 @@ export const TAILSCALE_IPC = {
   logout: 'tailscale:logout',
   setEnabled: 'tailscale:set-enabled',
   statusChanged: 'tailscale:status-changed',
+  devices: 'tailscale:devices',
+  approveDevice: 'tailscale:approve-device',
+  denyDevice: 'tailscale:deny-device',
+  revokeDevice: 'tailscale:revoke-device',
+  devicesChanged: 'tailscale:devices-changed',
+  approvalRequested: 'tailscale:approval-requested',
 } as const;

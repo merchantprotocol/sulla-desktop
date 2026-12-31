@@ -58,23 +58,34 @@ export class TailscaleLocalClient {
     }
   }
 
+  /** Reads the active backend preferences (used to verify ControlURL on upgrades). */
+  async prefs(timeoutMs = 5_000): Promise<{ ControlURL?: string }> {
+    try {
+      const { stdout } = await this.run(['debug', 'prefs'], timeoutMs);
+      const parsed = JSON.parse(stdout) as { ControlURL?: unknown };
+      return typeof parsed?.ControlURL === 'string' ? { ControlURL: parsed.ControlURL } : {};
+    } catch {
+      return {};
+    }
+  }
+
   /** Requests login for this Mac and captures the browser URL from output or status. */
-  async up(hostName: string): Promise<{ authUrl: string | null; output: string }> {
+  async up(hostName: string, controlURL?: string, options: { forceReauth?: boolean } = {}): Promise<{ authUrl: string | null; output: string }> {
     let output = '';
     let failure: unknown;
     try {
-      const result = await this.run(['up', `--hostname=${ hostName }`], 10_000);
+      const args = ['up', `--hostname=${ hostName }`];
+      if (controlURL) args.push(`--login-server=${ controlURL }`);
+      if (options.forceReauth) args.push('--force-reauth');
+      const result = await this.run(args, 10_000);
       output = `${ result.stdout }\n${ result.stderr }`;
     } catch (error) {
       failure = error;
       output = this.errorOutput(error);
     }
-    const outputUrl = this.extractAuthUrl(output);
-    if (outputUrl) return { authUrl: outputUrl, output };
     try {
-      const state = await this.status();
-      const authUrl = typeof state.AuthURL === 'string' && state.AuthURL ? state.AuthURL : null;
-      if (authUrl || !failure) return { authUrl, output };
+      await this.status();
+      return { authUrl: null, output };
     } catch (statusError) {
       if (failure) throw new Error('Could not start Tailscale login or read login status', { cause: statusError });
       throw statusError;
@@ -97,8 +108,4 @@ export class TailscaleLocalClient {
     return `${ output.stdout ?? '' }\n${ output.stderr ?? '' }\n${ error.message }`;
   }
 
-  private extractAuthUrl(output: string): string | null {
-    const match = output.match(/https?:\/\/login\.tailscale\.com\/[a-zA-Z0-9_/?=&%.-]+/);
-    return match?.[0] ?? null;
-  }
 }

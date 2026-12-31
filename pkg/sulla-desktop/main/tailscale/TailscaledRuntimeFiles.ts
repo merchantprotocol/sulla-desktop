@@ -83,6 +83,25 @@ export class TailscaledRuntimeFiles {
   async ensureDirectories(): Promise<void> {
     await this.ensurePrivateDirectory(this.stateDirectory);
     await this.ensurePrivateDirectory(this.logsDirectory);
+    await this.migrateLegacyTailscaleProfile();
+  }
+
+  private async migrateLegacyTailscaleProfile(): Promise<void> {
+    // Upgrades from legacy builds may carry a controlplane.tailscale.com profile in tailscaled.state.
+    const markerPath = path.join(this.stateDirectory, '.sulla-net-v1');
+    try {
+      await fs.lstat(markerPath);
+      return;
+    } catch { /* marker not yet recorded */ }
+
+    const legacyStatePath = path.join(this.stateDirectory, 'tailscaled.state');
+    try {
+      const details = await fs.lstat(legacyStatePath);
+      if (details.isFile() || details.isSymbolicLink()) {
+        await this.renamePath(legacyStatePath, `${ legacyStatePath }.legacy-backup`);
+      }
+    } catch { /* fresh state directory with no legacy tailscaled.state */ }
+    await this.writeText(markerPath, '1\n');
   }
 
   async readProcessRecord(): Promise<TailscaledProcessRecord | null> {
