@@ -760,6 +760,7 @@ export class SpreadsheetUniverSession {
   }
 
   private ignoreProgrammaticValueChange(event:ISheetValueChangedEventParams):boolean {
+    if (event.payload.id !== SheetValueChangeType.SET_RANGE_VALUES) return false;
     const sheetId = event.payload.params.subUnitId;
 
     for (const range of event.effectedRanges) {

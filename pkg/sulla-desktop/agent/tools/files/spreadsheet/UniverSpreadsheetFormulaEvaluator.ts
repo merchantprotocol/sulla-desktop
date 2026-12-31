@@ -3,18 +3,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
-import { BooleanNumber, CellValueType, Univer, UniverInstanceType, WorksheetHiddenState } from '@univerjs/core';
-import type { ICellData, IWorkbookData, IWorksheetData, ObjectMatrix } from '@univerjs/core';
-import {
-  ERROR_TYPE_SET, ErrorType, ICalculateFormulaService, FormulaDataModel, FormulaExecutedStateType, IDefinedNamesService, ISuperTableService,
-  UniverFormulaEnginePlugin,
-} from '@univerjs/engine-formula';
-import type { IAllRuntimeData } from '@univerjs/engine-formula';
-import { UniverSheetsPlugin } from '@univerjs/sheets';
+import type { ICellData, IWorkbookData, IWorksheetData, ObjectMatrix, Univer } from '@univerjs/core';
+import type { ErrorType, IAllRuntimeData } from '@univerjs/engine-formula';
 
 import type { CellAddress, CellValue, SpreadsheetCell, SpreadsheetDocument } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import { OoxmlSpreadsheetDocument } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetDocument';
+
+interface UniverSpreadsheetFormulaModules {
+  core:typeof import('@univerjs/core');
+  engineFormula:typeof import('@univerjs/engine-formula');
+  sheets:typeof import('@univerjs/sheets');
+}
+
+/** Uses Univer's CommonJS entrypoints so Node resolves its bundled enum and service exports reliably. */
+class NodeUniverSpreadsheetFormulaModules implements UniverSpreadsheetFormulaModules {
+  private readonly require = createRequire(import.meta.url);
+  readonly core = this.require('@univerjs/core') as typeof import('@univerjs/core');
+  readonly engineFormula = this.require('@univerjs/engine-formula') as typeof import('@univerjs/engine-formula');
+  readonly sheets = this.require('@univerjs/sheets') as typeof import('@univerjs/sheets');
+}
 
 export interface SpreadsheetFormulaEvaluation {
   sheetId:string;
@@ -27,7 +36,12 @@ export interface SpreadsheetFormulaEvaluation {
 export class UniverSpreadsheetFormulaEvaluator {
   private readonly maxRangeCells = 250_000;
 
+  constructor(private readonly modules:UniverSpreadsheetFormulaModules = new NodeUniverSpreadsheetFormulaModules()) {}
+
   async evaluate(document:SpreadsheetDocument):Promise<SpreadsheetFormulaEvaluation[]> {
+    const { Univer, UniverInstanceType } = this.modules.core;
+    const { FormulaDataModel, ICalculateFormulaService, FormulaExecutedStateType, UniverFormulaEnginePlugin } = this.modules.engineFormula;
+    const { UniverSheetsPlugin } = this.modules.sheets;
     const unitId = `agent-${ randomUUID() }`;
     const workbookData = this.workbookData(document, unitId);
     const univer = new Univer({ locale:'en-US' });
@@ -73,6 +87,7 @@ export class UniverSpreadsheetFormulaEvaluator {
     document:SpreadsheetDocument,
   ):void {
     if (!(document instanceof OoxmlSpreadsheetDocument)) return;
+    const { IDefinedNamesService, ISuperTableService } = this.modules.engineFormula;
     const metadata = document.getFormulaWorkbookMetadata();
     // Univer 1.7 keeps names and structured table references in formula-engine services, not IWorkbookData.
     const names:Record<string, { id:string; name:string; formulaOrRefString:string; localSheetId?:string }> = {};
@@ -107,6 +122,7 @@ export class UniverSpreadsheetFormulaEvaluator {
   }
 
   private workbookData(document:SpreadsheetDocument, unitId:string):IWorkbookData {
+    const { BooleanNumber, WorksheetHiddenState } = this.modules.core;
     const sheets:IWorkbookData['sheets'] = {};
     const sheetOrder:string[] = [];
 
@@ -171,6 +187,7 @@ export class UniverSpreadsheetFormulaEvaluator {
   }
 
   private univerCell(cell:SpreadsheetCell):ICellData | undefined {
+    const { CellValueType } = this.modules.core;
     const value = cell.value;
     const data:ICellData = value.kind === 'empty' ? { v:null }
       : value.kind === 'text' ? { v:value.text, t:CellValueType.FORCE_STRING }
@@ -187,6 +204,7 @@ export class UniverSpreadsheetFormulaEvaluator {
   }
 
   private results(document:SpreadsheetDocument, unitId:string, runtime:IAllRuntimeData | undefined):SpreadsheetFormulaEvaluation[] {
+    const { FormulaExecutedStateType } = this.modules.engineFormula;
     const results:SpreadsheetFormulaEvaluation[] = [];
     const canUseRuntime = runtime?.functionsExecutedState === FormulaExecutedStateType.SUCCESS;
     const representedDependents = document instanceof OoxmlSpreadsheetDocument
@@ -236,7 +254,8 @@ export class UniverSpreadsheetFormulaEvaluator {
     return results;
   }
 
-  private cellValue(data:ICellData | null | undefined):{ value:CellValue; unevaluated?:boolean } | undefined {
+  private cellValue(data:ICellData | null | undefined | void):{ value:CellValue; unevaluated?:boolean } | undefined {
+    const { CellValueType } = this.modules.core;
     if (!data || data.v === null || data.v === undefined) return undefined;
     if (data.t === CellValueType.BOOLEAN) return { value:{ kind:'boolean', value:data.v === 1 || data.v === true } };
     if (data.t === CellValueType.FORCE_STRING) return typeof data.v === 'string' ? { value:{ kind:'text', text:data.v } } : undefined;
@@ -252,10 +271,11 @@ export class UniverSpreadsheetFormulaEvaluator {
   }
 
   private stringCellValue(value:string):{ value:CellValue; unevaluated?:boolean } {
+    const { ERROR_TYPE_SET, ErrorType } = this.modules.engineFormula;
     if (ERROR_TYPE_SET.has(value as ErrorType)) {
       return value === ErrorType.CYCLE
         ? { value:{ kind:'empty' }, unevaluated:true }
-        : { value:{ kind:'error', code:value } };
+        : { value:{ kind:'error', code:value }, ...(value === ErrorType.NAME ? { unevaluated:true } : {}) };
     }
 
     return { value:{ kind:'text', text:value } };
