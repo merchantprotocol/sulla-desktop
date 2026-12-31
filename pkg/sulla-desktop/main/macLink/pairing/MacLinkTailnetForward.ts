@@ -38,6 +38,8 @@ export class MacLinkTailnetForward {
   async stop(): Promise<void> {
     if (this.forwardedPort === null) return;
     await this.remove(this.forwardedPort);
+    // The daemon is stopping either way; forget the forward so the next reconcile re-applies or removes it.
+    this.forwardedPort = null;
   }
 
   private async remove(port: number): Promise<boolean> {
