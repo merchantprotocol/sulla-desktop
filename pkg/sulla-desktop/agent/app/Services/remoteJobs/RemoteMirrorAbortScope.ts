@@ -10,10 +10,6 @@ import { JobAbortScope } from '../JobAbortScope';
 import type { AgentJobRemoteLinkStore } from '../../Repositories/AgentJobRemoteLinkRepository';
 import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
 
-type UrgentMacLink = MacLink & {
-  send(to: string, channel: string, type: string, body: unknown, options?: { id?: string; urgent?: boolean }): Promise<unknown>;
-};
-
 /** Cancellation bridge for a runner-less mirror; persisted intent precedes urgent wire delivery. */
 export class RemoteMirrorAbortScope extends JobAbortScope {
   private readonly stopIds = new Map<number | undefined, string>();
@@ -52,7 +48,7 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
       reason: 'parent requested stop',
       sentAt: linkRow.stopSentAt,
     })[0];
-    await (this.link as UrgentMacLink).send(linkRow.peerDeviceId, 'jobs', payload.type, payload.body, { id: linkRow.stopId, urgent: true });
+    await this.link.send(linkRow.peerDeviceId, 'jobs', payload.type, payload.body, { id: linkRow.stopId, urgent: true });
     return true;
   }
 
@@ -81,7 +77,7 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
       reason,
       sentAt,
     })[0];
-    await (this.link as UrgentMacLink).send(linkRow.peerDeviceId, 'jobs', payload.type, payload.body, { id: stopId, urgent: true });
+    await this.link.send(linkRow.peerDeviceId, 'jobs', payload.type, payload.body, { id: stopId, urgent: true });
     return stopId;
   }
 }

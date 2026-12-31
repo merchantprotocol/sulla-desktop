@@ -41,6 +41,8 @@ export class RemoteSpawnDispatcher {
     if (resolution.device.self) throw new Error('The current Mac is a local target; use the normal hidden spawn path.');
     const requestId = this.createId();
     const device = resolution.device;
+    const pairedPeer = this.link.peer(device.deviceId);
+    if (!pairedPeer) throw new Error(`Device "${ device.name }" is no longer paired. Use agents/list_devices to refresh the paired Macs.`);
     const agentId = task.agentId?.trim() || parent.parentAgentId || parent.parentChannel;
     const taskRecord: AgentJobTask = {
       agentId,
@@ -61,7 +63,7 @@ export class RemoteSpawnDispatcher {
     try {
       await this.links.create({
         localJobId: job.jobId, localTaskIndex: 0, role: 'mirror', peerDeviceId: device.deviceId, peerDeviceName: device.name,
-        requestId, parentThreadId: parent.parentThreadId ?? '', linkState,
+        requestId, parentThreadId: parent.parentThreadId ?? '', peerKeyFingerprint: pairedPeer.keyFingerprint, peerPairedAt: pairedPeer.pairedAt, linkState,
       });
     } catch (error) {
       const message = `Could not persist remote-job link: ${(error as Error).message}`;
