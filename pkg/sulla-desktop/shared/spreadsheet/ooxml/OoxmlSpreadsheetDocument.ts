@@ -195,7 +195,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       return new OoxmlWorksheetPart(bytes, this.index.parts.sharedStrings, this.formulas);
     } catch (error) {
       if (!info.readOnly) throw error;
-      const empty = new TextEncoder().encode('<worksheet><sheetData></sheetData></worksheet>');
+      const empty = new TextEncoder().encode('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData></sheetData></worksheet>');
 
       return new OoxmlWorksheetPart(empty, [], this.formulas);
     }
@@ -243,7 +243,8 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       if (!this.validAddress(edit.address)) return this.block(edit, 'Cell address is outside Excel worksheet limits');
       const current = this.readCellFromState(state, sheet, edit.address);
 
-      if (!current.formula) return this.block(edit, 'Only a formula cell can receive an evaluated result');
+      if (current.formula === undefined
+        && current.formulaSharedIndex === undefined) return this.block(edit, 'Only a formula cell can receive an evaluated result');
       if (this.sameValue(current.value, edit.value)) return { changed: false };
       if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
       if (!this.dependencies.isDownstreamOfEdit(state, sheet, edit.address, prior)) return this.block(edit, 'Formula result is not downstream of an edit in this session');
@@ -536,9 +537,11 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
   }
 
   private sameCell(left: SpreadsheetCell, right: SpreadsheetCell | null | undefined): boolean {
-    if (!right) return left.value.kind === 'empty' && left.formula === undefined && left.styleRef === undefined;
+    if (!right) return left.value.kind === 'empty' && left.formula === undefined
+      && left.formulaSharedIndex === undefined && left.styleRef === undefined;
 
-    return JSON.stringify(left.value) === JSON.stringify(right.value) && left.formula === right.formula && left.styleRef === right.styleRef;
+    return JSON.stringify(left.value) === JSON.stringify(right.value) && left.formula === right.formula
+      && left.formulaSharedIndex === right.formulaSharedIndex && left.styleRef === right.styleRef;
   }
 
   private sameValue(left: CellValue, right: CellValue): boolean {
