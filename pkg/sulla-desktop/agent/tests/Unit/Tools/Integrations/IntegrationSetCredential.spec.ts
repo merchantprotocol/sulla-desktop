@@ -31,7 +31,7 @@ describe('vault_set_credential Slack registration signal', () => {
   it.each(['signing_secret', 'bot_token'])('publishes a metadata-only change after saving Slack %s', async(property) => {
     // risk: Slack workspace registration must run after an agent saves credentials, without leaking the value
     const worker = new IntegrationSetCredentialWorker();
-    worker.executionContext = { trusted: true };
+    (worker as any).executionContext = { trusted: true };
     const value = 'TEST_SIGNING_SECRET_SENTINEL';
 
     const result = await (worker as any)._validatedCall({ account_type: 'slack', property, value, account_id: 'workspace-account' });
@@ -48,7 +48,7 @@ describe('vault_set_credential Slack registration signal', () => {
     // risk: registration must not start from a credential write the Vault rejected
     mocks.setIntegrationCredential.mockRejectedValueOnce(new Error('vault unavailable'));
     const worker = new IntegrationSetCredentialWorker();
-    worker.executionContext = { trusted: true };
+    (worker as any).executionContext = { trusted: true };
 
     const result = await (worker as any)._validatedCall({ account_type: 'slack', property: 'signing_secret', value: 'ignored' });
 
