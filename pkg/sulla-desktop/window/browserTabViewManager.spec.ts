@@ -31,7 +31,7 @@ vi.mock('electron', () => {
   // window/index.ts registers app.on('before-quit') at module load, so the import chain needs app.
   const app = { on: () => {}, off: () => {}, getPath: () => '/tmp', quit: () => {}, isPackaged: false, dock: undefined };
   return {
-    default: { app, screen: { getDisplayMatching: (b: { x: number }) => ({ scaleFactor: b.x > 0 ? 2 : 1 }) }, BrowserWindow: { fromWebContents: () => null } },
+    default: { session: { fromPartition: () => ({}) }, app, screen: { getDisplayMatching: (b: { x: number }) => ({ scaleFactor: b.x > 0 ? 2 : 1 }) }, BrowserWindow: { fromWebContents: () => null } },
     app,
     BrowserWindow: { fromWebContents: () => null },
     WebContentsView: vi.fn(),

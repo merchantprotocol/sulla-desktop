@@ -19,6 +19,7 @@ vi.mock('electron', async() => {
   state.ipcMain = ipcMain;
   return {
     default: {
+      session: { fromPartition: () => ({}) },
       app: { isPackaged: false },
       ipcMain,
     },

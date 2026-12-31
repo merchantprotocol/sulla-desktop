@@ -19,6 +19,7 @@ import { RemoteAccessRoutes } from './RemoteAccessRoutes';
 import type { RemoteHeartbeatController } from './RemoteHeartbeatAdapter';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
+import { RemoteCloudDeviceInfoService } from './RemoteCloudDeviceInfoService';
 
 /**
  * Strict CSP for the PWA. Scripts load only from this origin (no inline script);
@@ -61,11 +62,13 @@ export class RemoteAccessServer {
   private readonly app: Express;
   private readonly wss = new WebSocketServer({ noServer: true });
   private readonly clients = new Set<ConnectedClient>();
+  private readonly cloudDeviceInfo = new RemoteCloudDeviceInfoService();
   private server: http.Server | null = null;
   private macPairingServer: http.Server | null = null;
   private readonly macPairingServers: http.Server[] = [];
   private macPairingBoundHosts: string[] = [];
   private macPairingPort: number | null = null;
+  private macPairingIncludesTailnetInterfaces: boolean | null = null;
   private readonly routes: RemoteAccessRoutes;
   /** Upgrade handler installed only on macPairingServers, never the PWA server. */
   private macPairingLinkUpgradeHandler: RemoteAccessMacLinkUpgradeHandler | null = null;
@@ -89,6 +92,7 @@ export class RemoteAccessServer {
       isSecureRequest:    req => this.isSecureRequest(req),
       disconnectSession:  sessionId => this.disconnectSession(sessionId),
       notifyTabsChanged:  () => { void this.broadcastTabs(); },
+      getCloudDeviceInfo: () => this.cloudDeviceInfo.get(),
     });
     this.routes.mount(this.app);
     this.setupStaticPwa();
@@ -102,9 +106,10 @@ export class RemoteAccessServer {
     return this.listeningPort;
   }
 
-  async startMacPairingListener(port: number): Promise<number> {
-    if (this.macPairingServer && this.macPairingPort !== null) return this.macPairingPort;
-    const lanHosts = this.selectLanHosts();
+  async startMacPairingListener(port: number, includeTailnetInterfaces = true): Promise<number> {
+    if (this.macPairingServer && this.macPairingPort !== null && this.macPairingIncludesTailnetInterfaces === includeTailnetInterfaces) return this.macPairingPort;
+    if (this.macPairingServer) await this.stopMacPairingListener();
+    const lanHosts = this.selectLanHosts(includeTailnetInterfaces);
     const app = express();
     app.disable('x-powered-by');
     app.use((req: Request, res: Response, next: NextFunction) => {
@@ -118,8 +123,7 @@ export class RemoteAccessServer {
     this.routes.mountMacPairingRoutes(app);
     app.use((_req: Request, res: Response) => { res.status(404).json({ ok: false, error: 'Not found' }); });
 
-    if (lanHosts.length === 0) throw new Error('Could not find a LAN or Tailscale interface for the Mac pairing listener.');
-    const hosts = lanHosts;
+    const hosts = ['127.0.0.1', ...lanHosts];
     const listening: http.Server[] = [];
     const boundHosts: string[] = [];
     for (const host of hosts) {
@@ -164,12 +168,15 @@ export class RemoteAccessServer {
     this.macPairingServer = listening[0];
     this.macPairingBoundHosts = boundHosts;
     this.macPairingPort = typeof address === 'object' && address ? address.port : port;
+    this.macPairingIncludesTailnetInterfaces = includeTailnetInterfaces;
     return this.macPairingPort;
   }
 
   getMacPairingAddresses(): string[] {
     if (this.macPairingPort === null) return [];
-    return this.macPairingBoundHosts.map(host => `http://${host}:${this.macPairingPort}`);
+    return this.macPairingBoundHosts
+      .filter(host => this.isPrivateLanAddress(host))
+      .map(host => `http://${host}:${this.macPairingPort}`);
   }
 
   async stopMacPairingListener(): Promise<void> {
@@ -177,6 +184,7 @@ export class RemoteAccessServer {
     this.macPairingServer = null;
     this.macPairingPort = null;
     this.macPairingBoundHosts = [];
+    this.macPairingIncludesTailnetInterfaces = null;
     if (!servers.length) return;
     await Promise.all(servers.map(server => new Promise<void>(resolve => {
       server.close(() => resolve());
@@ -200,7 +208,7 @@ export class RemoteAccessServer {
     this.unsubTabs = this.options.tabs.onChange(() => { void this.broadcastTabs(); });
     this.unsubChat = this.options.chat.onEvent((event) => {
       this.broadcast(event);
-      if (event.type === 'chat.done' || event.type === 'chat.stopped' || event.type === 'chat.message' || event.type === 'decision.pending' || event.type === 'decision.resolved') {
+      if (event.type === 'chat.done' || event.type === 'chat.error' || event.type === 'chat.message' || event.type === 'decision.pending' || event.type === 'decision.resolved') {
         void this.broadcastTabs();
       }
     });
@@ -393,16 +401,21 @@ export class RemoteAccessServer {
     });
   }
 
-  private selectLanHosts(): string[] {
+  private selectLanHosts(includeTailnetInterfaces = true): string[] {
     const addresses = new Set<string>();
     for (const values of Object.values(os.networkInterfaces())) {
       for (const value of values ?? []) {
-        if (value.internal || (value.family !== 'IPv4' && value.family !== 4)) continue;
+        if (value.internal) continue;
+        if (value.family === 'IPv6' || value.family === 6) {
+          if (includeTailnetInterfaces && value.address.toLowerCase().startsWith('fd7a:115c:a1e0:')) addresses.add(value.address);
+          continue;
+        }
+        if (value.family !== 'IPv4' && value.family !== 4) continue;
         const octets = value.address.split('.').map(Number);
         const privateAddress = octets.length === 4 && (octets[0] === 10
           || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)
           || (octets[0] === 192 && octets[1] === 168));
-        const tailscaleAddress = octets.length === 4 && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+        const tailscaleAddress = includeTailnetInterfaces && octets.length === 4 && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
         if (privateAddress || tailscaleAddress) addresses.add(value.address);
       }
     }
@@ -411,6 +424,20 @@ export class RemoteAccessServer {
       const rightTailnet = right.startsWith('100.');
       return Number(leftTailnet) - Number(rightTailnet);
     });
+  }
+
+  private isPrivateLanAddress(address: string): boolean {
+    const octets = address.split('.').map(Number);
+    return octets.length === 4 && octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255) &&
+      (octets[0] === 10 || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] === 192 && octets[1] === 168));
+  }
+
+  private isTailnetAddress(address: string): boolean {
+    const normalized = address.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/^::ffff:/, '');
+    if (normalized.startsWith('fd7a:115c:a1e0:')) return true;
+    const octets = normalized.split('.').map(Number);
+    return octets.length === 4 && octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255) &&
+      octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
   }
 
   private isAllowedLanHost(header: string | undefined, port: number): boolean {
@@ -425,6 +452,7 @@ export class RemoteAccessServer {
     } catch { return false }
     if (hostPort !== null && hostPort !== port) return false;
     if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+    if (this.isTailnetAddress(host)) return true;
     const localName = os.hostname().trim().toLowerCase().replace(/\.$/, '');
     if (host === localName || host === `${localName}.local`) return true;
     return this.selectLanHosts().includes(host);
@@ -440,7 +468,7 @@ export class RemoteAccessServer {
     this.broadcast({ type: 'tabs.updated', activeTabId, tabs });
   }
 
-  private broadcast(payload: Record<string, unknown>): void {
+  private broadcast(payload: unknown): void {
     const text = JSON.stringify(payload);
     for (const client of this.clients) {
       if (client.socket.readyState === WebSocket.OPEN) {

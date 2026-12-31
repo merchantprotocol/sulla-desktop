@@ -8,35 +8,26 @@ import fs from 'node:fs/promises';
 import https from 'node:https';
 
 import type { TailscalePreflightIssue, TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
+import {
+  TailscaleCliResolver,
+  type ResolvedTailscaleCli,
+  type TailscaleCli,
+  type TailscaleCliProvider,
+  type TailscaleCliProviderStatus,
+} from './TailscaleCliResolver';
+
+export type { TailscaleCli, TailscaleCliProvider, TailscaleCliProviderStatus } from './TailscaleCliResolver';
 
 export type ExecCommandResult = { stdout: string; stderr: string };
 export type ExecCommandFn = (binary: string, args: string[], timeoutMs: number) => Promise<ExecCommandResult>;
 export type PathExistsFn = (candidate: string) => Promise<boolean>;
-export type ProbeUrlFn = (url: string, timeoutMs: number) => Promise<{ ok: boolean; status?: number; error?: string }>;
 
 export interface TailscaleStatusJsonResult {
   installed: boolean;
   status: Record<string, any> | null;
   error?: string;
 }
-
-const DEFAULT_CANDIDATES_BY_PLATFORM: Readonly<Record<string, readonly string[]>> = {
-  darwin: [
-    '/usr/local/bin/tailscale',
-    '/opt/homebrew/bin/tailscale',
-    '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
-    'tailscale',
-  ],
-  linux: [
-    '/usr/bin/tailscale',
-    '/usr/local/bin/tailscale',
-    'tailscale',
-  ],
-  win32: [
-    'C:\\Program Files\\Tailscale\\tailscale.exe',
-    'tailscale',
-  ],
-};
+export type ProbeUrlFn = (url: string, timeoutMs: number, options?: { agent: import('http').Agent; servername: string }) => Promise<{ ok: boolean; status?: number; error?: string }>;
 
 const TAILSCALE_DOWNLOAD_URL = 'https://tailscale.com/download';
 const TAILSCALE_DNS_ADMIN_URL = 'https://login.tailscale.com/admin/dns';
@@ -64,9 +55,9 @@ async function defaultPathExists(candidate: string): Promise<boolean> {
   }
 }
 
-function defaultProbeUrl(url: string, timeoutMs: number): Promise<{ ok: boolean; status?: number; error?: string }> {
+function defaultProbeUrl(url: string, timeoutMs: number, options?: { agent: import('http').Agent; servername: string }): Promise<{ ok: boolean; status?: number; error?: string }> {
   return new Promise((resolve) => {
-    const req = https.get(url, { timeout: timeoutMs }, (res) => {
+    const req = https.get(url, { timeout: timeoutMs, ...options }, (res) => {
       let body = '';
       res.on('data', chunk => { body += String(chunk); });
       res.on('end', () => {
@@ -89,6 +80,7 @@ export interface TailscaleServeServiceDeps {
   exec?:       ExecCommandFn;
   pathExists?: PathExistsFn;
   probeUrl?:   ProbeUrlFn;
+  cliProvider?: TailscaleCliProvider;
   platform?:   NodeJS.Platform;
   now?:        () => Date;
 }
@@ -101,6 +93,7 @@ export class TailscaleServeService {
   private readonly exec: ExecCommandFn;
   private readonly pathExists: PathExistsFn;
   private readonly probeUrl: ProbeUrlFn;
+  private readonly cliResolver: TailscaleCliResolver;
   private readonly platform: NodeJS.Platform;
   private readonly now: () => Date;
 
@@ -110,29 +103,25 @@ export class TailscaleServeService {
     this.probeUrl = deps.probeUrl ?? defaultProbeUrl;
     this.platform = deps.platform ?? process.platform;
     this.now = deps.now ?? (() => new Date());
+    this.cliResolver = new TailscaleCliResolver({
+      provider: deps.cliProvider,
+      exec: this.exec,
+      pathExists: this.pathExists,
+      platform: this.platform,
+    });
   }
 
   async findBinary(): Promise<string | null> {
-    const candidates = DEFAULT_CANDIDATES_BY_PLATFORM[this.platform] ?? ['tailscale'];
-    for (const candidate of candidates) {
-      if (!(await this.pathExists(candidate))) continue;
-      try {
-        await this.exec(candidate, ['version'], 4_000);
-        return candidate;
-      } catch {
-        continue;
-      }
-    }
-    return null;
+    return (await this.cliResolver.resolve()).cli?.binary ?? null;
   }
 
-  /** Shared read path for consumers that need the peer map from `tailscale status --json`. */
+  /** Reads the currently selected tailnet node status without bypassing its CLI provider. */
   async readStatusJson(): Promise<TailscaleStatusJsonResult> {
-    const binaryPath = await this.findBinary();
-    if (!binaryPath) return { installed: false, status: null };
+    const cli = (await this.cliResolver.resolve()).cli;
+    if (!cli) return { installed: false, status: null };
     try {
-      const { stdout } = await this.exec(binaryPath, ['status', '--json'], 6_000);
-      const parsed = JSON.parse(stdout);
+      const { stdout } = await this.execCli(cli, ['status', '--json'], 6_000);
+      const parsed: unknown = JSON.parse(stdout);
       return parsed && typeof parsed === 'object'
         ? { installed: true, status: parsed as Record<string, any> }
         : { installed: true, status: null, error: 'Tailscale returned an invalid status document.' };
@@ -141,12 +130,20 @@ export class TailscaleServeService {
     }
   }
 
+  private execCli(cli: TailscaleCli, args: string[], timeoutMs: number): Promise<ExecCommandResult> {
+    return this.exec(cli.binary, [...cli.baseArgs, ...args], timeoutMs);
+  }
+
   async inspect(httpsPort: number, localPort: number, probeReachability = true): Promise<TailscaleStatusSnapshot> {
     const checkedAt = this.now().toISOString();
-    const binaryPath = await this.findBinary();
+    const resolution = await this.cliResolver.resolve();
+    const cli = resolution.cli;
+    const builtInStatus = resolution.providerStatus;
+    const binaryPath = cli?.binary ?? null;
     const base: TailscaleStatusSnapshot = {
-      installed:          !!binaryPath,
+      installed:          !!binaryPath || !!builtInStatus,
       binaryPath,
+      source:             cli?.source ?? null,
       backendState:       binaryPath ? 'Unknown' : 'NotInstalled',
       connected:          false,
       dnsName:            null,
@@ -162,25 +159,19 @@ export class TailscaleServeService {
       serveUrl:           null,
       reachabilityOk:     false,
       reachabilityError:  null,
+      reachabilityStatus: 'unknown',
       checkedAt,
       issues:             [],
     };
 
-    if (!binaryPath) {
-      base.issues.push({
-        code:        'not_installed',
-        severity:    'error',
-        title:       'Tailscale is not installed',
-        detail:      'Install Tailscale on this Mac and on your phone so they share a private tailnet.',
-        actionLabel: 'Download Tailscale',
-        actionUrl:   TAILSCALE_DOWNLOAD_URL,
-      });
+    if (!cli) {
+      this.addUnavailableCliIssue(base, builtInStatus);
       return base;
     }
 
     let rawStatus: any;
     try {
-      const { stdout } = await this.exec(binaryPath, ['status', '--json'], 6_000);
+      const { stdout } = await this.execCli(cli, ['status', '--json'], 6_000);
       rawStatus = JSON.parse(stdout);
     } catch (error) {
       base.backendState = 'Stopped';
@@ -251,7 +242,7 @@ export class TailscaleServeService {
     }
 
     const expectedTarget = `http://127.0.0.1:${ localPort }`;
-    const serveInfo = await this.readServeRoute(binaryPath, base.dnsName, httpsPort);
+    const serveInfo = await this.readServeRoute(cli, base.dnsName, httpsPort);
     base.serveTarget = serveInfo.target;
     if (serveInfo.target) {
       if (this.normalizeTarget(serveInfo.target) === expectedTarget) {
@@ -272,9 +263,25 @@ export class TailscaleServeService {
     }
 
     if (probeReachability && base.serveActive && base.serveUrl) {
-      const probe = await this.probeUrl(`${ base.serveUrl }/api/remote/v1/health`, 6_000);
+      const probeUrl = `${ base.serveUrl }/api/remote/v1/health`;
+      let probe: { ok: boolean; status?: number; error?: string };
+      if (cli.source === 'built-in') {
+        let agent: import('http').Agent | null;
+        try {
+          agent = await this.cliResolver.agentFor(probeUrl);
+        } catch {
+          return base;
+        }
+        if (!agent) return base;
+        const servername = base.dnsName;
+        if (!servername) return base;
+        probe = await this.probeUrl(probeUrl, 6_000, { agent, servername });
+      } else {
+        probe = await this.probeUrl(probeUrl, 6_000);
+      }
       base.reachabilityOk = probe.ok;
       base.reachabilityError = probe.ok ? null : (probe.error ?? 'Health check failed');
+      base.reachabilityStatus = probe.ok ? 'ok' : 'failed';
       if (!probe.ok) {
         base.issues.push({
           code:     'reachability_failed',
@@ -296,7 +303,7 @@ export class TailscaleServeService {
 
     const target = `http://127.0.0.1:${ localPort }`;
     try {
-      await this.exec(pre.binaryPath, ['serve', '--bg', `--https=${ httpsPort }`, target], 15_000);
+      await this.execResolvedCli(pre, ['serve', '--bg', `--https=${ httpsPort }`, target], 15_000);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       const after = await this.inspect(httpsPort, localPort, false);
@@ -318,10 +325,10 @@ export class TailscaleServeService {
   }
 
   async disableServe(httpsPort: number, localPort: number): Promise<TailscaleStatusSnapshot> {
-    const binaryPath = await this.findBinary();
-    if (binaryPath) {
+    const cli = (await this.cliResolver.resolve()).cli;
+    if (cli) {
       try {
-        await this.exec(binaryPath, ['serve', `--https=${ httpsPort }`, 'off'], 10_000);
+        await this.execCli(cli, ['serve', `--https=${ httpsPort }`, 'off'], 10_000);
       } catch {
         // Best effort: route may already be absent.
       }
@@ -339,9 +346,9 @@ export class TailscaleServeService {
     return null;
   }
 
-  private async readServeRoute(binaryPath: string, dnsName: string | null, httpsPort: number): Promise<{ target: string | null }> {
+  private async readServeRoute(cli: ResolvedTailscaleCli, dnsName: string | null, httpsPort: number): Promise<{ target: string | null }> {
     try {
-      const { stdout } = await this.exec(binaryPath, ['serve', 'status', '--json'], 6_000);
+      const { stdout } = await this.execCli(cli, ['serve', 'status', '--json'], 6_000);
       if (!stdout.trim()) return { target: null };
       const parsed = JSON.parse(stdout);
       const web = parsed?.Web;
@@ -364,5 +371,38 @@ export class TailscaleServeService {
 
   private normalizeTarget(target: string): string {
     return target.trim().replace(/\/+$/, '').replace('://localhost:', '://127.0.0.1:');
+  }
+
+  private addUnavailableCliIssue(base: TailscaleStatusSnapshot, status: TailscaleCliProviderStatus | null): void {
+    let issue: TailscalePreflightIssue;
+    if (status?.mode === 'system') {
+      issue = {
+        code: 'not_installed', severity: 'error', title: 'Tailscale is not installed',
+        detail: 'Install Tailscale on this Mac to use Remote Access.',
+        actionLabel: 'Download Tailscale', actionUrl: TAILSCALE_DOWNLOAD_URL,
+      };
+    } else if (!status) {
+      issue = {
+        code: 'not_installed', severity: 'error', title: 'Tailscale is built into Sulla',
+        detail: 'Tailscale is built into Sulla. Turn it on in Settings.',
+        actionLabel: 'Open Settings',
+      };
+    } else if (!status.enabled || status.mode === 'off') {
+      issue = { code: 'not_enabled', severity: 'error', title: 'Tailscale is off', detail: 'Turn on Tailscale in Settings.', actionLabel: 'Open Settings' };
+    } else if (!status.loggedIn || status.backendState === 'NeedsLogin') {
+      issue = { code: 'needs_login', severity: 'error', title: 'Sign in to Tailscale', detail: 'Sign in to Tailscale in Settings.', actionLabel: 'Open Settings' };
+    } else {
+      issue = { code: 'daemon_stopped', severity: 'error', title: 'Tailscale is not running', detail: 'Open Settings to start Tailscale, then click Re-check.' };
+    }
+    if (status) base.backendState = status.backendState;
+    base.issues.push(issue);
+  }
+
+  private async execResolvedCli(snapshot: TailscaleStatusSnapshot, args: string[], timeoutMs: number): Promise<ExecCommandResult> {
+    const cli = (await this.cliResolver.resolve()).cli;
+    if (!cli || cli.binary !== snapshot.binaryPath || cli.source !== snapshot.source) {
+      throw new Error('Tailscale CLI changed before Serve could be configured');
+    }
+    return this.execCli(cli, args, timeoutMs);
   }
 }

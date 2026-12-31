@@ -29,7 +29,7 @@ describe('ProviderBridgeLeasePool', () => {
     const again = await pool.lease('claude-code', 'claude-opus-5-5');
     expect(first).toBe(again);
     expect(create).toHaveBeenCalledTimes(1);
-    expect(create).toHaveBeenCalledWith('claude-code', 'claude-opus-5-5');
+    expect(create).toHaveBeenCalledWith('claude-code', 'claude-opus-5-5', 'provider-run');
   });
 
   it('gives a graph launched on another model its own lease pinned to that model', async() => {
@@ -38,7 +38,7 @@ describe('ProviderBridgeLeasePool', () => {
     const job = await pool.lease('claude-code');
     const observer = await pool.lease('claude-code', 'claude-haiku-5-5');
     expect(observer).not.toBe(job);
-    expect(create).toHaveBeenNthCalledWith(2, 'claude-code', 'claude-haiku-5-5');
+    expect(create).toHaveBeenNthCalledWith(2, 'claude-code', 'claude-haiku-5-5', 'provider-run');
     expect(pool.all()).toHaveLength(2);
   });
 
@@ -47,8 +47,8 @@ describe('ProviderBridgeLeasePool', () => {
     const { pool, create } = poolFor();
     await pool.lease('claude-code', '');
     await pool.lease('codex');
-    expect(create).toHaveBeenNthCalledWith(1, 'claude-code', undefined);
-    expect(create).toHaveBeenNthCalledWith(2, 'codex', undefined);
+    expect(create).toHaveBeenNthCalledWith(1, 'claude-code', undefined, 'provider-run');
+    expect(create).toHaveBeenNthCalledWith(2, 'codex', undefined, 'provider-run');
   });
 
   it('forgets a failed lease so the next call can mint a fresh one', async() => {

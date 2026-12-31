@@ -145,7 +145,7 @@ export class FilePeerDirectory implements PeerDirectory {
       && typeof record.publicKey === 'string' && Buffer.from(record.publicKey, 'base64').length === 32
       && typeof record.keyFingerprint === 'string' && !!record.keyFingerprint
       && (record.tailnetLogin === null || (typeof record.tailnetLogin === 'string' && !!record.tailnetLogin))
-      && (record.pairingRoute === 'lan' ? record.tailnetLogin === null : record.pairingRoute === 'tailnet' && typeof record.tailnetLogin === 'string' && !!record.tailnetLogin)
+      && (record.pairingRoute === 'lan' ? record.tailnetLogin === null : record.pairingRoute === 'tailnet')
       && typeof record.dnsName === 'string' && !!record.dnsName
       && Array.isArray(record.addresses) && record.addresses.length > 0 && record.addresses.every(address => this.isAddress(address))
       && typeof record.epoch === 'string' && !!record.epoch

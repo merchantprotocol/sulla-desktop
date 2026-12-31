@@ -218,6 +218,19 @@ export interface A2aInboundEnvelope {
   authorKind?: 'human';
   /** Human DM rows only: the DM participant the agent answers (the other side of the DM), when known. */
   replyRecipientAgentId?: string | null;
+  /** Locally-originated channel context, used to route replies without turning it into a Cloud room. */
+  origin?: A2aInboundOrigin;
+}
+
+export type ChannelName = 'slack' | 'discord' | 'teams' | 'email';
+export interface A2aInboundOrigin {
+  channel: ChannelName;
+  workspaceId: string;
+  conversationId: string;
+  threadKey: string;
+  eventId: string;
+  senderId: string;
+  trustLevel: 'directive' | 'information_only';
 }
 
 export interface RemoteA2aStopMetadata {

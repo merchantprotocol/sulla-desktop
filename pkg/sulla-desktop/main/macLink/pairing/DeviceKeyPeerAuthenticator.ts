@@ -108,8 +108,7 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     if (input.route === 'offline' || !this.sameLogin(peer.epoch, input.epoch)) return null;
     if (input.route === 'direct') {
       if (input.transport === 'serve') {
-        if (peer.pairingRoute !== 'tailnet' || peer.tailnetLogin === null
-          || !input.tailnetLogin?.trim() || !this.sameLogin(peer.tailnetLogin, input.tailnetLogin)) return null;
+        if (input.tailnetLogin && peer.tailnetLogin && !this.sameLogin(peer.tailnetLogin, input.tailnetLogin)) return null;
       } else if (peer.pairingRoute !== 'lan' || peer.tailnetLogin !== null
         || input.tailnetLogin !== null || this.isLoopbackAddress(input.sourceAddress) || this.isTailscaleIp(input.sourceAddress)) return null;
     }
@@ -191,7 +190,6 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     const age = this.now() - input.issuedAt;
     if (!peer || peer.revokedAt !== undefined || !Number.isFinite(age) || Math.abs(age) > 60_000) return null;
     if (!this.sameLogin(peer.epoch, input.epoch)) return null;
-    if (peer.tailnetLogin !== null && (!input.tailnetLogin?.trim() || !this.sameLogin(peer.tailnetLogin, input.tailnetLogin))) return null;
     this.prune(this.unpairNonces);
     const replayKey = `${input.deviceId}:${input.nonce}`;
     if (this.unpairNonces.has(replayKey)) return null;
@@ -271,14 +269,8 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     if (transcript.route !== 'direct') return false;
     if (context.transport === 'serve') {
       if (context.tailnetIdentity === 'tagged') return false;
-      if (context.tailnetIdentity === 'confirmed') {
-        return peer.pairingRoute === 'tailnet' && peer.tailnetLogin !== null && context.tailnetLogin !== null &&
-          this.sameLogin(peer.tailnetLogin, context.tailnetLogin);
-      }
-      // An unavailable peer lookup may use only the pinned device key, and only
-      // for a peer paired under its pinned tailnet login or manually on LAN.
-      return context.tailnetLogin === null &&
-        ((peer.pairingRoute === 'tailnet' && peer.tailnetLogin !== null) || (peer.pairingRoute === 'lan' && peer.tailnetLogin === null));
+      return context.tailnetIdentity !== 'confirmed' || !peer.tailnetLogin || !context.tailnetLogin ||
+        this.sameLogin(peer.tailnetLogin, context.tailnetLogin);
     }
     return context.transport === 'lan' && peer.pairingRoute === 'lan' && peer.tailnetLogin === null &&
       context.tailnetLogin === null && !this.isLoopbackAddress(context.sourceAddress) &&

@@ -281,6 +281,43 @@
                 </div>
               </div>
 
+              <!-- Panel tabs: only when the integration has extra panels (Account always first). -->
+              <div
+                v-if="panelLayout.tabs.length"
+                class="integration-panel-tabs flex gap-1 border-b border-[var(--border-subtle)]"
+                role="tablist"
+                data-testid="integration-panel-tabs"
+              >
+                <button
+                  v-for="tab in panelTabs"
+                  :key="tab.id"
+                  type="button"
+                  role="tab"
+                  :aria-selected="activeTab === tab.id"
+                  class="-mb-px border-b-2 px-4 py-2 text-sm font-medium"
+                  :class="activeTab === tab.id ? 'border-[var(--accent)] text-[var(--text-primary)]' : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'"
+                  @click="activeTab = tab.id"
+                >
+                  {{ tab.title }}
+                </button>
+              </div>
+
+              <template v-if="activePanel">
+                <component
+                  :is="activeBuiltInComponent"
+                  v-if="activeBuiltInComponent"
+                  :integration-id="integration.id"
+                />
+                <PluginIntegrationPanelFrame
+                  v-else-if="activePluginSource"
+                  :extension-id="activePluginSource.extensionId"
+                  :panel-id="activePluginSource.panelId"
+                  :title="activePanel.title"
+                  :integration-id="integration.id"
+                />
+              </template>
+              <template v-else>
+
               <!-- Features -->
               <!-- <div class="space-y-4">
                 <h2 class="text-xl font-semibold text-[var(--text-primary)] ">Features</h2>
@@ -338,9 +375,10 @@
                 </template>
                 <p v-if="antigravityError" class="text-sm text-[var(--status-error)]" role="alert">{{ antigravityError }}</p>
               </div>
-              <ClerkIntegrationSettings
-                v-if="integration.id === 'clerk'"
-                @changed="clerkConnectionChanged"
+              <component
+                :is="accountPanelComponent"
+                v-if="accountPanelComponent"
+                @changed="accountPanelConnectionChanged"
               />
 
               <!-- Connect Card — always shows as a fresh create form -->
@@ -706,7 +744,7 @@
 
               <!-- Existing accounts: pick the active one, or edit/remove it in the vault. -->
               <div
-                v-if="integration.id !== 'clerk' && (accounts.length || accountError)"
+                v-if="!panelLayout.accountPanel?.hidesAccounts && (accounts.length || accountError)"
                 class="mt-6 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6"
               >
                 <h3 class="mb-4 text-lg font-semibold text-[var(--text-primary)]">
@@ -867,6 +905,7 @@
                   </div>
                 </div>
               </div>
+              </template>
             </div>
 
             <!-- Sidebar -->
@@ -1085,11 +1124,12 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, computed } from 'vue';
+import { onBeforeUnmount, onMounted, ref, computed, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import AgentHeader from './agent/AgentHeader.vue';
-import ClerkIntegrationSettings from './integrations/ClerkIntegrationSettings.vue';
+import { BuiltInIntegrationPanels } from './integrations/panels/BuiltInIntegrationPanels';
+import PluginIntegrationPanelFrame from './integrations/panels/PluginIntegrationPanelFrame.vue';
 
 import ConfigurationLoadState from '@pkg/components/settings/ConfigurationLoadState.vue';
 
@@ -1827,10 +1867,37 @@ const handleConnect = async() => {
   }
 };
 
-function clerkConnectionChanged(connected: boolean) {
-  if (integration.value?.id !== 'clerk') return;
-  integration.value.connected = connected;
-  mergedIntegrations.value.clerk.connected = connected;
+/** An Account-tab panel (Clerk's own form) reports that its connection changed. */
+function accountPanelConnectionChanged(connected: boolean) {
+  const id = integration.value?.id;
+  if (!id || !panelLayout.value.accountPanel) return;
+  integration.value!.connected = connected;
+  if (mergedIntegrations.value[id]) mergedIntegrations.value[id].connected = connected;
+}
+
+// Integration panels: built-ins from code, plugin `integration_panel` contributions from installed manifests.
+const panelRegistry = new BuiltInIntegrationPanels().createRegistry();
+const pluginPanelsRevision = ref(0);
+const activeTab = ref('account');
+const panelLayout = computed(() => {
+  void pluginPanelsRevision.value;
+  return integration.value ? panelRegistry.layoutFor(integration.value.id) : { accountPanel: null, tabs: [] };
+});
+const panelTabs = computed(() => [{ id: 'account', title: 'Account' }, ...panelLayout.value.tabs.map(tab => ({ id: tab.id, title: tab.title }))]);
+const activePanel = computed(() => panelLayout.value.tabs.find(tab => tab.id === activeTab.value) ?? null);
+const activeBuiltInComponent = computed(() => activePanel.value?.source.kind === 'builtin' ? activePanel.value.source.component : null);
+const activePluginSource = computed(() => activePanel.value?.source.kind === 'plugin' ? activePanel.value.source : null);
+const accountPanelComponent = computed(() => panelLayout.value.accountPanel?.source.kind === 'builtin' ? panelLayout.value.accountPanel.source.component : null);
+watch(() => integration.value?.id, () => { activeTab.value = 'account' });
+
+async function loadPluginIntegrationPanels() {
+  try {
+    const items = await ipcRenderer.invoke('extensions-ui:list', 'integration_panel');
+    panelRegistry.setPluginContributions(Array.isArray(items) ? items : []);
+    pluginPanelsRevision.value += 1;
+  } catch {
+    // No plugin panels while the extension registry is unavailable; built-in panels still show.
+  }
 }
 
 function onReconnectRequired(_event: unknown, payload: ClaudeReconnectRequiredEvent) {
@@ -1902,7 +1969,7 @@ const { loading: configurationLoading, error: configurationError, start: loadCon
     return;
   }
 
-  if (integration.value.id !== 'clerk') {
+  if (!panelRegistry.layoutFor(integration.value.id).accountPanel?.hidesAccounts) {
     try {
       await refreshAccounts(true);
       integration.value.connected = accounts.value.some(account => account.connected);
@@ -1934,6 +2001,7 @@ const { loading: configurationLoading, error: configurationError, start: loadCon
 onMounted(() => {
   ipcRenderer.on('provider-auth:reconnect-required' as any, onReconnectRequired);
   void loadConfiguration();
+  void loadPluginIntegrationPanels();
 });
 onBeforeUnmount(() => {
   ipcRenderer.removeListener('provider-auth:reconnect-required' as any, onReconnectRequired);

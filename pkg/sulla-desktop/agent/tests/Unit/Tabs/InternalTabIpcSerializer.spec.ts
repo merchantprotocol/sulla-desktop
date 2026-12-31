@@ -14,7 +14,7 @@ const ipcHarness = vi.hoisted(() => ({
 }));
 
 vi.mock('electron', () => ({
-  default: { app: { isPackaged: false } },
+  default: { session: { fromPartition: () => ({}) }, app: { isPackaged: false } },
   app:     { isPackaged: false },
   WebContentsView: class {
     webContents = {

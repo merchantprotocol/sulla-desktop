@@ -15,14 +15,14 @@ images:
   - { name: sulla-postgres, source: ghcr.io/praxeic/sulla-postgres:sha-fd13e6b6b648b94e627970a9d51450b062eb220a }
   - { name: redis, source: redis:7-alpine }
   - { name: sulla-accounts, source: ghcr.io/praxeic/sulla-accounts:sha-51553083cc2b89b0838182af8201a6bef6b4faa5 }
-  - { name: sulla-vault, source: ghcr.io/praxeic/sulla-vault:sha-a06b6cca04d3c3d840c76eb85aa8576deb42da5f }
+  - { name: sulla-vault, source: ghcr.io/praxeic/sulla-vault:sha-052b821a2e28eca8469900d3a759339fe482a7bb }
   - { name: sulla-relay, source: ghcr.io/praxeic/sulla-relay:sha-64fa57f37887e7f46a7d5feafa5970d078da416e }
-  - { name: sulla-files, source: ghcr.io/praxeic/sulla-files:sha-ab95dc289c3179eae60d432162dd6d3921d558e2 }
+  - { name: sulla-files, source: ghcr.io/praxeic/sulla-files:sha-052b821a2e28eca8469900d3a759339fe482a7bb }
   - { name: sulla-files-fuse, source: ghcr.io/praxeic/sulla-files-fuse:sha-acdd6868af0f1b3ec2cc84354c9331685959009a }
-  - { name: sulla-tools, source: ghcr.io/praxeic/sulla-tools:sha-7e469076cbf4985d20b76781d085872fcdd759ef }
+  - { name: sulla-tools, source: ghcr.io/praxeic/sulla-tools:sha-052b821a2e28eca8469900d3a759339fe482a7bb }
   - { name: sulla-workflows, source: ghcr.io/praxeic/sulla-workflows:sha-64fa57f37887e7f46a7d5feafa5970d078da416e }
   - { name: sulla-threat-proxy, source: ghcr.io/praxeic/sulla-threat-proxy:sha-ab95dc289c3179eae60d432162dd6d3921d558e2 }
   - { name: sulla-python-runtime, source: ghcr.io/praxeic/sulla-python-runtime:latest }
   - { name: sulla-shell-runtime, source: ghcr.io/praxeic/sulla-shell-runtime:latest }
   - { name: sulla-node-runtime, source: ghcr.io/praxeic/sulla-node-runtime:latest }
-  - { name: sulla-agent, source: ghcr.io/praxeic/sulla-agent:sha-30e69c0f81f4aae7b28ded39b5414bfda8181403, onDemand: true }
+  - { name: sulla-agent, source: ghcr.io/praxeic/sulla-agent:sha-9445f8a170005c2bd8713aa22e2871ef4cd1db66, onDemand: true }

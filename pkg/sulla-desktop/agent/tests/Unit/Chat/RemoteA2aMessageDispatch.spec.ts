@@ -4,6 +4,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { createMessageDispatcher } from '../../../database/models/MessageDispatcher';
+import { RemoteA2aOriginValidator } from '../../../../shared/RemoteA2aOriginValidator';
 import type { A2aInboundEnvelope } from '../../../../shared/conversationServerA2a';
 
 const inbound: A2aInboundEnvelope = {
@@ -14,6 +15,16 @@ const inbound: A2aInboundEnvelope = {
 };
 
 describe('remote A2A card dispatch', () => {
+  it('uses the shared validator to reject malformed origins while accepting valid Slack provenance', () => { // risk: remote provenance must have one consistent validation boundary
+    const validator = new RemoteA2aOriginValidator();
+    const origin = {
+      channel: 'slack', workspaceId: 'T1', conversationId: 'C1', threadKey: 'root', eventId: 'slack:T1:C1:1.2', senderId: 'U1', trustLevel: 'directive',
+    };
+    expect(validator.validate(origin)).toEqual(origin);
+    expect(() => validator.validate({ ...origin, conversationId: ' '.repeat(257) })).toThrow('Invalid remote A2A origin conversationId');
+    expect(() => validator.validate({ ...origin, channel: 'unknown' })).toThrow('Invalid remote A2A origin channel');
+  });
+
   it('ignores remote metadata on ordinary WebSocket events and requires an explicit thread on the dedicated event', () => { // risk: prompt provenance; ordinary or threadless messages cannot spoof a trusted remote card
     const dispatcher = createMessageDispatcher();
     const context = { messages: [] } as any;

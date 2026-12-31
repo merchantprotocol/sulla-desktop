@@ -15,13 +15,14 @@
  *             SULLA_BUNDLE_BLACKHOLE=1 (off by default until we hold a
  *             redistribution license; without it the app installs BlackHole
  *             through Homebrew as before)
+ *   tailscale — pinned Go-built tailscale + tailscaled for the target CPU
  *
  *   node scripts/ts-wrapper.js scripts/fetch-bundled-assets.ts [arm64|x86_64]
  *
  * `just build` and `yarn package` run it. Everything is pinned (digests,
  * sha256, commits) and re-runs only download what changed.
- * SULLA_BUNDLE_SKIP=all (or a comma list of images,whisper,agent-desktop,audio) skips parts
- * for quick dev iterations; packaging then warns the app is not fit to release.
+ * SULLA_BUNDLE_SKIP=all (or a comma list of images,whisper,agent-desktop,audio) skips optional
+ * parts for quick dev iterations; Tailscale remains required and is always built.
  */
 
 import crypto from 'crypto';
@@ -35,6 +36,7 @@ import {
 } from './lib/bundled-images';
 import { BundledImageSafetyScanner } from './lib/bundled-image-safety';
 import { download } from './lib/download';
+import { TailscaleBinaryBundler } from './lib/tailscale-bundler';
 import { simpleSpawn } from './simple_process';
 
 export { skippedParts };
@@ -128,6 +130,7 @@ export async function fetchBundledAssets(arch: string, skip = skippedParts(), ro
   const darwin = bundleRoot(root);
 
   for (const part of skip) console.log(`fetch-bundled-assets: skipping ${ part } (SULLA_BUNDLE_SKIP); this tree cannot be packaged for release`);
+  await new TailscaleBinaryBundler(root).ensureBuilt(arch);
   if (!skip.has('images')) {
     await fetchBundledImages({
       manifestFile: path.join(root, 'packaging', 'bundled-images.yaml'),
@@ -173,6 +176,7 @@ export async function fetchBundledAssets(arch: string, skip = skippedParts(), ro
 export function bundledAssetProblems(resourcesDarwin: string, arch: string, skip = skippedParts()): string[] {
   const problems: string[] = [];
 
+  problems.push(...new TailscaleBinaryBundler().problems(resourcesDarwin, arch));
   if (!skip.has('images')) {
     const imagesDir = path.join(resourcesDarwin, 'images');
 

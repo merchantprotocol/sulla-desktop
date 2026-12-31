@@ -228,6 +228,10 @@ export interface SullaCloudDesktopRequest {
   body?:         unknown;
   bodyEncoding?: 'base64';
   responseType?: 'json' | 'text';
+  /** Non-secret account reference; Vault resolves the value and applies its fixed Slack workspace-registration rule. */
+  slackSigningSecretAccountId?: string;
+  /** Non-secret account reference; Vault resolves the value and applies its fixed Slack ownership-proof rule. */
+  slackBotTokenAccountId?: string;
 }
 
 /**
