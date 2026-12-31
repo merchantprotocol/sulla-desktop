@@ -356,7 +356,7 @@ export class BuiltInTailscaled {
     return new Promise((resolve, reject) => {
       nodeExecFile('/bin/ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', windowsHide: true }, (error, stdout) => {
         if (error) {
-          if ((error as NodeJS.ErrnoException).code === 1) { resolve(null); return }
+          if ((error as { code?: unknown }).code === 1) { resolve(null); return }
           reject(error);
           return;
         }
@@ -399,3 +399,4 @@ export class TailscaleHostNameProvider {
     return value.trim().replace(/[^a-zA-Z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 63) || 'sulla-mac';
   }
 }
+
