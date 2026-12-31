@@ -14,6 +14,7 @@ export type RemoteHiddenTaskLaunchRequest = HiddenTaskLaunchRequest<
 
 /** Narrow bridge to the same HiddenTaskLauncher used by spawn_agent; the delegate owns runner/container admission. */
 export interface RemoteHiddenTaskLaunchDelegate {
+  /** Resolves when admission is handed off; it must not wait for the runner or container to finish booting. */
   launchExecutorTask(request: RemoteTaskLaunchRequest, hiddenRequest: RemoteHiddenTaskLaunchRequest): Promise<void>;
 }
 

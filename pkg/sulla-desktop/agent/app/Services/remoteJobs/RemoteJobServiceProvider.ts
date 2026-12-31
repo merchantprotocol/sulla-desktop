@@ -22,7 +22,7 @@ import { RemoteParentCompletionRouter } from './RemoteParentCompletionRouter';
 import type { RemoteAgentResolver, RemoteJobMessageRouter, RemoteTaskLaunchAdapter } from './RemoteJobExecutor';
 
 export interface RemoteJobServiceDependencies {
-  jobs: Pick<AgentJobService, 'createJob' | 'getJob' | 'stopJobTask' | 'stopJobCascade' | 'markTaskCompletionDelivered'>;
+  jobs: Pick<AgentJobService, 'createJob' | 'getJob' | 'updateJobTask' | 'failJob' | 'stopJobTask' | 'stopJobCascade' | 'markTaskCompletionDelivered'>;
   links?: Pick<AgentJobRemoteLinkRepository, 'create' | 'findByRequest' | 'findByLocalTask' | 'listForPeer' | 'setLinkState'>;
   executorRepository?: RemoteJobExecutorRepositoryPort;
   processor: RemoteJobInboxProcessor;

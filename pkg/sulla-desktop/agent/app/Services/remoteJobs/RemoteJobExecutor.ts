@@ -27,7 +27,7 @@ export interface RemoteTaskLaunchRequest {
   parentDepth: number;
 }
 
-/** Must schedule through HiddenTaskLauncher and return without awaiting runner/container completion. */
+/** Must use HiddenTaskLauncher and hand off admission without awaiting runner/container completion. */
 export interface RemoteTaskLaunchAdapter {
   launch(request: RemoteTaskLaunchRequest): Promise<void>;
 }
@@ -41,7 +41,7 @@ export interface RemoteAgentResolver {
   findBySlug(slug: string): Promise<unknown>;
 }
 
-type RemoteJobStore = Pick<AgentJobService, 'createJob' | 'getJob' | 'stopJobTask' | 'stopJobCascade'>;
+type RemoteJobStore = Pick<AgentJobService, 'createJob' | 'getJob' | 'updateJobTask' | 'failJob' | 'stopJobTask' | 'stopJobCascade'>;
 type RemoteLinkStore = Pick<AgentJobRemoteLinkRepository, 'create' | 'findByRequest' | 'findByLocalTask' | 'listForPeer'>;
 
 /** E-side inbox consumer. It persists idempotent identity before detached launch and scopes every command to its parent peer. */
@@ -269,15 +269,25 @@ export class RemoteJobExecutor {
     const key = `${ job.jobId }:${ taskIndex }`;
     if (this.launching.has(key) || job.tasks[taskIndex]?.status !== 'queued') return;
     this.launching.add(key);
-    void this.launcher.launch({
-      job,
-      task: body.task,
-      taskIndex,
-      threadId: job.tasks[taskIndex].threadId || `remote-agent-${ body.requestId }-${ taskIndex }`,
-      parentThreadId,
-      parentDepth: body.parent.depth,
-    }).catch(error => {
-      console.error(`[RemoteJobExecutor] detached launch failed for ${ job.jobId }#${ taskIndex }:`, error);
+    void (async() => {
+      // Claim the durable queued slot before delegating; a duplicate spawn or restart must not launch twice.
+      await this.jobs.updateJobTask(job.jobId, taskIndex, { status: 'running', startedAt: this.now() });
+      const claimed = await this.jobs.getJob(job.jobId);
+      if (!claimed || claimed.status === 'stopped' || claimed.tasks[taskIndex]?.status !== 'running') return;
+      await this.launcher.launch({
+        job: claimed,
+        task: body.task,
+        taskIndex,
+        threadId: claimed.tasks[taskIndex].threadId || `remote-agent-${ body.requestId }-${ taskIndex }`,
+        parentThreadId,
+        parentDepth: body.parent.depth,
+      });
+    })().catch(async error => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[RemoteJobExecutor] detached launch failed for ${ job.jobId }#${ taskIndex }:`, message);
+      await this.jobs.failJob(job.jobId, message, taskIndex).catch(failure => {
+        console.error(`[RemoteJobExecutor] failed to persist launch failure for ${ job.jobId }#${ taskIndex }:`, failure);
+      });
     }).finally(() => this.launching.delete(key));
   }
 }
