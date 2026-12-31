@@ -115,7 +115,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     await consumed(from);
   };
 
-  const spawn = (requestId: string, from = parent) => deliver(from, 'job.spawn', {'E', 'jobs', 'job.spawn', {
+  const spawn = (requestId: string, from = parent) => deliver(from, 'job.spawn', {
     v: 1,
     requestId,
     parent: { deviceId: from.localDeviceId(), jobId: 'parent-job', taskIndex: 0, threadId: 'thread-p', depth: 0 },
