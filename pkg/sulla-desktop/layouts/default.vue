@@ -26,8 +26,10 @@
     </main>
     <status-bar class="status-bar" />
     <DebugErrorOverlay />
-    <MacLinkNetworkTrustPrompt />
-    <MacLinkAccessPrompt />
+    <div class="mac-link-global-prompts">
+      <MacLinkNetworkTrustPrompt />
+      <MacLinkAccessPrompt />
+    </div>
     <!-- The ActionMenu is used by SortableTable for per-row actions. -->
     <ActionMenu data-testid="actionmenu" />
   </div>
@@ -151,6 +153,21 @@ export default {
 
 <style lang="scss" src="@pkg/assets/styles/app.scss"></style>
 <style lang="scss" scoped>
+.mac-link-global-prompts {
+  position: fixed;
+  right: 20px;
+  bottom: 54px;
+  z-index: 10000;
+  display: grid;
+  gap: 12px;
+  width: min(390px, calc(100vw - 40px));
+  pointer-events: none;
+}
+
+.mac-link-global-prompts > * {
+  pointer-events: auto;
+}
+
 .wrapper {
   display: grid;
   grid-template:

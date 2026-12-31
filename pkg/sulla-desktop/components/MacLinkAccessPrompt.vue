@@ -122,8 +122,8 @@ onBeforeUnmount(() => unsubscribers.splice(0).forEach(unsubscribe => unsubscribe
 </template>
 
 <style scoped>
-.mac-access-prompt, .mac-access-mismatch { position: fixed; right: 20px; bottom: 54px; z-index: 10001; display: grid; gap: 12px; width: min(390px, calc(100vw - 40px)); padding: 14px; border: 1px solid var(--border-default); border-radius: 10px; background: var(--bg-page); color: var(--text-primary); box-shadow: var(--shadow-md); }
-.mac-access-mismatch { bottom: auto; top: 52px; border-color: var(--status-error); }
+.mac-access-prompt, .mac-access-mismatch { display: grid; gap: 12px; width: 100%; padding: 14px; border: 1px solid var(--border-default); border-radius: 10px; background: var(--bg-page); color: var(--text-primary); box-shadow: var(--shadow-md); }
+.mac-access-mismatch { position: fixed; top: 52px; right: 20px; z-index: 10001; width: min(390px, calc(100vw - 40px)); border-color: var(--status-error); }
 .mac-access-main { display: flex; align-items: flex-start; gap: 10px; }
 .mac-access-icon { display: grid; width: 28px; height: 28px; flex: none; place-items: center; border-radius: 8px; background: var(--bg-surface-alt); color: var(--accent); font-size: 15px; }
 .mac-access-copy { display: grid; gap: 3px; min-width: 0; }

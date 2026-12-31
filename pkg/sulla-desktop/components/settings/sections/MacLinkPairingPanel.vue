@@ -109,11 +109,12 @@ function onKeyMismatch(event: MacLinkKeyMismatch): void {
 }
 
 function onAccessStatus(event: MacLinkAccessStatus): void {
-  if (outgoingRequest.value?.deviceId !== event.deviceId) return;
-  outgoingRequest.value = { ...outgoingRequest.value, state: event.state, ...(event.message ? { message: event.message } : {}) };
-  if (event.state === 'accepted') notice.value = `The request was accepted by ${ outgoingRequest.value.hostName }.`;
-  if (event.state === 'rejected') errorText.value = `${ outgoingRequest.value.hostName } rejected the request.`;
-  if (event.state === 'expired') errorText.value = `The request to ${ outgoingRequest.value.hostName } expired.`;
+  const current = outgoingRequest.value;
+  if (!current || current.deviceId !== event.deviceId) return;
+  outgoingRequest.value = { ...current, state: event.state, ...(event.message ? { message: event.message } : {}) };
+  if (event.state === 'accepted') notice.value = `The request was accepted by ${ current.hostName }.`;
+  if (event.state === 'rejected') errorText.value = `${ current.hostName } rejected the request.`;
+  if (event.state === 'expired') errorText.value = `The request to ${ current.hostName } expired.`;
   if (event.state === 'accepted') void refresh();
 }
 

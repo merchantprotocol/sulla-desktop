@@ -79,16 +79,18 @@ onMounted(() => { void refresh(); });
       <p class="mac-network-intro">Your Macs can find each other only on trusted networks. Public and undecided networks stay closed to local links.</p>
       <p v-if="networks.length" class="mac-network-count">{{ trustedCount }} trusted</p>
       <p v-if="!networks.length && !errorText" class="mac-network-muted">No network decisions saved yet.</p>
-      <div v-for="network in networks" :key="network.key" class="mac-network-row" role="listitem">
-        <div class="mac-network-copy">
-          <strong :title="networkLabel(network)">{{ networkLabel(network) }}</strong>
-          <small>{{ decisionLabel(network.decision) }}</small>
-        </div>
-        <span class="mac-network-pill" :class="network.decision">{{ decisionLabel(network.decision) }}</span>
-        <div class="mac-network-actions" role="group" :aria-label="`Trust settings for ${ networkLabel(network) }`">
-          <button type="button" class="mac-network-button" :aria-pressed="network.decision === 'trusted'" :disabled="busyKey === network.key" @click="setDecision(network, 'trusted')">Trusted</button>
-          <button type="button" class="mac-network-button" :aria-pressed="network.decision === 'public'" :disabled="busyKey === network.key" @click="setDecision(network, 'public')">Public</button>
-          <button type="button" class="mac-network-button danger" :disabled="busyKey === network.key" @click="forget(network)">Forget</button>
+      <div role="list">
+        <div v-for="network in networks" :key="network.key" class="mac-network-row" role="listitem">
+          <div class="mac-network-copy">
+            <strong :title="networkLabel(network)">{{ networkLabel(network) }}</strong>
+            <small>{{ decisionLabel(network.decision) }}</small>
+          </div>
+          <span class="mac-network-pill" :class="network.decision">{{ decisionLabel(network.decision) }}</span>
+          <div class="mac-network-actions" role="group" :aria-label="`Trust settings for ${ networkLabel(network) }`">
+            <button type="button" class="mac-network-button" :aria-pressed="network.decision === 'trusted'" :disabled="busyKey === network.key" @click="setDecision(network, 'trusted')">Trusted</button>
+            <button type="button" class="mac-network-button" :aria-pressed="network.decision === 'public'" :disabled="busyKey === network.key" @click="setDecision(network, 'public')">Public</button>
+            <button type="button" class="mac-network-button danger" :disabled="busyKey === network.key" @click="forget(network)">Forget</button>
+          </div>
         </div>
       </div>
       <p v-if="errorText" class="mac-network-message error" role="alert">{{ errorText }}</p>
