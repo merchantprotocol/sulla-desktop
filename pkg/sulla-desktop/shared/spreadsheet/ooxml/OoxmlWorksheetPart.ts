@@ -5,6 +5,7 @@
 
 import type { CellAddress, CellValue, SpreadsheetCell } from '../SpreadsheetContracts';
 import { FormulaTextMapper } from './FormulaTextMapper';
+import { OoxmlFormulaReferenceMapper, type OoxmlStructuralEdit } from './OoxmlFormulaReferenceMapper';
 import { StreamingXmlTokenizer, type XmlToken } from './StreamingXmlTokenizer';
 import { XmlTextCodec } from './XmlTextCodec';
 
@@ -33,6 +34,7 @@ interface MutableCell {
   inlineText: string;
   target: 'formula' | 'value' | 'inline' | null;
 }
+interface StructuralRewriteResult { bytes:Uint8Array; changed:boolean; blocked?:string }
 
 /** Parses and narrowly patches one worksheet XML part with a streaming tokenizer. */
 export class OoxmlWorksheetPart {
@@ -59,6 +61,7 @@ export class OoxmlWorksheetPart {
     bytes: Uint8Array,
     private readonly sharedStrings: readonly string[],
     private readonly formulas: FormulaTextMapper,
+    private readonly formulaReferences = new OoxmlFormulaReferenceMapper(),
   ) {
     this.originalBytes = new Uint8Array(bytes);
     this.xml = this.textCodec.decode(bytes);
@@ -186,8 +189,272 @@ export class OoxmlWorksheetPart {
     return this.textCodec.encode(result, this.originalBytes);
   }
 
+  structuralEditBlockReason(edit:OoxmlStructuralEdit):string | null {
+    const blockedElements = new Set([
+      'mergeCells', 'autoFilter', 'conditionalFormatting', 'dataValidations', 'dataValidation', 'hyperlinks',
+      'tableParts', 'drawing', 'legacyDrawing', 'legacyDrawingHF', 'extLst', 'customSheetViews', 'pivotTableParts',
+    ]);
+    const tokenizer = new StreamingXmlTokenizer(this.xml);
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && blockedElements.has(token.localName)) {
+        return `This worksheet contains ${ token.localName } ranges that cannot be shifted safely; the structural edit was refused.`;
+      }
+      if (token.kind === 'start' && token.localName === 'row') {
+        const index = Number(token.attributes.r);
+
+        if (!Number.isInteger(index) || index < 1) return 'Worksheet rows without explicit indexes cannot be shifted safely; the structural edit was refused.';
+      }
+    }
+    if (edit.op.endsWith('cols')) {
+      const sorted = [...this.columnNodes].sort((left, right) => left.min - right.min);
+
+      for (let index = 1; index < sorted.length; index++) {
+        if (sorted[index].min <= sorted[index - 1].max) return 'Overlapping OOXML column definitions cannot be shifted safely; the structural edit was refused.';
+      }
+      if (edit.op === 'insert-cols' && sorted.some(node => node.max >= edit.index + 1 && node.max + edit.count > 16_384)) {
+        return 'The inserted columns would move existing column definitions outside Excel worksheet limits.';
+      }
+    }
+
+    return null;
+  }
+
+  rewriteForStructuralEdit(
+    edit:OoxmlStructuralEdit,
+    targetSheetName:string,
+    formulaSheetName:string,
+    shiftCells:boolean,
+  ):StructuralRewriteResult {
+    const patches:Array<{ start:number; end:number; replacement:string }> = [];
+    const removedCells = new Set<string>();
+
+    if (shiftCells) {
+      const blocked = this.structuralEditBlockReason(edit);
+
+      if (blocked) return { bytes:new Uint8Array(this.originalBytes), changed:false, blocked };
+
+      for (const row of this.rows.values()) {
+        const mapped = edit.op.endsWith('rows')
+          ? this.mapStructuralAddress({ row:row.index - 1, col:0 }, edit)
+          : { row:row.index - 1, col:0 };
+
+        if (!mapped) {
+          patches.push({ start:row.start, end:row.end, replacement:'' });
+          for (const cell of this.cells.values()) if (cell.address.row === row.index - 1) removedCells.add(this.cellKey(cell.address));
+          continue;
+        }
+        let openingTag = this.setAttribute(row.openingTag, 'r', String(mapped.row + 1));
+
+        if (edit.op.endsWith('cols')) openingTag = this.removeAttribute(openingTag, 'spans');
+        if (openingTag !== row.openingTag) patches.push({ start:row.start, end:row.start + row.openingTag.length, replacement:openingTag });
+      }
+
+      for (const node of this.cells.values()) {
+        if (removedCells.has(this.cellKey(node.address))) continue;
+        const mapped = this.mapStructuralAddress(node.address, edit);
+
+        if (!mapped) {
+          removedCells.add(this.cellKey(node.address));
+          patches.push({ start:node.start, end:node.end, replacement:'' });
+          continue;
+        }
+        const openingTag = this.setAttribute(node.openingTag, 'r', this.ref(mapped));
+
+        if (openingTag !== node.openingTag) patches.push({ start:node.start, end:node.start + node.openingTag.length, replacement:openingTag });
+      }
+
+      patches.push(...this.columnDefinitionPatches(edit));
+      patches.push(...this.dimensionPatches(edit));
+      patches.push(...this.viewPatches(edit));
+    }
+
+    for (const node of this.cells.values()) {
+      if (removedCells.has(this.cellKey(node.address)) || node.cell.formula === undefined) continue;
+      if (shiftCells && node.cell.unevaluated) {
+        return { bytes:new Uint8Array(this.originalBytes), changed:false, blocked:'This worksheet has a shared or array formula that cannot be shifted safely.' };
+      }
+      const mapped = this.formulaReferences.rewrite(node.cell.formula, formulaSheetName, targetSheetName, edit);
+
+      if (mapped.blocked) return { bytes:new Uint8Array(this.originalBytes), changed:false, blocked:mapped.blocked };
+      if (mapped.formula === node.cell.formula) continue;
+      if (node.cell.unevaluated) {
+        return { bytes:new Uint8Array(this.originalBytes), changed:false, blocked:'A shared or array formula reference cannot be shifted safely.' };
+      }
+      const formulaPatch = this.formulaPatch(node, mapped.formula);
+
+      if (!formulaPatch) return { bytes:new Uint8Array(this.originalBytes), changed:false, blocked:'A formula token could not be rewritten safely.' };
+      patches.push(formulaPatch);
+    }
+    if (!patches.length) return { bytes:new Uint8Array(this.originalBytes), changed:false };
+    const xml = this.applyPatches(this.xml, patches);
+
+    return { bytes:this.textCodec.encode(xml, this.originalBytes), changed:true };
+  }
+
   canSetColumnWidth(col: number): boolean {
     return this.columnNodes.filter(node => node.min <= col + 1 && node.max >= col + 1).length <= 1;
+  }
+
+  private mapStructuralAddress(address:CellAddress, edit:OoxmlStructuralEdit):CellAddress | null {
+    const rowOperation = edit.op.endsWith('rows');
+    const index = rowOperation ? address.row : address.col;
+    const lastDeleted = edit.index + edit.count - 1;
+    let nextIndex = index;
+
+    if (edit.op.startsWith('insert-')) {
+      if (index >= edit.index) nextIndex += edit.count;
+    } else if (index >= edit.index && index <= lastDeleted) return null;
+    else if (index > lastDeleted) nextIndex -= edit.count;
+
+    if (rowOperation && (nextIndex < 0 || nextIndex >= 1_048_576)) throw new Error('The row edit would move cells outside Excel worksheet limits.');
+    if (!rowOperation && (nextIndex < 0 || nextIndex >= 16_384)) throw new Error('The column edit would move cells outside Excel worksheet limits.');
+
+    return rowOperation ? { ...address, row:nextIndex } : { ...address, col:nextIndex };
+  }
+
+  private columnDefinitionPatches(edit:OoxmlStructuralEdit):Array<{ start:number; end:number; replacement:string }> {
+    if (!edit.op.endsWith('cols') || !this.columnNodes.length) return [];
+    const start = edit.index + 1;
+    const lastDeleted = start + edit.count - 1;
+    const patches:Array<{ start:number; end:number; replacement:string }> = [];
+
+    for (const node of this.columnNodes) {
+      let ranges:Array<{ min:number; max:number }>;
+
+      if (edit.op === 'insert-cols') {
+        if (node.max < start) ranges = [{ min:node.min, max:node.max }];
+        else if (node.min >= start) ranges = [{ min:node.min + edit.count, max:node.max + edit.count }];
+        else ranges = [
+          ...(node.min < start ? [{ min:node.min, max:start - 1 }] : []),
+          ...(node.max >= start ? [{ min:start + edit.count, max:node.max + edit.count }] : []),
+        ];
+      } else if (node.max < start) ranges = [{ min:node.min, max:node.max }];
+      else if (node.min > lastDeleted) ranges = [{ min:node.min - edit.count, max:node.max - edit.count }];
+      else ranges = [
+        ...(node.min < start ? [{ min:node.min, max:start - 1 }] : []),
+        ...(node.max > lastDeleted ? [{ min:lastDeleted + 1 - edit.count, max:node.max - edit.count }] : []),
+      ];
+      const replacement = ranges.map(range => this.setAttribute(this.setAttribute(node.raw, 'min', String(range.min)), 'max', String(range.max))).join('');
+
+      patches.push({ start:node.start, end:node.end, replacement });
+    }
+
+    return patches;
+  }
+
+  private dimensionPatches(edit:OoxmlStructuralEdit):Array<{ start:number; end:number; replacement:string }> {
+    if (!this.dimensionTag) return [];
+    const attributes = this.attributes(this.dimensionTag);
+    const match = /^([^:]+)(?::([^:]+))?$/.exec(attributes.ref ?? '');
+    const start = match ? this.address(match[1]) : null;
+    const end = match ? this.address(match[2] ?? match[1]) : null;
+
+    if (!start || !end) throw new Error('Worksheet dimension is not a cell range that can be shifted safely.');
+    const mappedStart = this.mapStructuralAddress(start, edit) ?? this.clampDeletedAddress(start, edit);
+    const mappedEnd = this.mapStructuralAddress(end, edit) ?? this.clampDeletedAddress(end, edit);
+    const min = { row:Math.min(mappedStart.row, mappedEnd.row), col:Math.min(mappedStart.col, mappedEnd.col) };
+    const max = { row:Math.max(mappedStart.row, mappedEnd.row), col:Math.max(mappedStart.col, mappedEnd.col) };
+    const ref = min.row === max.row && min.col === max.col
+      ? this.ref(min)
+      : `${ this.ref(min) }:${ this.ref(max) }`;
+    const updated = this.setAttribute(this.dimensionTag, 'ref', ref);
+
+    if (updated === this.dimensionTag) return [];
+    const offset = this.xml.indexOf(this.dimensionTag);
+
+    return offset < 0 ? [] : [{ start:offset, end:offset + this.dimensionTag.length, replacement:updated }];
+  }
+
+  private viewPatches(edit:OoxmlStructuralEdit):Array<{ start:number; end:number; replacement:string }> {
+    const patches:Array<{ start:number; end:number; replacement:string }> = [];
+    const tokenizer = new StreamingXmlTokenizer(this.xml);
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind !== 'start' || (token.localName !== 'pane' && token.localName !== 'selection')) continue;
+      let opening = token.raw;
+
+      if (token.localName === 'pane') {
+        for (const [attribute, rows] of [['ySplit', true], ['xSplit', false]] as const) {
+          const value = token.attributes[attribute];
+
+          if (value === undefined || rows !== edit.op.endsWith('rows')) continue;
+          const split = Number(value);
+
+          if (!Number.isInteger(split) || split < 0) continue;
+          opening = this.setAttribute(opening, attribute, String(this.mapSplit(split, edit)));
+        }
+        const topLeft = token.attributes.topLeftCell;
+
+        if (topLeft) opening = this.setAttribute(opening, 'topLeftCell', this.mapMetadataCell(topLeft, edit));
+      } else {
+        const activeCell = token.attributes.activeCell;
+        const sqref = token.attributes.sqref;
+
+        if (activeCell) opening = this.setAttribute(opening, 'activeCell', this.mapMetadataCell(activeCell, edit));
+        if (sqref) opening = this.setAttribute(opening, 'sqref', this.mapMetadataRanges(sqref, edit));
+      }
+      if (opening !== token.raw) patches.push({ start:token.start, end:token.end, replacement:opening });
+    }
+
+    return patches;
+  }
+
+  private mapMetadataRanges(value:string, edit:OoxmlStructuralEdit):string {
+    return value.split(/\s+/).filter(Boolean).map(range => {
+      const parts = range.split(':');
+      const start = this.mapMetadataCell(parts[0], edit);
+      const end = parts[1] ? this.mapMetadataCell(parts[1], edit) : '';
+
+      return end ? `${ start }:${ end }` : start;
+    }).join(' ');
+  }
+
+  private mapMetadataCell(value:string, edit:OoxmlStructuralEdit):string {
+    const address = this.address(value);
+
+    if (!address) return value;
+    const mapped = this.mapStructuralAddress(address, edit) ?? this.clampDeletedAddress(address, edit);
+
+    return this.ref(mapped);
+  }
+
+  private clampDeletedAddress(address:CellAddress, edit:OoxmlStructuralEdit):CellAddress {
+    const rowOperation = edit.op.endsWith('rows');
+
+    return rowOperation ? { ...address, row:edit.index } : { ...address, col:edit.index };
+  }
+
+  private mapSplit(split:number, edit:OoxmlStructuralEdit):number {
+    const start = edit.index;
+
+    if (edit.op.startsWith('insert-')) return start < split ? split + edit.count : split;
+    const removedFromFrozen = Math.min(edit.count, Math.max(0, split - start));
+
+    return Math.max(0, split - removedFromFrozen);
+  }
+
+  private formulaPatch(node:OoxmlCellNode, formula:string):{ start:number; end:number; replacement:string } | null {
+    const tokenizer = new StreamingXmlTokenizer(node.raw);
+    let formulaStart:number | null = null;
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && token.localName === 'f') {
+        if (token.selfClosing) return null;
+        formulaStart = token.end;
+      } else if (token.kind === 'end' && token.localName === 'f' && formulaStart !== null) {
+        return {
+          start:node.start + formulaStart,
+          end:node.start + token.start,
+          replacement:StreamingXmlTokenizer.escapeText(this.formulas.toStored(formula)),
+        };
+      }
+    }
+
+    return null;
   }
 
   columnWidth(col: number): number | undefined {

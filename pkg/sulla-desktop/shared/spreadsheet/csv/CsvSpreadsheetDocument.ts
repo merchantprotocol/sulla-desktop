@@ -108,6 +108,10 @@ export class CsvSpreadsheetDocument implements SpreadsheetDocument {
     return Object.freeze([...this.log]);
   }
 
+  get editCount():number {
+    return this.log.length;
+  }
+
   readCell(sheetId: string, address: CellAddress): SpreadsheetCell {
     this.assertSheet(sheetId);
     if (!Number.isInteger(address.row) || !Number.isInteger(address.col) || address.row < 0 || address.col < 0) {
@@ -264,6 +268,9 @@ export class CsvSpreadsheetDocument implements SpreadsheetDocument {
       const maximum = edit.op === 'insert-cols' ? state.columns.length : state.columns.length - 1;
       const end = edit.index + edit.count;
 
+      if (edit.op === 'delete-cols' && edit.count >= state.columns.length) {
+        return blocked('A CSV record must retain at least one column.');
+      }
       if (!Number.isInteger(edit.index) || !Number.isInteger(edit.count) || edit.count < 1 || edit.index < 0
         || edit.index > maximum || (edit.op === 'delete-cols' && end > state.columns.length)) {
         return blocked('The requested column range is outside the CSV grid.');
@@ -439,7 +446,11 @@ export class CsvSpreadsheetDocument implements SpreadsheetDocument {
     let terminator = original ? this.sourceTerminator(original) : defaultTerminator;
 
     if (position < this.state.rowIds.length - 1 && !terminator) terminator = defaultTerminator;
-    if (position === this.state.rowIds.length - 1) terminator = this.trailingNewline ? terminator || defaultTerminator : '';
+    if (position === this.state.rowIds.length - 1) {
+      // A final inserted blank record needs its own terminator or the lexer will
+      // treat it as no record at all after reopen (for example, `a\n` is one row).
+      terminator = this.trailingNewline || rowId < 0 ? terminator || defaultTerminator : '';
+    }
 
     return terminator;
   }

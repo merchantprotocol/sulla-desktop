@@ -40,6 +40,18 @@ export class SpreadsheetDocumentUniverAdapter {
     return this.editMapper.freeze(sheetId, rows, cols);
   }
 
+  structureEdit(
+    sheetId:string,
+    operation:'insert-rows' | 'delete-rows' | 'insert-cols' | 'delete-cols',
+    bounds:UniverRangeBounds,
+  ):SpreadsheetEdit {
+    const rows = operation.endsWith('rows');
+    const start = rows ? bounds.startRow : bounds.startColumn;
+    const end = rows ? bounds.endRow : bounds.endColumn;
+
+    return { op:operation, sheetId, index:start, count:end - start + 1 };
+  }
+
   chartEdit(sheetId:string, bounds:UniverRangeBounds, type:SpreadsheetChartType, title:string):SpreadsheetEdit {
     const range:CellRange = {
       start:{ row:bounds.startRow, col:bounds.startColumn },

@@ -31,6 +31,7 @@ export class SpreadsheetEditorController {
   private saveSubscription:(() => void) | undefined;
   private watch:SpreadsheetFileWatchHandle | undefined;
   private grid:ReturnType<SpreadsheetUniverSessionFactory['create']> | undefined;
+  private gridContainer:HTMLElement | undefined;
   private unsavedSaveFailure = false;
   private rollbackFailed = false;
   private lastSavedEditCount = 0;
@@ -88,12 +89,14 @@ export class SpreadsheetEditorController {
         activeSheetId:firstSheet?.id ?? '',
         error:'',
       });
+      this.gridContainer = container;
       this.grid = this.gridFactory.create(
         container,
         this.document,
         file.name,
         edits => this.applyGridEdits(edits),
         message => this.publish({ error:message }),
+        activeSheetId => this.refreshGrid(activeSheetId),
       );
       this.attachWatch();
     }
@@ -135,6 +138,67 @@ export class SpreadsheetEditorController {
     return this.grid.createChart(type, title);
   }
 
+  insertRows():boolean {
+    if (!this.grid || this.disposed) return false;
+
+    return this.grid.insertRows();
+  }
+
+  deleteRows():boolean {
+    if (!this.grid || this.disposed) return false;
+
+    return this.grid.deleteRows();
+  }
+
+  insertColumns():boolean {
+    if (!this.grid || this.disposed) return false;
+
+    return this.grid.insertColumns();
+  }
+
+  deleteColumns():boolean {
+    if (!this.grid || this.disposed) return false;
+
+    return this.grid.deleteColumns();
+  }
+
+  addSheet():boolean {
+    if (!this.document || this.disposed) return false;
+    const currentIndex = this.document.sheets.findIndex(sheet => sheet.id === this.stateValue.activeSheetId);
+    const index = currentIndex < 0 ? this.document.sheets.length : currentIndex + 1;
+    const name = this.nextSheetName();
+
+    return this.applyStructureEdit({ op:'add-sheet', name, index }, undefined, index);
+  }
+
+  renameSheet(sheetId:string, name:string):boolean {
+    if (!this.document || this.disposed) return false;
+    const activeSheetId = this.stateValue.activeSheetId;
+
+    return this.applyStructureEdit({ op:'rename-sheet', sheetId, name }, activeSheetId);
+  }
+
+  deleteSheet(sheetId:string):boolean {
+    if (!this.document || this.disposed) return false;
+    const sheetPosition = this.document.sheets.findIndex(sheet => sheet.id === sheetId);
+    const deletedIndex = this.document.sheets.slice(0, sheetPosition).filter(sheet => !sheet.hidden).length;
+    const activeSheetId = this.stateValue.activeSheetId;
+    const activeWillBeDeleted = activeSheetId === sheetId;
+
+    return this.applyStructureEdit(
+      { op:'delete-sheet', sheetId },
+      activeWillBeDeleted ? undefined : activeSheetId,
+      deletedIndex,
+    );
+  }
+
+  moveSheet(sheetId:string, index:number):boolean {
+    if (!this.document || this.disposed) return false;
+    const activeSheetId = this.stateValue.activeSheetId;
+
+    return this.applyStructureEdit({ op:'move-sheet', sheetId, index }, activeSheetId);
+  }
+
   async saveNow():Promise<boolean> {
     if (!this.scheduler || this.disposed) return true;
     if (!this.unsavedSaveFailure) this.publish({ error:'' });
@@ -173,15 +237,7 @@ export class SpreadsheetEditorController {
       return false;
     }
 
-    let editStates:readonly { edit:SpreadsheetEdit; before:unknown }[];
-
-    try {
-      editStates = edits.map(edit => ({ edit, before:this.editState(edit) }));
-    }
-    catch (error) {
-      this.publish({ error:this.errorMessage(error) });
-      return false;
-    }
+    const beforeEditCount = this.document.editCount;
 
     let blocked:ReturnType<SpreadsheetDocument['apply']>;
 
@@ -197,7 +253,7 @@ export class SpreadsheetEditorController {
       return false;
     }
 
-    this.publish({ charts:this.chartViews() });
+    this.publish({ charts:this.chartViews(), sheets:this.document.sheets });
 
     let saved:ReturnType<SpreadsheetDocument['save']>;
 
@@ -213,17 +269,11 @@ export class SpreadsheetEditorController {
     }
     if (saved.unchanged) return true;
 
-    let appliedEditCount:number;
+    const appliedEditCount = this.document.editCount - beforeEditCount;
 
     try {
-      appliedEditCount = editStates.filter(({ edit, before }) => this.editChanged(edit, before)).length;
-    }
-    catch (error) {
-      return this.rollbackUnsavedEdits(error);
-    }
-
-    try {
-      const label = edits.some(edit => edit.op === 'add-chart') ? 'Inserted spreadsheet chart' : 'Edited spreadsheet cells';
+      const label = edits.some(edit => edit.op === 'add-chart') ? 'Inserted spreadsheet chart'
+        : edits.some(edit => this.isStructureEdit(edit)) ? 'Changed spreadsheet structure' : 'Edited spreadsheet cells';
 
       this.scheduler.schedule(saved.bytes, label);
       this.unsavedSaveFailure = false;
@@ -248,39 +298,6 @@ export class SpreadsheetEditorController {
     });
   }
 
-  private editState(edit:SpreadsheetEdit):unknown {
-    if (!this.document) throw new Error('The spreadsheet document is unavailable.');
-
-    if (edit.op === 'set-cell') return this.document.readCell(edit.sheetId, edit.address);
-    if (edit.op === 'set-style') {
-      return this.document.readRange(edit.sheetId, edit.range).map(row => row.map(cell => cell.style ?? null));
-    }
-    if (edit.op === 'set-col-width') {
-      const widths = this.document.getColumnWidths?.(edit.sheetId);
-
-      if (!widths) throw new Error('This spreadsheet cannot safely track column-width edits for rollback.');
-      return widths.find(item => item.col === edit.col)?.width;
-    }
-    if (edit.op === 'set-freeze') {
-      const sheet = this.document.sheets.find(item => item.id === edit.sheetId);
-
-      if (!sheet) throw new Error('The target spreadsheet sheet is unavailable.');
-      return sheet.frozen ?? { rows:0, cols:0 };
-    }
-    if (edit.op === 'add-chart') {
-      const charts = this.document.charts;
-
-      if (!charts) throw new Error('This spreadsheet cannot safely track chart edits for rollback.');
-      return charts.map(chart => chart.id);
-    }
-
-    throw new Error(`The ${ edit.op } edit cannot be safely tracked for rollback.`);
-  }
-
-  private editChanged(edit:SpreadsheetEdit, before:unknown):boolean {
-    return JSON.stringify(before) !== JSON.stringify(this.editState(edit));
-  }
-
   private rollbackUnsavedEdits(error:unknown):false {
     const message = this.errorMessage(error);
     const document = this.document;
@@ -293,7 +310,10 @@ export class SpreadsheetEditorController {
       document.revertTo(this.lastSavedEditCount);
       this.rollbackFailed = false;
       this.markSaveFailure(message);
-      this.publish({ charts:this.chartViews() });
+      const activeSheetId = this.usableSheetId(this.stateValue.activeSheetId);
+
+      this.publish({ charts:this.chartViews(), sheets:document.sheets, activeSheetId });
+      this.refreshGrid(activeSheetId);
     }
     catch (rollbackError) {
       return this.markSaveFailure(
@@ -353,6 +373,76 @@ export class SpreadsheetEditorController {
     this.scheduler = undefined;
     this.grid?.dispose();
     this.grid = undefined;
+    this.gridContainer = undefined;
+  }
+
+  private applyStructureEdit(edit:SpreadsheetEdit, preferredActiveSheetId?:string, preferredIndex?:number):boolean {
+    if (!this.document || !this.scheduler || this.disposed) return false;
+    if (!this.applyGridEdits([edit])) return false;
+    const activeSheetId = edit.op === 'add-sheet'
+      ? this.usableSheetId(this.document.sheets[edit.index]?.id)
+      : this.usableSheetId(preferredActiveSheetId, preferredIndex);
+
+    this.publish({ activeSheetId, sheets:this.document.sheets });
+    this.refreshGrid(activeSheetId);
+    return true;
+  }
+
+  private refreshGrid(activeSheetId:string):void {
+    if (!this.document || !this.gridContainer || this.disposed) return;
+    this.grid?.dispose();
+    try {
+      this.grid = this.gridFactory.create(
+        this.gridContainer,
+        this.document,
+        this.stateValue.fileName,
+        edits => this.applyGridEdits(edits),
+        message => this.publish({ error:message }),
+        sheetId => this.refreshGrid(sheetId),
+      );
+      const active = this.document.sheets.find(sheet => sheet.id === activeSheetId && !sheet.hidden)
+        ?? this.document.sheets.find(sheet => !sheet.hidden)
+        ?? this.document.sheets[0];
+
+      if (active) this.grid.activateSheet(active.id);
+      this.publish({ sheets:this.document.sheets, charts:this.chartViews(), activeSheetId:active?.id ?? '' });
+    }
+    catch (error) {
+      this.grid = undefined;
+      this.publish({ error:`The spreadsheet structure changed, but the grid could not be refreshed: ${ this.errorMessage(error) }` });
+    }
+  }
+
+  private usableSheetId(sheetId?:string, preferredIndex?:number):string {
+    if (!this.document) return '';
+    const visible = this.document.sheets.filter(sheet => !sheet.hidden);
+    const preferred = visible.find(sheet => sheet.id === sheetId);
+
+    if (preferred) return preferred.id;
+    const nearby = preferredIndex === undefined ? undefined : visible[Math.min(Math.max(preferredIndex, 0), visible.length - 1)];
+
+    return nearby?.id ?? visible[0]?.id ?? this.document.sheets[0]?.id ?? '';
+  }
+
+  private nextSheetName():string {
+    const existing = new Set(this.document?.sheets.map(sheet => sheet.name.toLocaleLowerCase('en-US')) ?? []);
+    let number = 1;
+    let name = `Sheet${ number }`;
+
+    while (existing.has(name.toLocaleLowerCase('en-US'))) name = `Sheet${ ++number }`;
+    return name;
+  }
+
+  private isSheetStructureEdit(edit:SpreadsheetEdit):boolean {
+    return edit.op === 'add-sheet' || edit.op === 'delete-sheet' || edit.op === 'rename-sheet' || edit.op === 'move-sheet';
+  }
+
+  private isGridStructureEdit(edit:SpreadsheetEdit):boolean {
+    return edit.op === 'insert-rows' || edit.op === 'delete-rows' || edit.op === 'insert-cols' || edit.op === 'delete-cols';
+  }
+
+  private isStructureEdit(edit:SpreadsheetEdit):boolean {
+    return this.isSheetStructureEdit(edit) || this.isGridStructureEdit(edit);
   }
 
   private errorMessage(error:unknown):string {

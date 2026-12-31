@@ -82,8 +82,9 @@ export class OoxmlWorkbookIndex {
 
     if (!container) throw new Error('Workbook is missing its sheets element');
     const oldToNewIndex = this.sheetIndexMapping(sheets);
+    const relationshipAttribute = this.relationshipAttributeName();
     const tags = sheets.map(sheet => {
-      if (sheet.isNew) return `<sheet name="${ StreamingXmlTokenizer.escapeAttribute(sheet.name) }" sheetId="${ StreamingXmlTokenizer.escapeAttribute(sheet.sheetId) }" r:id="${ StreamingXmlTokenizer.escapeAttribute(sheet.relationshipId) }"/>`;
+      if (sheet.isNew) return `<sheet name="${ StreamingXmlTokenizer.escapeAttribute(sheet.name) }" sheetId="${ StreamingXmlTokenizer.escapeAttribute(sheet.sheetId) }" ${ relationshipAttribute }="${ StreamingXmlTokenizer.escapeAttribute(sheet.relationshipId) }"/>`;
 
       return this.setAttribute(sheet.originalTag, 'name', sheet.name);
     });
@@ -182,6 +183,63 @@ export class OoxmlWorkbookIndex {
         if (pattern.test(this.textCodec.decode(this.zip.readPart(part)))) return true;
       } catch {
         return true;
+      }
+    }
+
+    return false;
+  }
+
+  hasExternalPackageReferenceToSheet(name:string):boolean {
+    const pattern = this.sheetReferencePattern(name);
+    const parts = this.zip.partNames.filter(part => /\.(?:xml|rels)$/i.test(part)
+      && part !== this.parts.workbookName && !part.startsWith('xl/worksheets/'));
+
+    for (const part of parts) {
+      try {
+        if (pattern.test(this.textCodec.decode(this.zip.readPart(part)))) return true;
+      }
+      catch {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  hasSheetPartReferenceToSheet(partName:string, name:string):boolean {
+    if (!this.zip.hasPart(partName)) return true;
+
+    try {
+      return this.sheetReferencePattern(name).test(this.textCodec.decode(this.zip.readPart(partName)));
+    }
+    catch {
+      return true;
+    }
+  }
+
+  hasDefinedNameReferenceToSheet(sheetId:string, name:string):boolean {
+    const originalIndex = this.initialSheets.findIndex(sheet => sheet.id === sheetId);
+    const pattern = this.sheetReferencePattern(name);
+    const tokenizer = new StreamingXmlTokenizer(this.parts.workbookXml);
+    let inDefinedName = false;
+    let localScope = false;
+    let formula = '';
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && token.localName === 'definedName') {
+        localScope = originalIndex >= 0 && token.attributes.localSheetId === String(originalIndex);
+        formula = '';
+        inDefinedName = !token.selfClosing;
+        if (token.selfClosing && localScope) return true;
+        continue;
+      }
+      if (inDefinedName && token.kind === 'text') formula += StreamingXmlTokenizer.decodeEntities(token.raw);
+      if (inDefinedName && token.kind === 'end' && token.localName === 'definedName') {
+        if (localScope || pattern.test(formula)) return true;
+        inDefinedName = false;
+        localScope = false;
+        formula = '';
       }
     }
 
@@ -343,6 +401,13 @@ export class OoxmlWorkbookIndex {
     return oldToNewIndex;
   }
 
+  private relationshipAttributeName():string {
+    const token = new StreamingXmlTokenizer(this.initialSheets[0]?.originalTag ?? '').next();
+    const attribute = Object.keys(token?.attributes ?? {}).find(name => name.endsWith(':id'));
+
+    return attribute ?? 'r:id';
+  }
+
   private sheetPositionPatches(oldToNewIndex: ReadonlyMap<number, number>, sheetCount: number): Array<{ start: number; end: number; replacement: string }> {
     if (sheetCount < 1) throw new Error('A workbook must keep at least one sheet');
     const patches: Array<{ start: number; end: number; replacement: string }> = [];
@@ -395,5 +460,12 @@ export class OoxmlWorkbookIndex {
     for (const patch of patches.sort((left, right) => right.start - left.start)) output = `${ output.slice(0, patch.start) }${ patch.replacement }${ output.slice(patch.end) }`;
 
     return output;
+  }
+
+  private sheetReferencePattern(name:string):RegExp {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const quoted = escaped.replace(/'/g, "''");
+
+    return new RegExp(`(?:'${ quoted }'|${ escaped })!`, 'i');
   }
 }

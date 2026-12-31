@@ -34,6 +34,7 @@ export class SpreadsheetUniverSession {
     fileName:string,
     private readonly applyEdits:(edits:readonly SpreadsheetEdit[]) => boolean,
     private readonly reportError:(message:string) => void,
+    private readonly refreshGrid:(activeSheetId:string) => void,
   ) {
     this.adapter = new SpreadsheetDocumentUniverAdapter(document);
     const created = createUniver({
@@ -132,6 +133,22 @@ export class SpreadsheetUniverSession {
     }
   }
 
+  insertRows():boolean {
+    return this.changeStructure('insert-rows');
+  }
+
+  deleteRows():boolean {
+    return this.changeStructure('delete-rows');
+  }
+
+  insertColumns():boolean {
+    return this.changeStructure('insert-cols');
+  }
+
+  deleteColumns():boolean {
+    return this.changeStructure('delete-cols');
+  }
+
   createChart(type:SpreadsheetChartType, title:string):boolean {
     if (this.disposed) return false;
     const sheet = this.workbook.getActiveSheet();
@@ -191,5 +208,23 @@ export class SpreadsheetUniverSession {
 
   private errorMessage(error:unknown):string {
     return error instanceof Error ? error.message : String(error);
+  }
+
+  private changeStructure(operation:'insert-rows' | 'delete-rows' | 'insert-cols' | 'delete-cols'):boolean {
+    if (this.disposed) return false;
+    const sheet = this.workbook.getActiveSheet();
+    const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+    const bounds = selected?.getRange();
+
+    if (!bounds) {
+      this.reportError('Select a cell, row, or column before changing the grid structure.');
+      return false;
+    }
+    const activeSheetId = sheet.getSheetId();
+    const edit = this.adapter.structureEdit(activeSheetId, operation, bounds);
+
+    if (!this.applyEdits([edit])) return false;
+    this.refreshGrid(activeSheetId);
+    return true;
   }
 }

@@ -15,7 +15,8 @@ export class SpreadsheetUniverSessionFactory {
     fileName:string,
     applyEdits:(edits:readonly SpreadsheetEdit[]) => boolean,
     reportError:(message:string) => void,
+    refreshGrid:(activeSheetId:string) => void,
   ):SpreadsheetUniverSession {
-    return new SpreadsheetUniverSession(container, document, fileName, applyEdits, reportError);
+    return new SpreadsheetUniverSession(container, document, fileName, applyEdits, reportError, refreshGrid);
   }
 }
