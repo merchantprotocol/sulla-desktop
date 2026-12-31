@@ -366,7 +366,7 @@ describe('files_surface permissions', () => {
   // Catches: clipboard-read / clipboard-sanitized-write granted to the hidden surface renderer
   it('denies clipboard permissions to the surface renderer', async() => {
     const { service, tabs } = build();
-    const { surface_id: id } = await service.open('job-a#0', TARGET);
+    const { surface_id: id } = await service.open('job-a#0', TARGET) as { surface_id: string };
     const surface = tabs.contents.get(id)!;
     expect(defaultSession.request(surface, 'clipboard-read')).toBe(false);
     expect(defaultSession.request(surface, 'clipboard-sanitized-write')).toBe(false);
@@ -401,7 +401,7 @@ describe('files_surface downloads', () => {
   it('cancels a download started by the surface renderer and records it as a refused dialog', async() => {
     // risk: irreversible side effect (file written outside Sulla Files)
     const { service, tabs } = build();
-    const { surface_id: id } = await service.open('job-a#0', TARGET);
+    const { surface_id: id } = await service.open('job-a#0', TARGET) as { surface_id: string };
     const surface = tabs.contents.get(id)!;
     const scripts = vi.spyOn(surface, 'executeJavaScript');
     const { event, item } = download();
