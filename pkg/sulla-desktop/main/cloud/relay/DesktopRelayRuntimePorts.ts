@@ -92,6 +92,7 @@ export class DesktopRelayRuntimePorts {
       scopedText: delivery,
       chat: {
         currentRelayAccount: getCurrentUserId,
+        isPairedMacViewer: id => ['mac-link', 'desktop'].includes(ApprovedClients.get(id)?.surface ?? ''),
         allowScopedHistory: async() => {
           const prefs = await getCloudPreferences();
           return prefs.enabled && prefs.conversations && prefs.remoteAccess;

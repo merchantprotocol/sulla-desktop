@@ -14,6 +14,12 @@ export type ExecCommandFn = (binary: string, args: string[], timeoutMs: number) 
 export type PathExistsFn = (candidate: string) => Promise<boolean>;
 export type ProbeUrlFn = (url: string, timeoutMs: number) => Promise<{ ok: boolean; status?: number; error?: string }>;
 
+export interface TailscaleStatusJsonResult {
+  installed: boolean;
+  status: Record<string, any> | null;
+  error?: string;
+}
+
 const DEFAULT_CANDIDATES_BY_PLATFORM: Readonly<Record<string, readonly string[]>> = {
   darwin: [
     '/usr/local/bin/tailscale',
@@ -118,6 +124,21 @@ export class TailscaleServeService {
       }
     }
     return null;
+  }
+
+  /** Shared read path for consumers that need the peer map from `tailscale status --json`. */
+  async readStatusJson(): Promise<TailscaleStatusJsonResult> {
+    const binaryPath = await this.findBinary();
+    if (!binaryPath) return { installed: false, status: null };
+    try {
+      const { stdout } = await this.exec(binaryPath, ['status', '--json'], 6_000);
+      const parsed = JSON.parse(stdout);
+      return parsed && typeof parsed === 'object'
+        ? { installed: true, status: parsed as Record<string, any> }
+        : { installed: true, status: null, error: 'Tailscale returned an invalid status document.' };
+    } catch (error) {
+      return { installed: true, status: null, error: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   async inspect(httpsPort: number, localPort: number, probeReachability = true): Promise<TailscaleStatusSnapshot> {

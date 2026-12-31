@@ -9,7 +9,7 @@ import type { PairedDeviceSummary, RemoteAccessConfig, RemoteAccessStatus, Tails
 
 import { QrSvgEncoder } from './QrSvgEncoder';
 import type { RemoteAccessAuth } from './RemoteAccessAuth';
-import type { RemoteAccessServer } from './RemoteAccessServer';
+import type { RemoteAccessMacLinkUpgradeHandler, RemoteAccessServer } from './RemoteAccessServer';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
 import type { TailscaleServeService } from './TailscaleServeService';
@@ -147,6 +147,25 @@ export class RemoteAccessCoordinator {
     return snap;
   }
 
+  /**
+   * Starts the restricted LAN pairing/link listener without rebinding or enabling the PWA/Remote Access server.
+   */
+  async ensureMacLinkListener(): Promise<number> {
+    await this.auth.initialize();
+    const cfg = this.auth.getConfig();
+    const localPort = await this.server.startMacPairingListener(cfg.localPort);
+    this.emitStatus(this.buildStatusSnapshot());
+    return localPort;
+  }
+
+  async stopMacLinkListener(): Promise<void> {
+    await this.server.stopMacPairingListener();
+  }
+
+  setMacLinkUpgradeHandler(handler: RemoteAccessMacLinkUpgradeHandler | null): void {
+    this.server.setMacLinkUpgradeHandler(handler);
+  }
+
   async disable(): Promise<RemoteAccessStatus> {
     await this.auth.initialize();
     this.lastError = null;
@@ -248,6 +267,7 @@ export class RemoteAccessCoordinator {
     this.tabs.dispose();
     this.chat.dispose();
     await this.server.stop();
+    await this.server.stopMacPairingListener();
   }
 
   notifyClientsChanged(): void {

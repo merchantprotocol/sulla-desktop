@@ -6,9 +6,11 @@
 -->
 <template>
   <div class="w-notice">
-    <div class="head">{{ msg.title || 'Sulla · connect an AI' }}</div>
-    <p>{{ msg.text }}</p>
-    <div v-if="msg.detail" class="detail">{{ msg.detail }}</div>
+    <div class="head">{{ msg.remoteRunOutcome ? 'Remote run outcome' : (msg.remoteToolCard?.title || msg.title || 'Sulla · connect an AI') }}</div>
+    <p>{{ msg.remoteRunOutcome ? `Run ${msg.remoteRunOutcome.outcome}` : (msg.remoteToolCard?.summary || msg.text) }}</p>
+    <div v-if="msg.remoteRunOutcome" class="detail">Run {{ msg.remoteRunOutcome.runId }}</div>
+    <div v-else-if="msg.remoteToolCard?.status" class="detail">{{ msg.remoteToolCard.status }}</div>
+    <div v-else-if="msg.detail" class="detail">{{ msg.detail }}</div>
     <button
       v-if="msg.action"
       type="button"

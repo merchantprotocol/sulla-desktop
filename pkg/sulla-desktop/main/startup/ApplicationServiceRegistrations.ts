@@ -12,6 +12,7 @@ import { ChatCompletionsServer, getChatCompletionsServer } from '@pkg/main/chatC
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
 import { headlessBrowserReaper } from '@pkg/main/HeadlessBrowserReaper';
 import { getSullaFilesWatcher } from '@pkg/main/sullaFilesWatcher';
+import { startRemoteChatMacLinkHost, stopRemoteChatMacLinkHost } from '@pkg/main/cloud/remoteChat/ipc';
 import type { AgentContainerPruneScheduler } from '@pkg/main/agentContainerPrune/AgentContainerPruneScheduler';
 import type { AgentDependencyIdleReclaimScheduler } from '@pkg/main/agentContainerLifecycle/AgentDependencyIdleReclaimScheduler';
 import Logging from '@pkg/utils/logging';
@@ -272,6 +273,30 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
       async() => {
         const { remoteAccessProvider } = await import('@pkg/main/remoteWeb/RemoteAccessServiceProvider');
         await remoteAccessProvider.getCoordinator().shutdown();
+      },
+    );
+
+    lifecycle.registerOnce('mac-link-chat-host', ['remote-web'],
+      async() => {
+        // Start the real link (direct + Cloud fallback) before the chat host so
+        // the iMac hosts chats even when no renderer ever opens the capsule.
+        try {
+          const { macLinkServiceProvider } = await import('@pkg/main/macLink/link/MacLinkServiceProvider');
+          const link = await macLinkServiceProvider.configureFromInstalledServices();
+          if (!link) {
+            console.warn('[Background] MacLink not started: pairing services are not installed; Cloud chat remains available');
+            return;
+          }
+          startRemoteChatMacLinkHost();
+          console.log('[Background] MacLink and chat host initialized');
+        } catch (error) {
+          console.error('[Background] MacLink failed to start; Cloud chat remains available', error);
+        }
+      },
+      async() => {
+        stopRemoteChatMacLinkHost();
+        const { macLinkServiceProvider } = await import('@pkg/main/macLink/link/MacLinkServiceProvider');
+        await macLinkServiceProvider.stop();
       },
     );
   }
