@@ -11,6 +11,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import PrefCard from '../PrefCard.vue';
 import PrefRow from '../PrefRow.vue';
 import PrefToggle from '../PrefToggle.vue';
+import BuiltInTailscaleCard from './BuiltInTailscaleCard.vue';
 
 import type { RemoteAccessStatus } from '@pkg/shared/remoteAccess';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -210,6 +211,8 @@ onBeforeUnmount(() => {
         <p>Control your open Sulla chat tabs and start new threads from an installable mobile PWA over your own Tailscale tailnet — no cloud relay required.</p>
       </div>
     </div>
+
+    <BuiltInTailscaleCard />
 
     <p v-if="errorText" class="ts-banner ts-err">{{ errorText }}</p>
     <p v-if="notice" class="ts-banner ts-ok">{{ notice }}</p>
