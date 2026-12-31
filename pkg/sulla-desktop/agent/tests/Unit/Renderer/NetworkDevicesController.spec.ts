@@ -11,8 +11,6 @@ import { TAILSCALE_IPC, type SullaNetDevice } from '@pkg/shared/tailscale';
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: {} }));
 
 const device = (overrides: Partial<SullaNetDevice> & Pick<SullaNetDevice, 'deviceId' | 'hostName'>): SullaNetDevice => ({
-  deviceId: overrides.deviceId,
-  hostName: overrides.hostName,
   deviceType: 'mac',
   approvalState: 'approved',
   online: true,
