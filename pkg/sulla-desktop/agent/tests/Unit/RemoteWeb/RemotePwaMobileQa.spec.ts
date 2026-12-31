@@ -283,7 +283,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
     auth = new RemoteAccessAuth(new MemoryStorage());
     await auth.initialize();
     await auth.updateConfig({ requireTailscaleLogin: false });
-    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'seth@example.com');
 
     tabs = new RemoteTabRegistry({ sendCommand: () => true });
     tabs.updateSnapshot({
@@ -430,8 +430,8 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
       binaryPath:         '/usr/local/bin/tailscale',
       backendState:       'Running',
       connected:          true,
-      dnsName:            'seths-mac.tail1234.ts.net',
-      tailnetName:        'seth.ts.net',
+      dnsName:            'seths-mac.acct-test.n.sulladesktop.com',
+      tailnetName:        'acct-test',
       tailscaleIp:        '100.64.0.12',
       tailscaleUserLogin: 'seth@example.com',
       authUrl:            null,
@@ -440,7 +440,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
       servePort:          8443,
       serveTarget:        'http://127.0.0.1:6125',
       serveConflict:      null,
-      serveUrl:           'https://seths-mac.tail1234.ts.net:8443',
+      serveUrl:           'https://seths-mac.acct-test.n.sulladesktop.com:8443',
       reachabilityOk:     true,
       reachabilityError:  null,
       checkedAt:          new Date().toISOString(),

@@ -50,7 +50,7 @@ export class TailscaleIpcController implements IpcController {
     });
   }
 
-  private withDeviceId(deviceId: unknown, action: (value: string) => Promise<void>): Promise<void> {
+  private async withDeviceId(deviceId: unknown, action: (value: string) => Promise<void>): Promise<void> {
     if (typeof deviceId !== 'string' || !deviceId.trim() || deviceId.length > 256) throw new TypeError('A valid network device id is required');
     return action(deviceId.trim());
   }

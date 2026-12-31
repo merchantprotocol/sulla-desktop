@@ -107,3 +107,14 @@ func TestCloudSignInRequestHasZeroTailscaleHostTraffic(t *testing.T) {
 		t.Fatalf("mocked request hosts = %v, want only cloud.sulla.test", transport.hosts)
 	}
 }
+
+func TestStartAllowsEmptyInitialAccessToken(t *testing.T) {
+	// Startup before desktop pushes a token must still leave the control shim running cleanly.
+	shim, err := Start(Config{StateDir: t.TempDir(), CloudURL: "https://127.0.0.1:9"})
+	if err != nil {
+		t.Fatalf("Start with empty initial AccessToken failed: %v", err)
+	}
+	if err := shim.Stop(); err != nil {
+		t.Fatalf("Stop after empty-token Start failed: %v", err)
+	}
+}
