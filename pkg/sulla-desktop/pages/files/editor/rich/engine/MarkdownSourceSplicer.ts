@@ -311,14 +311,17 @@ export class MarkdownSourceSplicer {
     const looseSeparator = list.attrs.tight === false ? `${ eol }${ eol }` : eol;
     const items: Array<{ text: string; entry?: MarkdownSourceEntry }> = [];
     let itemPos = pos + 1;
-    list.forEach((item, index) => {
+    const lazyNumbering = list.type.name === 'orderedList' && this.usesLazyNumbering(sourceMap, list);
+    list.forEach((item, _offset, index) => {
       const range = item.attrs.sourceRange as MarkdownSourceRange | null | undefined;
       const entry = range ? sourceMap.entriesOfType('listItem').find(candidate => candidate.sourceRange.from === range.from && candidate.sourceRange.to === range.to) : undefined;
       const marker = list.type.name === 'orderedList'
         ? `${ Number(list.attrs.order ?? 1) + index }${ String(list.attrs.delimiter ?? '.') }`
         : String(list.attrs.marker ?? '-');
       if (range && entry && !this.isDirty(entry.pmFrom, entry.pmTo, dirtyRanges)) {
-        items.push({ text: sourceMap.source.slice(range.from, range.to), entry });
+        const original = sourceMap.source.slice(range.from, range.to);
+        const text = list.type.name === 'orderedList' && !lazyNumbering ? this.renumberOrderedItem(original, marker) : original;
+        items.push({ text, entry });
       } else {
         items.push({ text: this.serializeListItem(sourceMap, state, item, itemPos, marker, prefix, mapPosition, unmapPosition, dirtyRanges, eol), entry });
       }
@@ -341,6 +344,22 @@ export class MarkdownSourceSplicer {
       output += this.prefixLines(item.text, prefix, eol);
     }
     return output;
+  }
+
+  private renumberOrderedItem(source: string, marker: string): string {
+    const current = /^([ \t]*)(\d+)[.)](?=[ \t])/.exec(source);
+    if (!current || Number(current[2]) === Number.parseInt(marker, 10)) return source;
+    return `${ current[1] }${ marker }${ source.slice(current[0].length) }`;
+  }
+
+  private usesLazyNumbering(sourceMap: MarkdownSourceMap, list: ProseMirrorNode): boolean {
+    const numbers: number[] = [];
+    list.forEach((item) => {
+      const range = item.attrs.sourceRange as MarkdownSourceRange | null | undefined;
+      const match = range ? /^[ \t]*(\d+)[.)]/.exec(sourceMap.source.slice(range.from, range.to)) : null;
+      if (match) numbers.push(Number(match[1]));
+    });
+    return numbers.length > 1 && numbers.every(value => value === numbers[0]);
   }
 
   private serializeListItem(
@@ -645,7 +664,7 @@ export class MarkdownSourceSplicer {
     const merged: DirtyRange[] = [];
     for (const range of ordered) {
       const previous = merged.at(-1);
-      if (previous && (range.from < previous.to || (range.from === previous.from && range.to === previous.to))) {
+      if (previous && range.from <= previous.to + 1) {
         previous.to = Math.max(previous.to, range.to);
       } else {
         merged.push({ ...range });

@@ -186,7 +186,7 @@ export class RichDocumentEngine {
     const merged: DirtyRange[] = [];
     for (const range of ordered) {
       const previous = merged.at(-1);
-      if (previous && (range.from < previous.to || (range.from === previous.from && range.to === previous.to))) {
+      if (previous && range.from <= previous.to + 1) {
         previous.to = Math.max(previous.to, range.to);
       } else {
         merged.push({ ...range });

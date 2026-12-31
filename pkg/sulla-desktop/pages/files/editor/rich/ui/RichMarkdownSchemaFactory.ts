@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { Schema, type DOMOutputSpec, type MarkSpec, type Node as ProseMirrorNode, type NodeSpec } from 'prosemirror-model';
+import { Schema, type DOMOutputSpec, type MarkSpec, type Node as ProseMirrorNode, type NodeSpec, type ParseRule } from 'prosemirror-model';
 import { MarkdownSchema } from '../engine/MarkdownSchema';
 import { LinkTargetPolicy } from './LinkTargetPolicy';
 
@@ -13,9 +13,60 @@ export class RichMarkdownSchemaFactory {
 
   create():Schema{
     const nodes:Record<string,NodeSpec>={},marks:Record<string,MarkSpec>={};
-    this.engineSchema.spec.nodes.forEach((name,spec)=>{nodes[name]={...spec,toDOM:spec.toDOM??(node=>this.nodeSpec(name,node))}});
-    this.engineSchema.spec.marks.forEach((name,spec)=>{marks[name]={...spec,toDOM:spec.toDOM??(mark=>this.markSpec(name,mark.attrs))}});
+    this.engineSchema.spec.nodes.forEach((name,spec)=>{
+      nodes[name]={...spec,parseDOM:spec.parseDOM??this.nodeParseRules(name),toDOM:spec.toDOM??(node=>this.nodeSpec(name,node))};
+    });
+    this.engineSchema.spec.marks.forEach((name,spec)=>{
+      marks[name]={...spec,parseDOM:spec.parseDOM??this.markParseRules(name),toDOM:spec.toDOM??(mark=>this.markSpec(name,mark.attrs))};
+    });
     return new Schema({nodes,marks});
+  }
+
+  private nodeParseRules(name:string):ParseRule[]{
+    switch(name){
+      case'paragraph':return[{tag:'p'}];
+      case'heading':return Array.from({length:6},(_unused,index)=>({tag:`h${index+1}`,getAttrs:()=>({level:index+1,style:'atx',marker:'#'.repeat(index+1),prefix:'',sourceRange:null})}));
+      case'blockquote':return[{tag:'blockquote',getAttrs:()=>({marker:'>',prefix:'> ',sourceRange:null})}];
+      case'bulletList':return[{tag:'ul',getAttrs:()=>({marker:'-',tight:true,sourceRange:null})}];
+      case'orderedList':return[{tag:'ol',getAttrs:element=>{
+        const order=Number(element.getAttribute('start')??1)||1;
+        return{order,delimiter:'.',marker:`${order}.`,tight:true,sourceRange:null};
+      }}];
+      case'listItem':return[{tag:'li',getAttrs:element=>{
+        const checkbox=element.querySelector<HTMLInputElement>('input[type="checkbox"]');
+        return{marker:'-',checked:checkbox?checkbox.checked:null,checkboxRange:null,sourceRange:null};
+      }}];
+      case'codeBlock':return[{tag:'pre',preserveWhitespace:'full',getAttrs:()=>({fenced:true,fenceChar:'`',fenceLength:3,fenceInfo:'',indent:'',sourceRange:null})}];
+      case'horizontalRule':return[{tag:'hr',getAttrs:()=>({marker:'---',sourceRange:null})}];
+      case'table':return[{tag:'table',getAttrs:()=>({sourceRange:null,align:[]})}];
+      case'tableRow':return[{tag:'tr'}];
+      case'tableCell':return[{tag:'td',getAttrs:element=>this.tableCellAttrs(element)},{tag:'th',getAttrs:element=>this.tableCellAttrs(element)}];
+      case'hardBreak':return[{tag:'br',getAttrs:()=>({style:'literal',sourceRange:null})}];
+      case'image':return[{tag:'img',getAttrs:element=>{
+        const src=this.linkTargets.normalize(element.getAttribute('src')??'');
+        return src?{src,alt:element.getAttribute('alt')??'',title:element.getAttribute('title'),sourceRange:null}:false;
+      }}];
+      default:return[];
+    }
+  }
+
+  private markParseRules(name:string):ParseRule[]{
+    switch(name){
+      case'strong':return[{tag:'strong',getAttrs:()=>({delimiter:'**',sourceRange:null})},{tag:'b',getAttrs:()=>({delimiter:'**',sourceRange:null})}];
+      case'em':return[{tag:'em',getAttrs:()=>({delimiter:'_',sourceRange:null})},{tag:'i',getAttrs:()=>({delimiter:'_',sourceRange:null})}];
+      case'strike':return[{tag:'s',getAttrs:()=>({delimiter:'~~',sourceRange:null})},{tag:'del',getAttrs:()=>({delimiter:'~~',sourceRange:null})},{tag:'strike',getAttrs:()=>({delimiter:'~~',sourceRange:null})}];
+      case'code':return[{tag:'code',getAttrs:()=>({delimiter:'`',sourceRange:null})}];
+      case'link':return[{tag:'a[href]',getAttrs:element=>{
+        const href=this.linkTargets.normalize(element.getAttribute('href')??'');
+        return href?{href,title:element.getAttribute('title'),style:'inline',sourceRange:null}:false;
+      }}];
+      default:return[];
+    }
+  }
+
+  private tableCellAttrs(element:HTMLElement):Record<string,unknown>{
+    const alignment=element.style.textAlign||null;
+    return{sourceRange:null,align:alignment,paddingLeft:'',paddingRight:'',leadingPipe:false,trailingPipe:false};
   }
 
   private nodeSpec(name:string,node:ProseMirrorNode):DOMOutputSpec{
