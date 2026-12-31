@@ -13,7 +13,10 @@ import { TailscaleError } from './TailscaleError';
 
 import type { Dispatcher } from 'undici';
 import type { TailnetDialOptions } from '@pkg/shared/tailscale';
-import type { ClientRequestArgs } from 'node:http';
+import type { Duplex } from 'node:stream';
+
+type AgentCreateConnection = NonNullable<http.Agent['createConnection']>;
+type AgentConnectionCallback = (error: Error | null, socket?: Duplex) => void;
 
 export type TailnetDialRoute =
   | { mode: 'system' }
@@ -259,11 +262,13 @@ export class TailnetDialer {
 class TailnetHttpAgent extends http.Agent {
   constructor(private readonly dialer: TailnetDialer) { super({ keepAlive: false }) }
 
-  override createConnection(options: ClientRequestArgs, callback?: (error: Error | null, socket?: net.Socket) => void): net.Socket | undefined {
+  override createConnection(...args: Parameters<AgentCreateConnection>): ReturnType<AgentCreateConnection> {
+    const [options, rawCallback] = args;
+    const callback = rawCallback as unknown as AgentConnectionCallback | undefined;
     const host = String(options.hostname ?? options.host ?? '');
     const port = Number(options.port ?? 80);
     void this.dialer.dial(host, port).then(socket => callback?.(null, socket), error => callback?.(error instanceof Error ? error : new Error(String(error))));
-    return undefined;
+    return undefined as unknown as ReturnType<AgentCreateConnection>;
   }
 }
 
@@ -271,14 +276,17 @@ class TailnetHttpAgent extends http.Agent {
 class TailnetHttpsAgent extends https.Agent {
   constructor(private readonly dialer: TailnetDialer) { super({ keepAlive: false }) }
 
-  override createConnection(options: ClientRequestArgs, callback?: (error: Error | null, socket?: tls.TLSSocket) => void): tls.TLSSocket | undefined {
+  override createConnection(...args: Parameters<AgentCreateConnection>): ReturnType<AgentCreateConnection> {
+    const [options, rawCallback] = args;
+    const callback = rawCallback as unknown as AgentConnectionCallback | undefined;
+    const requestedServername = (options as { servername?: unknown }).servername;
     const host = String(options.hostname ?? options.host ?? '');
     const port = Number(options.port ?? 443);
     void this.dialer.dial(host, port).then(rawSocket => {
       const socket = tls.connect({
         host,
         port,
-        servername: typeof options.servername === 'string' ? options.servername : host,
+        servername: typeof requestedServername === 'string' ? requestedServername : host,
         rejectUnauthorized: true,
         socket: rawSocket,
       });
@@ -293,6 +301,7 @@ class TailnetHttpsAgent extends https.Agent {
       socket.once('secureConnect', onSecureConnect);
       socket.once('error', onError);
     }, error => callback?.(error instanceof Error ? error : new Error(String(error))));
-    return undefined;
+    return undefined as unknown as ReturnType<AgentCreateConnection>;
   }
 }
+
