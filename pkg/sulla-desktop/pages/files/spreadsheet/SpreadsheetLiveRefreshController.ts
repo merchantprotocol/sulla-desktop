@@ -19,6 +19,7 @@ export interface SpreadsheetLiveRefreshHost {
   reloadLatest(versionId:string, discardLocalEdits:boolean):Promise<boolean>;
   setRemoteUpdate(update:SpreadsheetRemoteUpdate | null):void;
   setNotice(notice:string):void;
+  fileLocationChanged?(path:string, collectionId:string):void;
 }
 
 /** Coordinates Files version notices with autosave so a grid never replaces an unsaved workbook. */
@@ -116,6 +117,7 @@ export class SpreadsheetLiveRefreshController {
 
   private onFilesChange(change:SpreadsheetFileChange):void {
     if (this.closed) return;
+    if (change.path && change.collectionId) this.host.fileLocationChanged?.(change.path, change.collectionId);
     if (!change.currentVersion) {
       this.host.setNotice('This spreadsheet is no longer available in Files. Any local edits remain in this tab.');
       return;

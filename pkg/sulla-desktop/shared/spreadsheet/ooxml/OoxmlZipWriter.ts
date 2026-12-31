@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { deflateSync, inflateSync } from 'fflate';
+import { deflateSync, Inflate } from 'fflate';
 import { OoxmlCrc32 } from './OoxmlCrc32';
 
 interface ZipEntry {
@@ -24,6 +24,11 @@ export class OoxmlZipCorruptError extends Error {}
 
 /** Writes OOXML ZIPs while copying every untouched local record byte-for-byte. */
 export class OoxmlZipWriter {
+  private static readonly MAX_PART_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
+  private static readonly MAX_PACKAGE_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024;
+  private static readonly MAX_RATIO_CHECK_BYTES = 1024 * 1024;
+  private static readonly MAX_COMPRESSION_RATIO = 200;
+
   private readonly original: Uint8Array;
   private readonly entries: ZipEntry[];
   private readonly byName = new Map<string, ZipEntry>();
@@ -50,6 +55,7 @@ export class OoxmlZipWriter {
     this.endOffset = end;
     this.endComment = this.original.slice(end + 22);
     this.entries = this.readEntries(centralOffset, entryCount);
+    this.validateDeclaredSizes(this.entries);
     const firstLocal = this.entries.length ? Math.min(...this.entries.map(entry => entry.localOffset)) : 0;
     this.prefix = this.original.slice(0, firstLocal);
   }
@@ -67,11 +73,46 @@ export class OoxmlZipWriter {
 
     if (!entry) throw new OoxmlZipCorruptError(`Missing ZIP part ${ name }`);
     if (entry.method !== 0 && entry.method !== 8) throw new OoxmlZipCorruptError(`Unsupported ZIP compression method ${ entry.method } for ${ name }`);
-    const content = entry.method === 8 ? inflateSync(entry.compressed) : new Uint8Array(entry.compressed);
+    const content = entry.method === 8 ? this.inflatePart(entry) : new Uint8Array(entry.compressed);
 
     if (content.length !== entry.size || this.checksum.calculate(content) !== entry.crc) throw new OoxmlZipCorruptError(`Corrupt ZIP data for ${ name }`);
 
     return new Uint8Array(content);
+  }
+
+  private validateDeclaredSizes(entries: readonly ZipEntry[]): void {
+    let total = 0;
+
+    for (const entry of entries) {
+      if (entry.size > OoxmlZipWriter.MAX_PART_UNCOMPRESSED_BYTES) {
+        throw new OoxmlZipCorruptError(`ZIP part ${ entry.name } exceeds the 256 MB uncompressed safety limit`);
+      }
+      total += entry.size;
+      if (total > OoxmlZipWriter.MAX_PACKAGE_UNCOMPRESSED_BYTES) {
+        throw new OoxmlZipCorruptError('ZIP package exceeds the 1 GB declared uncompressed safety limit');
+      }
+      if (entry.size > OoxmlZipWriter.MAX_RATIO_CHECK_BYTES
+        && entry.size / Math.max(entry.compressedSize, 1) > OoxmlZipWriter.MAX_COMPRESSION_RATIO) {
+        throw new OoxmlZipCorruptError(`ZIP part ${ entry.name } exceeds the 200:1 compression-ratio safety limit`);
+      }
+    }
+  }
+
+  private inflatePart(entry: ZipEntry): Uint8Array {
+    const content = new Uint8Array(entry.size);
+    let written = 0;
+    const inflater = new Inflate({}, (chunk: Uint8Array, _final: boolean): void => {
+      if (chunk.length > entry.size - written) {
+        throw new OoxmlZipCorruptError(`ZIP part ${ entry.name } inflated beyond its declared size`);
+      }
+      content.set(chunk, written);
+      written += chunk.length;
+    });
+
+    inflater.push(entry.compressed, true);
+    if (written !== entry.size) throw new OoxmlZipCorruptError(`Corrupt ZIP data for ${ entry.name }: inflated size does not match its declaration`);
+
+    return content;
   }
 
   write(changed: ReadonlyMap<string, Uint8Array>, removed: ReadonlySet<string> = new Set()): Uint8Array {
