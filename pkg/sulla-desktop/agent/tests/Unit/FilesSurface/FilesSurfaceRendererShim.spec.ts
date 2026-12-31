@@ -3,7 +3,7 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Runs the exact script FilesSurfaceRendererShim injects into the hidden Files surface page (QA path, #5040/#5043).
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { FilesSurfaceRendererShim } from '@pkg/main/filesSurface/FilesSurfaceRendererShim';
 
@@ -81,5 +81,98 @@ describe('Files surface renderer shim', () => {
     new Function(script)();
     expect(surfaceState()).toBe(before);
     expect(surfaceState().clipboard).toEqual({ 'text/plain': 'kept' });
+  });
+});
+
+describe('Files surface renderer shim: iframes and keyboard pickers (round 2)', () => {
+  // Story: S1 dialogs inside embedded frames never reach the human either
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): iframe dialogs
+  // Catches: a sandboxed iframe granted allow-modals showing a real alert/confirm from the hidden surface
+  it('strips allow-modals from iframe sandboxes set through setAttribute, keeping the other tokens', () => {
+    const frame = document.createElement('iframe');
+    frame.setAttribute('sandbox', 'allow-scripts allow-modals ALLOW-MODALS allow-forms');
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+    const div = document.createElement('div');
+    div.setAttribute('data-sandbox', 'allow-modals');
+    expect(div.getAttribute('data-sandbox')).toBe('allow-modals');
+  });
+
+  it('strips allow-modals from iframes added to the page later, including nested ones', async() => {
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = '<iframe sandbox="allow-modals allow-scripts"></iframe>';
+    document.body.appendChild(wrapper);
+    await vi.waitFor(() => expect(wrapper.querySelector('iframe')!.getAttribute('sandbox')).toBe('allow-scripts'));
+  });
+
+  // Story: S2 keyboard input never opens a native select popup on the human's screen
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): keyboard-opened native selects
+  // Catches: Space/Alt+ArrowDown on a focused <select> opening the OS menu
+  it('cancels keydown on native picker controls but not on ordinary inputs', () => {
+    const select = document.createElement('select');
+    const text = document.createElement('input');
+    document.body.append(select, text);
+    const onSelect = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    const onText = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    select.dispatchEvent(onSelect);
+    text.dispatchEvent(onText);
+    expect(onSelect.defaultPrevented).toBe(true);
+    expect(onText.defaultPrevented).toBe(false);
+  });
+});
+
+describe('Files surface renderer shim: pre-navigation install (round 2)', () => {
+  class FakeDebugger {
+    attached = true;
+    readonly listeners: Array<(...args: any[]) => void> = [];
+    readonly sendCommand = vi.fn(async(..._args: any[]) => ({}));
+    isAttached() { return this.attached; }
+    on(_event: string, listener: (...args: any[]) => void) { this.listeners.push(listener); }
+    removeListener(_event: string, listener: (...args: any[]) => void) { this.listeners.splice(this.listeners.indexOf(listener), 1); }
+  }
+  const contents = () => { const debuggerApi = new FakeDebugger(); return { debuggerApi, wc: { isDestroyed: () => false, debugger: debuggerApi } as any }; };
+
+  // Story: S1 the safety shim is in every document from its first script, before page code can call alert or the clipboard
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2)
+  // Catches: the shim injected only after load, leaving a window where early page script reaches real dialogs
+  it('registers the shim for every new document and auto-attaches child targets paused', async() => {
+    const { debuggerApi, wc } = contents();
+    await new FilesSurfaceRendererShim().installBeforeNavigation(wc);
+    const calls = debuggerApi.sendCommand.mock.calls.map(([method, params]) => [method, params]);
+    expect(calls).toContainEqual(['Page.addScriptToEvaluateOnNewDocument', { source: await injectedScript(), runImmediately: true }]);
+    expect(calls).toContainEqual(['Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }]);
+  });
+
+  // Story: S1 dialogs inside out-of-process iframes are blocked too, and those frames are never left frozen
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): iframe dialogs
+  // Catches: an OOPIF missing the shim, or a paused child target never resumed (frame hangs forever)
+  it('installs the shim in an attached iframe target and always resumes it', async() => {
+    const { debuggerApi, wc } = contents();
+    await new FilesSurfaceRendererShim().installBeforeNavigation(wc);
+    debuggerApi.sendCommand.mockClear();
+    debuggerApi.listeners[0]({}, 'Target.attachedToTarget', { sessionId: 'frame-1', targetInfo: { type: 'iframe' } });
+    await vi.waitFor(() => expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Runtime.runIfWaitingForDebugger', {}, 'frame-1'));
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.addScriptToEvaluateOnNewDocument', expect.objectContaining({ runImmediately: true }), 'frame-1');
+
+    debuggerApi.sendCommand.mockClear();
+    debuggerApi.sendCommand.mockImplementation(async(method: string) => { if (method !== 'Runtime.runIfWaitingForDebugger') throw new Error('unsupported'); return {}; });
+    debuggerApi.listeners[0]({}, 'Target.attachedToTarget', { sessionId: 'worker-1', targetInfo: { type: 'worker' } });
+    debuggerApi.listeners[0]({}, 'Target.attachedToTarget', { sessionId: 'frame-2', targetInfo: { type: 'iframe' } });
+    await vi.waitFor(() => {
+      expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Runtime.runIfWaitingForDebugger', {}, 'worker-1');
+      expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Runtime.runIfWaitingForDebugger', {}, 'frame-2');
+    });
+  });
+
+  // Story: S5 closing a surface leaves no CDP listener behind and installing twice adds no second one
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2)
+  it('is idempotent and removeBeforeNavigation detaches the listener and stops auto-attach', async() => {
+    const { debuggerApi, wc } = contents();
+    const shim = new FilesSurfaceRendererShim();
+    await shim.installBeforeNavigation(wc);
+    await shim.installBeforeNavigation(wc);
+    expect(debuggerApi.listeners).toHaveLength(1);
+    shim.removeBeforeNavigation(wc);
+    expect(debuggerApi.listeners).toHaveLength(0);
+    expect(debuggerApi.sendCommand).toHaveBeenLastCalledWith('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true });
   });
 });

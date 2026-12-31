@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/agent/services/AgentTabOpener', () => ({ sendAgentCommand: vi.fn(() => false) }));
+// The Electron-backed hidden Files surface service is not available in unit tests; record surface closes instead.
+vi.mock('@pkg/main/filesSurface/FilesSurfaceService', () => ({ FilesSurfaceService: { getInstance: () => ({ closeCaller: () => 0 }) } }));
 
 import { AgentChatTabCloser } from '@pkg/agent/services/AgentChatTabCloser';
 import { AgentForegroundTabLease } from '@pkg/agent/services/AgentForegroundTabLease';

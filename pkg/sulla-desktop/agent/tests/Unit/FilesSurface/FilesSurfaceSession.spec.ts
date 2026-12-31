@@ -23,7 +23,7 @@ class Emitter {
   on(event: string, listener: Listener) { this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]); return this; }
   once(event: string, listener: Listener) { return this.on(event, listener); }
   removeListener() { return this; }
-  emit(event: string) { for (const listener of this.listeners.get(event) ?? []) listener(); }
+  emit(event: string, ...args: any[]) { for (const listener of this.listeners.get(event) ?? []) listener(...args); }
 }
 
 /** Stand-in for the hidden renderer: records CDP traffic and emulates the page-side surface state. */
@@ -84,10 +84,10 @@ class FakeScreenshots {
 function build(viewport = { width: 1440, height: 900 }) {
   const contents = new FakeSurfaceContents();
   const owner = { isDestroyed: vi.fn(() => false), focus: vi.fn(), show: vi.fn() };
-  const tabManager = { setAgentFilesSurfaceBounds: vi.fn(), documentFileForAgentFilesSurface: vi.fn(() => undefined) };
+  const tabManager = { setAgentFilesSurfaceBounds: vi.fn(), documentFileForAgentFilesSurface: vi.fn(() => undefined), startAgentFilesSurface: vi.fn() };
   const screenshots = new FakeScreenshots();
   const screenshotStore = { savePng: vi.fn(async(png: Buffer) => ({ path: '/home/u/sulla/artifacts/screenshots/ss_1.png', bytes: png.length })) };
-  const shim = { install: vi.fn(async() => undefined) };
+  const shim = { install: vi.fn(async() => undefined), installBeforeNavigation: vi.fn(async() => undefined), removeBeforeNavigation: vi.fn() };
   const terminated = vi.fn();
   const session = new FilesSurfaceSession({
     id: 'surface-1', callerId: 'job-a#0', documentFile: { fileId: 'file-1', path: 'Projects/qa/plan.md', collectionId: 'collection-1' },
@@ -517,5 +517,60 @@ describe('FilesSurfaceSession dispose', () => {
     expect(contents.debugger.attach).not.toHaveBeenCalled();
     session.dispose();
     expect(contents.debugger.detach).not.toHaveBeenCalled();
+  });
+});
+
+describe('FilesSurfaceSession round-2 isolation', () => {
+  // Story: S1 dialogs and native pickers are blocked from the very first page script, including in iframes
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): iframe dialogs before shim install
+  // Catches: the surface navigating before the pre-navigation shim is registered, leaving a window where alert/confirm/print reach the human
+  it('registers the pre-navigation shim before it starts the first navigation', async() => {
+    const { session, contents, tabManager, shim } = build();
+    const order: string[] = [];
+    shim.installBeforeNavigation.mockImplementation(async() => { order.push(`shim:${ contents.debugger.isAttached() }`); });
+    tabManager.startAgentFilesSurface.mockImplementation(() => { order.push('navigate'); });
+    await session.initialize();
+    expect(order.slice(0, 2)).toEqual(['shim:true', 'navigate']);
+    expect(tabManager.startAgentFilesSurface).toHaveBeenCalledWith('surface-1');
+  });
+
+  // Story: S2 keyboard input never opens a native select/date/color/file picker on the human's screen
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): keyboard-opened native selects
+  // Catches: press(' ')/press('ArrowDown')/type() on a focused <select> popping a native menu over the human's window
+  for (const [name, run] of [
+    ['type', (session: FilesSurfaceSession) => session.type('a')],
+    ['press', (session: FilesSurfaceSession) => session.press('ArrowDown')],
+  ] as const) {
+    it(`${ name } is refused with no key sent while a native picker control has focus`, async() => {
+      const { session, contents } = await ready();
+      contents.answers.unshift({ match: "['color','date','datetime-local','month','time','week','file']", value: true });
+      await expect(run(session)).rejects.toThrow(/native picker controls/);
+      expect(contents.keyEvents()).toEqual([]);
+    });
+  }
+
+  it('keyboard input still works when an ordinary element has focus', async() => {
+    const { session, contents } = await ready();
+    await session.press('Tab');
+    expect(contents.keyEvents().length).toBeGreaterThan(0);
+  });
+
+  // Story: S1 a hidden surface can always be closed; a page beforeunload never raises a native "Leave site?" dialog
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2)
+  // Catches: will-prevent-unload left at default, so closing the surface shows a native dialog or blocks close
+  it('overrides beforeunload prevention so close never prompts the human', async() => {
+    const { contents } = await ready();
+    const event = { preventDefault: vi.fn() };
+    contents.emit('will-prevent-unload', event);
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+  });
+
+  // Story: S5 a closed surface leaves no CDP auto-attach listener behind
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2)
+  // Catches: dispose leaving the pre-navigation target listener on a recycled renderer
+  it('dispose removes the pre-navigation shim', async() => {
+    const { session, contents, shim } = await ready();
+    session.dispose();
+    expect(shim.removeBeforeNavigation).toHaveBeenCalledWith(contents);
   });
 });
