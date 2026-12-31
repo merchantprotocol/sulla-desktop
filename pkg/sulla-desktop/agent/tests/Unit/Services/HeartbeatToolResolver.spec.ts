@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
 import { HeartbeatToolResolver } from '../../../services/HeartbeatToolResolver';
+import { FULL_AGENT_TOOL_NAMES } from '../../../tools/fullAgentTools';
 
 const tool = (name: string) => ({ function: { name } });
 function registry() {
   return {
-    getSlimPrimaryLLMTools: vi.fn(async() => ['search', 'ask_user_question', 'answer_decision', 'files'].map(tool)),
     getToolNamesForCategory: vi.fn(() => ['report_progress', 'ask_user_question']),
     getToolNames: vi.fn(() => ['search', 'files', 'report_progress', 'ask_user_question', 'answer_decision']),
     convertToolToLLM: vi.fn(async(name: string) => tool(name)),
@@ -23,11 +23,15 @@ describe('Heartbeat tool parity', () => {
     expect(result.llmTools.map(t => t.function.name)).toEqual(result.allowedToolNames);
   });
 
-  // Story: A Heartbeat agent without an allowlist receives chat's slim tool set
+  // Story: Heartbeat has the full chat-agent tool set, including asking the human a question
   // Asked: 2026-12-30 · Source: heartbeat-pacer-removal brief, criterion 8
   // Catches: an empty allowlist producing no tools, or a reduced set
-  it('uses the chat slim set when the agent has no allowlist', async() => {
-    const result = await new HeartbeatToolResolver(registry()).resolve({} as any);
-    expect(result.allowedToolNames).toEqual(['search', 'ask_user_question', 'answer_decision', 'files']);
+  it('uses the full chat-agent set when the agent has no allowlist', async() => {
+    const tools = registry();
+    tools.getToolNames.mockReturnValue([...FULL_AGENT_TOOL_NAMES]);
+    const result = await new HeartbeatToolResolver(tools).resolve({ tools: [] } as any);
+    expect(result.allowedToolNames).toEqual([...FULL_AGENT_TOOL_NAMES]);
+    expect(result.allowedToolNames).toContain('ask_user_question');
+    expect(result.llmTools.map(t => t.function.name)).toEqual(result.allowedToolNames);
   });
 });
