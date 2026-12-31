@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <div class="rich-markdown-editor" @contextmenu.stop @keydown.esc.stop="closePopups" @pointerdown.capture="handlePointerDown" @select.stop>
+  <div class="rich-markdown-editor" :class="{ 'link-open':linkOpen }" @contextmenu.stop @keydown.esc.stop="closePopups" @pointerdown.capture="handlePointerDown" @select.stop>
     <Teleport v-if="toolbarTarget" :to="toolbarTarget">
       <RichEditorToolbar
         :disabled="readOnly"
@@ -25,7 +25,7 @@
       <RichBlockInsertHandle v-if="!readOnly && !sourceMode" :top="hoveredBlockTop ?? uiState.blockTop" :visible="hoveredBlockTop!==null" @insert="openBlockMenuAtHandle" />
       <RichBlockMenu v-if="!sourceMode" ref="blockMenu" :open="blockMenuOpen" :initial-query="blockMenuInitialQuery" :style="{left:`${blockMenuPoint.left}px`,top:`${blockMenuPoint.top}px`}" @insert="insertMenuItem" @close="closeBlockMenu" />
       <RichSelectionToolbar
-        :visible="Boolean(uiState.selectionBox) && !sourceMode && !linkOpen && !blockMenuOpen"
+        :visible="Boolean(uiState.selectionBox) && !sourceMode && !blockMenuOpen"
         :left="uiState.selectionBox?.left ?? 0"
         :top="uiState.selectionBox?.top ?? 0"
         :disabled="readOnly"
@@ -57,6 +57,9 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import type { EditorState } from 'prosemirror-state';
+import type { EditorView } from 'prosemirror-view';
+import { Decoration, DecorationSet } from 'prosemirror-view';
 import type { FilesItem } from '../types';
 import type { EditorCollaboration } from './codeMirror';
 import { DocumentLineEndings, type DocumentLineEndingInfo } from './DocumentLineEndings';
@@ -75,6 +78,26 @@ import { RichLocalCollaboration } from './rich/ui/RichLocalCollaboration';
 import { LinkTargetPolicy } from './rich/ui/LinkTargetPolicy';
 import { RichDocumentSession, type RichDocumentSessionCallbacks, type RichEditorUiState, type RichLinkRequest } from './rich/ui/RichDocumentSession';
 import RichSelectionToolbar from './rich/ui/RichSelectionToolbar.vue';
+
+class RichQuoteAttributionDecorations{
+  private readonly attributionPattern=/(?:^|[\s.!?])((?:[—–-]\s*)?(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}\b[^.!?]*(?:[.!?])?)$/i;
+
+  create(state:EditorState,preserveSelection=false):DecorationSet{
+    const decorations:Decoration[]=[];
+    if(preserveSelection&&!state.selection.empty){
+      decorations.push(Decoration.inline(state.selection.from,state.selection.to,{class:'rich-link-selection'}));
+    }
+    state.doc.descendants((node,position,parent)=>{
+      if(node.type.name!=='paragraph'||parent?.type.name!=='blockquote')return;
+      const text=node.textBetween(0,node.content.size,'','\n'),match=this.attributionPattern.exec(text);
+      if(!match||!match[1])return;
+      const from=position+1+match.index+match[0].lastIndexOf(match[1]);
+      const to=position+1+node.content.size;
+      if(from<to)decorations.push(Decoration.inline(from,to,{class:'rich-quote-attribution'}));
+    });
+    return DecorationSet.create(state.doc,decorations);
+  }
+}
 
 const props=withDefaults(defineProps<{
   modelValue:string;
@@ -103,6 +126,38 @@ const linkRequest=ref<RichLinkRequest>({mode:'create',href:'',label:'',left:8,to
 const uiState=ref<RichEditorUiState>({active:{},styleLabel:'Normal text',selectedText:'',selectionBox:null,blockTop:0,canUndo:false,canRedo:false});
 const candidateFactory=new RichFileLinkCandidateFactory();
 const linkCandidates=computed<readonly RichLinkCandidate[]>(()=>candidateFactory.create(props.filePath,props.files));
+const quoteAttributions=new RichQuoteAttributionDecorations();
+class RichHiddenTitleGuard{
+  // The shell shows the document's leading H1 as the paper title and hides it in the editor body.
+  // Keep the caret and Backspace out of that hidden heading so body text never merges into the title.
+  handleKeyDown(view:EditorView,event:KeyboardEvent):boolean{
+    if(!['Backspace','ArrowUp','ArrowLeft'].includes(event.key)||event.shiftKey||event.altKey||event.metaKey||event.ctrlKey)return false;
+    if(!view.dom.closest('.has-markdown-heading'))return false;
+    const titleIndex=this.hiddenTitleIndex(view.state);
+    if(titleIndex===undefined)return false;
+    const {selection}=view.state;
+    if(!selection.empty)return false;
+    const $from=selection.$from;
+    if($from.index(0)!==titleIndex+1)return false;
+    const firstTextblock=$from.start()-$from.start(1)===$from.depth-1;
+    if(!firstTextblock)return false;
+    if(event.key==='ArrowUp')return view.endOfTextblock('up');
+    if(event.key==='ArrowLeft')return $from.parentOffset===0;
+    return $from.parentOffset===0&&$from.depth===1;
+  }
+
+  private hiddenTitleIndex(state:EditorState):number|undefined{
+    for(let index=0;index<state.doc.childCount;index+=1){
+      const child=state.doc.child(index);
+      if(child.type.name==='frontMatter')continue;
+      return child.type.name==='heading'&&Number(child.attrs.level)===1?index:undefined;
+    }
+    return undefined;
+  }
+}
+
+const hiddenTitleGuard=new RichHiddenTitleGuard();
+
 let localCollaboration:RichLocalCollaboration|undefined;
 let session:RichDocumentSession|undefined;
 
@@ -158,12 +213,18 @@ function createSession():void{
   };
   session=new RichDocumentSession(new RichDocumentEngine(new RichMarkdownSchemaFactory().create()),binding,sourceValue.value,props.readOnly,callbacks);
   session.mount(pmHost.value);
+  refreshEditorDecorations();
+}
+
+function refreshEditorDecorations():void{
+  session?.editorView?.setProps({decorations:state=>quoteAttributions.create(state,linkOpen.value),handleKeyDown:(view,event)=>hiddenTitleGuard.handleKeyDown(view,event)});
 }
 
 onMounted(createSession);
 watch(()=>props.modelValue,value=>{if(value!==sourceValue.value)lineEndingInfo=documentLineEndings.inspect(value);sourceValue.value=value;if(!props.live)session?.syncExternalSource(localCollaboration?.toEditor(value)??value)});
 watch(()=>props.live,async()=>{await nextTick();sourceGeneration.value+=1;createSession()});
 watch(()=>props.readOnly,value=>session?.setReadOnly(value));
+watch(linkOpen,refreshEditorDecorations);
 watch(()=>props.files,()=>undefined);
 onBeforeUnmount(()=>{session?.destroy();localCollaboration?.destroy()});
 
@@ -230,6 +291,21 @@ function toggleSource():void{
 function closePopups():void{closeBlockMenu(blockMenu.value?.queryText()??'');linkOpen.value=false;contextMenuOpen.value=false}
 function closeLink():void{linkOpen.value=false;pendingImage.value=false}
 function updateLinkLabel(label:string):void{linkRequest.value={...linkRequest.value,label}}
+
+function updateDocumentTitle(title:string):void{
+  const view=session?.editorView;
+  if(!view)return;
+  let headingPosition:number|undefined;
+  view.state.doc.descendants((node,position)=>{
+    if(node.type.name==='heading'&&Number(node.attrs.level)===1){headingPosition=position;return false}
+    return headingPosition===undefined;
+  });
+  if(headingPosition===undefined)return;
+  const heading=view.state.doc.nodeAt(headingPosition);
+  if(!heading)return;
+  const start=headingPosition+1,end=headingPosition+heading.nodeSize-1;
+  view.dispatch(view.state.tr.insertText(title.replace(/\s+/g,' ').trim(),start,end));
+}
 
 function editSourceRange(range:RichSourceRange):void{
   const currentRange=session?.resolveCurrentSourceRange(range)??range;
@@ -306,7 +382,7 @@ function revealProperties():void{
   else{sourceMode.value=true;sourceGeneration.value+=1;closePopups()}
 }
 
-defineExpose({addProperty,revealProperties,sourceMode});
+defineExpose({addProperty,revealProperties,updateDocumentTitle,sourceMode});
 </script>
 
 <style scoped>
@@ -318,23 +394,29 @@ defineExpose({addProperty,revealProperties,sourceMode});
 .rich-prose-host :deep(.ProseMirror p){margin:0 0 12px}.rich-prose-host :deep(.ProseMirror h1){margin:30px 0 10px;font-size:30px;line-height:1.25;letter-spacing:-.01em}.rich-prose-host :deep(.ProseMirror h2){margin:28px 0 8px;font-size:23px;font-weight:650;line-height:1.3;letter-spacing:-.01em}.rich-prose-host :deep(.ProseMirror h3){margin:22px 0 6px;font-size:18px;line-height:1.35}.rich-prose-host :deep(.ProseMirror h4),.rich-prose-host :deep(.ProseMirror h5),.rich-prose-host :deep(.ProseMirror h6){margin:18px 0 6px;font-size:15px;line-height:1.4}
 .rich-prose-host :deep(.ProseMirror a){color:var(--text-link,var(--accent-primary-hover));text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--text-link,var(--accent-primary-hover)) 40%,transparent);text-underline-offset:3px;cursor:pointer}.rich-prose-host :deep(.ProseMirror code){padding:1px 5px;border:1px solid var(--editor-line,var(--border-default));border-radius:5px;background:var(--bg-surface-alt);font:400 .86em/1.5 var(--font-mono,ui-monospace,monospace)}.rich-prose-host :deep(.ProseMirror pre){overflow:auto;padding:12px 14px;border:1px solid var(--editor-line,var(--border-default));border-radius:9px;background:var(--bg-surface-alt);font:400 13px/1.55 var(--font-mono,ui-monospace,monospace)}
 .rich-prose-host :deep(.ProseMirror blockquote){margin:16px 0;padding:2px 0 2px 16px;border-left:3px solid var(--border-strong,#cbd5e1);color:var(--editor-muted,var(--text-secondary))}.rich-prose-host :deep(.ProseMirror blockquote p){margin:0}.rich-prose-host :deep(.ProseMirror blockquote p+p){margin-top:4px;color:var(--editor-dim,var(--text-muted));font-size:12px;line-height:1.5}.rich-prose-host :deep(.ProseMirror ul),.rich-prose-host :deep(.ProseMirror ol){margin:0 0 12px;padding-left:24px}.rich-prose-host :deep(.ProseMirror li){margin:3px 0;line-height:1.85}.rich-prose-host :deep(.ProseMirror li::marker){color:var(--editor-dim,var(--text-muted))}.rich-prose-host :deep(.ProseMirror hr){margin:18px 0;border:0;border-top:1px solid var(--editor-line,var(--border-default))}
-.rich-prose-host :deep(.rich-task-item){display:flex;align-items:flex-start;gap:10px;list-style:none;margin:3px 0 3px -24px;line-height:1.85}.rich-prose-host :deep(.rich-task-checkbox){display:grid;place-items:center;flex:none;width:17px;height:17px;margin-top:5px;padding:0;border:1.5px solid var(--border-strong,#cbd5e1);border-radius:5px;background:var(--bg-page,#fff);color:#fff;font-size:12px;line-height:1;cursor:pointer}.rich-prose-host :deep(.rich-task-checkbox.checked){border-color:var(--editor-accent,var(--accent-primary));background:var(--editor-accent,var(--accent-primary))}.rich-prose-host :deep(.rich-task-item.done .rich-task-content){color:var(--editor-dim,var(--text-muted));text-decoration:line-through;text-decoration-color:var(--border-strong,#cbd5e1)}.rich-prose-host :deep(.rich-task-content){flex:1;min-width:0}.rich-prose-host :deep(.rich-task-content>p){margin:0}
-.rich-prose-host :deep(.rich-table-wrap){position:relative;overflow-x:auto;margin:14px -26px 18px -14px;padding:56px 26px 26px 14px}.rich-prose-host :deep(.rich-table-controls-host){opacity:0;visibility:hidden;pointer-events:none;transition:opacity 120ms ease,visibility 120ms ease}.rich-prose-host :deep(.rich-table-wrap:hover .rich-table-controls-host),.rich-prose-host :deep(.rich-table-wrap:focus-within .rich-table-controls-host),.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table-controls-host){opacity:1;visibility:visible;pointer-events:auto}.rich-prose-host :deep(.rich-table){width:100%;min-width:480px;border:1px solid var(--editor-line,var(--border-default));border-collapse:separate;border-spacing:0;border-radius:10px;background:var(--bg-page,#fff);font-size:14px}.rich-prose-host :deep(.rich-table th),.rich-prose-host :deep(.rich-table td){position:relative;padding:8px 12px;border-right:1px solid var(--editor-line,var(--border-default));border-bottom:1px solid var(--editor-line,var(--border-default));text-align:left;vertical-align:top;outline:none}.rich-prose-host :deep(.rich-table th){background:var(--bg-surface-alt);color:var(--editor-muted,var(--text-secondary));font-size:12px;font-weight:600}.rich-prose-host :deep(.rich-table tr:last-child td){border-bottom:0}.rich-prose-host :deep(.rich-table th:last-child),.rich-prose-host :deep(.rich-table td:last-child){border-right:0}.rich-prose-host :deep(.rich-table tr:first-child th:first-child){border-top-left-radius:9px}.rich-prose-host :deep(.rich-table tr:first-child th:last-child){border-top-right-radius:9px}.rich-prose-host :deep(.rich-table tr:last-child td:first-child){border-bottom-left-radius:9px}.rich-prose-host :deep(.rich-table tr:last-child td:last-child){border-bottom-right-radius:9px}
-.rich-prose-host :deep(.rich-table-wrap){padding-top:64px;padding-bottom:30px}
+.rich-prose-host :deep(.rich-task-item){display:flex;align-items:flex-start;gap:10px;list-style:none;margin:1.5px 0 1.5px -56px;line-height:1.65}.rich-prose-host :deep(.rich-task-checkbox){display:grid;place-items:center;flex:none;width:17px;height:17px;margin-top:4px;padding:0;border:1.5px solid var(--border-strong,#cbd5e1);border-radius:5px;background:var(--editor-card,var(--bg-surface));color:#fff;font-size:12px;line-height:1;cursor:pointer}.rich-prose-host :deep(.rich-task-checkbox.checked){border-color:var(--editor-accent,var(--accent-primary));background:var(--editor-accent,var(--accent-primary))}.rich-prose-host :deep(.rich-task-item.done .rich-task-content){color:var(--editor-dim,var(--text-muted));text-decoration:line-through;text-decoration-color:var(--border-strong,#cbd5e1)}.rich-prose-host :deep(.rich-task-content){flex:1;min-width:0}.rich-prose-host :deep(.rich-task-content>p){margin:0}
+.rich-prose-host :deep(.ProseMirror li){margin:1.5px 0;line-height:1.65}.rich-prose-host :deep(.ProseMirror li>p){margin:0}
+.rich-prose-host :deep(.ProseMirror li.rich-task-item){margin-left:-56px}
+.rich-prose-host :deep(.rich-table-wrap){position:relative;overflow-x:auto;margin:14px -26px 18px -26px;padding:56px 26px 58px 26px}.rich-prose-host :deep(.rich-table-controls-host){opacity:0;visibility:hidden;pointer-events:none;transition:opacity 120ms ease,visibility 120ms ease}.rich-prose-host :deep(.rich-table-wrap:hover .rich-table-controls-host),.rich-prose-host :deep(.rich-table-wrap:focus-within .rich-table-controls-host),.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table-controls-host){opacity:1;visibility:visible;pointer-events:auto}.rich-prose-host :deep(.rich-table){width:100%;min-width:480px;border:1px solid var(--editor-line,var(--border-default));border-collapse:separate;border-spacing:0;border-radius:10px;background:var(--editor-card,var(--bg-surface));font-size:14px}.rich-prose-host :deep(.rich-table th),.rich-prose-host :deep(.rich-table td){position:relative;padding:8px 12px;border-right:1px solid var(--editor-line,var(--border-default));border-bottom:1px solid var(--editor-line,var(--border-default));text-align:left;vertical-align:top;outline:none}.rich-prose-host :deep(.rich-table th){background:var(--bg-surface-alt);color:var(--editor-muted,var(--text-secondary));font-size:12px;font-weight:600}.rich-prose-host :deep(.rich-table tr:last-child td){border-bottom:0}.rich-prose-host :deep(.rich-table th:last-child),.rich-prose-host :deep(.rich-table td:last-child){border-right:0}.rich-prose-host :deep(.rich-table tr:first-child th:first-child){border-top-left-radius:9px}.rich-prose-host :deep(.rich-table tr:first-child th:last-child){border-top-right-radius:9px}.rich-prose-host :deep(.rich-table tr:last-child td:first-child){border-bottom-left-radius:9px}.rich-prose-host :deep(.rich-table tr:last-child td:last-child){border-bottom-right-radius:9px}
+.rich-prose-host :deep(.rich-table-wrap){padding-top:64px;padding-bottom:58px}
 .rich-prose-host :deep(.rich-table-affordances-host){position:absolute;inset:0;z-index:31;opacity:0;visibility:hidden;pointer-events:none;transition:opacity 120ms ease,visibility 120ms ease}
 .rich-prose-host :deep(.rich-table-wrap:hover .rich-table-affordances-host),.rich-prose-host :deep(.rich-table-wrap:focus-within .rich-table-affordances-host),.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table-affordances-host){opacity:1;visibility:visible;pointer-events:none}
 .rich-prose-host :deep(.rich-table-add-row),.rich-prose-host :deep(.rich-table-add-column){position:absolute;display:grid;place-items:center;padding:0;border:1px dashed var(--border-strong,#cbd5e1);border-radius:6px;background:transparent;color:var(--editor-dim,var(--text-muted));font:500 15px/1 var(--font-body,system-ui,sans-serif);cursor:pointer;pointer-events:auto}
-.rich-prose-host :deep(.rich-table-add-row){left:14px;right:26px;bottom:4px;height:18px}
-.rich-prose-host :deep(.rich-table-add-column){top:64px;right:4px;bottom:30px;width:18px}
+.rich-prose-host :deep(.rich-table-add-row){left:26px;right:26px;bottom:36px;height:18px}
+.rich-prose-host :deep(.rich-table-add-column){top:64px;right:4px;bottom:58px;width:18px}
 .rich-prose-host :deep(.rich-table-add-row:hover),.rich-prose-host :deep(.rich-table-add-column:hover){border-color:var(--editor-accent,var(--accent-primary));background:var(--editor-accent-soft,var(--bg-info));color:var(--editor-accent,var(--accent-primary-hover))}
 .rich-prose-host :deep(.rich-table-add-row:disabled),.rich-prose-host :deep(.rich-table-add-column:disabled){opacity:.38;cursor:default}
-.rich-prose-host :deep(.rich-table-tab-hint){position:absolute;top:14px;right:26px;display:flex;align-items:center;gap:6px;padding:3px 8px;border-radius:7px;background:var(--editor-text,var(--text-primary));color:var(--editor-paper,var(--bg-page));font-size:11.5px;line-height:1.3;white-space:nowrap}
+.rich-prose-host :deep(.rich-table-tab-hint){position:absolute;right:26px;bottom:8px;display:flex;align-items:center;gap:6px;padding:3px 8px;border-radius:7px;background:var(--editor-text,var(--text-primary));color:var(--editor-paper,var(--bg-page));font-size:11.5px;line-height:1.3;white-space:nowrap}
 .rich-prose-host :deep(.rich-table-tab-hint kbd){padding:1px 5px;border:1px solid color-mix(in srgb,var(--editor-paper,var(--bg-page)) 35%,transparent);border-radius:5px;background:transparent;color:inherit;font:10.5px var(--font-mono,monospace)}
 .rich-prose-host :deep(.rich-table tr>:first-child::before){position:absolute;top:50%;left:-23px;transform:translateY(-50%);content:"⋮⋮";color:var(--editor-dim,var(--text-muted));font-size:12px;letter-spacing:-4px;opacity:0;pointer-events:none}
 .rich-prose-host :deep(.rich-table tr:first-child>td::after),.rich-prose-host :deep(.rich-table tr:first-child>th::after){position:absolute;top:-20px;left:50%;transform:translateX(-50%) rotate(90deg);content:"⋮⋮";color:var(--editor-dim,var(--text-muted));font-size:12px;letter-spacing:-4px;opacity:0;pointer-events:none}
 .rich-prose-host :deep(.rich-table-wrap:hover .rich-table tr>:first-child::before),.rich-prose-host :deep(.rich-table-wrap:focus-within .rich-table tr>:first-child::before),.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table tr>:first-child::before),.rich-prose-host :deep(.rich-table-wrap:hover .rich-table tr:first-child>td::after),.rich-prose-host :deep(.rich-table-wrap:hover .rich-table tr:first-child>th::after),.rich-prose-host :deep(.rich-table-wrap:focus-within .rich-table tr:first-child>td::after),.rich-prose-host :deep(.rich-table-wrap:focus-within .rich-table tr:first-child>th::after),.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table tr:first-child>td::after),.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table tr:first-child>th::after){opacity:1}
-.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table .rich-cell-column-selected){background:color-mix(in srgb,var(--editor-accent,var(--accent-primary)) 5%,var(--bg-page,#fff))!important}
-.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table .rich-cell-focused){box-shadow:inset 0 0 0 2px var(--editor-accent,var(--accent-primary));background:color-mix(in srgb,var(--editor-accent,var(--accent-primary)) 7%,var(--bg-page,#fff))!important}
+.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table .rich-cell-column-selected){background:color-mix(in srgb,var(--editor-accent,var(--accent-primary)) 5%,var(--editor-card,var(--bg-surface)))!important}
+.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table .rich-cell-focused){box-shadow:inset 0 0 0 2px var(--editor-accent,var(--accent-primary));background:color-mix(in srgb,var(--editor-accent,var(--accent-primary)) 7%,var(--editor-card,var(--bg-surface)))!important}
+.rich-prose-host :deep(.rich-table td.rich-status-done::before),.rich-prose-host :deep(.rich-table td.rich-status-review::before),.rich-prose-host :deep(.rich-table td.rich-status-open::before),.rich-prose-host :deep(.rich-table td.rich-status-not-started::before){display:inline-block;width:7px;height:7px;margin:0 6px 1px 0;border-radius:50%;background:var(--editor-dim,var(--text-muted));content:"";vertical-align:middle}.rich-prose-host :deep(.rich-table td.rich-status-done::before){background:var(--status-success,#16a34a)}.rich-prose-host :deep(.rich-table td.rich-status-review::before),.rich-prose-host :deep(.rich-table td.rich-status-not-started::before){background:var(--status-warning,#d97706)}.rich-prose-host :deep(.rich-table td.rich-status-open::before){background:var(--status-error,#dc2626)}
+.rich-prose-host :deep(.rich-quote-attribution){display:block;margin-top:4px;color:var(--editor-dim,var(--text-muted));font-size:12.5px;line-height:1.5}
+.rich-prose-host :deep(.rich-link-selection){background:color-mix(in srgb,var(--editor-accent,var(--accent-primary)) 26%,transparent);border-radius:2px}
+.rich-markdown-editor.link-open .rich-prose-host :deep(.ProseMirror ::selection){background:color-mix(in srgb,var(--editor-accent,var(--accent-primary)) 26%,transparent)}
 .rich-prose-host :deep(.rich-opaque-chip){display:inline-flex;align-items:center;gap:8px;max-width:100%;margin:4px 0;padding:5px 9px;border:1px solid var(--editor-line,var(--border-default));border-radius:9px;background:var(--editor-card,var(--bg-surface));color:var(--editor-muted,var(--text-secondary));font-size:12px}.rich-prose-host :deep(.rich-opaque-chip button){border:0;border-radius:6px;background:transparent;color:var(--editor-accent,var(--accent-primary));font:600 11.5px var(--font-body,inherit);cursor:pointer}.rich-prose-host :deep(.rich-opaque-chip button:hover){background:var(--editor-accent-soft,var(--bg-info))}
 .rich-prose-host :deep(.rich-opaque-card){display:flex;align-items:center;justify-content:space-between;width:100%;padding:10px 12px}.rich-prose-host :deep(.rich-opaque-label){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rich-context-menu{position:absolute;z-index:38;display:grid;min-width:180px;padding:5px;border:1px solid var(--editor-line,var(--border-default));border-radius:10px;background:var(--editor-card,var(--bg-surface));box-shadow:0 1px 2px color-mix(in srgb,var(--editor-text,var(--text-primary)) 6%,transparent),0 16px 40px color-mix(in srgb,var(--editor-text,var(--text-primary)) 14%,transparent);color:var(--editor-text,var(--text-primary));font:500 12.5px var(--font-body,inherit)}.rich-context-menu button{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:7px 9px;border:0;border-radius:7px;background:transparent;color:inherit;text-align:left;cursor:pointer}.rich-context-menu button:hover:not(:disabled){background:var(--editor-accent-soft,var(--bg-info))}.rich-context-menu button:disabled{opacity:.4;cursor:default}.rich-context-menu kbd{color:var(--editor-dim,var(--text-muted));font:10.5px var(--font-mono,monospace)}
@@ -342,6 +424,6 @@ defineExpose({addProperty,revealProperties,sourceMode});
 .rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td){background:var(--bg-surface-alt);color:var(--editor-muted,var(--text-secondary));font-size:12px;font-weight:600}
 .rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td:first-child){border-top-left-radius:9px}
 .rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td:last-child){border-top-right-radius:9px}
-@media(max-width:900px){.rich-editor-canvas{padding:0 0 18px}.rich-prose-host :deep(.rich-table-wrap){margin-right:-12px;margin-left:-12px;padding-right:12px;padding-left:12px}}
-@media(max-width:640px){.rich-prose-host :deep(.rich-table-wrap){margin-right:-20px;margin-left:-20px;padding-right:20px;padding-left:20px}}
+@media(max-width:900px){.rich-editor-canvas{padding:0 0 18px}.rich-prose-host :deep(.rich-table-wrap){margin-right:-12px;margin-left:-26px;padding-right:12px;padding-left:26px}}
+@media(max-width:640px){.rich-prose-host :deep(.rich-table-wrap){margin-right:-20px;margin-left:-40px;padding-right:20px;padding-left:40px}.rich-prose-host :deep(.rich-table-controls){left:40px;max-width:calc(100% - 48px)}.rich-prose-host :deep(.rich-table-add-row){left:40px}}
 </style>

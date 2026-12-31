@@ -88,7 +88,7 @@ defineExpose({ selectRange });
 .editing-area{min-height:420px}
 .source-only{display:block;box-sizing:border-box;width:100%;min-height:420px;padding:0;border:0;outline:0;resize:vertical;background:transparent;color:var(--text-primary);font:14.5px/1.8 var(--font-mono);white-space:pre;overflow:auto}
 .line-ending-notice{margin:0 0 10px;padding:8px 10px;border-radius:7px;background:var(--bg-info);color:var(--text-secondary);font-size:12px}
-.markdown-source-shell .editing-area{box-sizing:border-box;height:min(70vh,820px);min-height:420px;overflow:hidden;border:1px solid var(--border-default);border-radius:12px;background:var(--bg-page)}
+.markdown-source-shell .editing-area{box-sizing:border-box;height:min(70vh,820px);min-height:420px;overflow:hidden;border:1px solid var(--border-default);border-radius:12px;background:var(--editor-source-paper,var(--editor-card,var(--bg-surface)))}
 .markdown-source-shell .editing-area :deep(.cm-editor){height:100%;background:transparent}
 .markdown-source-shell .editing-area :deep(.cm-scroller){overflow:auto!important}
 .markdown-source-shell .editing-area :deep(.cm-content){padding:12px 0 48px}

@@ -208,8 +208,8 @@ defineExpose({ flushPendingSnapshot, toggleWrap, formatDocument, canFormat, wrap
 </script>
 
 <style scoped>
-.code-area{display:flex;min-height:420px;flex-direction:column;gap:10px}
-.code-editor-host{height:min(70vh,820px);min-height:420px;overflow:hidden;border:1px solid var(--border-default);border-radius:12px;background:var(--bg-page)}
+.code-area{box-sizing:border-box;display:flex;min-height:420px;flex-direction:column;gap:10px;width:min(980px,calc(100% - 44px));margin:0 auto}
+.code-editor-host{height:min(70vh,820px);min-height:420px;overflow:hidden;border:1px solid var(--border-default);border-radius:12px;background:var(--editor-source-paper,var(--editor-card,var(--bg-surface)))}
 .code-editor-host :deep(.cm-editor){height:100%;background:transparent}
 .code-editor-host :deep(.cm-scroller){overflow:auto!important}
 .code-editor-host :deep(.cm-content){padding:14px 0 48px}
@@ -217,6 +217,6 @@ defineExpose({ flushPendingSnapshot, toggleWrap, formatDocument, canFormat, wrap
 .warning-icon{display:grid;width:16px;height:16px;flex:none;place-items:center;border:1px solid currentColor;border-radius:50%;font-size:11px;font-weight:700}
 .validation-detail{flex:1;min-width:0;color:var(--text-secondary)}
 .validation-detail b{color:var(--text-primary);font-weight:600}
-.validation-action{flex:none;padding:5px 9px;border:1px solid var(--border-default);border-radius:7px;background:var(--bg-page);color:var(--text-primary);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.validation-action{flex:none;padding:5px 9px;border:1px solid var(--border-default);border-radius:7px;background:var(--editor-source-paper,var(--editor-card,var(--bg-surface)));color:var(--text-primary);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
 .validation-action:hover{border-color:var(--border-warning);background:var(--bg-surface)}
 </style>
