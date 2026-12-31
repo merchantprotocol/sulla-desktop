@@ -142,6 +142,16 @@
       :apply-operations="controller.applyDatabaseOperations.bind(controller)"
       @select="selectDatabaseView"
     />
+    <SheetDbConnectedPageView
+      v-if="databaseTableActive && controller.sheetDatabase && props.documentFile.collectionId"
+      :data-source="filesDataSource"
+      :database="controller.sheetDatabase"
+      :sheet-id="state.activeSheetId"
+      :revision="state.databaseRevision"
+      :collection-id="props.documentFile.collectionId"
+      :committed-revision="committedRevision"
+      @grant-updated="savePageGrant"
+    />
 
     <div class="spreadsheet-grid-frame" :class="{ 'spreadsheet-database-mode':databaseTableActive }" @wheel.capture="onGridWheel">
       <div ref="gridRoot" class="spreadsheet-grid" />
@@ -237,6 +247,8 @@ import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetC
 import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
 import { registerBrowserTabCloseGuard } from '@pkg/composables/useBrowserTabs';
 import { SpreadsheetEditorController } from './SpreadsheetEditorController';
+import { DesktopFilesDataSource } from '../DesktopFilesDataSource';
+import SheetDbConnectedPageView from '../sheet-pages/SheetDbConnectedPageView.vue';
 import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvider';
 import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
 import { WorkbookSheetDatabaseOpener } from '@pkg/shared/spreadsheet/database/WorkbookSheetDatabaseOpener';
@@ -263,6 +275,7 @@ import type { SpreadsheetSortDirection } from './SpreadsheetSortFilterController
 import type { BrowserTab } from '@pkg/composables/useBrowserTabs';
 import type { SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
+import type { SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 const props = defineProps<{ tabId:string; documentFile:NonNullable<BrowserTab['documentFile']> }>();
 const gridRoot = ref<HTMLElement | null>(null);
@@ -282,6 +295,7 @@ const headerScrollLeft = ref(0);
 const gridWidth = ref(0);
 const gridHeaderTop = ref(0);
 const toastMessage = ref('');
+const committedRevision = ref(0);
 const chartTypes = [
   { value:'bar', label:'Bar' },
   { value:'line', label:'Line' },
@@ -305,6 +319,7 @@ let unregisterCloseGuard:(() => void) | undefined;
 let resizeObserver:ResizeObserver | undefined;
 let toastTimer:number | undefined;
 const databaseProvider = new SheetDatabaseProvider(new WorkbookSheetDatabaseOpener());
+const filesDataSource = new DesktopFilesDataSource();
 const databaseActorProvider = new SheetDatabaseActorProvider(async () => {
   try {
     const [account, savedName] = await Promise.all([
@@ -434,6 +449,10 @@ watch(() => state.value.activeSheetId, () => {
   closeDatabaseRow();
 });
 
+watch(() => state.value.save.versionId, (versionId, previousVersionId) => {
+  if (versionId && versionId !== previousVersionId) committedRevision.value += 1;
+}, { immediate:true });
+
 watch(() => state.value.databaseRevision, () => {
   const viewId = activeDatabaseViewId.value;
   if (viewId && !controller.sheetDatabase?.schema().views.some(view => view.id === viewId && view.sheetId === state.value.activeSheetId)) {
@@ -444,6 +463,12 @@ watch(() => state.value.databaseRevision, () => {
 function selectDatabaseView(viewId:string):void {
   activeDatabaseViewId.value = viewId;
   closeDatabaseRow();
+}
+
+function savePageGrant(grant:SheetDbPageGrant):void {
+  if (!controller.applyDatabaseOperations([{ op:'save-page-grant', grant }])) {
+    toastMessage.value = 'The page sharing update could not be saved to this workbook.';
+  }
 }
 
 function openDatabaseRow(sheetId:string, rowId:string):void {
