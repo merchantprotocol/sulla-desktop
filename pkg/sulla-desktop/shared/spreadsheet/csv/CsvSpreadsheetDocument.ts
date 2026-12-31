@@ -18,7 +18,7 @@ import type { CsvDelimiter, CsvFieldToken, CsvLineTerminator, CsvRowSpan } from 
 
 /** A logical column is stable while insertion/deletion changes its displayed index. */
 class CsvColumnReference {
-  constructor(readonly originalIndex: number | null) {}
+  constructor(readonly originalIndex: number | null, readonly insertedByColumnOperation = false) {}
 }
 
 interface CsvDocumentState {
@@ -328,7 +328,7 @@ export class CsvSpreadsheetDocument implements SpreadsheetDocument {
     }
 
     if (edit.op === 'insert-cols') {
-      const inserted = Array.from({ length: edit.count }, () => new CsvColumnReference(null));
+      const inserted = Array.from({ length: edit.count }, () => new CsvColumnReference(null, true));
       state.columns.splice(edit.index, 0, ...inserted);
 
       return;
@@ -390,6 +390,13 @@ export class CsvSpreadsheetDocument implements SpreadsheetDocument {
     }
 
     if (finalColumn < 0) finalColumn = 0;
+
+    // A blank inserted column immediately after this row's existing cells needs
+    // a trailing delimiter to survive a CSV round trip. Keep ragged rows ragged
+    // when an inserted column is farther to the right than their implicit blanks.
+    for (let index = finalColumn + 1; index < this.state.columns.length; index++) {
+      if (this.state.columns[index].insertedByColumnOperation && index === finalColumn + 1) finalColumn = index;
+    }
 
     for (let currentColumn = 0; currentColumn <= finalColumn; currentColumn++) {
       if (currentColumn > 0) writer.add(this.delimiterBytes);
