@@ -8,6 +8,8 @@
 import type { FilesIndexCoverage, FilesItem, FilesItemCapabilities, FilesPreview, FilesRetentionPolicy, FilesSnapshot, FilesVersion, FilesVersioningSettings } from './filesItemTypes';
 import type { FilesCollisionPolicy, FilesCrossCollectionCapability, FilesFolderSourceSnapshot, FilesFolderSummary, FilesOperationCapabilities, FilesOperationReceipt, FilesOperationRequest, FilesOperationRetry, FilesRevealResult, FilesTrashItem, FilesTrashPurgeResult, FilesTrashRestoreResult } from './filesOperationTypes';
 import type { FileAccessList, FileShare, FilesSaveRequest, FilesSaveSuccess, FolderShare, ShareActivity, ShareLink, ShareLinkOptions, SharePrincipalType } from './filesSharingTypes';
+import type { SheetDbPublicPageReceipt, SheetDbPublicPageRequest } from './sheet-pages/share/SheetDbPageShareTypes';
+import type { SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 export * from './filesItemTypes';
 export * from './filesOperationTypes';
@@ -136,6 +138,8 @@ export interface FilesDataSource {
   purgeTrashItem?(item:FilesTrashItem): Promise<FilesTrashPurgeResult>;
   trashFile(fileId:string): Promise<void>;
   createPublicLink?(fileId:string, options:ShareLinkOptions):Promise<ShareLink>;
+  publishSheetDbPage?(input:SheetDbPublicPageRequest):Promise<SheetDbPublicPageReceipt>;
+  unpublishSheetDbPage?(input:{ collectionId:string; grant:SheetDbPageGrant }):Promise<void>;
   updatePublicLink?(id:string, options:Partial<ShareLinkOptions>):Promise<ShareLink>;
   listPublicLinks?():Promise<ShareLink[]>;
   revokePublicLink?(id:string):Promise<void>;

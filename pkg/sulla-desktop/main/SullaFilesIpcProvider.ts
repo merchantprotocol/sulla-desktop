@@ -13,6 +13,7 @@ import { SullaFilesIpcNativeSourceHandlers } from './SullaFilesIpcNativeSourceHa
 import { SullaFilesIpcOpenedCopyService } from './SullaFilesIpcOpenedCopyService';
 import { SullaFilesIpcOperationHandlers } from './SullaFilesIpcOperationHandlers';
 import { SullaFilesIpcSpreadsheetHandlers } from './SullaFilesIpcSpreadsheetHandlers';
+import { SheetDbPublicPageIpcHandlers } from './sheetdb/publish/SheetDbPublicPageIpcHandlers';
 import { FilesPreviewFolderIndexCache } from './FilesPreviewFolderIndexCache';
 import { FilesPreviewTokenRegistry } from './FilesPreviewTokenRegistry';
 import { SullaFilesIpcPreviewService, type FilesAppPreviewSessionLookup } from './SullaFilesIpcPreviewService';
@@ -158,6 +159,7 @@ export class SullaFilesIpcProvider {
     sharing.register(ipc);
     references.registerChat(ipc);
     sharing.registerLinks(ipc);
+    new SheetDbPublicPageIpcHandlers(client, () => services.linkService()).register(ipc);
     settings.registerRoots(ipc);
     settings.registerBackups(ipc);
     browse.registerFolders(ipc);

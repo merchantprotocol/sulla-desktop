@@ -11,6 +11,8 @@ import { DesktopFilesRecordMapper, type DesktopOperationCapabilities } from './D
 
 import type { FileAccessList, FilesDetail, FileShare, FilesFolderSourceSnapshot, FilesItem, FilesOperationCapabilities, FilesOperationReceipt, FilesOperationRequest, FilesOperationRetry, FilesRetentionPolicy, FilesRevealResult, FilesSaveConflict, FilesSaveRequest, FilesSaveSuccess, FilesTrashItem, FilesTrashPurgeResult, FilesTrashRestoreResult, FilesVersioningSettings, FolderShare, ShareActivity, ShareLink, ShareLinkOptions, SharePrincipalType } from './types';
 import { webUtils, type IpcRendererEvent } from 'electron';
+import type { SheetDbPublicPageReceipt, SheetDbPublicPageRequest } from './sheet-pages/share/SheetDbPageShareTypes';
+import type { SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 /**
  * The stateless Files IPC commands behind DesktopFilesDataSource: each method forwards one request
@@ -135,6 +137,14 @@ export abstract class DesktopFilesIpcCommands {
   residencyStatus(fileId:string):Promise<{ desiredState:'local' | 'online-only'; state:string; lastError:string | null }> { return this.ipc.invoke('files-ui:residency-status', { fileId }) }
   createPublicLink(fileId:string, options:ShareLinkOptions):Promise<ShareLink> {
     return this.ipc.invoke('files-ui:create-link', { fileId, ...options });
+  }
+
+  publishSheetDbPage(input:SheetDbPublicPageRequest):Promise<SheetDbPublicPageReceipt> {
+    return this.ipc.invoke('files-ui:publish-sheet-page', input);
+  }
+
+  unpublishSheetDbPage(input:{ collectionId:string; grant:SheetDbPageGrant }):Promise<void> {
+    return this.ipc.invoke('files-ui:revoke-sheet-page', input);
   }
 
   createOrgCollection(input:{ orgId?:string; orgName?:string; name:string }):Promise<{ collectionId:string; path:string }> {
