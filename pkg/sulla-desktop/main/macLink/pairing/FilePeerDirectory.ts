@@ -238,11 +238,6 @@ export class FilePeerDirectory implements PeerDirectory {
       if (typeof grants.useThisMac === 'boolean' && typeof grants.thisMacCanUse === 'boolean') {
         return { useThisMac: grants.useThisMac, thisMacCanUse: grants.thisMacCanUse };
       }
-      // The draft branch used the v1.4 names. Translate once on load; only the v1.4a
-      // names are written back to disk or exposed to callers.
-      if (typeof grants.inbound === 'boolean' && typeof grants.outbound === 'boolean') {
-        return { useThisMac: grants.inbound, thisMacCanUse: grants.outbound };
-      }
     }
     return trustSource === 'lan-accepted'
       ? { useThisMac: true, thisMacCanUse: false }

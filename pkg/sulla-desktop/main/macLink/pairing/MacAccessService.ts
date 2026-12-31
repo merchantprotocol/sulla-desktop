@@ -56,6 +56,7 @@ export class MacAccessService {
   private readonly requestDeviceRates = new Map<string, { startedAt: number; count: number }>();
   private readonly pollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly lastPollAt = new Map<string, number>();
+  private readonly incomingDecisions = new Set<string>();
   private readonly listeners = new Set<(event: MacAccessEvent) => void>();
   private readonly unsubscribeApprovals: () => void;
 
@@ -122,7 +123,6 @@ export class MacAccessService {
     const request = this.readRequest(input);
     if (!source || !this.isLanAddress(source) || !request) return { ok: false, reason: 'invalid', message: 'The Mac access request is invalid or did not arrive from the local network.' };
     const challenge = this.challenges.get(request.hostNonce);
-    this.challenges.delete(request.hostNonce);
     if (!challenge || challenge.expiresAt <= this.now() || challenge.sourceAddress !== source) {
       return { ok: false, reason: 'error', message: 'The one-time Mac access challenge expired or was already used.' };
     }
@@ -132,11 +132,17 @@ export class MacAccessService {
     }
 
     const hostDeviceId = await this.identity.deviceId();
-    if (request.deviceId === hostDeviceId) return { ok: false, reason: 'invalid', message: 'A Mac cannot request access to itself.' };
     const transcriptFields = { hostNonce: request.hostNonce, requesterNonce: request.requesterNonce, deviceId: request.deviceId, publicKey: request.publicKey, hostDeviceId };
     if (!this.protocol.verify(request.publicKey, MacAccessProtocol.request(transcriptFields), request.sig)) {
       return { ok: false, reason: 'invalid', message: 'The requesting Mac could not prove possession of its device key.' };
     }
+    // Verify before consuming the challenge, then re-check its identity to make
+    // simultaneous replays single-use without letting invalid proofs burn it.
+    if (this.challenges.get(request.hostNonce) !== challenge || challenge.expiresAt <= this.now() || challenge.sourceAddress !== source) {
+      return { ok: false, reason: 'error', message: 'The one-time Mac access challenge expired or was already used.' };
+    }
+    this.challenges.delete(request.hostNonce);
+    if (request.deviceId === hostDeviceId) return { ok: false, reason: 'invalid', message: 'A Mac cannot request access to itself.' };
 
     const existing = this.directory.get(request.deviceId);
     const storedNameMatch = this.directory.findByName?.(request.displayName);
@@ -236,43 +242,55 @@ export class MacAccessService {
   }
 
   async accept(deviceId: string): Promise<{ ok: boolean; reason?: string }> {
+    if (this.incomingDecisions.has(deviceId)) return { ok: false, reason: 'decision-in-progress' };
     const request = this.pending.incoming(deviceId);
     if (!request || request.state !== 'pending') return { ok: false, reason: 'pending-request-not-found' };
-    const existing = this.directory.get(deviceId);
-    if (existing && existing.publicKey !== request.publicKey) {
-      this.emit({ type: 'key-mismatch', deviceId, displayName: request.displayName, sourceAddress: request.sourceAddress,
-        expectedFingerprint: this.protocol.fingerprint(existing.publicKey), presentedFingerprint: request.keyFingerprint });
-      return { ok: false, reason: 'key-mismatch' };
-    }
-    const sameAccount = await this.isApprovedSameAccount(deviceId, request.publicKey);
-    const address = this.sourceEndpoint(request.sourceAddress);
-    if (!address) return { ok: false, reason: 'source-address-unavailable' };
-    const activeExisting = existing && !existing.revokedAt ? existing : undefined;
-    const grantSources = {
-      useThisMac: [...new Set([...(activeExisting?.grantSources.useThisMac ?? []), 'lan-accepted' as const, ...(sameAccount ? ['sulla-account' as const] : [])])],
-      thisMacCanUse: [...new Set([...(activeExisting?.grantSources.thisMacCanUse ?? []), ...(sameAccount ? ['sulla-account' as const] : [])])],
-    };
-    const record: PairedPeerRecord = {
-      deviceId,
-      name: request.displayName,
-      platform: this.currentPlatform(),
-      publicKey: request.publicKey,
-      keyFingerprint: request.keyFingerprint,
-      tailnetLogin: null,
-      pairingRoute: 'lan',
-      dnsName: request.sourceAddress.toLowerCase(),
-      httpsPort: this.auth.getConfig().localPort,
-      addresses: [address],
-      pairedAt: this.now(),
-      epoch: request.epoch,
-      trustSource: sameAccount ? 'sulla-account' : 'lan-accepted',
-      trustSources: [...new Set([...(activeExisting?.trustSources ?? []), 'lan-accepted' as const, ...(sameAccount ? ['sulla-account' as const] : [])])],
-      grants: { useThisMac: grantSources.useThisMac.length > 0, thisMacCanUse: grantSources.thisMacCanUse.length > 0 },
-      grantSources,
-      isOtherAccount: !sameAccount,
-    };
+    this.incomingDecisions.add(deviceId);
     try {
-      if (existing && !existing.revokedAt) await this.directory.update(deviceId, {
+      const existing = this.directory.get(deviceId);
+      if (existing && existing.publicKey !== request.publicKey) {
+        this.emit({ type: 'key-mismatch', deviceId, displayName: request.displayName, sourceAddress: request.sourceAddress,
+          expectedFingerprint: this.protocol.fingerprint(existing.publicKey), presentedFingerprint: request.keyFingerprint });
+        return { ok: false, reason: 'key-mismatch' };
+      }
+      const sameAccount = await this.isApprovedSameAccount(deviceId, request.publicKey);
+      const currentRequest = this.pending.incoming(deviceId);
+      if (!currentRequest || currentRequest.state !== 'pending' || currentRequest.publicKey !== request.publicKey) {
+        return { ok: false, reason: 'pending-request-not-found' };
+      }
+      const currentPeer = this.directory.get(deviceId);
+      if (currentPeer && currentPeer.publicKey !== currentRequest.publicKey) {
+        this.emit({ type: 'key-mismatch', deviceId, displayName: currentRequest.displayName, sourceAddress: currentRequest.sourceAddress,
+          expectedFingerprint: this.protocol.fingerprint(currentPeer.publicKey), presentedFingerprint: currentRequest.keyFingerprint });
+        return { ok: false, reason: 'key-mismatch' };
+      }
+      const address = this.sourceEndpoint(currentRequest.sourceAddress);
+      if (!address) return { ok: false, reason: 'source-address-unavailable' };
+      const activeExisting = currentPeer && !currentPeer.revokedAt ? currentPeer : undefined;
+      const grantSources = {
+        useThisMac: [...new Set([...(activeExisting?.grantSources.useThisMac ?? []), 'lan-accepted' as const, ...(sameAccount ? ['sulla-account' as const] : [])])],
+        thisMacCanUse: [...new Set([...(activeExisting?.grantSources.thisMacCanUse ?? []), ...(sameAccount ? ['sulla-account' as const] : [])])],
+      };
+      const record: PairedPeerRecord = {
+        deviceId,
+        name: currentRequest.displayName,
+        platform: this.currentPlatform(),
+        publicKey: currentRequest.publicKey,
+        keyFingerprint: currentRequest.keyFingerprint,
+        tailnetLogin: null,
+        pairingRoute: 'lan',
+        dnsName: currentRequest.sourceAddress.toLowerCase(),
+        httpsPort: this.auth.getConfig().localPort,
+        addresses: [address],
+        pairedAt: this.now(),
+        epoch: currentRequest.epoch,
+        trustSource: sameAccount ? 'sulla-account' : 'lan-accepted',
+        trustSources: [...new Set([...(activeExisting?.trustSources ?? []), 'lan-accepted' as const, ...(sameAccount ? ['sulla-account' as const] : [])])],
+        grants: { useThisMac: grantSources.useThisMac.length > 0, thisMacCanUse: grantSources.thisMacCanUse.length > 0 },
+        grantSources,
+        isOtherAccount: !sameAccount,
+      };
+      if (activeExisting) await this.directory.update(deviceId, {
         trustSource: record.trustSource, trustSources: record.trustSources,
         grants: record.grants, grantSources: record.grantSources, isOtherAccount: record.isOtherAccount, epoch: record.epoch,
       });
@@ -281,12 +299,20 @@ export class MacAccessService {
       return { ok: true };
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : 'could-not-pin-peer' };
+    } finally {
+      this.incomingDecisions.delete(deviceId);
     }
   }
 
   async reject(deviceId: string): Promise<{ ok: boolean }> {
-    const request = this.pending.rejectIncoming(deviceId);
-    return { ok: !!request };
+    if (this.incomingDecisions.has(deviceId)) return { ok: false };
+    this.incomingDecisions.add(deviceId);
+    try {
+      const request = this.pending.rejectIncoming(deviceId);
+      return { ok: !!request };
+    } finally {
+      this.incomingDecisions.delete(deviceId);
+    }
   }
 
   async requestAccess(address: string, displayName?: string): Promise<{ ok: boolean; deviceId?: string; fingerprint?: string; message?: string }> {
@@ -411,13 +437,19 @@ export class MacAccessService {
   }
 
   private async pinAcceptedHost(request: PendingPeerRequest): Promise<void> {
+    const priorPeer = this.directory.get(request.hostDeviceId);
+    if (priorPeer && priorPeer.publicKey !== request.hostPublicKey) {
+      this.emit({ type: 'key-mismatch', deviceId: request.hostDeviceId, displayName: request.displayName,
+        sourceAddress: request.targetAddress ?? '', expectedFingerprint: this.protocol.fingerprint(priorPeer.publicKey), presentedFingerprint: request.keyFingerprint });
+      return;
+    }
+    const sameAccount = await this.isApprovedSameAccount(request.hostDeviceId, request.hostPublicKey);
     const existing = this.directory.get(request.hostDeviceId);
     if (existing && existing.publicKey !== request.hostPublicKey) {
       this.emit({ type: 'key-mismatch', deviceId: request.hostDeviceId, displayName: request.displayName,
         sourceAddress: request.targetAddress ?? '', expectedFingerprint: this.protocol.fingerprint(existing.publicKey), presentedFingerprint: request.keyFingerprint });
       return;
     }
-    const sameAccount = await this.isApprovedSameAccount(request.hostDeviceId, request.hostPublicKey);
     const target = this.parseTarget(request.targetAddress ?? '');
     if (!target) return;
     const activeExisting = existing && !existing.revokedAt ? existing : undefined;
