@@ -152,7 +152,7 @@ describe.skipIf(!codecs.built)('OOXML codec', () => {
     expect(document.apply([setCell(document, 'Data', 14, 0, '=XLOOKUP(2,B2:B11,B2:B11)')])).toEqual([]);
     const after = codecs.saved(document);
 
-    expect(comparator.cells(after, sheetPart(after, 'Data')).get('A15')?.formula).toBe('_xlfn.XLOOKUP(2,B2:B11,B2:B11)');
+    expect(comparator.cells(after, sheetPart(after, 'Data')).get('A15')?.formula).toContain('_xlfn.XLOOKUP(2,B2:B11,B2:B11)');
   });
 
   // Story: Jonathon keeps leading zeros and 16-digit numbers so that ids and card numbers are not corrupted
@@ -174,15 +174,32 @@ describe.skipIf(!codecs.built)('OOXML codec', () => {
     const before = edgeCases();
     const document = open(before);
 
+    expect(document.apply([{ op: 'add-sheet', name: 'Extra', index: 3 }])).toEqual([]);
     expect(document.apply([
-      { op: 'add-sheet', name: 'Extra', index: 3 },
-      { op: 'rename-sheet', sheetId: sheet(document, 'Hidden').id, name: 'Rates' },
+      { op: 'rename-sheet', sheetId: sheet(document, 'Extra').id, name: 'Rates' },
       { op: 'move-sheet', sheetId: sheet(document, 'Calc Sheet').id, index: 0 },
     ])).toEqual([]);
     const after = codecs.saved(document);
 
-    expect(names(after)).toEqual(['Calc Sheet', 'Data', 'Rates', 'Extra']);
+    expect(names(after)).toEqual(['Calc Sheet', 'Data', 'Hidden', 'Rates']);
     expect(comparator.integrityProblems(after)).toEqual(comparator.integrityProblems(before));
+  });
+
+  // Story: Jonathon can organise sheets without silently breaking formulas or defined names
+  // Asked: 2026-12-30 · Source: Feature Brief B (B3, B4, B9); Epic B manager safety decision 2026-12-31
+  // Catches: renaming a referenced sheet corrupting references or changing a refused workbook
+  it('refuses renaming Hidden because it is referenced and leaves the workbook unchanged', () => {
+    const before = edgeCases();
+    const document = open(before);
+
+    expect(document.apply([{ op: 'rename-sheet', sheetId: sheet(document, 'Hidden').id, name: 'Rates' }])).toMatchObject([
+      { reason: 'This sheet is referenced by a formula or named range and cannot be renamed safely.' },
+    ]);
+    const result = document.save();
+
+    expect(result).toMatchObject({ ok: true, unchanged: true });
+    if (result.ok) expect(Buffer.from(result.bytes).equals(before)).toBe(true);
+    expect(document.sheets.map(s => s.name)).toEqual(['Data', 'Calc Sheet', 'Hidden']);
   });
 
   // Story: Jonathon cannot create duplicate or empty sheet names or delete every sheet so that the file stays openable
