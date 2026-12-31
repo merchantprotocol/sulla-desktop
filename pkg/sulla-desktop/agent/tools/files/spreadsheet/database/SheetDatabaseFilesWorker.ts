@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { SpreadsheetFilesWorker } from '../SpreadsheetFilesWorker';
 
 import type { ToolResponse } from '../../../base';
-import type { SheetDatabaseActor, SheetDbFilter, SheetDbOperation, SheetDbView } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
+import type { SheetDbActor, SheetDbFilter, SheetDbOperation, SheetDbView } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { AgentSheetDatabaseMutationResult } from '../SpreadsheetAgentService';
 
 export abstract class SheetDatabaseFilesWorker extends SpreadsheetFilesWorker {
@@ -21,7 +21,7 @@ export abstract class SheetDatabaseFilesWorker extends SpreadsheetFilesWorker {
     return versionId;
   }
 
-  protected actor():SheetDatabaseActor {
+  protected actor():SheetDbActor {
     const metadata = (this.state as any)?.metadata ?? {};
     const id = String(this.executionContext?.agent_id || metadata.agentId || metadata.wsChannel || 'agent').trim() || 'agent';
     const name = String(metadata.agentName || metadata.agent?.name || metadata.agentLabel || (id === 'agent' ? 'Sulla' : id)).trim() || 'Sulla';

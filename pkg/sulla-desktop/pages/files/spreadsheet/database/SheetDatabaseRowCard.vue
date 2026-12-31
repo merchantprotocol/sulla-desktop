@@ -53,7 +53,7 @@
             <div>
               <b>{{ entry.actor.name }}</b><small v-if="entry.actor.kind === 'agent'" class="database-agent-badge">Agent</small>
               <time :datetime="entry.at">{{ activityTime(entry.at) }}</time>
-              <p>{{ activityText(entry) }}</p>
+              <p>{{ activityPresenter.text(entry) }}</p>
             </div>
           </article>
         </aside>
@@ -67,6 +67,7 @@ import { computed, ref, watch } from 'vue';
 
 import SheetDatabaseCellEditor from './SheetDatabaseCellEditor.vue';
 import SheetDatabaseCellView from './SheetDatabaseCellView.vue';
+import { SheetDatabaseActivityPresenter } from './SheetDatabaseActivityPresenter';
 import { SheetDatabaseCellPresenter } from './SheetDatabaseCellPresenter';
 import { SheetDatabaseUiController } from './SheetDatabaseUiController';
 import { SheetViewColumnPolicy } from '../views/SheetViewColumnPolicy';
@@ -74,7 +75,6 @@ import { SheetViewColumnPolicy } from '../views/SheetViewColumnPolicy';
 import type {
   SheetDatabase,
   SheetDbActor,
-  SheetDbActivityEntry,
   SheetDbCellValue,
   SheetDbColumn,
   SheetDbOperation,
@@ -93,6 +93,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close:[] }>();
 const presenter = new SheetDatabaseCellPresenter();
+const activityPresenter = computed(() => new SheetDatabaseActivityPresenter(props.database, presenter));
 const columnPolicy = new SheetViewColumnPolicy();
 const activeSheetId = ref(props.sheetId);
 const activeRowId = ref(props.rowId);
@@ -149,16 +150,6 @@ function activityTime(at:string):string {
   return Number.isNaN(date.getTime()) ? at : new Intl.DateTimeFormat(undefined, { dateStyle:'medium', timeStyle:'short' }).format(date);
 }
 
-function activityText(entry:SheetDbActivityEntry):string {
-  const rawColumn = props.database.schema().tables.find(candidate => candidate.sheetId === entry.sheetId)?.columns.find(candidate => candidate.id === entry.columnId);
-  const label = rawColumn && columnPolicy.isVisible(rawColumn) ? rawColumn.name : 'row';
-  if (entry.action === 'schema') return `Changed the ${label} column.`;
-  if (entry.action === 'link') return `Linked ${label}${entry.after ? ` to ${entry.after}` : ''}.`;
-  if (entry.action === 'unlink') return `Unlinked ${label}${entry.before ? ` from ${entry.before}` : ''}.`;
-  if (entry.action === 'add-row') return 'Added this row.';
-  if (entry.action === 'delete-row') return 'Deleted this row.';
-  return `Changed ${label}${entry.before || entry.after ? ` · ${entry.before || '—'} → ${entry.after || '—'}` : ''}.`;
-}
 </script>
 
 <style scoped>

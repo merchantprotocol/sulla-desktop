@@ -39,6 +39,7 @@ export class FilesSheetDbCreatePageWorker extends SheetDatabaseFilesWorker {
       op:'save-page-grant',
       grant:{
         id:this.pageGrantId(),
+        pageFileId:'',
         pagePath,
         sheetId,
         access:input.access as 'read' | 'read-add' | 'read-write',

@@ -17,13 +17,13 @@
     <small v-if="presenter.isAgent(value)">Agent</small>
   </span>
   <span v-else-if="value?.type === 'link'" class="database-link-chips">
-    <button
+    <template
       v-for="(label, index) in value.labels"
       :key="value.rowIds[index] || label"
-      type="button"
-      class="database-link-chip"
-      @click.stop="emit('open-row', column.options.linkTargetSheetId || '', value.rowIds[index] || '')"
-    >↗ {{ label }}</button>
+    >
+      <span v-if="label.toLocaleLowerCase('en-US') === 'missing'" class="database-link-chip database-link-missing" role="status">⚠ missing</span>
+      <button v-else type="button" class="database-link-chip" @click.stop="emit('open-row', column.options.linkTargetSheetId || '', value.rowIds[index] || '')">↗ {{ label }}</button>
+    </template>
   </span>
   <span v-else-if="value?.type === 'files'" class="database-file-chips">
     <span v-for="path in value.paths" :key="path" class="database-file-chip" :title="path">▧ {{ path.split('/').at(-1) || path }}</span>
@@ -60,6 +60,7 @@ function statusStyle(optionId:string):Record<string, string> {
 .database-person-chip small{border-radius:999px;padding:2px 5px;color:var(--accent-primary);background:color-mix(in srgb,var(--accent-primary) 10%,var(--bg-surface));font-size:10px}
 .database-link-chips,.database-file-chips{display:flex;flex-wrap:wrap;gap:4px}
 .database-link-chip{border:1px solid var(--border-default);color:var(--text-primary);background:var(--bg-surface);cursor:pointer}
+.database-link-missing{color:var(--text-secondary);border-style:dashed;cursor:default}
 .database-link-chip:hover{border-color:var(--border-focus);background:var(--bg-surface-hover)}
 .database-file-chip{border:1px solid var(--border-default);color:var(--text-secondary);background:var(--bg-surface-hover)}
 .database-cell-link{color:var(--accent-primary);text-decoration:underline;text-underline-offset:2px}

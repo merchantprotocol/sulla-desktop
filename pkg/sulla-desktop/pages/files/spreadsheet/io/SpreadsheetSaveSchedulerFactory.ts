@@ -5,11 +5,11 @@
 
 import { SpreadsheetSaveScheduler } from './SpreadsheetSaveScheduler';
 
-import type { SpreadsheetFileGateway, SpreadsheetFileRef } from './SpreadsheetFileGateway';
+import type { SpreadsheetFileGateway, SpreadsheetFileRef, SpreadsheetSaveConflictResolver } from './SpreadsheetFileGateway';
 
 /** Creates the existing version-pinned save scheduler at the Files editor composition boundary. */
 export class SpreadsheetSaveSchedulerFactory {
-  create(gateway:SpreadsheetFileGateway, fileRef:SpreadsheetFileRef, baseVersionId:string):SpreadsheetSaveScheduler {
-    return new SpreadsheetSaveScheduler(gateway, fileRef, baseVersionId);
+  create(gateway:SpreadsheetFileGateway, fileRef:SpreadsheetFileRef, baseVersionId:string, conflictResolver?:SpreadsheetSaveConflictResolver):SpreadsheetSaveScheduler {
+    return new SpreadsheetSaveScheduler(gateway, fileRef, baseVersionId, 650, conflictResolver);
   }
 }

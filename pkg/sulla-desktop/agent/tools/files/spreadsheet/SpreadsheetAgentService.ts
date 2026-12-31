@@ -11,7 +11,7 @@ import { SpreadsheetA1RangeParser } from './SpreadsheetA1RangeParser';
 import type { SpreadsheetCell, SpreadsheetDocument, SpreadsheetEdit } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import { SHEET_DB_ACTIVITY_SHEET, SHEET_DB_ROW_ID_HEADER, SHEET_DB_SCHEMA_SHEET } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type {
-  SheetDatabaseActor,
+  SheetDbActor,
   SheetDbActivityEntry,
   SheetDbListOptions,
   SheetDbOperation,
@@ -74,6 +74,8 @@ export interface AgentSheetDatabaseMutationResult {
   version_id?:string;
   code?:'VERSION_CONFLICT';
   message?:string;
+  replayed_from_version_id?:string;
+  replayed_values?:Array<{ sheet_id:string; row_id:string; column_id:string; current_value:unknown; requested_value:unknown }>;
   results?:SheetDbResult[];
   activity:SheetDbActivityEntry[];
   page?:{ path:string; file_id?:string; version_id?:string };
@@ -183,50 +185,60 @@ export class SpreadsheetAgentService {
     input:unknown,
     baseVersionId:string,
     operations:readonly SheetDbOperation[],
-    actor:SheetDatabaseActor,
+    actor:SheetDbActor,
   ):Promise<AgentSheetDatabaseMutationResult> {
-    const metadata = await this.metadata(fileId, input);
-    const fileName = this.fileName(metadata, fileId);
-    const currentVersion = this.versionId(metadata);
-    if (currentVersion !== baseVersionId) return this.databaseConflict(fileId, fileName, baseVersionId, currentVersion);
+    const firstMetadata = await this.metadata(fileId, input);
+    const fileName = this.fileName(firstMetadata, fileId);
+    let currentVersion = this.versionId(firstMetadata);
+    let replayedFrom:string | undefined;
+    let replayedValues:AgentSheetDatabaseMutationResult['replayed_values'] = [];
 
-    const workbook = await this.open(fileId, input, metadata, baseVersionId);
-    const database = this.databaseOpeners.open(workbook.document);
-    const checked = database.check(operations, actor);
-    const invalid = checked.find(result => !result.ok);
-    if (invalid && !invalid.ok) {
-      return {
-        status:'rejected', file_id:fileId, file_name:fileName, base_version_id:baseVersionId,
-        results:checked, activity:[], message:invalid.reason,
-      };
-    }
+    // Files remains the authority: each write has a baseVersionId and a bounded replay attempt
+    // against the latest bytes if another editor wins the compare-and-swap.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const metadata = attempt === 0 ? firstMetadata : await this.metadata(fileId, input);
+      currentVersion = this.versionId(metadata);
+      const workbook = await this.open(fileId, input, metadata, currentVersion);
+      const database = this.databaseOpeners.open(workbook.document);
+      const isReplay = currentVersion !== baseVersionId;
+      if (isReplay && !replayedFrom) replayedFrom = currentVersion;
+      const valuesBeforeReplay = isReplay ? this.replayValues(database, operations) : [];
+      const checked = database.check(operations, actor);
+      const invalid = checked.find(result => !result.ok);
+      if (invalid && !invalid.ok) {
+        return { status:'rejected', file_id:fileId, file_name:fileName, base_version_id:baseVersionId, current_version_id:currentVersion, results:checked, activity:[], message:invalid.reason };
+      }
 
-    const results = database.apply(operations, actor);
-    const rejected = results.find(result => !result.ok);
-    if (rejected && !rejected.ok) {
-      return {
-        status:'rejected', file_id:fileId, file_name:fileName, base_version_id:baseVersionId,
-        results, activity:[], message:rejected.reason,
-      };
-    }
+      const replay = isReplay ? this.databaseOpeners.replay(workbook.document, operations, actor) : { database, results:database.apply(operations, actor) };
+      const results = replay.results;
+      const rejected = results.find(result => !result.ok);
+      if (rejected && !rejected.ok) {
+        return { status:'rejected', file_id:fileId, file_name:fileName, base_version_id:baseVersionId, current_version_id:currentVersion, results, activity:[], message:rejected.reason };
+      }
+      replayedValues = valuesBeforeReplay;
+      const saved = workbook.document.save();
+      if (!saved.ok) throw new Error(`Spreadsheet codec refused the database change: ${ saved.blocked.map(issue => issue.reason).join('; ') }`);
+      if (saved.unchanged) {
+        const versionedResults = this.withActivityVersion(results, currentVersion);
+        return { status:'unchanged', file_id:fileId, file_name:fileName, base_version_id:baseVersionId, current_version_id:currentVersion, version_id:currentVersion, results:versionedResults, activity:this.activityFrom(versionedResults), ...(replayedFrom ? { replayed_from_version_id:replayedFrom, replayed_values:replayedValues } : {}) };
+      }
 
-    const activity = this.activityFrom(results);
-    const saved = workbook.document.save();
-    if (!saved.ok) throw new Error(`Spreadsheet codec refused the database change: ${ saved.blocked.map(issue => issue.reason).join('; ') }`);
-    if (saved.unchanged) {
-      return { status:'unchanged', file_id:fileId, file_name:fileName, base_version_id:baseVersionId, version_id:baseVersionId, results, activity };
+      try {
+        const versionId = await this.upload(workbook, input, saved.bytes, currentVersion, 'Agent edited spreadsheet database');
+        const versionedResults = this.withActivityVersion(results, versionId);
+        return {
+          status:'saved', file_id:fileId, file_name:fileName, base_version_id:baseVersionId,
+          current_version_id:currentVersion, version_id:versionId, results:versionedResults,
+          activity:this.activityFrom(versionedResults),
+          ...(replayedFrom ? { replayed_from_version_id:replayedFrom, replayed_values:replayedValues } : {}),
+        };
+      } catch (error) {
+        if (!(error instanceof FilesHttpError) || error.status !== 409) throw error;
+        currentVersion = error.currentVersionId ?? null;
+        if (attempt === 2 || !currentVersion) return this.databaseConflict(fileId, fileName, baseVersionId, currentVersion, error.message);
+      }
     }
-
-    try {
-      const versionId = await this.upload(workbook, input, saved.bytes, baseVersionId, 'Agent edited spreadsheet database');
-      return {
-        status:'saved', file_id:fileId, file_name:fileName, base_version_id:baseVersionId,
-        version_id:versionId, results, activity:activity.map(entry => ({ ...entry, versionId })),
-      };
-    } catch (error) {
-      if (!(error instanceof FilesHttpError) || error.status !== 409) throw error;
-      return this.databaseConflict(fileId, fileName, baseVersionId, error.currentVersionId ?? null, error.message);
-    }
+    return this.databaseConflict(fileId, fileName, baseVersionId, currentVersion, 'The workbook changed repeatedly while replaying the typed edit.');
   }
 
   async createDatabasePage(
@@ -236,7 +248,7 @@ export class SpreadsheetAgentService {
     pagePath:string,
     html:string,
     grantOperation:Extract<SheetDbOperation, { op:'save-page-grant' }>,
-    actor:SheetDatabaseActor,
+    actor:SheetDbActor,
     expectedPageVersionId?:string,
   ):Promise<AgentSheetDatabaseMutationResult> {
     const metadata = await this.metadata(fileId, input);
@@ -245,13 +257,13 @@ export class SpreadsheetAgentService {
     if (currentVersion !== baseVersionId) return this.databaseConflict(fileId, fileName, baseVersionId, currentVersion);
 
     const relativePath = this.filesRelativeHtmlPath(pagePath);
-    const effectiveGrantOperation = {
+    const checkedGrantOperation = {
       op:'save-page-grant' as const,
-      grant:{ ...grantOperation.grant, pagePath:relativePath },
+      grant:{ ...grantOperation.grant, pageFileId:'pending-page-file-id', pagePath:relativePath },
     };
     const workbook = await this.open(fileId, input, metadata, baseVersionId);
     const database = this.databaseOpeners.open(workbook.document);
-    const checked = database.check([effectiveGrantOperation], actor);
+    const checked = database.check([checkedGrantOperation], actor);
     const invalid = checked.find(result => !result.ok);
     if (invalid && !invalid.ok) {
       return { status:'rejected', file_id:fileId, file_name:fileName, base_version_id:baseVersionId, results:checked, activity:[], message:invalid.reason };
@@ -272,6 +284,17 @@ export class SpreadsheetAgentService {
       path:relativePath,
       ...(typeof written.fileId === 'string' ? { file_id:written.fileId } : typeof written.file_id === 'string' ? { file_id:written.file_id } : {}),
       ...(typeof written.versionId === 'string' ? { version_id:written.versionId } : typeof written.version_id === 'string' ? { version_id:written.version_id } : typeof written.current_version_id === 'string' ? { version_id:written.current_version_id } : {}),
+    };
+    const pageFileId = typeof written.fileId === 'string' ? written.fileId : typeof written.file_id === 'string' ? written.file_id : '';
+    if (!pageFileId.trim()) {
+      return {
+        status:'rejected', file_id:fileId, file_name:fileName, base_version_id:baseVersionId,
+        activity:[], page, message:`Files created ${ relativePath } without returning its stable file id; no page grant was recorded.`,
+      };
+    }
+    const effectiveGrantOperation:Extract<SheetDbOperation, { op:'save-page-grant' }> = {
+      op:'save-page-grant',
+      grant:{ ...checkedGrantOperation.grant, pageFileId },
     };
     let result:AgentSheetDatabaseMutationResult;
     try {
@@ -485,6 +508,27 @@ export class SpreadsheetAgentService {
 
   private activityFrom(results:readonly SheetDbResult[]):SheetDbActivityEntry[] {
     return results.flatMap(result => result.ok ? result.activity : []);
+  }
+
+  private withActivityVersion(results:readonly SheetDbResult[], versionId:string):SheetDbResult[] {
+    return results.map(result => result.ok ? { ...result, activity:result.activity.map(entry => ({ ...entry, versionId })) } : result);
+  }
+
+  private replayValues(database:ReturnType<SheetDatabaseOpenerRegistry['open']>, operations:readonly SheetDbOperation[]):AgentSheetDatabaseMutationResult['replayed_values'] {
+    const values:NonNullable<AgentSheetDatabaseMutationResult['replayed_values']> = [];
+    for (const operation of operations) {
+      if (operation.op === 'update-row') {
+        const row = database.getRow(operation.sheetId, operation.rowId);
+        for (const [columnId, requestedValue] of Object.entries(operation.values)) {
+          values.push({ sheet_id:operation.sheetId, row_id:operation.rowId, column_id:columnId, current_value:row?.values[columnId] ?? { type:'empty' }, requested_value:requestedValue });
+        }
+      }
+      else if (operation.op === 'set-links') {
+        const current = database.getRow(operation.sheetId, operation.rowId)?.values[operation.columnId] ?? { type:'empty' };
+        values.push({ sheet_id:operation.sheetId, row_id:operation.rowId, column_id:operation.columnId, current_value:current, requested_value:{ type:'link', rowIds:[...operation.toRowIds] } });
+      }
+    }
+    return values;
   }
 
   private filesRelativeHtmlPath(path:string):string {
