@@ -85,12 +85,15 @@ export class MacLinkPeersClient {
     return this.ipc.invoke('mac-link:pair-join', { address, code: normalizedCode }) as Promise<MacLinkPairResult>;
   }
 
-  peers(): Promise<MacLinkPeer[]> {
-    return this.ipc.invoke('mac-link:peers') as Promise<MacLinkPeer[]>;
+  /** Always a list: a link that is off, not ready or not registered answers with nothing. */
+  async peers(): Promise<MacLinkPeer[]> {
+    const peers = await this.ipc.invoke('mac-link:peers');
+    return Array.isArray(peers) ? peers as MacLinkPeer[] : [];
   }
 
-  pendingPeers(): Promise<MacLinkPendingPeer[]> {
-    return this.ipc.invoke('mac-link:pending-list') as Promise<MacLinkPendingPeer[]>;
+  async pendingPeers(): Promise<MacLinkPendingPeer[]> {
+    const pending = await this.ipc.invoke('mac-link:pending-list');
+    return Array.isArray(pending) ? pending as MacLinkPendingPeer[] : [];
   }
 
   requestAccess(address: string, displayName?: string): Promise<MacLinkAccessRequestResult> {
