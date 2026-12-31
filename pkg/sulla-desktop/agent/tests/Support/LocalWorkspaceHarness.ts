@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Runs the shared-workspace core's REAL shell scripts (git, flock, sha256sum) in a temp dir
 // instead of in a Docker container, so tests exercise the actual lease / worktree / reset /
-// package-lock behaviour. Only the outside edge is faked: `docker exec` and `sudo` are removed.
+// package-lock behaviour. Only the outside edge is faked: `docker exec` and `sudo` are removed,
+// and the root-only calls (`setpriv`, `chown`, `install -o/-g`, `fchown`) keep the test user, so the
+// same scripts run unprivileged. `privilegeDrops()` reports which identity each `setpriv` asked for.
 // Guest paths under SHARED_WORKSPACES_ROOT are remapped into the temp dir. Synthetic repos only.
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -12,7 +14,7 @@ import path from 'node:path';
 import { BranchWorktreeManager } from '@pkg/agent/services/workspaces/BranchWorktreeManager';
 import { BranchWriterLeases } from '@pkg/agent/services/workspaces/BranchWriterLeases';
 import { SharedPackageStore } from '@pkg/agent/services/workspaces/SharedPackageStore';
-import { SHARED_WORKSPACES_ROOT, SharedWorkspaceLayout } from '@pkg/agent/services/workspaces/SharedWorkspaceLayout';
+import { SHARED_PACKAGE_STORE_MOUNT, SHARED_WORKSPACES_ROOT, SharedWorkspaceLayout } from '@pkg/agent/services/workspaces/SharedWorkspaceLayout';
 import type { SharedWorkspace } from '@pkg/agent/services/workspaces/SharedWorkspaceTypes';
 import { WorkspaceResetGate } from '@pkg/agent/services/workspaces/WorkspaceConcurrency';
 import { GuestWorkspaceLock } from '@pkg/agent/services/workspaces/GuestWorkspaceLock';
@@ -21,6 +23,8 @@ import { WorkspaceReset } from '@pkg/agent/services/workspaces/WorkspaceReset';
 export const REPO = 'acme/widgets';
 
 export interface RunError extends Error { exitCode?: number; stderr?: string }
+
+const systemBinary = (name: string) => ['/usr/bin', '/bin'].map(dir => path.join(dir, name)).find(file => fs.existsSync(file))!;
 
 export class LocalWorkspaceHarness {
   readonly tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-ws-test-'));
@@ -42,16 +46,29 @@ export class LocalWorkspaceHarness {
   readonly reset: WorkspaceReset;
   readonly shell: any;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly systemGitConfig = path.join(this.tmp, 'system-gitconfig');
+  private readonly privilegeLog = path.join(this.tmp, 'setpriv.log');
+  /** `<dir> <uid>` for every `install -d -o`, so a later `stat` sees the owner the script asked for. */
+  private readonly ownersFile = path.join(this.tmp, 'owners');
 
   constructor(storeOptions: { runWaitSeconds?: number } = {}) {
     const bin = path.join(this.tmp, 'bin');
     fs.mkdirSync(bin, { recursive: true });
     fs.writeFileSync(path.join(bin, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     fs.writeFileSync(path.join(bin, 'sudo'), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+    const shim = (name: string, body: string) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${ body }\n`, { mode: 0o755 });
+    shim('setpriv', `ids=; while [ "$1" != -- ]; do case "$1" in --reuid=*|--regid=*) ids="$ids $1";; esac; shift; done; shift; echo "$ids \${1##*/}" >> "${ this.privilegeLog }"; exec "$@"`);
+    shim('chown', 'exit 0');
+    // `install -d -o <uid>` is remembered, so a later `stat` sees the owner the script asked for.
+    shim('install', `owner=; dir=; n=$#; while [ "$n" -gt 0 ]; do a="$1"; shift; n=$((n - 1)); case "$a" in -o) owner="$1"; shift; n=$((n - 1));; -g) shift; n=$((n - 1));; *) [ "$a" != -d ] || dir=yes; set -- "$@" "$a";; esac; done; ${ systemBinary('install') } "$@" || exit $?; if [ -n "$owner" ] && [ -n "$dir" ]; then for last; do :; done; echo "$last $owner" >> "${ this.ownersFile }"; fi`);
+    shim('stat', `if [ "$1" = -c ] && [ "$2" = %u ]; then for last; do :; done; if [ -f "$last/.test-owner" ]; then cat "$last/.test-owner"; exit 0; fi; hit=$(awk -v p="$last" '$1 == p { u=$2 } END { print u }' "${ this.ownersFile }" 2>/dev/null); if [ -n "$hit" ]; then echo "$hit"; exit 0; fi; fi; exec ${ systemBinary('stat') } "$@"`);
+    const noChown = path.join(this.tmp, 'no-chown.cjs');
+    fs.writeFileSync(noChown, "require('node:fs').fchownSync = () => {};\n");
+    shim('node', `exec "${ process.execPath }" --require "${ noChown }" "$@"`);
     const gitconfig = path.join(this.tmp, 'gitconfig');
     fs.writeFileSync(gitconfig, '[user]\n\tname = Test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n[protocol "file"]\n\tallow = always\n');
     this.env = {
-      PATH: `${ bin }:${ process.env.PATH }`, HOME: this.tmp, GIT_CONFIG_GLOBAL: gitconfig, GIT_CONFIG_NOSYSTEM: '1',
+      PATH: `${ bin }:${ process.env.PATH }`, HOME: this.tmp, GIT_CONFIG_GLOBAL: gitconfig, GIT_CONFIG_SYSTEM: this.systemGitConfig,
       GIT_TERMINAL_PROMPT: '0', LANG: 'C',
     };
     const locks = new GuestWorkspaceLock();
@@ -79,8 +96,18 @@ export class LocalWorkspaceHarness {
     this.reset = new WorkspaceReset({ shell: this.shell, registry, worktrees: this.worktrees, leases: this.leases, gate: this.gate });
   }
 
+  /** Make the scripts see this directory as owned by `uid` (real chown needs root). The mark dies with the directory. */
+  setOwner(guestPath: string, uid: number): void {
+    fs.writeFileSync(path.join(this.map(guestPath), '.test-owner'), `${ uid }\n`);
+  }
+
+  /** `--reuid=.. --regid=.. <command>` for every privilege drop the scripts asked for. */
+  privilegeDrops(): string[] {
+    return fs.existsSync(this.privilegeLog) ? fs.readFileSync(this.privilegeLog, 'utf8').trim().split('\n').map(line => line.trim()) : [];
+  }
+
   /** The guest path the product code uses -> the temp path it really runs against. */
-  map(value: string): string { return value.split(SHARED_WORKSPACES_ROOT).join(this.local) }
+  map(value: string): string { return value.split(SHARED_WORKSPACES_ROOT).join(this.local).split(SHARED_PACKAGE_STORE_MOUNT).join(path.join(this.tmp, 'pkg-store')) }
   unmap(value: string): string { return value.split(this.local).join(SHARED_WORKSPACES_ROOT) }
   /** Product path (e.g. layout.worktreePath) as a real temp path. */
   p(guestPath: string): string { return this.map(guestPath) }
@@ -91,7 +118,7 @@ export class LocalWorkspaceHarness {
   }
 
   exec(argv: string[], options: { cwd?: string; input?: string | Buffer } = {}): Promise<string> {
-    const mapped = argv.map(arg => this.map(arg));
+    const mapped = argv.map(arg => this.map(arg).split('/etc/gitconfig').join(this.systemGitConfig));
     return new Promise((resolve, reject) => {
       const child = execFile(mapped[0], mapped.slice(1), { cwd: options.cwd ? this.map(options.cwd) : this.tmp, env: this.env, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
         if (!error) return resolve(this.unmap(stdout));
