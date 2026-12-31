@@ -9,6 +9,7 @@ import os from 'node:os';
 
 import type { PeerDirectory, PairedPeerRecord } from '../PeerDirectory';
 import type { RemoteAccessAuth } from '../../remoteWeb/RemoteAccessAuth';
+import { DEFAULT_MAC_LINK_LOCAL_PORT } from '../../remoteWeb/RemoteAccessAuth';
 import type { MacPairingHttpClient } from './MacPairingHttpClient';
 import type { IAccountDeviceApprovals } from './AccountDeviceApprovals';
 import { MacAccessProtocol, type MacAccessState } from './MacAccessProtocol';
@@ -290,7 +291,7 @@ export class MacAccessService {
         tailnetLogin: null,
         pairingRoute: 'lan',
         dnsName: currentRequest.sourceAddress.toLowerCase(),
-        httpsPort: this.auth.getConfig().localPort,
+        httpsPort: this.linkPort(),
         addresses: [address],
         pairedAt: this.now(),
         epoch: currentRequest.epoch,
@@ -476,7 +477,7 @@ export class MacAccessService {
       tailnetLogin: null,
       pairingRoute: 'lan',
       dnsName: target.hostname.toLowerCase(),
-      httpsPort: Number(target.port || this.auth.getConfig().localPort),
+      httpsPort: Number(target.port || this.linkPort()),
       addresses: [target.origin],
       pairedAt: this.now(),
       epoch: activeExisting?.epoch ?? hostEpoch,
@@ -534,7 +535,7 @@ export class MacAccessService {
         tailnetLogin: null,
         pairingRoute: 'tailnet',
         dnsName: item.nodeIp4?.trim().toLowerCase() || item.deviceId,
-        httpsPort: this.auth.getConfig().localPort,
+        httpsPort: this.linkPort(),
         addresses: address ? [address] : [],
         pairedAt: this.now(),
         epoch: this.sharedAccountEpoch(localDeviceId, localKey, item.deviceId, item.devicePublicKey),
@@ -579,11 +580,16 @@ export class MacAccessService {
     return this.protocol.epoch(['mac-account-peer-epoch-v1', devices[0].id, devices[0].key, devices[1].id, devices[1].key]);
   }
 
+  /** The dedicated Mac-link listener port (never the phone PWA's localPort). */
+  private linkPort(): number {
+    return this.auth.getConfig().macLinkPort ?? DEFAULT_MAC_LINK_LOCAL_PORT;
+  }
+
   private accountAddress(value?: string): string | null {
     if (!value || net.isIP(value.trim()) === 0) return null;
     const host = value.trim().replace(/^\[|\]$/g, '');
     const urlHost = net.isIP(host) === 6 ? `[${host}]` : host;
-    return `http://${urlHost}:${this.auth.getConfig().localPort}`;
+    return `http://${urlHost}:${this.linkPort()}`;
   }
 
   private readRequest(input: unknown): ParsedAccessRequest | null {
@@ -610,7 +616,7 @@ export class MacAccessService {
         (target.pathname !== '' && target.pathname !== '/') || target.search || target.hash) return null;
     const host = target.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     if (!this.isLanAddress(host)) return null;
-    if (!target.port) target.port = String(this.auth.getConfig().localPort);
+    if (!target.port) target.port = String(this.linkPort());
     return target;
   }
 
@@ -618,7 +624,7 @@ export class MacAccessService {
     const host = this.normalizeSource(value);
     if (!host || !this.isLanAddress(host)) return null;
     const urlHost = net.isIP(host) === 6 ? `[${host}]` : host;
-    return `http://${urlHost}:${this.auth.getConfig().localPort}`;
+    return `http://${urlHost}:${this.linkPort()}`;
   }
 
   private normalizeSource(value: string): string | null {
