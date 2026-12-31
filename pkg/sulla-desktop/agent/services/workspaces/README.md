@@ -109,6 +109,18 @@ per-agent sweeps never match them. Job ids contain no `.`, so `.` separates
 a session id from its per-lifecycle suffix and the sweeper can always map a
 leftover dir back to its owner.
 
+**Shared Git metadata.** The main `.git` directory is root-owned `0750`;
+`config`, `hooks`, `info`, and `packed-refs` are root-owned and read-only
+(`config`/metadata files `0644`, hook/info directories `0755`). The root
+workspace refresher runs `fetch --prune` and `pack-refs --all --prune`, then
+reasserts the protected config/ref-file modes. Only `objects`, `refs`, and
+`logs` are group-shared (`02770` directories, `0660` regular files), while
+`.git/worktrees` is base-owned `02750` and each worktree admin directory is
+session-owned `02750` (`config.worktree`, when present, stays root-owned).
+The protected common config sets `push.default=current`,
+`push.autoSetupRemote=false`, and `fetch.prune=true`, so plain `git push`
+does not try to lock the shared config.
+
 **Image.** The in-container `sulla` CLI reads `SULLA_AGENT_SESSION_DIR` from
 its own environment or, when an agent shell scrubbed it (Codex), from the
 nearest ancestor process's `/proc/<pid>/environ` (the same walk as

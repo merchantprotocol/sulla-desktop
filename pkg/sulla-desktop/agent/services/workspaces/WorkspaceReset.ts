@@ -157,16 +157,18 @@ export class WorkspaceReset {
     const base = `${ layout.rescueDir }/${ stamp }/${ layout.branchSlug(state.branch) }`;
     const output = await this.deps.shell.script(layout.containerName, 'sulla-ws-rescue', [
       'set -eu',
-      'wt="$1"; branch="$2"; base="$3"',
+      'wt="$1"; branch="$2"; base="$3"; main="$4"; gd="$main/.git/worktrees/$(basename "$wt")"; gitdir="$gd/gitdir"',
+      '[ ! -L "$wt" ] && [ -d "$wt" ] && [ -d "$gd" ] && [ ! -L "$gd" ] && [ -f "$gitdir" ] && [ ! -L "$gitdir" ] && [ "$(cat "$gitdir")" = "$wt/.git" ] || exit 73',
+      'git_worktree() { git --git-dir="$gd" --work-tree="$wt" -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }',
       'mkdir -p "$(dirname "$base")"',
-      'if [ -n "$(git -C "$wt" rev-list -1 HEAD --not --remotes=origin)" ]; then',
-      '  git -C "$wt" bundle create --quiet "$base.bundle" HEAD "refs/heads/$branch" --not --remotes=origin && echo bundle',
+      'if [ -n "$(git_worktree rev-list -1 HEAD --not --remotes=origin)" ]; then',
+      '  git_worktree bundle create --quiet "$base.bundle" HEAD "refs/heads/$branch" --not --remotes=origin && echo bundle',
       'fi',
-      'if ! git -C "$wt" diff --quiet HEAD; then git -C "$wt" diff HEAD --binary > "$base.patch"; echo patch; fi',
-      'if [ -n "$(git -C "$wt" ls-files --others --exclude-standard | head -1)" ]; then',
-      '  (cd "$wt" && git ls-files -z --others --exclude-standard | tar --null -T - -czf "$base-untracked.tgz") && echo untracked',
+      'if ! git_worktree diff --quiet HEAD; then git_worktree diff HEAD --binary > "$base.patch"; echo patch; fi',
+      'if [ -n "$(git_worktree ls-files --others --exclude-standard | head -1)" ]; then',
+      '  git_worktree ls-files -z --others --exclude-standard | tar -C "$wt" --null -T - -czf "$base-untracked.tgz" && echo untracked',
       'fi',
-    ].join('\n'), [state.path, state.branch, base], { timeoutMs: 10 * 60_000 });
+    ].join('\n'), [state.path, state.branch, base, layout.checkoutPath], { timeoutMs: 10 * 60_000, asRoot: true });
     const made = new Set(output.split('\n').map(line => line.trim()));
     return {
       ...state,

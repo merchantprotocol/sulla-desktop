@@ -201,6 +201,7 @@ export async function writeGuestFileAtomic(target: string, data: string | Buffer
   const boundedTarget = assertGuestPath(target);
   if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) throw new Error('Invalid guest file mode');
   if (owner && ![owner.uid, owner.gid].every(value => Number.isSafeInteger(value) && value >= 0)) throw new Error('Invalid guest file ownership');
+  // The owner path uses sudo for chown/atomic rename; it's safe for workspace provider files only because their container bind is read-only (:ro).
   await runGuest([
     ...(owner ? ['sudo'] : []),
     'sh', '-c',

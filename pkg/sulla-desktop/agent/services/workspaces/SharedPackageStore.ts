@@ -64,7 +64,7 @@ const PACKAGE_STORE_READONLY_GROUP_SCRIPT = [
   "if(!Number.isSafeInteger(gid)||gid<0||fs.realpathSync(root)!==root)process.exit(73);",
   "const flags=c.O_RDONLY|c.O_NOFOLLOW|c.O_NONBLOCK,dirFlags=flags|c.O_DIRECTORY;",
   "function open(path,mode){return fs.openSync(path,mode|c.O_NOFOLLOW|c.O_NONBLOCK);}",
-  "function visit(fd){const s=fs.fstatSync(fd);if(!s.isDirectory()&&!s.isFile())return;fs.fchownSync(fd,s.uid,gid);if(s.isDirectory()){const owner=(s.mode&0o700)|0o700;fs.fchmodSync(fd,owner|0o2050);for(const name of fs.readdirSync('/proc/self/fd/'+fd)){let child;try{child=open('/proc/self/fd/'+fd+'/'+name,dirFlags);}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')continue;if(error.code==='ENOTDIR'){try{child=open('/proc/self/fd/'+fd+'/'+name,flags);}catch(next){if(next.code==='ELOOP'||next.code==='ENOENT')continue;throw next;}}else throw error;}try{const cs=fs.fstatSync(child);if(cs.isDirectory()){fs.closeSync(child);child=undefined;const childDir=open('/proc/self/fd/'+fd+'/'+name,dirFlags);try{visit(childDir);}finally{fs.closeSync(childDir);}}else if(cs.isFile()){const owner=(cs.mode&0o700)|0o600;fs.fchownSync(child,cs.uid,gid);fs.fchmodSync(child,owner|0o040|((owner&0o100)?0o010:0));}}finally{if(child!==undefined)fs.closeSync(child);}}}else{const owner=(s.mode&0o700)|0o600;fs.fchmodSync(fd,owner|0o040|((owner&0o100)?0o010:0));}}",
+  "function visit(fd){const s=fs.fstatSync(fd);if(!s.isDirectory()&&!s.isFile())return;if(s.isDirectory()){fs.fchownSync(fd,s.uid,gid);const owner=(s.mode&0o700)|0o700;fs.fchmodSync(fd,owner|0o2050);for(const name of fs.readdirSync('/proc/self/fd/'+fd)){let child;try{child=open('/proc/self/fd/'+fd+'/'+name,dirFlags);}catch(error){if(error.code==='ELOOP'||error.code==='ENOENT')continue;if(error.code==='ENOTDIR'){try{child=open('/proc/self/fd/'+fd+'/'+name,flags);}catch(next){if(next.code==='ELOOP'||next.code==='ENOENT')continue;throw next;}}else throw error;}try{const cs=fs.fstatSync(child);if(cs.isDirectory()){fs.closeSync(child);child=undefined;const childDir=open('/proc/self/fd/'+fd+'/'+name,dirFlags);try{visit(childDir);}finally{fs.closeSync(childDir);}}else if(cs.isFile()){if(cs.nlink>1)continue;const owner=(cs.mode&0o700)|0o600;fs.fchownSync(child,cs.uid,gid);fs.fchmodSync(child,owner|0o040|((owner&0o100)?0o010:0));}}finally{if(child!==undefined)fs.closeSync(child);}}}else{if(s.nlink>1)return;fs.fchownSync(fd,s.uid,gid);const owner=(s.mode&0o700)|0o600;fs.fchmodSync(fd,owner|0o040|((owner&0o100)?0o010:0));}}",
   "const fd=open(root,dirFlags);try{visit(fd);}finally{fs.closeSync(fd);}",
 ].join('\n');
 
@@ -87,7 +87,7 @@ export class SharedPackageStore {
   private readonly diskPaths: (workspace: SharedWorkspace) => string[];
   private readonly gate?: WorkspaceResetGate;
   private readonly gitLockWaitSeconds: number;
-  private readonly sessionAccessPrepared = new Set<number>();
+  private readonly sessionAccessPrepared = new Set<string>();
   private readonly sessionGroupIds = new Map<string, number>();
 
   constructor(
@@ -146,11 +146,12 @@ export class SharedPackageStore {
   async prepareSharedSessionAccess(workspace: SharedWorkspace, gid: number): Promise<void> {
     if (!Number.isSafeInteger(gid) || gid < 0) throw new Error('Invalid shared package-store group');
     this.sessionGroupIds.set(workspace.repo, gid);
-    if (this.sessionAccessPrepared.has(gid)) return;
+    const accessKey = `${ workspace.containerName }:${ gid }`;
+    if (this.sessionAccessPrepared.has(accessKey)) return;
     await this.shell.script(workspace.containerName, 'sulla-ws-store-session-access', [
       'set -eu', 'node -e "$1" "$2" "$3"',
     ].join('\n'), [PACKAGE_STORE_READONLY_GROUP_SCRIPT, SHARED_PACKAGE_STORE_MOUNT, String(gid)], { asRoot: true });
-    this.sessionAccessPrepared.add(gid);
+    this.sessionAccessPrepared.add(accessKey);
   }
 
   /** Throws WorkspaceInstallPausedError when the guest disk is below the install floor. */
@@ -284,13 +285,20 @@ export class SharedPackageStore {
    */
   async linkSharedModules(workspace: SharedWorkspace, worktreePath: string): Promise<WorktreeDependencies> {
     const layout = SharedWorkspaceLayout.forRepo(workspace.repo);
+    await this.shell.script(workspace.containerName, 'sulla-ws-exclude', [
+      'set -eu',
+      'main="$1"; git_dir="$main/.git"; info="$git_dir/info"; exclude="$info/exclude"',
+      '[ -d "$git_dir" ] && [ ! -L "$git_dir" ] && [ ! -L "$info" ] || exit 73',
+      'mkdir -p "$info"; chown 0:0 "$info"; chmod 0755 "$info"',
+      '[ ! -L "$exclude" ] || exit 73',
+      '[ -e "$exclude" ] || install -m 0644 -o 0 -g 0 /dev/null "$exclude"',
+      '[ "$(stat -c %h "$exclude")" -eq 1 ] || exit 73',
+      'grep -qx node_modules "$exclude" 2>/dev/null || printf "node_modules\\n" >> "$exclude"',
+      'chown 0:0 "$exclude"; chmod 0644 "$exclude"',
+    ].join('\n'), [workspace.checkoutPath], { asRoot: true });
     const output = await this.shell.script(workspace.containerName, 'sulla-ws-link-modules', [
       'set -eu',
       'main="$1"; wt="$2"; marker="$3"; own="$2/$4"',
-      'exclude="$(git -C "$main" rev-parse --git-common-dir)/info/exclude"',
-      'case "$exclude" in /*) ;; *) exclude="$main/$exclude";; esac',
-      'mkdir -p "$(dirname "$exclude")"',
-      'grep -qx node_modules "$exclude" 2>/dev/null || printf "node_modules\\n" >> "$exclude"',
       `want=$(cd "$wt" && ${ LOCKFILE_HASH })`,
       'if [ -f "$own" ] && [ "$(cat "$own")" = "$want" ]; then echo own-install; exit 0; fi',
       'if [ ! -f "$marker" ] || [ "$(cat "$marker")" != "$want" ]; then echo stale; exit 0; fi',
