@@ -7,12 +7,14 @@ import { describe, expect, it } from 'vitest';
 import { REFUSE_FIXTURES, XLSX_FIXTURES } from './fixtures/manifest';
 import { CodecLocator } from '../../Support/Spreadsheets/CodecLocator';
 import { OoxmlPackageComparator } from '../../Support/Spreadsheets/OoxmlPackageComparator';
+import { ZipPackageReader } from '../../Support/Spreadsheets/ZipPackageReader';
 
 import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetOpenRefusal } from '../../../../shared/spreadsheet/SpreadsheetContracts';
 
 // @ts-ignore -- import.meta.glob is provided by Vitest
 const codecs = new CodecLocator(import.meta.glob('../../../../shared/spreadsheet/ooxml/**/!(*.spec|*.d).ts', { eager: true }));
 const comparator = new OoxmlPackageComparator();
+const zip = new ZipPackageReader();
 const read = (file: string, folder = 'xlsx') => readFileSync(path.join(__dirname, 'fixtures', folder, file));
 const format = (file: string) => file.endsWith('.xlsm') ? 'xlsm' as const : 'xlsx' as const;
 const open = (bytes: Uint8Array, file = 'fixture.xlsx') => codecs.open(format(file), bytes, file);
@@ -78,6 +80,17 @@ describe.skipIf(!codecs.built)('OOXML codec', () => {
     expect(comparator.changedCells(before, after, part)).toEqual([`A${ address.row + 1 }`]);
     expect(comparator.integrityProblems(after)).toEqual(comparator.integrityProblems(before));
     expect(codecs.text(open(after, file).readCell(target.id, address))).toBe('42');
+
+    // Untouched zip entries are copied, not re-compressed or given new headers.
+    const stored = zip.rawEntries(before);
+    const written = zip.rawEntries(after);
+    const contents = comparator.parts(after);
+    const rewritten = [...comparator.parts(before)]
+      .filter(([name, content]) => contents.get(name)?.equals(content))
+      .map(([name]) => name)
+      .filter(name => !written.get(name)!.equals(stored.get(name)!));
+
+    expect(rewritten).toEqual([]);
   });
 
   // Story: Jonathon can change an input value so that formulas recalculate instead of being flattened
@@ -105,6 +118,41 @@ describe.skipIf(!codecs.built)('OOXML codec', () => {
     const reopened = open(codecs.saved(document));
 
     expect(reopened.readCell(sheet(reopened, 'Data').id, { row: 14, col: 0 }).formula).toBe('SUM(B2:B11)');
+  });
+
+  // Story: Jonathon can open a workbook and save it with no edits so that the file does not change at all
+  // Asked: 2026-12-30 · Source: Feature Brief B (B10)
+  // Catches: the grid engine's recalculated results (equal to the cached ones) dirtying an unedited file
+  it.each(['edge-cases.generated.xlsx', 'xlookup.xlsx', 'FormulaEvalTestData_Copy.xlsx'])('stays unchanged when the engine reports the cached results of %s', file => {
+    const before = read(file);
+    const document = open(before);
+    const results: SpreadsheetEdit[] = document.sheets.filter(s => !s.readOnly).flatMap(s =>
+      [...comparator.cells(before, sheetPart(before, s.name))].filter(([, cell]) => cell.formula !== undefined).map(([ref]) => {
+        const [, letters, digits] = /^([A-Z]+)(\d+)$/.exec(ref)!;
+        const col = [...letters].reduce((total, letter) => total * 26 + letter.charCodeAt(0) - 64, 0) - 1;
+        const address = { row: Number(digits) - 1, col };
+
+        return { op: 'set-cell-result' as const, sheetId: s.id, address, value: document.readCell(s.id, address).value };
+      }));
+
+    expect(results.length).toBeGreaterThan(0);
+    expect(document.apply(results)).toEqual([]);
+    const result = document.save();
+
+    expect(result).toMatchObject({ ok: true, unchanged: true });
+    if (result.ok) expect(Buffer.from(result.bytes).equals(before)).toBe(true);
+  });
+
+  // Story: Jonathon can type a modern formula such as XLOOKUP so that Excel still evaluates it
+  // Asked: 2026-12-30 · Source: Feature Brief B (B4)
+  // Catches: XLOOKUP written without the _xlfn. prefix, which Excel opens as #NAME?
+  it('stores a typed XLOOKUP with the prefix Excel requires', () => {
+    const document = open(edgeCases());
+
+    expect(document.apply([setCell(document, 'Data', 14, 0, '=XLOOKUP(2,B2:B11,B2:B11)')])).toEqual([]);
+    const after = codecs.saved(document);
+
+    expect(comparator.cells(after, sheetPart(after, 'Data')).get('A15')?.formula).toBe('_xlfn.XLOOKUP(2,B2:B11,B2:B11)');
   });
 
   // Story: Jonathon keeps leading zeros and 16-digit numbers so that ids and card numbers are not corrupted

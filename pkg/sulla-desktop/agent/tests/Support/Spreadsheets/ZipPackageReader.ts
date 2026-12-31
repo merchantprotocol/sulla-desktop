@@ -40,6 +40,26 @@ export class ZipPackageReader {
     return parts;
   }
 
+  /** Each entry's local header plus compressed bytes, exactly as stored. */
+  rawEntries(data: Buffer): Map<string, Buffer> {
+    const end = this.endOfCentralDirectory(data);
+    const entries = new Map<string, Buffer>();
+    let offset = data.readUInt32LE(end + 16);
+
+    for (let index = 0; index < data.readUInt16LE(end + 10); index++) {
+      const packedSize = data.readUInt32LE(offset + 20);
+      const nameLength = data.readUInt16LE(offset + 28);
+      const local = data.readUInt32LE(offset + 42);
+      const name = data.toString('utf8', offset + 46, offset + 46 + nameLength);
+      const length = 30 + data.readUInt16LE(local + 26) + data.readUInt16LE(local + 28) + packedSize;
+
+      entries.set(name, data.subarray(local, local + length));
+      offset += 46 + nameLength + data.readUInt16LE(offset + 30) + data.readUInt16LE(offset + 32);
+    }
+
+    return entries;
+  }
+
   private endOfCentralDirectory(data: Buffer): number {
     for (let offset = data.length - 22; offset >= Math.max(0, data.length - 65_557); offset--) {
       if (data.readUInt32LE(offset) === 0x06054b50) return offset;
