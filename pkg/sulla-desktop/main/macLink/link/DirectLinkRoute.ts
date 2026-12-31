@@ -188,7 +188,10 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     try {
       const agent = endpoint.tailnet ? await this.tailnetAgent(endpoint) : undefined;
       if (!this.desiredPeers.has(peer.deviceId) || this.localDeviceId() >= peer.deviceId) return;
-      if (endpoint.tailnet && agent === null) return this.dialCandidate(peer, endpoints, index + 1);
+      // A tailnet URL must only be opened through the injected Tailscale
+      // provider. In userspace mode a plain WebSocket silently targets the
+      // host network instead of the tailnet (and must never be attempted).
+      if (endpoint.tailnet && !agent) return this.dialCandidate(peer, endpoints, index + 1);
       const url = new URL(endpoint.url);
       const hostHeader = endpoint.tailnet && this.isTailnetIp(endpoint.host) && peer.dnsName
         ? `${ peer.dnsName }:${ endpoint.port }`
@@ -319,7 +322,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
   }
 
   /** Resolve on every dial; a disabled built-in provider must never fall through to normal networking. */
-  private async tailnetAgent(endpoint: DirectEndpoint): Promise<import('node:http').Agent | undefined | null> {
+  private async tailnetAgent(endpoint: DirectEndpoint): Promise<import('node:http').Agent | null> {
     const provider = this.tailnetProviders?.current();
     if (!provider) return null;
     const agentUrl = new URL(endpoint.url);
@@ -327,7 +330,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     try {
       const status = await provider.status();
       if (status.state !== 'ok') return null;
-      return provider.agentFor(agentUrl.toString());
+      return provider.agentFor(agentUrl.toString()) ?? null;
     }
     catch (error) {
       const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
