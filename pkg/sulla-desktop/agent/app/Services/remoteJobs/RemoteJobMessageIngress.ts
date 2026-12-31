@@ -5,12 +5,13 @@
 import type { AgentJobTaskTarget } from '../../../database/models/AgentJobMessagingModel';
 import type { RemoteJobMessageStore } from '../../Repositories/RemoteJobMessageIngressRepository';
 import type { RemoteJobMessageRouter } from './RemoteJobExecutor';
+import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
 
 export interface RemoteJobMessageTargets {
   targetsForJob(jobId: string, taskIndex?: number): Promise<AgentJobTaskTarget[]>;
 }
 
-/** Routes a persisted message by its stable id through the existing local queued-message wake path. */
+/** Routes a persisted message by id; replays must be safe and deduplicated by messageId. */
 export interface RemoteQueuedMessageRoute {
   routeQueuedMessage(input: { jobId: string; taskIndex: number; messageId: string; text: string; fromLabel: string }): Promise<void>;
 }
@@ -21,6 +22,7 @@ export class RemoteJobMessageIngress implements RemoteJobMessageRouter {
     private readonly messages: RemoteJobMessageStore,
     private readonly targets: RemoteJobMessageTargets,
     private readonly localRoute: RemoteQueuedMessageRoute,
+    private readonly ids = new RemoteJobEnvelopeId(),
   ) {}
 
   async route(input: { jobId: string; taskIndex?: number; messageId: string; text: string; fromLabel: string }): Promise<void> {
@@ -29,7 +31,7 @@ export class RemoteJobMessageIngress implements RemoteJobMessageRouter {
       // Remote executor jobs are normally one task. When a wire message broadcasts to a multi-task job,
       // derive a stable per-task key; a task-specific wire message keeps its inbound id exactly.
       const messageId = input.taskIndex === undefined && targets.length > 1
-        ? `${ input.messageId }:${ target.taskIndex }`
+        ? this.ids.create(`${ input.messageId }:task:${ target.taskIndex }`)
         : input.messageId;
       const stored = await this.messages.insertOrGet({
         messageId,

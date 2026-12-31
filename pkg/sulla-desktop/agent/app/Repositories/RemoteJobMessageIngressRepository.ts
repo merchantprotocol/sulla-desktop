@@ -24,6 +24,7 @@ interface RemoteJobMessageRow {
   job_id: string;
   task_index: number | string;
   message: string;
+  message_kind: string;
   created_at: string | Date;
   delivered_at?: string | Date | null;
 }
@@ -37,18 +38,18 @@ export class RemoteJobMessageIngressRepository implements RemoteJobMessageStore 
       `INSERT INTO agent_job_messages (id, job_id, task_index, message, message_kind)
        VALUES ($1, $2, $3, $4, 'orchestrator')
        ON CONFLICT (id) DO NOTHING
-       RETURNING id, job_id, task_index, message, created_at, delivered_at`,
+       RETURNING id, job_id, task_index, message, message_kind, created_at, delivered_at`,
       [input.messageId, input.jobId, input.taskIndex, input.text],
     );
     const rows = inserted.length ? inserted : await this.client.query<RemoteJobMessageRow>(
-      `SELECT id, job_id, task_index, message, created_at, delivered_at
+      `SELECT id, job_id, task_index, message, message_kind, created_at, delivered_at
          FROM agent_job_messages
         WHERE id = $1`,
       [input.messageId],
     );
     const row = rows[0];
     if (!row) return undefined;
-    if (row.job_id !== input.jobId || Number(row.task_index) !== input.taskIndex || row.message !== input.text) {
+    if (row.job_id !== input.jobId || Number(row.task_index) !== input.taskIndex || row.message !== input.text || row.message_kind !== 'orchestrator') {
       throw new Error('Remote job message id conflicts with a different stored message.');
     }
     return {
