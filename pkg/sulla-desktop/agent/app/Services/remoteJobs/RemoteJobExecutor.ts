@@ -116,7 +116,15 @@ export class RemoteJobExecutor {
   }
 
   private async handleSpawn(record: RemoteJobInboxRecord): Promise<void> {
-    if (!RemoteJobProtocol.validate(record.type, record.body)) return;
+    if (!RemoteJobProtocol.validate(record.type, record.body)) {
+      const candidate = record.body && typeof record.body === 'object' && !Array.isArray(record.body)
+        ? (record.body as Record<string, unknown>).requestId
+        : undefined;
+      if (typeof candidate === 'string' && candidate.length > 0 && candidate.length <= 256) {
+        await this.reject(record.peerDeviceId, candidate, 'invalid_request', 'The remote spawn request is malformed.');
+      }
+      return;
+    }
     const body = record.body as RemoteJobSpawnBody;
     if (body.parent.deviceId !== record.peerDeviceId) {
       console.warn('[RemoteJobExecutor] dropped spawn whose parent device did not match its authenticated sender.');

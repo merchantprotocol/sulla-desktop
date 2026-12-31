@@ -24,7 +24,9 @@ export class RemoteJobPeerLifecycleObserver {
       void this.handle(event).catch(error => console.warn('[RemoteJobPeerLifecycleObserver] peer event handling failed:', error));
     });
     for (const peer of link.peers()) {
-      void this.links.setLinkState(peer.deviceId, this.state(peer.route));
+      void this.links.setLinkState(peer.deviceId, this.state(peer.route)).catch(error => {
+        console.warn(`[RemoteJobPeerLifecycleObserver] could not refresh route for ${ peer.deviceId }:`, error);
+      });
     }
   }
 
