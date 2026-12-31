@@ -19,6 +19,7 @@ import { GUEST_AGENT_WORKSPACES_ROOT, GUEST_PROVIDER_FILES_ROOT, GUEST_RUNTIME_R
 import { SharedWorkspaceLayout } from '../../../services/workspaces/SharedWorkspaceLayout';
 import { SharedWorkspaceSession } from '../../../services/workspaces/SharedWorkspaceSession';
 import { SharedWorkspaceSessionBusyError } from '../../../services/workspaces/SharedWorkspaceErrors';
+import { StalledWorkBlockerReporter } from '../../../services/StalledWorkBlockerReporter';
 import { providerCliSnapshotForSelection } from '@pkg/shared/providerCliSelection';
 import { getProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { runCommand } from '../../../tools/util/CommandRunner';
@@ -531,6 +532,44 @@ describe('a failed shared launch never strands its claim', () => {
       expect(shared.port.join).not.toHaveBeenCalled();
       expect(shared.port.leave).not.toHaveBeenCalled();
       expect(guest.guestArgs().some(a => a[0] === 'docker' && a.some(x => /^sulla-ws-/.test(x)))).toBe(false);
+    });
+  });
+});
+
+describe('startup CLI self-check wiring', () => {
+  // Story: An agent starts working immediately; a slow or broken workspace tool check only adds a visible blocker
+  // Asked: 2026-12-30 · Source: card 6d505b7b, PR #4910
+  // Catches: the launcher awaiting the check, or a failed check aborting or closing the agent
+  it('launches and runs commands while the check is still hanging, then only raises a blocker when it fails', async() => {
+    const guest = fakeGuest();
+    const { dependencies, prep } = deps({ sharedWorkspaces: fakeSharedPort().port });
+    let fail!: (error: Error) => void;
+    let pending = false;
+    const passthrough = prep.guestExec;
+    prep.guestExec = (args: string[]) => {
+      if (!args.includes('files/collections')) return passthrough(args);
+      pending = true;
+      return new Promise((_resolve, reject) => { fail = error => { pending = false; reject(error) } });
+    };
+    const raise = vi.spyOn(StalledWorkBlockerReporter.prototype, 'raise').mockResolvedValue(true);
+    await withHost(async() => {
+      const lifecycle = await createAgentContainerLifecycle(run(), dependencies);
+      try {
+        await vi.waitFor(() => expect(pending).toBe(true));
+        await lifecycle.execute(() => runCommand('echo', ['first turn']));
+        expect(pending).toBe(true);
+        expect(raise).not.toHaveBeenCalled();
+
+        fail(Object.assign(new Error('refused'), { exitCode: 77, stderr: 'no lease' }));
+        await vi.waitFor(() => expect(raise).toHaveBeenCalled());
+        expect(raise).toHaveBeenCalledExactlyOnceWith('thread', 'Workspace tools are broken: container CLI self-check failed', 'no lease');
+
+        await lifecycle.execute(() => runCommand('echo', ['still alive']));
+        expect(guest.guestArgs().some(a => a[0] === 'docker' && (a[1] === 'stop' || a[1] === 'rm'))).toBe(false);
+      } finally {
+        await lifecycle.close('delegated-job-finished');
+        raise.mockRestore();
+      }
     });
   });
 });
