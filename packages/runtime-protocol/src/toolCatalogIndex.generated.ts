@@ -210,6 +210,7 @@ export const TOOL_CATALOG_INDEX: readonly ToolCatalogIndexEntry[] = Object.freez
   { category: 'files', name: 'files_share_in_chat', registryKey: 'files_share_in_chat', folder: 'files' },
   { category: 'files', name: 'files_share_to_org', registryKey: 'files_share_to_org', folder: 'files' },
   { category: 'files', name: 'files_shared', registryKey: 'files_shared', folder: 'files' },
+  { category: 'files', name: 'files_spreadsheet_create', registryKey: 'files_spreadsheet_create', folder: 'files' },
   { category: 'files', name: 'files_spreadsheet_list_sheets', registryKey: 'files_spreadsheet_list_sheets', folder: 'files' },
   { category: 'files', name: 'files_spreadsheet_read_range', registryKey: 'files_spreadsheet_read_range', folder: 'files' },
   { category: 'files', name: 'files_spreadsheet_write_range', registryKey: 'files_spreadsheet_write_range', folder: 'files' },
