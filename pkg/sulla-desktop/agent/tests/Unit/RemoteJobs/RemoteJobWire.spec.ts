@@ -109,7 +109,8 @@ describe('a result the link refuses as sensitive', () => {
   // Catches: the secret being retried across the link, or the parent waiting forever for a result
   it('sends a withheld-result notice instead of the credential', async() => {
     const delivered: any[] = [];
-    const sender = { send: async(_peer: string, _type: string, body: any) => {
+    // Results go out on the jobs reply channel, so only sendReply exists on this fake.
+    const sender = { sendReply: async(_peer: string, _type: string, body: any) => {
       if (JSON.stringify(body).includes('SYNTHETIC-CREDENTIAL')) throw new MacLinkError('secret_detected', 'blocked');
       delivered.push(body);
       return true;

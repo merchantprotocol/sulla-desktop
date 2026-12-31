@@ -100,6 +100,10 @@ const REGISTRY: RegisteredSite[] = [
   { file: 'pages/chat/components/sidedock/ForYouPanel.vue', scope: 'questionMessage', signal: 'card:tool_question', why: 'For You renders an existing decision by its id; answers settle once through ChatDecisions -> DecisionService (duplicate refused).' },
   { file: 'main/cloud/relay/DesktopRelayAgentBridge.ts', scope: '<module>', signal: 'card:tool_question', why: 'Mobile/cloud relay transports the same card id; never creates one.' },
   { file: 'main/cloud/relay/DesktopRelayAgentBridge.ts', scope: '<module>', signal: 'card:tool_approval', why: 'Mobile/cloud relay transports the same card id; never creates one.' },
+  { file: 'main/macLink/chat/MacLinkChatHistoryRedactor.ts', scope: '<module>', signal: 'card:tool_question', why: "Allowlist of card kinds the other Mac's mirrored history may carry, flattened to a read-only remote_tool_card; never creates one." },
+  { file: 'main/macLink/chat/MacLinkChatHistoryRedactor.ts', scope: '<module>', signal: 'card:tool_approval', why: "Allowlist of card kinds the other Mac's mirrored history may carry, flattened to a read-only remote_tool_card; never creates one." },
+  { file: 'pages/chat/services/RemoteChatHistory.ts', scope: 'RemoteChatHistory.toolCard', signal: 'card:tool_question', why: "Renders the other Mac's existing card as a non-actionable notice; never creates one." },
+  { file: 'pages/chat/services/RemoteChatHistory.ts', scope: 'RemoteChatHistory.toolCard', signal: 'card:tool_approval', why: "Renders the other Mac's existing card as a non-actionable notice; never creates one." },
 ];
 
 /**
