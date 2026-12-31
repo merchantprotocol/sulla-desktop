@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { RunawayAlarmThresholds } from '../../ValueObjects/RunawayAlarmThresholds';
+import { RunawayAlarmExemptionPolicy } from './RunawayAlarmExemptionPolicy';
 import type { RunawayAgentWindowCounts, RunawayCandidate, RunawayRule } from './RunawayAlarmTypes';
 
 /**
@@ -16,6 +17,8 @@ export class RunawayDetector {
   static readonly FLEET_KEY = 'fleet';
   static readonly FLEET_TOP_AGENTS = 5;
 
+  constructor(private readonly exemptions: RunawayAlarmExemptionPolicy = new RunawayAlarmExemptionPolicy()) {}
+
   /** Every rule breach in the window ending at `windowEnd`. Disabled rules never fire. */
   detect(windowEnd: Date, counts: readonly RunawayAgentWindowCounts[], fleetTurns: number, thresholds: RunawayAlarmThresholds): RunawayCandidate[] {
     const windowStart = new Date(windowEnd.getTime() - RunawayDetector.WINDOW_MS);
@@ -23,7 +26,7 @@ export class RunawayDetector {
     const perAgent = thresholds.values.emptyTurnsPerAgentHour;
     if (thresholds.perAgentActive && perAgent !== null) {
       for (const row of counts) {
-        if (this.count(row.emptyTurns) <= perAgent) continue;
+        if (this.count(row.emptyTurns) <= perAgent || this.exemptions.isExempt(row)) continue;
         candidates.push({
           rule: 'agent_empty_turns', agentKey: this.agentKey(row), agentId: row.agentId ?? null, jobId: row.jobId ?? null,
           taskIndex: this.taskIndex(row.taskIndex),
@@ -43,6 +46,18 @@ export class RunawayDetector {
       });
     }
     return candidates;
+  }
+
+  /** Exempt agents (subconscious memory writers) over the per-agent limit: logged quietly, never an incident. */
+  exemptBreaches(counts: readonly RunawayAgentWindowCounts[], thresholds: RunawayAlarmThresholds): RunawayAgentWindowCounts[] {
+    const perAgent = thresholds.values.emptyTurnsPerAgentHour;
+    if (!thresholds.perAgentActive || perAgent === null) return [];
+    return counts.filter(row => this.count(row.emptyTurns) > perAgent && this.exemptions.isExempt(row));
+  }
+
+  /** True when this agent or incident is exempt from the per-agent rule (cards and stops included). */
+  isExempt(agent: Pick<RunawayAgentWindowCounts, 'agentId' | 'jobId' | 'threadId'>): boolean {
+    return this.exemptions.isExempt(agent);
   }
 
   /** Stable identity of the agent a row belongs to: its job task, else its chat thread, else its agent id. */

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { AlarmIncidentRepository } from '../../../app/Repositories/AlarmIncidentRepository';
 import { RunawayAlarmCardPresenter } from '../../../app/Services/RunawayAlarm/RunawayAlarmCardPresenter';
 import { RunawayAlarmCardSender } from '../../../app/Services/RunawayAlarm/RunawayAlarmCardSender';
+import { RunawayAlarmExemptionPolicy } from '../../../app/Services/RunawayAlarm/RunawayAlarmExemptionPolicy';
 import { RunawayAlarmService } from '../../../app/Services/RunawayAlarm/RunawayAlarmService';
 import type { RunawayAgentWindowCounts } from '../../../app/Services/RunawayAlarm/RunawayAlarmTypes';
 import { RunawayDetector } from '../../../app/Services/RunawayAlarm/RunawayDetector';
@@ -21,13 +22,17 @@ class FakeTurns {
   empties: number[] = [];
   others: number[] = [];
   extraFleet = 0;
+  /** Who the turns belong to; the codex-worker job task unless a test says otherwise. */
+  identity: Pick<RunawayAgentWindowCounts, 'agentId' | 'jobId' | 'taskIndex' | 'threadId'> = { agentId: 'codex-worker', jobId: JOB, taskIndex: 0, threadId: 'thread-w' };
+  extraRows: RunawayAgentWindowCounts[] = [];
   windowCounts(from: Date, to: Date): number {
     return this.empties.filter(t => t >= from.getTime() && t < to.getTime()).length;
   }
   async emptyTurnsPerAgentInWindow(from: Date, to: Date): Promise<RunawayAgentWindowCounts[]> {
     const empty = this.windowCounts(from, to);
     const other = this.others.filter(t => t >= from.getTime() && t < to.getTime()).length;
-    return empty + other === 0 ? [] : [{ agentId: 'codex-worker', jobId: JOB, taskIndex: 0, threadId: 'thread-w', turns: empty + other, emptyTurns: empty, dominantWakeReason: 'orchestrator_message' }];
+    const own = empty + other === 0 ? [] : [{ ...this.identity, turns: empty + other, emptyTurns: empty, dominantWakeReason: 'orchestrator_message' }];
+    return [...own, ...this.extraRows];
   }
   async fleetTurns(from: Date, to: Date): Promise<number> {
     return this.windowCounts(from, to) + this.others.filter(t => t >= from.getTime() && t < to.getTime()).length + this.extraFleet;
@@ -47,6 +52,7 @@ async function harness(options: { now: Date; settings?: Record<string, unknown>;
   const clock = { now: options.now };
   const stops: Array<{ jobId: string; taskIndex: number; reason: string }> = [];
   const decisions: any[] = [];
+  const warnings: string[] = [];
   const presenter = new RunawayAlarmCardPresenter();
   const sender = new RunawayAlarmCardSender(
     options.decisionPort ? options.decisionPort(decisions) : { requestQuestion: async(input: any) => { decisions.push(input); return { record: { id: `decision-${ decisions.length }` } as never } } },
@@ -60,9 +66,9 @@ async function harness(options: { now: Date; settings?: Record<string, unknown>;
     incidents, settings, new RunawayDetector(),
     { job: async() => ({ parentThreadId: 'manager-thread', tasks: [{ threadId: 'thread-w', label: 'Codex worker', agentId: 'codex-worker' }] }) },
     { stopTask: async(jobId, taskIndex, reason) => { if (options.stopThrows) throw new Error('boom'); stops.push({ jobId, taskIndex, reason }); return 'stopped' } },
-    sender, presenter, () => clock.now, { warn: () => undefined },
+    sender, presenter, () => clock.now, { warn: message => { warnings.push(message) } },
   );
-  return { db, service, turns, clock, stops, decisions, incidents };
+  return { db, service, turns, clock, stops, decisions, incidents, sender, warnings };
 }
 
 const at = (iso: string) => new Date(iso).getTime();
@@ -253,5 +259,100 @@ describe('the alarm card does not touch other open questions', () => {
     expect(alarmCards).toHaveLength(1);
     expect(alarmCards[0].id).not.toBe('plain-q');
     expect(open.status).toBe('pending');
+  });
+});
+
+const WRITER = { agentId: 'subconscious:memory-writer-world', jobId: null, taskIndex: null, threadId: 'memory-writer:world:1798720823353' };
+/** Identities that only contain the writer's name; none of them is a subconscious memory writer. */
+const IMPOSTORS = [
+  { agentId: 'memory-writer-world', jobId: null, threadId: WRITER.threadId },
+  { agentId: WRITER.agentId, jobId: JOB, threadId: WRITER.threadId },
+  { agentId: WRITER.agentId, jobId: null, threadId: 'memory-writer:skills:1' },
+  { agentId: WRITER.agentId, jobId: null, threadId: 'thread-w' },
+  { agentId: 'coding-memory-writer', jobId: null, threadId: WRITER.threadId },
+];
+
+/** An incident as the alarm stored it before writers were exempt. */
+const storedIncident = (id: string, identity: typeof WRITER | { agentId: string; jobId: null; taskIndex: null; threadId: string }) => ({
+  id, rule: 'agent_empty_turns' as const, agentKey: `thread:${ identity.threadId }`, ...identity, agentLabel: identity.agentId,
+  dominantWakeReason: 'other', turns: 30, emptyTurns: 30, threshold: 20, tokensLastHour: 0,
+  windowStart: new Date('2026-12-23T10:00:00Z'), windowEnd: new Date('2026-12-23T11:00:00Z'), topAgents: [],
+});
+
+describe('subconscious memory writers are not runaways', () => {
+  // Story: Jonathon is not sent runaway alarms for a memory writer doing its normal empty turns, while a quiet log line still shows it
+  // Asked: 2026-12-31 · Source: Jonathon in chat, relayed by the Product Owner (S1)
+  // Catches: a writer raising an incident, stop or card (live or in replay), or logging on every tick
+  it('raises nothing for a writer with 30 empty turns and logs it once within the hour', async() => {
+    const h = await harness({ now: new Date('2026-12-31T11:00:00Z') });
+    h.turns.identity = WRITER;
+    emptyBurst(h.turns, '2026-12-31T10:20:00Z', 30);
+    for (const minute of [0, 5, 10, 20]) {
+      h.clock.now = new Date(at('2026-12-31T11:00:00Z') + minute * 60_000);
+      expect(await h.service.tick()).toEqual({ fired: 0, stopped: 0, cardsDelivered: 0 });
+    }
+    expect(h.stops).toHaveLength(0);
+    expect(h.decisions).toHaveLength(0);
+    expect(await h.incidents.listSince(new Date('2026-12-01T00:00:00Z'))).toEqual([]);
+    expect(h.warnings).toHaveLength(1);
+    expect(h.warnings[0]).toContain(WRITER.agentId);
+    const replay = await h.service.replay(new Date('2026-12-31T10:00:00Z'), new Date('2026-12-31T12:00:00Z'));
+    expect(replay.incidents).toEqual([]);
+  });
+
+  // Story: a real runaway worker is still stopped and reported even while memory writers are exempt
+  // Asked: 2026-12-31 · Source: Jonathon in chat, relayed by the Product Owner (S2)
+  // Catches: the exemption swallowing other agents in the same window
+  it('still alarms a worker with 25 empty turns that used tokens, next to an exempt writer', async() => {
+    const h = await harness({ now: new Date('2026-12-31T11:00:00Z') });
+    h.turns.extraRows = [{ ...WRITER, turns: 30, emptyTurns: 30, dominantWakeReason: 'other' }];
+    emptyBurst(h.turns, '2026-12-31T10:20:00Z', 25);
+    expect(await h.service.tick()).toEqual({ fired: 1, stopped: 1, cardsDelivered: 1 });
+    expect(h.stops).toEqual([expect.objectContaining({ jobId: JOB, taskIndex: 0 })]);
+    expect(h.decisions).toHaveLength(1);
+    expect(h.decisions[0].questions[0].question).toContain('4.2M tokens');
+    expect((await h.incidents.listSince(new Date('2026-12-01T00:00:00Z'))).map(i => i.jobId)).toEqual([JOB]);
+  });
+
+  // Story: only true subconscious memory writers are silenced; any other agent with a similar name is still alarmed
+  // Asked: 2026-12-31 · Source: Jonathon in chat, relayed by the Product Owner (S3, break-it)
+  // Catches: a name-only match hiding a real runaway
+  it('exempts the full writer identity only, in the policy and through the detector', () => {
+    const policy = new RunawayAlarmExemptionPolicy();
+    const detector = new RunawayDetector();
+    const fired = (identity: { agentId: string; jobId: string | null; threadId: string }) => detector.detect(new Date('2026-12-31T11:00:00Z'),
+      [{ ...identity, taskIndex: null, turns: 30, emptyTurns: 30, dominantWakeReason: 'other' }], 30, RunawayAlarmThresholds.defaults()).length;
+    expect(policy.isExempt(WRITER)).toBe(true);
+    expect(fired(WRITER)).toBe(0);
+    for (const impostor of IMPOSTORS) {
+      expect(policy.isExempt(impostor), JSON.stringify(impostor)).toBe(false);
+      expect(fired(impostor), JSON.stringify(impostor)).toBe(1);
+    }
+  });
+
+  // Story: Jonathon never gets a card for a memory writer, including incidents stored before the exemption
+  // Asked: 2026-12-31 · Source: Jonathon in chat, relayed by the Product Owner (S4)
+  // Catches: the card sender or the retry of stored incidents still carding or stopping a writer, or writer rows staying queued for ever
+  it('never cards or stops a writer incident, sent directly or left undelivered in the database', async() => {
+    const h = await harness({ now: new Date('2026-12-23T11:00:00Z') });
+    await h.incidents.insert(storedIncident('writer-undelivered', WRITER));
+    await h.incidents.recordStop('writer-undelivered', 'skipped_no_job', false);
+    await h.incidents.insert(storedIncident('writer-pending', { ...WRITER, threadId: 'memory-writer:world:1798720000000' }));
+    // Control: a stored non-writer incident is still picked up by the same tick.
+    await h.incidents.insert(storedIncident('other-undelivered', { agentId: 'coding-memory-writer', jobId: null, taskIndex: null, threadId: 'thread-c' }));
+    await h.incidents.recordStop('other-undelivered', 'skipped_no_job', false);
+
+    expect(await h.sender.send((await h.incidents.find('writer-undelivered'))!)).toBeUndefined();
+    expect(h.decisions).toHaveLength(0);
+
+    expect(await h.service.tick()).toMatchObject({ stopped: 0, cardsDelivered: 1 });
+    expect(h.stops).toHaveLength(0);
+    expect(h.decisions.map(d => d.payload.runawayAlarm.incidentId)).toEqual(['other-undelivered']);
+    // Both stored writer incidents leave the queue: acted, never stopped, retired without a decision.
+    const rows = (await h.db.query<Record<string, unknown>>(`SELECT incident_key, action_status, stop_outcome, card_delivered_at, decision_id
+      FROM runaway_alarm_incidents WHERE incident_key LIKE 'writer-%' ORDER BY incident_key`)).rows;
+    expect(rows).toEqual(['writer-pending', 'writer-undelivered'].map(id => ({
+      incident_key: id, action_status: 'acted', stop_outcome: 'skipped_no_job', card_delivered_at: expect.anything(), decision_id: null,
+    })));
   });
 });
