@@ -86,7 +86,7 @@ function toggleValue(value:string):void {
 <style scoped>
 .spreadsheet-filter-menu {
   position: absolute;
-  z-index: 8;
+  z-index: 30;
   top: 24px;
   display: flex;
   width: 280px;
