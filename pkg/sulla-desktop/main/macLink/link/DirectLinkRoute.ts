@@ -34,8 +34,12 @@ export interface LinkReconnectSignals {
   onReconnect(listener: () => void): () => void;
 }
 
-/** Direct TLS WebSocket route through the peer's Tailscale Serve HTTPS listener. */
-export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
+/**
+ * Direct authenticated WebSocket route. Tailnet endpoints use the injected
+ * provider's userspace agent; manually paired LAN endpoints use ordinary OS
+ * networking. Every address still completes the same device-key handshake.
+ */
+export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
   readonly kind = 'direct' as const;
   readonly priority = 100;
   private readonly desiredPeers = new Map<PeerDeviceId, PairedPeerRecord>();

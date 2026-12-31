@@ -9,7 +9,7 @@ import path from 'node:path';
 import { NetworkResumeMonitor, type NetworkResumePowerSource, type NetworkStatusSource } from '../../cloud/networkResumeMonitor';
 import { MacLinkRegistry } from '../MacLinkRegistry';
 import type { PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
-import { DirectTailscaleRoute, type LinkReconnectSignals } from './DirectTailscaleRoute';
+import { DirectLinkRoute, type LinkReconnectSignals } from './DirectLinkRoute';
 import { CloudRelayLinkRouteAdapter } from './CloudRelayLinkRouteAdapter';
 import { LinkJournal } from './LinkJournal';
 import { MacLinkStatsIpcController, type MacLinkIpcMain } from './MacLinkStatsIpcController';
@@ -87,7 +87,7 @@ class ElectronLinkReconnectSignals implements LinkReconnectSignals {
 export class MacLinkServiceProvider {
   private dependencies?: MacLinkServiceDependencies;
   private link?: RealMacLink;
-  private directRoute?: DirectTailscaleRoute;
+  private directRoute?: DirectLinkRoute;
   private statsIpc?: MacLinkStatsIpcController;
   private reconnectSignals?: LinkReconnectSignals & { shutdown?: () => void };
   private startupRequested = false;
@@ -129,7 +129,7 @@ export class MacLinkServiceProvider {
     const journal = new LinkJournal(path.join(dependencies.userDataPath, 'mac-link', 'link.journal'));
     await journal.initialize();
     const reconnectSignals = dependencies.reconnectSignals ?? new ElectronLinkReconnectSignals();
-    const direct = new DirectTailscaleRoute(
+    const direct = new DirectLinkRoute(
       dependencies.peerDirectory,
       dependencies.peerAuthenticator,
       () => localId,

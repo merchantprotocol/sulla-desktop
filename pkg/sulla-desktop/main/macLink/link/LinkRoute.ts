@@ -9,7 +9,7 @@ import type { WebSocket } from 'ws';
 import type { LinkChannel, LinkEnvelope, LinkEphemeralFrame, PeerDeviceId } from '../MacLinkContract';
 import type { PairedPeerRecord } from '../PeerDirectory';
 
-/** JSON frames shared by DirectTailscaleRoute and future CloudLinkRoute implementations. */
+/** JSON frames shared by DirectLinkRoute and CloudLinkRoute implementations. */
 export type LinkWireFrame =
   | { kind: 'env'; envelope: LinkEnvelope }
   | { kind: 'ack'; channel: LinkChannel; epoch: string; urgent?: boolean; seq: number; id: string }
@@ -69,7 +69,11 @@ export interface LinkRoute {
   onState(listener: (event: LinkRouteStateEvent) => void): () => void;
 }
 
-/** Hook used by RemoteAccessServer's existing noServer WebSocket upgrade path. */
+/**
+ * Hook used by the dedicated MacLink WebSocket listener. That listener must
+ * validate Host, reject browser Origin/cookie headers, and then let this
+ * endpoint perform its mandatory paired-device-key handshake before frames.
+ */
 export interface LinkUpgradeEndpoint {
   handleConnection(request: IncomingMessage, socket: WebSocket): void;
 }

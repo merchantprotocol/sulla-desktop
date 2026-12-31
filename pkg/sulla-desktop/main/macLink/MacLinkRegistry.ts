@@ -21,7 +21,7 @@ export class MacLinkRegistry {
     MacLinkRegistry.current = link;
   }
 
-  /** Internal main-process seam used by RemoteAccessServer's existing listener. */
+  /** Internal seam consumed by the dedicated MacLink WebSocket listener. */
   static installUpgradeEndpoint(endpoint: LinkUpgradeEndpoint | undefined): void {
     MacLinkRegistry.upgradeEndpoint = endpoint;
   }
