@@ -1,0 +1,96 @@
+<!--
+  Sulla Desktop · https://sulladesktop.com
+  Copyright (c) 2025-2026 Praxeic Inc.
+  SPDX-License-Identifier: GPL-2.0-or-later
+  "Sulla" is a trademark. See TRADEMARK.md.
+-->
+<template>
+  <div class="rich-toolbar-scroll">
+    <div class="rich-toolbar" role="toolbar" aria-label="Formatting">
+      <button class="rich-tool" type="button" title="Undo · ⌘Z" aria-label="Undo" :disabled="disabled || sourceMode || !canUndo" @mousedown.prevent @click="emit('command','undo')">
+        <svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-2"/></svg>
+      </button>
+      <button class="rich-tool" type="button" title="Redo · ⇧⌘Z" aria-label="Redo" :disabled="disabled || sourceMode || !canRedo" @mousedown.prevent @click="emit('command','redo')">
+        <svg viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h2"/></svg>
+      </button>
+
+      <span class="rich-toolbar-separator" />
+      <div class="rich-style-wrap">
+        <button class="rich-tool rich-style" type="button" :disabled="disabled || sourceMode" :aria-expanded="headingOpen" aria-haspopup="menu" title="Text style" @mousedown.prevent @click="headingOpen=!headingOpen">
+          <span>{{ styleLabel }}</span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div v-if="headingOpen" class="rich-style-menu" role="menu" aria-label="Text style" @keydown.esc.stop.prevent="headingOpen=false">
+          <button type="button" role="menuitem" @mousedown.prevent @click="chooseBlock('paragraph')">Normal text</button>
+          <button v-for="level in 6" :key="level" type="button" role="menuitem" :class="`rich-heading-${level}`" @mousedown.prevent @click="chooseBlock(`heading-${level}`)">Heading {{ level }}</button>
+        </div>
+      </div>
+
+      <span class="rich-toolbar-separator" />
+      <button class="rich-tool rich-letter" type="button" title="Bold · ⌘B" aria-label="Bold" :aria-pressed="active.bold" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','bold')"><b>B</b></button>
+      <button class="rich-tool rich-letter italic" type="button" title="Italic · ⌘I" aria-label="Italic" :aria-pressed="active.italic" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','italic')"><i>I</i></button>
+      <button class="rich-tool rich-letter strike" type="button" title="Strikethrough · ⇧⌘X" aria-label="Strikethrough" :aria-pressed="active.strike" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','strike')"><s>S</s></button>
+      <button class="rich-tool" type="button" title="Inline code · ⌘E" aria-label="Inline code" :aria-pressed="active.code" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','code')"><svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/></svg></button>
+      <button class="rich-tool" type="button" title="Link · ⌘K" aria-label="Link" :aria-pressed="active.link" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','link')"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1.1 1.1"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1.1-1.1"/></svg></button>
+
+      <span class="rich-toolbar-separator" />
+      <button class="rich-tool" type="button" title="Bulleted list · ⇧⌘8" aria-label="Bulleted list" :aria-pressed="active.bulletList" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','bullet-list')"><svg viewBox="0 0 24 24"><path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg></button>
+      <button class="rich-tool" type="button" title="Numbered list · ⇧⌘7" aria-label="Numbered list" :aria-pressed="active.orderedList" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','ordered-list')"><svg viewBox="0 0 24 24"><path d="M10 6h11M10 12h11M10 18h11"/><path d="M3 5h2v3M3 11c2-1 3 1 1 2l-1 1h2M3 17h2l-2 2h2"/></svg></button>
+      <button class="rich-tool" type="button" title="Checklist" aria-label="Checklist" :aria-pressed="active.checklist" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','checklist')"><svg viewBox="0 0 24 24"><path d="m3 6 2 2 3-4M10 6h11M3 14l2 2 3-4M10 14h11"/></svg></button>
+
+      <span class="rich-toolbar-separator" />
+      <button class="rich-tool" type="button" title="Quote" aria-label="Quote" :aria-pressed="active.quote" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','quote')"><svg viewBox="0 0 24 24"><path d="M4 6v12M4 7h6M4 17h6M14 10h6v7h-6zM14 10l3-4"/></svg></button>
+      <button class="rich-tool" type="button" title="Code block" aria-label="Code block" :aria-pressed="active.codeBlock" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','code-block')"><svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/></svg></button>
+      <button class="rich-tool" type="button" title="Table" aria-label="Table" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','table')"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16"/></svg></button>
+      <button class="rich-tool" type="button" title="Divider" aria-label="Divider" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','divider')"><svg viewBox="0 0 24 24"><path d="M4 12h16"/></svg></button>
+
+      <div v-if="sourceMode" class="rich-source-mode"><span class="rich-pill">Markdown</span><span>Raw file. Edits here show up formatted when you switch back.</span></div>
+      <button class="rich-source-toggle" type="button" :aria-pressed="sourceMode" :disabled="disabled" title="View source" @mousedown.prevent @click="emit('toggle-source')">
+        <svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/></svg><span>View source</span><span class="rich-switch" aria-hidden="true" />
+      </button>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, watch } from 'vue';
+import type { RichToolbarCommand } from './RichEditorActions';
+
+const props=withDefaults(defineProps<{
+  disabled?:boolean;
+  sourceMode?:boolean;
+  canUndo?:boolean;
+  canRedo?:boolean;
+  styleLabel?:string;
+  active?:Partial<Record<'bold'|'italic'|'strike'|'code'|'link'|'bulletList'|'orderedList'|'checklist'|'quote'|'codeBlock',boolean>>;
+}>(),{ disabled:false,sourceMode:false,canUndo:false,canRedo:false,styleLabel:'Normal text',active:()=>({}) });
+const emit=defineEmits<{ command:[command:RichToolbarCommand]; 'toggle-source':[] }>();
+const headingOpen=ref(false);
+watch(()=>props.sourceMode,()=>{headingOpen.value=false});
+function chooseBlock(command:RichToolbarCommand){headingOpen.value=false;emit('command',command)}
+</script>
+
+<style scoped>
+.rich-toolbar-scroll{position:sticky;top:52px;z-index:9;padding:0 22px 8px;background:var(--editor-paper,var(--bg-page));overflow-x:auto;scrollbar-width:thin}
+.rich-toolbar{display:flex;align-items:center;gap:2px;width:max-content;min-width:min(100%,820px);max-width:820px;margin:0 auto;padding:4px;border:1px solid var(--editor-line,var(--border-default));border-radius:12px;background:var(--editor-card,var(--bg-surface));box-shadow:var(--shadow-sm,0 1px 2px rgba(0,0,0,.05));}
+.rich-tool{position:relative;display:grid;place-items:center;flex:none;min-width:30px;height:30px;padding:0 6px;border:0;border-radius:8px;background:transparent;color:var(--editor-muted,var(--text-secondary));cursor:pointer;transition:background 120ms ease,color 120ms ease,transform 120ms ease}
+.rich-tool svg,.rich-source-toggle svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.rich-tool:hover:not(:disabled),.rich-source-toggle:hover:not(:disabled){background:var(--bg-hover,rgba(0,0,0,.04));color:var(--editor-text,var(--text-primary))}
+.rich-tool:active:not(:disabled){transform:scale(.94)}
+.rich-tool[aria-pressed=true]{background:var(--editor-accent-soft,var(--bg-info,rgba(14,165,233,.1)));color:var(--editor-accent,var(--accent-primary-hover))}
+.rich-tool:disabled,.rich-source-toggle:disabled{opacity:.38;cursor:default}
+.rich-tool:focus-visible,.rich-source-toggle:focus-visible{outline:2px solid var(--accent-primary);outline-offset:1px}
+.rich-letter{font-family:Georgia,serif;font-size:16px;color:var(--editor-text,var(--text-primary))}.rich-letter.italic{font-style:italic}.rich-letter.strike{font-family:inherit;font-size:14px}
+.rich-toolbar-separator{width:1px;height:18px;margin:0 4px;background:var(--editor-line,var(--border-default));flex:none}
+.rich-style-wrap{position:relative;flex:none}
+.rich-style{display:flex;justify-content:space-between;gap:8px;width:124px;padding:0 8px 0 10px;color:var(--editor-text,var(--text-primary));font-size:12.5px;font-weight:500}
+.rich-style svg{width:14px;height:14px;color:var(--editor-dim,var(--text-muted))}
+.rich-style-menu{position:absolute;top:calc(100% + 7px);left:0;z-index:30;display:grid;gap:2px;min-width:190px;padding:5px;border:1px solid var(--editor-line,var(--border-default));border-radius:11px;background:var(--editor-card,var(--bg-surface));box-shadow:0 1px 2px color-mix(in srgb,var(--editor-text,var(--text-primary)) 6%,transparent),0 16px 40px color-mix(in srgb,var(--editor-text,var(--text-primary)) 14%,transparent)}
+.rich-style-menu button{padding:6px 9px;border:0;border-radius:7px;background:transparent;color:var(--editor-text,var(--text-primary));text-align:left;cursor:pointer}.rich-style-menu button:hover,.rich-style-menu button:focus-visible{outline:0;background:var(--editor-accent-soft,var(--bg-info))}
+.rich-heading-1{font-size:18px;font-weight:700}.rich-heading-2{font-size:16px;font-weight:650}.rich-heading-3{font-size:14px;font-weight:650}
+.rich-source-toggle{margin-left:auto;display:flex;align-items:center;gap:8px;flex:none;height:30px;padding:0 8px 0 10px;border:0;border-radius:8px;background:transparent;color:var(--editor-muted,var(--text-secondary));font:500 12.5px/1 var(--font-body,inherit);white-space:nowrap;cursor:pointer}
+.rich-switch{position:relative;width:26px;height:16px;border-radius:999px;background:var(--border-strong,#cbd5e1);transition:background 160ms ease}
+.rich-switch::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform 200ms cubic-bezier(.16,1,.3,1)}
+.rich-source-toggle[aria-pressed=true] .rich-switch{background:var(--editor-accent,var(--accent-primary))}.rich-source-toggle[aria-pressed=true] .rich-switch::after{transform:translateX(10px)}
+.rich-source-mode{display:flex;align-items:center;gap:8px;padding:0 8px;color:var(--editor-muted,var(--text-secondary));font-size:12.5px;white-space:nowrap}.rich-pill{padding:1px 8px;border:1px solid var(--editor-line,var(--border-default));border-radius:999px;color:var(--editor-muted,var(--text-secondary));font-size:11.5px}
+@media(max-width:640px){.rich-toolbar-scroll{top:48px;padding:0 10px 8px}.rich-toolbar{min-width:0;margin:0}.rich-source-mode{display:none}}
+</style>
