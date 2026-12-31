@@ -25,6 +25,7 @@ export class RichTableNodeView implements NodeView {
   private rowShape=0;
   private columnShape=0;
   private headerShape=false;
+  private headerEnabled=true;
 
   constructor(
     node:ProseMirrorNode,
@@ -87,7 +88,7 @@ export class RichTableNodeView implements NodeView {
 
   private mountControls():void{
     this.controlsApp?.unmount();
-    const hasHeader=this.currentNode.firstChild?.firstChild?.type.name.toLowerCase().includes('header')??false;
+    const hasHeader=this.hasHeaderNodeType()?this.structuralHeaderPresent():this.headerEnabled;
     this.controlsApp=createApp(RichTableControls,{
       hasHeader,
       canDeleteRow:this.currentNode.childCount>1,
@@ -107,7 +108,9 @@ export class RichTableNodeView implements NodeView {
   private recordShape(node:ProseMirrorNode):void{
     this.rowShape=node.childCount;
     this.columnShape=this.maxColumnCount(node);
-    this.headerShape=node.firstChild?.firstChild?.type.name.toLowerCase().includes('header')??false;
+    this.headerShape=this.structuralHeaderPresent(node);
+    if(this.hasHeaderNodeType())this.headerEnabled=this.headerShape;
+    this.contentDOM.classList.toggle('rich-table-header-off',!this.headerEnabled);
   }
 
   private maxColumnCount(node:ProseMirrorNode):number{
@@ -225,6 +228,13 @@ export class RichTableNodeView implements NodeView {
   private toggleHeader():void{
     if(this.readOnly||this.currentNode.childCount===0)return;
     const names=this.view.state.schema.nodes;
+    if(!(names.tableHeader||names.table_header)){
+      // Markdown's first row is a header; without a schema header node this control changes only its visual treatment.
+      this.headerEnabled=!this.headerEnabled;
+      this.contentDOM.classList.toggle('rich-table-header-off',!this.headerEnabled);
+      this.mountControls();
+      return;
+    }
     const firstCell=this.currentNode.firstChild?.firstChild;
     if(!firstCell)return;
     const currentlyHeader=firstCell.type.name.toLowerCase().includes('header');
@@ -242,6 +252,15 @@ export class RichTableNodeView implements NodeView {
       localOffset+=cell.nodeSize;
     }
     this.applyChanges(changes);
+  }
+
+  private hasHeaderNodeType():boolean{
+    const nodes=this.view.state.schema.nodes;
+    return Boolean(nodes.tableHeader||nodes.table_header);
+  }
+
+  private structuralHeaderPresent(node=this.currentNode):boolean{
+    return node.firstChild?.firstChild?.type.name.toLowerCase().includes('header')??false;
   }
 
   private deleteTable():void{
