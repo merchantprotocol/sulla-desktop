@@ -10,6 +10,7 @@ import path from 'node:path';
 import type { LinkChannel, LinkEnvelope, PeerDeviceId } from '../MacLinkContract';
 
 export const LINK_EXPIRED_ENVELOPE_TYPE = 'mac-link.expired';
+export const LINK_REJECTED_ENVELOPE_TYPE = 'mac-link.rejected';
 
 interface OutgoingIdentity { channel: LinkChannel; seq: number; epoch: string; urgent: boolean }
 interface IncomingIdentity { channel: LinkChannel; seq: number; epoch: string; urgent: boolean; expired: boolean; senderIncarnation: string }
@@ -385,6 +386,15 @@ export class LinkJournal {
   }
 
   async storeIncoming(envelope: LinkEnvelope, senderIncarnation: string): Promise<InboxStoreResult> {
+    return this.persistIncoming(envelope, senderIncarnation);
+  }
+
+  /** Retains only identity/sequence metadata for a refused envelope so later lane entries can advance. */
+  async storeRejectedIncoming(envelope: LinkEnvelope, senderIncarnation: string): Promise<InboxStoreResult> {
+    return this.persistIncoming({ ...envelope, type: LINK_REJECTED_ENVELOPE_TYPE, body: null }, senderIncarnation);
+  }
+
+  private persistIncoming(envelope: LinkEnvelope, senderIncarnation: string): Promise<InboxStoreResult> {
     return this.serialize(async() => {
       this.requireInitialized();
       const key = this.channelKey(envelope.from, envelope.channel, envelope.epoch, !!envelope.urgent, senderIncarnation);
