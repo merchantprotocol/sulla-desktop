@@ -6,7 +6,7 @@
 import type { IncomingMessage } from 'node:http';
 import { WebSocket } from 'ws';
 
-import type { PeerDeviceId } from '../MacLinkContract';
+import { MAC_LINK_SIGNATURE_PURPOSE, type PeerDeviceId } from '../MacLinkContract';
 import type { PairedPeerRecord, PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
 import { SystemLinkClock, type LinkClock } from './LinkClock';
 import type { LinkRoute, LinkRouteFrameEvent, LinkRouteStateEvent, LinkUpgradeEndpoint, LinkWireFrame } from './LinkRoute';
@@ -17,10 +17,10 @@ const INITIAL_RETRY_MS = 250;
 const MAX_RETRY_MS = 5_000;
 const MAX_FRAME_BYTES = 600 * 1024;
 
-interface HelloFrame { kind: 'hello'; deviceId: string; nonce: string; tailnetLogin: string }
-interface ProofFrame { kind: 'proof'; deviceId: string; nonce: string; signature: string }
+interface HelloFrame { kind: 'hello'; deviceId: string; nonce: string; tailnetLogin: string; route: 'direct'; epoch: string; purpose: string }
+interface ProofFrame { kind: 'proof'; deviceId: string; nonce: string; signature: string; route: 'direct'; epoch: string; purpose: string }
 type Direction = 'inbound' | 'outbound';
-interface SessionReady { peerId: PeerDeviceId }
+interface SessionReady { peerId: PeerDeviceId; epoch: string }
 
 export interface LinkReconnectSignals {
   onReconnect(listener: () => void): () => void;
@@ -51,10 +51,14 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
   async open(peer: PairedPeerRecord): Promise<void> {
     const previous = this.desiredPeers.get(peer.deviceId);
     this.desiredPeers.set(peer.deviceId, peer);
-    const endpointChanged = previous && (previous.dnsName !== peer.dnsName || previous.httpsPort !== peer.httpsPort);
+    const endpointChanged = previous && (previous.dnsName !== peer.dnsName || previous.httpsPort !== peer.httpsPort || previous.epoch !== peer.epoch);
     if (endpointChanged) {
-      this.sessions.get(peer.deviceId)?.close();
-      this.sessions.delete(peer.deviceId);
+      const session = this.sessions.get(peer.deviceId);
+      if (session) {
+        this.sessions.delete(peer.deviceId);
+        this.emitState({ peerId: peer.deviceId, connected: false });
+        session.close();
+      }
     }
     // Stable tie-break: only the lexically lower Sulla device id dials. The
     // higher id accepts that connection through its authenticated server path.
@@ -70,6 +74,7 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
     const session = this.sessions.get(peerId);
     if (session) {
       this.sessions.delete(peerId);
+      this.emitState({ peerId, connected: false });
       session.close();
     }
   }
@@ -113,8 +118,12 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
   /** Wake/network monitor hook. The worker keeps its own capped retry after failures. */
   reconnectNow(): void {
     for (const [peerId, peer] of this.desiredPeers) {
-      this.sessions.get(peerId)?.close();
-      this.sessions.delete(peerId);
+      const session = this.sessions.get(peerId);
+      if (session) {
+        this.sessions.delete(peerId);
+        this.emitState({ peerId, connected: false });
+        session.close();
+      }
       if (this.localDeviceId() < peerId) this.scheduleDial(peer, true);
     }
   }
@@ -184,7 +193,8 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
       socket.close(1008, 'Non-preferred connection direction');
       return;
     }
-    if (!this.directory.get(peerId)) {
+    const currentPeer = this.directory.get(peerId);
+    if (!currentPeer || currentPeer.epoch !== ready.epoch) {
       socket.close(1008, 'Peer is not paired');
       return;
     }
@@ -235,6 +245,7 @@ class LinkSocketSession {
   private peerId?: PeerDeviceId;
   private localNonce?: string;
   private remoteNonce?: string;
+  private remoteEpoch?: string;
   private remoteLogin: string | null = null;
   private authenticated = false;
   private failed = false;
@@ -269,7 +280,7 @@ class LinkSocketSession {
     if (this.direction !== 'outbound' || !this.expectedPeer || this.failed) return;
     this.peerId = this.expectedPeer.deviceId;
     this.localNonce = this.authenticator.createChallenge();
-    this.sendHello(this.expectedPeer.tailnetLogin);
+    this.sendHello(this.expectedPeer.tailnetLogin, this.expectedPeer.epoch);
   }
 
   send(frame: LinkWireFrame): boolean {
@@ -306,26 +317,40 @@ class LinkSocketSession {
     if (this.expectedPeer && hello.deviceId !== this.expectedPeer.deviceId) return this.fail('Unexpected peer identity');
     if (this.peerId && this.peerId !== hello.deviceId) return this.fail('Peer identity changed during handshake');
     const record = this.directory.get(hello.deviceId);
-    if (!record || record.revokedAt) return this.fail('Peer is not paired');
+    if (!record || record.revokedAt || record.epoch !== hello.epoch) return this.fail('Peer is not paired in this epoch');
     const peerId = hello.deviceId;
     const remoteNonce = hello.nonce;
     this.peerId = peerId;
     this.remoteNonce = remoteNonce;
+    this.remoteEpoch = hello.epoch;
     this.remoteLogin = typeof hello.tailnetLogin === 'string' ? hello.tailnetLogin.trim().toLowerCase() : null;
     if (!this.localNonce) {
       this.localNonce = this.authenticator.createChallenge();
-      this.sendHello(record.tailnetLogin);
+      this.sendHello(record.tailnetLogin, record.epoch);
     }
-    const signature = await this.authenticator.prove(remoteNonce, this.localDeviceId(), peerId);
+    const signature = await this.authenticator.prove({
+      nonce: remoteNonce,
+      localDeviceId: this.localDeviceId(),
+      peerDeviceId: peerId,
+      route: 'direct',
+      epoch: record.epoch,
+    });
     if (this.failed) return;
-    try { this.socket.send(JSON.stringify({ kind: 'proof', deviceId: this.localDeviceId(), nonce: remoteNonce, signature })) }
+    try {
+      this.socket.send(JSON.stringify({
+        kind: 'proof', deviceId: this.localDeviceId(), nonce: remoteNonce, signature,
+        route: 'direct', epoch: record.epoch, purpose: MAC_LINK_SIGNATURE_PURPOSE,
+      }));
+    }
     catch { this.fail('Unable to send link proof') }
   }
 
   private async onProof(proof: ProofFrame): Promise<void> {
     const peerId = this.peerId;
     const nonce = this.localNonce;
-    if (!peerId || !nonce || proof.deviceId !== peerId || proof.nonce !== nonce || typeof proof.signature !== 'string') {
+    const epoch = this.remoteEpoch;
+    if (!peerId || !nonce || !epoch || proof.deviceId !== peerId || proof.nonce !== nonce || proof.epoch !== epoch ||
+        proof.route !== 'direct' || proof.purpose !== MAC_LINK_SIGNATURE_PURPOSE || typeof proof.signature !== 'string') {
       return this.fail('Invalid peer proof');
     }
     const tailnetLogin = this.direction === 'inbound' ? this.requestLogin : this.remoteLogin;
@@ -335,26 +360,33 @@ class LinkSocketSession {
       localDeviceId: this.localDeviceId(),
       nonce,
       signature: proof.signature,
+      route: 'direct',
+      epoch,
       tailnetLogin,
     });
     if (this.failed) return;
-    if (!verified || verified.deviceId !== peerId) return this.fail('Peer proof refused');
+    if (!verified || verified.deviceId !== peerId || verified.epoch !== epoch) return this.fail('Peer proof refused');
     this.remoteLogin = tailnetLogin;
     this.authenticated = true;
     this.clock.clearTimeout(this.timeout);
-    this.ready(this, { peerId });
+    this.ready(this, { peerId, epoch });
   }
 
-  private sendHello(tailnetLogin: string): void {
+  private sendHello(tailnetLogin: string, epoch: string): void {
     if (!this.localNonce) return;
-    const hello: HelloFrame = { kind: 'hello', deviceId: this.localDeviceId(), nonce: this.localNonce, tailnetLogin };
+    const hello: HelloFrame = {
+      kind: 'hello', deviceId: this.localDeviceId(), nonce: this.localNonce, tailnetLogin,
+      route: 'direct', epoch, purpose: MAC_LINK_SIGNATURE_PURPOSE,
+    };
     try { this.socket.send(JSON.stringify(hello)) } catch { this.fail('Unable to send link challenge') }
   }
 
   private validHello(value: HelloFrame): boolean {
     return value?.kind === 'hello' && typeof value.deviceId === 'string' && value.deviceId.length > 0 &&
       typeof value.nonce === 'string' && value.nonce.length >= 16 && value.nonce.length <= 512 &&
-      typeof value.tailnetLogin === 'string' && value.tailnetLogin.length > 0;
+      typeof value.tailnetLogin === 'string' && value.tailnetLogin.length > 0 &&
+      value.route === 'direct' && typeof value.epoch === 'string' && value.epoch.length > 0 &&
+      value.purpose === MAC_LINK_SIGNATURE_PURPOSE;
   }
 
   private isWireFrame(value: unknown): value is LinkWireFrame {
@@ -365,19 +397,30 @@ class LinkSocketSession {
       return !!envelope && typeof envelope === 'object' && typeof envelope.id === 'string' &&
         typeof envelope.channel === 'string' && typeof envelope.type === 'string' &&
         Number.isSafeInteger(envelope.seq) && Number(envelope.seq) > 0 &&
+        typeof envelope.epoch === 'string' && envelope.epoch.length > 0 &&
+        (envelope.urgent === undefined || typeof envelope.urgent === 'boolean') &&
         typeof envelope.from === 'string' && typeof envelope.to === 'string' &&
         typeof envelope.sentAt === 'number' && Object.prototype.hasOwnProperty.call(envelope, 'body');
     }
     if (frame.kind === 'ack') {
       return typeof frame.channel === 'string' && Number.isSafeInteger(frame.seq) &&
-        Number(frame.seq) > 0 && typeof frame.id === 'string';
+        Number(frame.seq) > 0 && typeof frame.id === 'string' && typeof frame.epoch === 'string' &&
+        frame.epoch.length > 0 && (frame.urgent === undefined || typeof frame.urgent === 'boolean');
     }
-    if (frame.kind === 'done') return typeof frame.id === 'string';
+    if (frame.kind === 'done') {
+      return typeof frame.id === 'string' && typeof frame.channel === 'string' &&
+        typeof frame.epoch === 'string' && frame.epoch.length > 0 && Number.isSafeInteger(frame.seq) &&
+        Number(frame.seq) > 0 && (frame.urgent === undefined || typeof frame.urgent === 'boolean') &&
+        (frame.deadLetter === undefined || typeof frame.deadLetter === 'string');
+    }
     if (frame.kind === 'eph') {
       const ephemeral = frame.frame as Record<string, unknown> | null;
+      const body = ephemeral?.body as Record<string, unknown> | null;
       return !!ephemeral && typeof ephemeral === 'object' && typeof ephemeral.channel === 'string' &&
         typeof ephemeral.type === 'string' && typeof ephemeral.from === 'string' &&
         typeof ephemeral.to === 'string' && typeof ephemeral.sentAt === 'number' &&
+        !!body && typeof body === 'object' && typeof body.streamId === 'string' &&
+        Number.isSafeInteger(body.offset) && Number(body.offset) >= 0 &&
         Object.prototype.hasOwnProperty.call(ephemeral, 'body');
     }
     if (frame.kind === 'ping' || frame.kind === 'pong') {
@@ -388,7 +431,12 @@ class LinkSocketSession {
       const validWatermarks = (value: unknown): value is Record<string, number> => !!value &&
         typeof value === 'object' && !Array.isArray(value) &&
         Object.values(value as Record<string, unknown>).every(item => Number.isSafeInteger(item) && Number(item) >= 0);
-      return validWatermarks(frame.stored) && (frame.consumed === undefined || validWatermarks(frame.consumed));
+      const validDeadLetters = (value: unknown): boolean => !!value && typeof value === 'object' && !Array.isArray(value) &&
+        Object.values(value as Record<string, unknown>).every(items => Array.isArray(items) && items.every(item => !!item &&
+          typeof item === 'object' && Number.isSafeInteger((item as Record<string, unknown>).seq) &&
+          Number((item as Record<string, unknown>).seq) > 0 && typeof (item as Record<string, unknown>).error === 'string'));
+      return validWatermarks(frame.stored) && (frame.consumed === undefined || validWatermarks(frame.consumed)) &&
+        (frame.deadLetters === undefined || validDeadLetters(frame.deadLetters));
     }
     return false;
   }

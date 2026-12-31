@@ -10,23 +10,28 @@ import type { LinkChannel, LinkEnvelope, PeerDeviceId } from '../MacLinkContract
 
 export const LINK_EXPIRED_ENVELOPE_TYPE = 'mac-link.expired';
 
-interface OutgoingIdentity { channel: LinkChannel; seq: number }
-interface IncomingIdentity { channel: LinkChannel; seq: number }
+interface OutgoingIdentity { channel: LinkChannel; seq: number; epoch: string; urgent: boolean }
+interface IncomingIdentity { channel: LinkChannel; seq: number; epoch: string; urgent: boolean }
 export interface DeliveredLinkEnvelope { envelope: LinkEnvelope; expired: boolean }
 export interface ConsumedLinkEnvelope { id: string; channel: LinkChannel; seq: number; expired: boolean }
+export interface DeadLetterLinkEnvelope { seq: number; error: string }
+export interface IncomingLinkStatus { channel: LinkChannel; seq: number; epoch: string; urgent: boolean; consumed: boolean; deadLetter?: string }
 type JournalRecord =
   | { kind: 'outbox-put'; envelope: LinkEnvelope; expiresAt?: number }
-  | { kind: 'outbox-attempt'; peerId: PeerDeviceId; channel: LinkChannel; seq: number; id: string }
-  | { kind: 'outbox-ack'; peerId: PeerDeviceId; channel: LinkChannel; seq: number; id: string }
-  | { kind: 'outbox-ack-through'; peerId: PeerDeviceId; channel: LinkChannel; seq: number; id: string }
-  | { kind: 'outbox-consumed-through'; peerId: PeerDeviceId; channel: LinkChannel; seq: number }
-  | { kind: 'outbox-drop'; peerId: PeerDeviceId; channel: LinkChannel; seq: number; id: string }
-  | { kind: 'outbox-expire'; peerId: PeerDeviceId; channel: LinkChannel; seq: number; id: string }
-  | { kind: 'outbox-expired-id'; peerId: PeerDeviceId; channel: LinkChannel; seq: number; id: string }
-  | { kind: 'outbox-watermark'; peerId: PeerDeviceId; channel: LinkChannel; seq: number }
+  | { kind: 'outbox-attempt'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
+  | { kind: 'outbox-ack'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
+  | { kind: 'outbox-ack-through'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
+  | { kind: 'outbox-consumed-through'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number }
+  | { kind: 'outbox-dead-letter'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string; error: string }
+  | { kind: 'outbox-drop'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
+  | { kind: 'outbox-expire'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
+  | { kind: 'outbox-expired-id'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
+  | { kind: 'outbox-watermark'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number }
   | { kind: 'inbox-put'; envelope: LinkEnvelope }
-  | { kind: 'inbox-consume'; peerId: PeerDeviceId; channel: LinkChannel; seq: number; id: string }
-  | { kind: 'inbox-seen'; peerId: PeerDeviceId; id: string; channel: LinkChannel; seq: number }
+  | { kind: 'inbox-consume'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
+  | { kind: 'inbox-dead-letter'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string; error: string }
+  | { kind: 'inbox-seen'; peerId: PeerDeviceId; epoch: string; id: string; channel: LinkChannel; urgent: boolean; seq: number }
+  | { kind: 'peer-epoch-drop'; peerId: PeerDeviceId; epoch: string }
   | { kind: 'peer-drop'; peerId: PeerDeviceId };
 
 export interface LinkQueueResult { id: string; seq: number; newlyQueued: boolean }
@@ -43,10 +48,14 @@ export class LinkJournal {
   private readonly outgoingIds = new Map<string, OutgoingIdentity>();
   private readonly outgoingExpiredIds = new Set<string>();
   private readonly outgoingAttemptedIds = new Set<string>();
+  private readonly outgoingDeadLetterIds = new Set<string>();
+  private readonly outgoingDeadLetterErrors = new Map<string, string>();
   private readonly outgoingExpiries = new Map<string, number>();
   private readonly outgoingSeqIds = new Map<string, Map<number, string>>();
   private readonly incomingIds = new Map<string, IncomingIdentity>();
   private readonly incomingSeqIds = new Map<string, Map<number, string>>();
+  private readonly incomingDeadLetterIds = new Set<string>();
+  private readonly incomingDeadLetterErrors = new Map<string, string>();
   private readonly outgoingWatermarks = new Map<string, number>();
   private readonly outgoingConsumedWatermarks = new Map<string, number>();
   private readonly consumedWatermarks = new Map<string, number>();
@@ -112,21 +121,36 @@ export class LinkJournal {
     this.initialized = true;
   }
 
+  static resumeKey(channel: LinkChannel, epoch: string, urgent = false): string {
+    return JSON.stringify([epoch, urgent, channel]);
+  }
+
+  static parseResumeKey(value: string): { epoch: string; urgent: boolean; channel: LinkChannel } | undefined {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (!Array.isArray(parsed) || parsed.length !== 3 || typeof parsed[0] !== 'string' ||
+          typeof parsed[1] !== 'boolean' || typeof parsed[2] !== 'string') return undefined;
+      return { epoch: parsed[0], urgent: parsed[1], channel: parsed[2] as LinkChannel };
+    } catch { return undefined }
+  }
+
   async enqueue<TBody>(
     peerId: PeerDeviceId,
     channel: LinkChannel,
+    epoch: string,
+    urgent: boolean,
     id: string,
     create: (seq: number) => LinkEnvelope<TBody>,
     expiresAt?: number,
   ): Promise<LinkQueueResult> {
     return this.serialize(async() => {
       this.requireInitialized();
-      const existing = this.outgoingIds.get(this.idKey(peerId, id));
+      const existing = this.outgoingIds.get(this.idKey(peerId, epoch, id));
       if (existing) {
-        if (existing.channel !== channel) throw new Error('Envelope id was already used on another channel');
+        if (existing.channel !== channel || existing.urgent !== urgent) throw new Error('Envelope id was already used on another stream');
         return { id, seq: existing.seq, newlyQueued: false };
       }
-      const key = this.channelKey(peerId, channel);
+      const key = this.channelKey(peerId, channel, epoch, urgent);
       const seq = (this.outgoingWatermarks.get(key) ?? 0) + 1;
       const envelope = create(seq);
       await this.append({ kind: 'outbox-put', envelope, ...(expiresAt === undefined ? {} : { expiresAt }) });
@@ -137,50 +161,82 @@ export class LinkJournal {
   pending(peerId: PeerDeviceId, channel?: LinkChannel): LinkEnvelope[] {
     const result: LinkEnvelope[] = [];
     for (const [key, entries] of this.outbox) {
-      if (!key.startsWith(`${ peerId }\u0000`) || (channel && key !== this.channelKey(peerId, channel))) continue;
-      result.push(...entries.values());
+      if (!key.startsWith(`${ peerId }\u0000`)) continue;
+      result.push(...[...entries.values()].filter(envelope => !channel || envelope.channel === channel));
     }
-    return result.sort((a, b) => a.channel.localeCompare(b.channel) || a.seq - b.seq);
+    return result.sort((a, b) => Number(!a.urgent) - Number(!b.urgent) || a.channel.localeCompare(b.channel) || a.seq - b.seq);
   }
 
-  expiresAt(peerId: PeerDeviceId, id: string): number | null {
-    return this.outgoingExpiries.get(this.idKey(peerId, id)) ?? null;
+  epochsForPeer(peerId: PeerDeviceId): Set<string> {
+    const epochs = new Set<string>();
+    const prefix = `${ peerId }\u0000`;
+    for (const key of [...this.outbox.keys(), ...this.inbox.keys()]) {
+      if (!key.startsWith(prefix)) continue;
+      const scope = LinkJournal.parseResumeKey(key.slice(prefix.length));
+      if (scope) epochs.add(scope.epoch);
+    }
+    for (const key of [...this.outgoingIds.keys(), ...this.incomingIds.keys()]) {
+      if (key.startsWith(prefix)) epochs.add(this.splitIdKey(key).epoch);
+    }
+    return epochs;
   }
 
-  outgoingIdentity(peerId: PeerDeviceId, id: string): (OutgoingIdentity & { expired: boolean }) | undefined {
-    const identity = this.outgoingIds.get(this.idKey(peerId, id));
-    return identity ? { ...identity, expired: this.outgoingExpiredIds.has(this.idKey(peerId, id)) } : undefined;
+  peerIds(): Set<PeerDeviceId> {
+    const peers = new Set<PeerDeviceId>();
+    for (const map of [this.outbox, this.inbox, this.outgoingWatermarks, this.outgoingConsumedWatermarks, this.outgoingSeqIds, this.consumedWatermarks, this.incomingSeqIds]) {
+      for (const key of map.keys()) {
+        const separator = key.indexOf('\u0000');
+        if (separator > 0) peers.add(key.slice(0, separator));
+      }
+    }
+    for (const map of [this.outgoingIds, this.incomingIds]) {
+      for (const key of map.keys()) {
+        const separator = key.indexOf('\u0000');
+        if (separator > 0) peers.add(key.slice(0, separator));
+      }
+    }
+    return peers;
   }
 
-  async markAttempted(peerId: PeerDeviceId, channel: LinkChannel, seq: number, id: string): Promise<void> {
+  expiresAt(peerId: PeerDeviceId, epoch: string, id: string): number | null {
+    return this.outgoingExpiries.get(this.idKey(peerId, epoch, id)) ?? null;
+  }
+
+  outgoingIdentity(peerId: PeerDeviceId, epoch: string, id: string): (OutgoingIdentity & { expired: boolean }) | undefined {
+    const key = this.idKey(peerId, epoch, id);
+    const identity = this.outgoingIds.get(key);
+    return identity ? { ...identity, expired: this.outgoingExpiredIds.has(key) } : undefined;
+  }
+
+  async markAttempted(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number, id: string): Promise<void> {
     await this.serialize(async() => {
       this.requireInitialized();
-      const key = this.idKey(peerId, id);
-      const entry = this.outbox.get(this.channelKey(peerId, channel))?.get(seq);
-      if (!entry || entry.id !== id || this.outgoingExpiredIds.has(key) || this.outgoingAttemptedIds.has(key)) return;
-      await this.append({ kind: 'outbox-attempt', peerId, channel, seq, id });
+      const idKey = this.idKey(peerId, epoch, id);
+      const entry = this.outbox.get(this.channelKey(peerId, channel, epoch, urgent))?.get(seq);
+      if (!entry || entry.id !== id || this.outgoingExpiredIds.has(idKey) || this.outgoingAttemptedIds.has(idKey)) return;
+      await this.append({ kind: 'outbox-attempt', peerId, channel, epoch, urgent, seq, id });
     });
   }
 
-  async markDeliveredThrough(peerId: PeerDeviceId, channel: LinkChannel, seq: number, id: string): Promise<DeliveredLinkEnvelope[]> {
+  async markDeliveredThrough(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number, id: string): Promise<DeliveredLinkEnvelope[]> {
     return this.serialize(async() => {
-      const key = this.channelKey(peerId, channel);
-      const identity = this.outgoingIds.get(this.idKey(peerId, id));
-      if (!identity || identity.channel !== channel || identity.seq !== seq) return [];
+      const key = this.channelKey(peerId, channel, epoch, urgent);
+      const identity = this.outgoingIds.get(this.idKey(peerId, epoch, id));
+      if (!identity || identity.channel !== channel || identity.epoch !== epoch || identity.urgent !== urgent || identity.seq !== seq) return [];
       const entries = this.outbox.get(key);
       const delivered = [...(entries?.values() ?? [])]
         .filter(envelope => envelope.seq <= seq)
         .sort((a, b) => a.seq - b.seq)
-        .map(envelope => ({ envelope, expired: this.outgoingExpiredIds.has(this.idKey(peerId, envelope.id)) }));
+        .map(envelope => ({ envelope, expired: this.outgoingExpiredIds.has(this.idKey(peerId, epoch, envelope.id)) }));
       if (!delivered.length) return [];
-      await this.append({ kind: 'outbox-ack-through', peerId, channel, seq, id });
+      await this.append({ kind: 'outbox-ack-through', peerId, channel, epoch, urgent, seq, id });
       return delivered;
     });
   }
 
-  async markOutgoingConsumedThrough(peerId: PeerDeviceId, channel: LinkChannel, seq: number): Promise<ConsumedLinkEnvelope[]> {
+  async markOutgoingConsumedThrough(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number): Promise<ConsumedLinkEnvelope[]> {
     return this.serialize(async() => {
-      const key = this.channelKey(peerId, channel);
+      const key = this.channelKey(peerId, channel, epoch, urgent);
       const current = this.outgoingConsumedWatermarks.get(key) ?? 0;
       const limit = Math.min(seq, this.outgoingWatermarks.get(key) ?? 0);
       if (!Number.isSafeInteger(limit) || limit <= current || !this.outgoingSeqIds.get(key)?.has(limit)) return [];
@@ -188,11 +244,41 @@ export class LinkJournal {
       const seqIds = this.outgoingSeqIds.get(key)!;
       for (let next = current + 1; next <= limit; next++) {
         const id = seqIds.get(next);
-        if (id) consumed.push({ id, channel, seq: next, expired: this.outgoingExpiredIds.has(this.idKey(peerId, id)) });
+        if (id && !this.outgoingDeadLetterIds.has(this.idKey(peerId, epoch, id))) {
+          consumed.push({ id, channel, seq: next, expired: this.outgoingExpiredIds.has(this.idKey(peerId, epoch, id)) });
+        }
       }
-      await this.append({ kind: 'outbox-consumed-through', peerId, channel, seq: limit });
+      await this.append({ kind: 'outbox-consumed-through', peerId, channel, epoch, urgent, seq: limit });
       return consumed;
     });
+  }
+
+  async markOutgoingDeadLetter(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number, error: string): Promise<{ id: string; newlyDeadLettered: boolean } | undefined> {
+    return this.serialize(async() => {
+      const key = this.channelKey(peerId, channel, epoch, urgent);
+      const id = this.outgoingSeqIds.get(key)?.get(seq);
+      if (!id) return undefined;
+      const idKey = this.idKey(peerId, epoch, id);
+      const newlyDeadLettered = !this.outgoingDeadLetterIds.has(idKey);
+      if (newlyDeadLettered) await this.append({ kind: 'outbox-dead-letter', peerId, channel, epoch, urgent, seq, id, error });
+      return { id, newlyDeadLettered };
+    });
+  }
+
+  deadLettersThrough(peerId: PeerDeviceId): Record<string, DeadLetterLinkEnvelope[]> {
+    const result: Record<string, DeadLetterLinkEnvelope[]> = {};
+    const prefix = `${ peerId }\u0000`;
+    for (const idKey of this.incomingDeadLetterIds) {
+      if (!idKey.startsWith(prefix)) continue;
+      const identity = this.incomingIds.get(idKey);
+      if (!identity) continue;
+      const scope = LinkJournal.resumeKey(identity.channel, identity.epoch, identity.urgent);
+      const entries = result[scope] ?? [];
+      entries.push({ seq: identity.seq, error: this.incomingDeadLetterErrors.get(idKey) ?? 'Handler failed after retries' });
+      result[scope] = entries;
+    }
+    for (const entries of Object.values(result)) entries.sort((a, b) => a.seq - b.seq);
+    return result;
   }
 
   consumedThrough(peerId: PeerDeviceId): Record<string, number> {
@@ -204,8 +290,8 @@ export class LinkJournal {
     return consumed;
   }
 
-  storedAck(peerId: PeerDeviceId, channel: LinkChannel): { seq: number; id: string } | undefined {
-    const key = this.channelKey(peerId, channel);
+  storedAck(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean): { seq: number; id: string } | undefined {
+    const key = this.channelKey(peerId, channel, epoch, urgent);
     const seqIds = this.incomingSeqIds.get(key);
     let seq = this.consumedWatermarks.get(key) ?? 0;
     while (seqIds?.has(seq + 1)) seq += 1;
@@ -214,14 +300,15 @@ export class LinkJournal {
     return id ? { seq, id } : undefined;
   }
 
-  async expire(peerId: PeerDeviceId, channel: LinkChannel, seq: number, id: string): Promise<{ envelope: LinkEnvelope; newlyExpired: boolean } | undefined> {
+  async expire(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number, id: string): Promise<{ envelope: LinkEnvelope; newlyExpired: boolean } | undefined> {
     return this.serialize(async() => {
-      const entry = this.outbox.get(this.channelKey(peerId, channel))?.get(seq);
+      const entry = this.outbox.get(this.channelKey(peerId, channel, epoch, urgent))?.get(seq);
+      const idKey = this.idKey(peerId, epoch, id);
       if (!entry || entry.id !== id) return undefined;
-      const newlyExpired = !this.outgoingExpiredIds.has(this.idKey(peerId, id));
-      if (newlyExpired && this.outgoingAttemptedIds.has(this.idKey(peerId, id))) return undefined;
-      if (newlyExpired) await this.append({ kind: 'outbox-expire', peerId, channel, seq, id });
-      const envelope = this.outbox.get(this.channelKey(peerId, channel))?.get(seq);
+      const newlyExpired = !this.outgoingExpiredIds.has(idKey);
+      if (newlyExpired && this.outgoingAttemptedIds.has(idKey)) return undefined;
+      if (newlyExpired) await this.append({ kind: 'outbox-expire', peerId, channel, epoch, urgent, seq, id });
+      const envelope = this.outbox.get(this.channelKey(peerId, channel, epoch, urgent))?.get(seq);
       return envelope ? { envelope, newlyExpired } : undefined;
     });
   }
@@ -229,10 +316,10 @@ export class LinkJournal {
   async storeIncoming(envelope: LinkEnvelope): Promise<InboxStoreResult> {
     return this.serialize(async() => {
       this.requireInitialized();
-      const key = this.channelKey(envelope.from, envelope.channel);
-      const duplicate = this.incomingIds.get(this.idKey(envelope.from, envelope.id));
+      const key = this.channelKey(envelope.from, envelope.channel, envelope.epoch, !!envelope.urgent);
+      const duplicate = this.incomingIds.get(this.idKey(envelope.from, envelope.epoch, envelope.id));
       if (duplicate) {
-        if (duplicate.channel !== envelope.channel || duplicate.seq !== envelope.seq) throw new Error('Envelope id reused with different sequence');
+        if (duplicate.channel !== envelope.channel || duplicate.seq !== envelope.seq || duplicate.urgent !== !!envelope.urgent) throw new Error('Envelope id reused with different sequence');
         return 'duplicate';
       }
       const existing = this.inbox.get(key)?.get(envelope.seq);
@@ -244,7 +331,7 @@ export class LinkJournal {
       if (priorIdAtSequence && priorIdAtSequence !== envelope.id) throw new Error('Sequence reused by a different envelope');
       const consumed = this.consumedWatermarks.get(key) ?? 0;
       if (envelope.seq <= consumed) {
-        await this.append({ kind: 'inbox-seen', peerId: envelope.from, id: envelope.id, channel: envelope.channel, seq: envelope.seq });
+        await this.append({ kind: 'inbox-seen', peerId: envelope.from, id: envelope.id, epoch: envelope.epoch, channel: envelope.channel, urgent: !!envelope.urgent, seq: envelope.seq });
         return 'duplicate';
       }
       await this.append({ kind: 'inbox-put', envelope });
@@ -252,18 +339,50 @@ export class LinkJournal {
     });
   }
 
-  /** Returns only the next unconsumed sequence for a channel. */
-  nextIncoming(peerId: PeerDeviceId, channel: LinkChannel): LinkEnvelope | undefined {
-    const key = this.channelKey(peerId, channel);
+  incomingStatus(peerId: PeerDeviceId, epoch: string, id: string): IncomingLinkStatus | undefined {
+    const idKey = this.idKey(peerId, epoch, id);
+    const identity = this.incomingIds.get(idKey);
+    if (!identity) return undefined;
+    const key = this.channelKey(peerId, identity.channel, identity.epoch, identity.urgent);
+    const deadLetter = this.incomingDeadLetterErrors.get(idKey);
+    return {
+      ...identity,
+      consumed: identity.seq <= (this.consumedWatermarks.get(key) ?? 0),
+      ...(deadLetter === undefined ? {} : { deadLetter }),
+    };
+  }
+
+  /** Returns only the next unprocessed sequence for a channel/lane/epoch. */
+  nextIncoming(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean): LinkEnvelope | undefined {
+    const key = this.channelKey(peerId, channel, epoch, urgent);
     return this.inbox.get(key)?.get((this.consumedWatermarks.get(key) ?? 0) + 1);
   }
 
-  async markConsumed(peerId: PeerDeviceId, channel: LinkChannel, seq: number, id: string): Promise<boolean> {
+  pendingIncoming(peerId: PeerDeviceId, channel?: LinkChannel): LinkEnvelope[] {
+    const result: LinkEnvelope[] = [];
+    for (const [key, entries] of this.inbox) {
+      if (!key.startsWith(`${ peerId }\u0000`)) continue;
+      result.push(...[...entries.values()].filter(envelope => !channel || envelope.channel === channel));
+    }
+    return result.sort((a, b) => Number(!a.urgent) - Number(!b.urgent) || a.channel.localeCompare(b.channel) || a.seq - b.seq);
+  }
+
+  async markConsumed(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number, id: string): Promise<boolean> {
     return this.serialize(async() => {
-      const key = this.channelKey(peerId, channel);
+      const key = this.channelKey(peerId, channel, epoch, urgent);
       const envelope = this.inbox.get(key)?.get(seq);
       if (!envelope || envelope.id !== id || seq !== (this.consumedWatermarks.get(key) ?? 0) + 1) return false;
-      await this.append({ kind: 'inbox-consume', peerId, channel, seq, id });
+      await this.append({ kind: 'inbox-consume', peerId, epoch, channel, urgent, seq, id });
+      return true;
+    });
+  }
+
+  async markDeadLetterIncoming(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number, id: string, error: string): Promise<boolean> {
+    return this.serialize(async() => {
+      const key = this.channelKey(peerId, channel, epoch, urgent);
+      const envelope = this.inbox.get(key)?.get(seq);
+      if (!envelope || envelope.id !== id || seq !== (this.consumedWatermarks.get(key) ?? 0) + 1) return false;
+      await this.append({ kind: 'inbox-dead-letter', peerId, epoch, channel, urgent, seq, id, error });
       return true;
     });
   }
@@ -290,8 +409,15 @@ export class LinkJournal {
     });
   }
 
+  async dropPeerEpoch(peerId: PeerDeviceId, epoch: string): Promise<void> {
+    await this.serialize(async() => {
+      this.requireInitialized();
+      await this.append({ kind: 'peer-epoch-drop', peerId, epoch });
+    });
+  }
+
   async countPending(peerId: PeerDeviceId, channel?: LinkChannel): Promise<number> {
-    return this.pending(peerId, channel).filter(envelope => !this.outgoingExpiredIds.has(this.idKey(peerId, envelope.id))).length;
+    return this.pending(peerId, channel).filter(envelope => !this.outgoingExpiredIds.has(this.idKey(peerId, envelope.epoch, envelope.id))).length;
   }
 
   async close(): Promise<void> {
@@ -332,42 +458,49 @@ export class LinkJournal {
   private async compact(): Promise<void> {
     const snapshot: JournalRecord[] = [];
     for (const [key, seq] of this.outgoingWatermarks) {
-      const [peerId, channel] = this.splitChannelKey(key);
-      snapshot.push({ kind: 'outbox-watermark', peerId, channel, seq });
+      const scope = this.splitChannelKey(key);
+      snapshot.push({ kind: 'outbox-watermark', ...scope, seq });
     }
     for (const [peerIdAndId, identity] of this.outgoingIds) {
       const { peerId, id } = this.splitIdKey(peerIdAndId);
-      snapshot.push({ kind: 'outbox-watermark', peerId, channel: identity.channel, seq: identity.seq });
+      const scope = { peerId, channel: identity.channel, epoch: identity.epoch, urgent: identity.urgent };
+      snapshot.push({ kind: 'outbox-watermark', ...scope, seq: identity.seq });
       // Acks can have removed the envelope; an empty outbox-drop entry preserves idempotency.
-      snapshot.push({ kind: 'outbox-drop', peerId, channel: identity.channel, seq: identity.seq, id });
+      snapshot.push({ kind: 'outbox-drop', ...scope, seq: identity.seq, id });
       if (this.outgoingAttemptedIds.has(peerIdAndId)) {
-        snapshot.push({ kind: 'outbox-attempt', peerId, channel: identity.channel, seq: identity.seq, id });
+        snapshot.push({ kind: 'outbox-attempt', ...scope, seq: identity.seq, id });
       }
       if (this.outgoingExpiredIds.has(peerIdAndId)) {
-        snapshot.push({ kind: 'outbox-expired-id', peerId, channel: identity.channel, seq: identity.seq, id });
+        snapshot.push({ kind: 'outbox-expired-id', ...scope, seq: identity.seq, id });
+      }
+      if (this.outgoingDeadLetterIds.has(peerIdAndId)) {
+        snapshot.push({ kind: 'outbox-dead-letter', ...scope, seq: identity.seq, id, error: this.outgoingDeadLetterErrors.get(peerIdAndId) ?? 'Handler failed after retries' });
       }
     }
     for (const [key, seq] of this.outgoingConsumedWatermarks) {
-      const [peerId, channel] = this.splitChannelKey(key);
-      snapshot.push({ kind: 'outbox-consumed-through', peerId, channel, seq });
+      snapshot.push({ kind: 'outbox-consumed-through', ...this.splitChannelKey(key), seq });
     }
     for (const entries of this.outbox.values()) {
       for (const envelope of entries.values()) {
-        const expiresAt = this.expiresAt(envelope.to, envelope.id);
+        const expiresAt = this.expiresAt(envelope.to, envelope.epoch, envelope.id);
         snapshot.push({ kind: 'outbox-put', envelope, ...(expiresAt === null ? {} : { expiresAt }) });
-        if (this.outgoingExpiredIds.has(this.idKey(envelope.to, envelope.id))) {
-          snapshot.push({ kind: 'outbox-expire', peerId: envelope.to, channel: envelope.channel, seq: envelope.seq, id: envelope.id });
+        if (this.outgoingExpiredIds.has(this.idKey(envelope.to, envelope.epoch, envelope.id))) {
+          snapshot.push({ kind: 'outbox-expire', peerId: envelope.to, channel: envelope.channel, epoch: envelope.epoch, urgent: !!envelope.urgent, seq: envelope.seq, id: envelope.id });
         }
       }
     }
     for (const [peerIdAndId, identity] of this.incomingIds) {
       const { peerId, id } = this.splitIdKey(peerIdAndId);
-      snapshot.push({ kind: 'inbox-seen', peerId, id, channel: identity.channel, seq: identity.seq });
+      const scope = { peerId, epoch: identity.epoch, channel: identity.channel, urgent: identity.urgent };
+      snapshot.push({ kind: 'inbox-seen', ...scope, id, seq: identity.seq });
+      if (this.incomingDeadLetterIds.has(peerIdAndId)) {
+        snapshot.push({ kind: 'inbox-dead-letter', ...scope, seq: identity.seq, id, error: this.incomingDeadLetterErrors.get(peerIdAndId) ?? 'Handler failed after retries' });
+      }
     }
     for (const [key, seq] of this.consumedWatermarks) {
-      const [peerId, channel] = this.splitChannelKey(key);
+      const scope = this.splitChannelKey(key);
       // Replay consume records need the envelope id; a watermark can be advanced without retaining bodies.
-      snapshot.push({ kind: 'inbox-consume', peerId, channel, seq, id: this.incomingSeqIds.get(key)?.get(seq) ?? '' });
+      snapshot.push({ kind: 'inbox-consume', ...scope, seq, id: this.incomingSeqIds.get(key)?.get(seq) ?? '' });
     }
     for (const entries of this.inbox.values()) for (const envelope of entries.values()) snapshot.push({ kind: 'inbox-put', envelope });
 
@@ -392,53 +525,63 @@ export class LinkJournal {
   private apply(record: JournalRecord): void {
     if (record.kind === 'outbox-put') {
       const envelope = record.envelope;
-      const key = this.channelKey(envelope.to, envelope.channel);
+      const key = this.channelKey(envelope.to, envelope.channel, envelope.epoch, !!envelope.urgent);
       const entries = this.outbox.get(key) ?? new Map<number, LinkEnvelope>();
       entries.set(envelope.seq, envelope);
       this.outbox.set(key, entries);
-      this.outgoingIds.set(this.idKey(envelope.to, envelope.id), { channel: envelope.channel, seq: envelope.seq });
+      this.outgoingIds.set(this.idKey(envelope.to, envelope.epoch, envelope.id), {
+        channel: envelope.channel, seq: envelope.seq, epoch: envelope.epoch, urgent: !!envelope.urgent,
+      });
       const seqIds = this.outgoingSeqIds.get(key) ?? new Map<number, string>();
       seqIds.set(envelope.seq, envelope.id);
       this.outgoingSeqIds.set(key, seqIds);
-      if (record.expiresAt !== undefined) this.outgoingExpiries.set(this.idKey(envelope.to, envelope.id), record.expiresAt);
+      if (record.expiresAt !== undefined) this.outgoingExpiries.set(this.idKey(envelope.to, envelope.epoch, envelope.id), record.expiresAt);
       this.outgoingWatermarks.set(key, Math.max(this.outgoingWatermarks.get(key) ?? 0, envelope.seq));
       return;
     }
     if (record.kind === 'outbox-watermark') {
-      const key = this.channelKey(record.peerId, record.channel);
+      const key = this.channelKey(record.peerId, record.channel, record.epoch, record.urgent);
       this.outgoingWatermarks.set(key, Math.max(this.outgoingWatermarks.get(key) ?? 0, record.seq));
       return;
     }
     if (record.kind === 'outbox-attempt') {
-      this.outgoingAttemptedIds.add(this.idKey(record.peerId, record.id));
+      this.outgoingAttemptedIds.add(this.idKey(record.peerId, record.epoch, record.id));
       return;
     }
     if (record.kind === 'outbox-consumed-through') {
-      const key = this.channelKey(record.peerId, record.channel);
+      const key = this.channelKey(record.peerId, record.channel, record.epoch, record.urgent);
       this.outgoingConsumedWatermarks.set(key, Math.max(this.outgoingConsumedWatermarks.get(key) ?? 0, record.seq));
       return;
     }
+    if (record.kind === 'outbox-dead-letter') {
+      const idKey = this.idKey(record.peerId, record.epoch, record.id);
+      this.outgoingDeadLetterIds.add(idKey);
+      this.outgoingDeadLetterErrors.set(idKey, record.error);
+      return;
+    }
     if (record.kind === 'outbox-ack-through') {
-      const entries = this.outbox.get(this.channelKey(record.peerId, record.channel));
+      const entries = this.outbox.get(this.channelKey(record.peerId, record.channel, record.epoch, record.urgent));
       for (const seq of [...(entries?.keys() ?? [])]) if (seq <= record.seq) entries?.delete(seq);
       return;
     }
     if (record.kind === 'outbox-expire') {
-      const key = this.channelKey(record.peerId, record.channel);
+      const key = this.channelKey(record.peerId, record.channel, record.epoch, record.urgent);
       const entry = this.outbox.get(key)?.get(record.seq);
       if (entry?.id === record.id) this.outbox.get(key)?.set(record.seq, { ...entry, type: LINK_EXPIRED_ENVELOPE_TYPE, body: null });
-      this.outgoingExpiredIds.add(this.idKey(record.peerId, record.id));
+      this.outgoingExpiredIds.add(this.idKey(record.peerId, record.epoch, record.id));
       return;
     }
     if (record.kind === 'outbox-expired-id') {
-      this.outgoingExpiredIds.add(this.idKey(record.peerId, record.id));
+      this.outgoingExpiredIds.add(this.idKey(record.peerId, record.epoch, record.id));
       return;
     }
     if (record.kind === 'outbox-ack' || record.kind === 'outbox-drop') {
-      this.outbox.get(this.channelKey(record.peerId, record.channel))?.delete(record.seq);
+      this.outbox.get(this.channelKey(record.peerId, record.channel, record.epoch, record.urgent))?.delete(record.seq);
       if (record.kind === 'outbox-drop') {
-        this.outgoingIds.set(this.idKey(record.peerId, record.id), { channel: record.channel, seq: record.seq });
-        const key = this.channelKey(record.peerId, record.channel);
+        this.outgoingIds.set(this.idKey(record.peerId, record.epoch, record.id), {
+          channel: record.channel, seq: record.seq, epoch: record.epoch, urgent: record.urgent,
+        });
+        const key = this.channelKey(record.peerId, record.channel, record.epoch, record.urgent);
         const seqIds = this.outgoingSeqIds.get(key) ?? new Map<number, string>();
         seqIds.set(record.seq, record.id);
         this.outgoingSeqIds.set(key, seqIds);
@@ -446,25 +589,73 @@ export class LinkJournal {
       return;
     }
     if (record.kind === 'inbox-seen') {
-      this.rememberIncoming(record.peerId, record.id, record.channel, record.seq);
+      this.rememberIncoming(record.peerId, record.id, record.channel, record.epoch, record.urgent, record.seq);
       return;
     }
     if (record.kind === 'inbox-put') {
       const envelope = record.envelope;
-      const key = this.channelKey(envelope.from, envelope.channel);
+      const key = this.channelKey(envelope.from, envelope.channel, envelope.epoch, !!envelope.urgent);
       const entries = this.inbox.get(key) ?? new Map<number, LinkEnvelope>();
       entries.set(envelope.seq, envelope);
       this.inbox.set(key, entries);
-      this.rememberIncoming(envelope.from, envelope.id, envelope.channel, envelope.seq);
+      this.rememberIncoming(envelope.from, envelope.id, envelope.channel, envelope.epoch, !!envelope.urgent, envelope.seq);
       return;
     }
     if (record.kind === 'inbox-consume') {
-      const key = this.channelKey(record.peerId, record.channel);
+      const key = this.channelKey(record.peerId, record.channel, record.epoch, record.urgent);
       this.inbox.get(key)?.delete(record.seq);
       this.consumedWatermarks.set(key, Math.max(this.consumedWatermarks.get(key) ?? 0, record.seq));
       return;
     }
+    if (record.kind === 'inbox-dead-letter') {
+      const key = this.channelKey(record.peerId, record.channel, record.epoch, record.urgent);
+      const idKey = this.idKey(record.peerId, record.epoch, record.id);
+      this.inbox.get(key)?.delete(record.seq);
+      this.incomingDeadLetterIds.add(idKey);
+      this.incomingDeadLetterErrors.set(idKey, record.error);
+      this.consumedWatermarks.set(key, Math.max(this.consumedWatermarks.get(key) ?? 0, record.seq));
+      return;
+    }
+    if (record.kind === 'peer-epoch-drop') {
+      this.dropPeerEpochState(record.peerId, record.epoch);
+      return;
+    }
     const peerPrefix = `${ record.peerId }\u0000`;
+    this.dropPeerState(record.peerId, peerPrefix);
+  }
+
+  private dropPeerEpochState(peerId: PeerDeviceId, epoch: string): void {
+    const peerPrefix = `${ peerId }\u0000`;
+    for (const key of [...this.outbox.keys()]) {
+      const scope = key.startsWith(peerPrefix) ? LinkJournal.parseResumeKey(key.slice(peerPrefix.length)) : undefined;
+      if (scope?.epoch === epoch) this.outbox.delete(key);
+    }
+    for (const key of [...this.inbox.keys()]) {
+      const scope = key.startsWith(peerPrefix) ? LinkJournal.parseResumeKey(key.slice(peerPrefix.length)) : undefined;
+      if (scope?.epoch === epoch) this.inbox.delete(key);
+    }
+    for (const map of [this.outgoingWatermarks, this.outgoingConsumedWatermarks, this.outgoingSeqIds, this.consumedWatermarks, this.incomingSeqIds]) {
+      for (const key of [...map.keys()]) {
+        const scope = key.startsWith(peerPrefix) ? LinkJournal.parseResumeKey(key.slice(peerPrefix.length)) : undefined;
+        if (scope?.epoch === epoch) map.delete(key);
+      }
+    }
+    this.dropEpochIds(this.outgoingIds, peerId, epoch);
+    this.dropEpochIds(this.incomingIds, peerId, epoch);
+    for (const set of [this.outgoingExpiredIds, this.outgoingAttemptedIds, this.outgoingDeadLetterIds, this.incomingDeadLetterIds]) {
+      for (const key of [...set]) if (key.startsWith(`${ peerPrefix }${ epoch }\u0000`)) set.delete(key);
+    }
+    for (const map of [this.outgoingExpiries, this.outgoingDeadLetterErrors, this.incomingDeadLetterErrors]) {
+      for (const key of [...map.keys()]) if (key.startsWith(`${ peerPrefix }${ epoch }\u0000`)) map.delete(key);
+    }
+  }
+
+  private dropEpochIds(map: Map<string, OutgoingIdentity> | Map<string, IncomingIdentity>, peerId: PeerDeviceId, epoch: string): void {
+    const prefix = `${ peerId }\u0000${ epoch }\u0000`;
+    for (const key of [...map.keys()]) if (key.startsWith(prefix)) map.delete(key);
+  }
+
+  private dropPeerState(peerId: PeerDeviceId, peerPrefix: string): void {
     for (const key of [...this.outbox.keys()]) if (key.startsWith(peerPrefix)) this.outbox.delete(key);
     for (const key of [...this.inbox.keys()]) if (key.startsWith(peerPrefix)) this.inbox.delete(key);
     for (const key of [...this.outgoingWatermarks.keys()]) if (key.startsWith(peerPrefix)) this.outgoingWatermarks.delete(key);
@@ -475,13 +666,17 @@ export class LinkJournal {
     for (const key of [...this.outgoingIds.keys()]) if (key.startsWith(peerPrefix)) this.outgoingIds.delete(key);
     for (const key of [...this.outgoingExpiredIds]) if (key.startsWith(peerPrefix)) this.outgoingExpiredIds.delete(key);
     for (const key of [...this.outgoingAttemptedIds]) if (key.startsWith(peerPrefix)) this.outgoingAttemptedIds.delete(key);
+    for (const key of [...this.outgoingDeadLetterIds]) if (key.startsWith(peerPrefix)) this.outgoingDeadLetterIds.delete(key);
+    for (const key of [...this.outgoingDeadLetterErrors.keys()]) if (key.startsWith(peerPrefix)) this.outgoingDeadLetterErrors.delete(key);
     for (const key of [...this.outgoingExpiries.keys()]) if (key.startsWith(peerPrefix)) this.outgoingExpiries.delete(key);
     for (const key of [...this.incomingIds.keys()]) if (key.startsWith(peerPrefix)) this.incomingIds.delete(key);
+    for (const key of [...this.incomingDeadLetterIds]) if (key.startsWith(peerPrefix)) this.incomingDeadLetterIds.delete(key);
+    for (const key of [...this.incomingDeadLetterErrors.keys()]) if (key.startsWith(peerPrefix)) this.incomingDeadLetterErrors.delete(key);
   }
 
-  private rememberIncoming(peerId: PeerDeviceId, id: string, channel: LinkChannel, seq: number): void {
-    this.incomingIds.set(this.idKey(peerId, id), { channel, seq });
-    const key = this.channelKey(peerId, channel);
+  private rememberIncoming(peerId: PeerDeviceId, id: string, channel: LinkChannel, epoch: string, urgent: boolean, seq: number): void {
+    this.incomingIds.set(this.idKey(peerId, epoch, id), { channel, seq, epoch, urgent });
+    const key = this.channelKey(peerId, channel, epoch, urgent);
     const sequences = this.incomingSeqIds.get(key) ?? new Map<number, string>();
     sequences.set(seq, id);
     this.incomingSeqIds.set(key, sequences);
@@ -504,14 +699,19 @@ export class LinkJournal {
     } catch { /* Some filesystems do not permit fsync on a directory handle. */ }
   }
 
-  private channelKey(peerId: PeerDeviceId, channel: LinkChannel): string { return `${ peerId }\u0000${ channel }` }
-  private idKey(peerId: PeerDeviceId, id: string): string { return `${ peerId }\u0000${ id }` }
-  private splitChannelKey(key: string): [PeerDeviceId, LinkChannel] {
-    const index = key.indexOf('\u0000');
-    return [key.slice(0, index), key.slice(index + 1) as LinkChannel];
+  private channelKey(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean): string {
+    return `${ peerId }\u0000${ LinkJournal.resumeKey(channel, epoch, urgent) }`;
   }
-  private splitIdKey(key: string): { peerId: PeerDeviceId; id: string } {
+  private idKey(peerId: PeerDeviceId, epoch: string, id: string): string { return `${ peerId }\u0000${ epoch }\u0000${ id }` }
+  private splitChannelKey(key: string): { peerId: PeerDeviceId; channel: LinkChannel; epoch: string; urgent: boolean } {
     const index = key.indexOf('\u0000');
-    return { peerId: key.slice(0, index), id: key.slice(index + 1) };
+    const scope = LinkJournal.parseResumeKey(key.slice(index + 1));
+    if (!scope) throw new Error('Link journal contains an invalid channel scope');
+    return { peerId: key.slice(0, index), ...scope };
+  }
+  private splitIdKey(key: string): { peerId: PeerDeviceId; epoch: string; id: string } {
+    const first = key.indexOf('\u0000');
+    const second = key.indexOf('\u0000', first + 1);
+    return { peerId: key.slice(0, first), epoch: key.slice(first + 1, second), id: key.slice(second + 1) };
   }
 }

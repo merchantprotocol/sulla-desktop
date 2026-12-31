@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { net, powerMonitor } from 'electron';
+import { ipcMain, net, powerMonitor } from 'electron';
 import path from 'node:path';
 
 import { NetworkResumeMonitor, type NetworkResumePowerSource, type NetworkStatusSource } from '../../cloud/networkResumeMonitor';
@@ -145,10 +145,8 @@ export class MacLinkServiceProvider {
     this.reconnectSignals = reconnectSignals as LinkReconnectSignals & { shutdown?: () => void };
     MacLinkRegistry.install(link);
     MacLinkRegistry.installUpgradeEndpoint(direct);
-    if (dependencies.ipcMain) {
-      this.statsIpc = new MacLinkStatsIpcController(dependencies.ipcMain, link);
-      this.statsIpc.register();
-    }
+    this.statsIpc = new MacLinkStatsIpcController(dependencies.ipcMain ?? ipcMain, link);
+    this.statsIpc.register();
     return link;
   }
 }

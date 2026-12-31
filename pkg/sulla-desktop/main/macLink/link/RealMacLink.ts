@@ -15,6 +15,7 @@ import {
   type LinkPeer,
   type LinkSendOptions,
   type LinkSendReceipt,
+  type LinkStreamPosition,
   type MacLink,
   type MacLinkEvent,
   type PeerDeviceId,
@@ -35,6 +36,8 @@ export interface LinkStats {
 const HEARTBEAT_INTERVAL_MS = 1_000;
 const PEER_SILENCE_MS = 5_000;
 const MAX_LATENCY_SAMPLES = 200;
+const MAX_HANDLER_RETRIES = 5;
+const DEAD_LETTER_ERROR = 'Handler failed after bounded retries';
 
 /** Durable MacLink protocol engine. Routes provide only authenticated raw frames. */
 export class RealMacLink implements MacLink {
@@ -43,10 +46,13 @@ export class RealMacLink implements MacLink {
   private readonly ephemeral = new Map<LinkChannel, Set<LinkEphemeralHandler>>();
   private readonly listeners = new Set<(event: MacLinkEvent) => void>();
   private readonly connected = new Map<PeerDeviceId, Map<LinkRoute, boolean>>();
+  private readonly routeLastSeen = new Map<PeerDeviceId, Map<LinkRoute, number>>();
   private readonly draining = new Set<string>();
   private readonly retryAttempts = new Map<string, number>();
   private readonly drainRetryTimers = new Map<string, unknown>();
   private readonly pings = new Map<PeerDeviceId, { id: string; sentAt: number; route: LinkRoute }>();
+  private readonly peerEpochs = new Map<PeerDeviceId, string>();
+  private readonly ephemeralOffsets = new Map<string, number>();
   private readonly latencySamples: number[] = [];
   private readonly routeUnsubscribers: Array<() => void> = [];
   private readonly bodyGuard: SecretBodyGuard;
@@ -54,6 +60,7 @@ export class RealMacLink implements MacLink {
   private readonly localId: PeerDeviceId;
   private readonly heartbeat: unknown;
   private readonly unsubscribeDirectory: () => void;
+  private directoryChangeTask: Promise<void> = Promise.resolve();
   private closed = false;
   private readonly revoked = new Set<PeerDeviceId>();
 
@@ -66,18 +73,26 @@ export class RealMacLink implements MacLink {
     private readonly routes: readonly LinkRoute[] = [],
     bodyGuard: SecretBodyGuard = new SecretBodyGuard(),
   ) {
-    if (!authenticator || typeof authenticator.verify !== 'function') throw new TypeError('MacLink requires a PeerAuthenticator');
+    if (!authenticator || typeof authenticator.createChallenge !== 'function' ||
+        typeof authenticator.prove !== 'function' || typeof authenticator.verify !== 'function') {
+      throw new TypeError('MacLink requires a PeerAuthenticator');
+    }
     this.clock = clock;
     this.bodyGuard = bodyGuard;
     this.localId = localDeviceId();
-    for (const peer of directory.list()) this.peersById.set(peer.deviceId, this.toLinkPeer(peer));
+    for (const peer of directory.list()) {
+      this.peersById.set(peer.deviceId, this.toLinkPeer(peer));
+      this.peerEpochs.set(peer.deviceId, peer.epoch);
+    }
     for (const route of routes) {
       this.routeUnsubscribers.push(route.onFrame(event => { void this.receive(event, route).catch(() => undefined) }));
       this.routeUnsubscribers.push(route.onState(event => { void this.onRouteState(route, event).catch(() => undefined) }));
     }
-    this.unsubscribeDirectory = directory.onChange(peers => { void this.onDirectoryChanged(peers).catch(() => undefined) });
+    this.unsubscribeDirectory = directory.onChange(peers => {
+      this.directoryChangeTask = this.directoryChangeTask.then(() => this.onDirectoryChanged(peers)).catch(() => undefined);
+    });
     this.heartbeat = this.clock.setInterval(() => { void this.heartbeatTick().catch(() => undefined) }, HEARTBEAT_INTERVAL_MS);
-    void this.openRoutes(directory.list());
+    void this.preparePeers(directory.list()).catch(() => undefined);
   }
 
   localDeviceId(): PeerDeviceId { return this.localId }
@@ -94,7 +109,8 @@ export class RealMacLink implements MacLink {
     body: TBody,
     options: LinkSendOptions = {},
   ): Promise<LinkSendReceipt> {
-    this.assertSendable(to);
+    const pairedPeer = this.assertSendable(to);
+    if (options.requireOnline && !this.selectedRoute(to)) throw new MacLinkError('offline', `Device ${ to } is offline`);
     if (type === LINK_EXPIRED_ENVELOPE_TYPE) throw new Error('MacLink envelope type is reserved');
     const encoded = this.bodyGuard.encode(body);
     const id = options.id ?? randomUUID();
@@ -106,6 +122,8 @@ export class RealMacLink implements MacLink {
       channel,
       type,
       seq: 0,
+      epoch: pairedPeer.epoch,
+      ...(options.urgent ? { urgent: true } : {}),
       from: this.localId,
       to,
       sentAt: now,
@@ -114,18 +132,22 @@ export class RealMacLink implements MacLink {
     const expiresAt = options.ttlMs === undefined
       ? undefined
       : now + Math.max(0, Number.isFinite(options.ttlMs) ? options.ttlMs : 0);
-    const queued = await this.journal.enqueue(to, channel, id, seq => ({ ...envelope, seq }), expiresAt);
+    const urgent = options.urgent === true;
+    const queued = await this.journal.enqueue(to, channel, pairedPeer.epoch, urgent, id, seq => ({ ...envelope, seq }), expiresAt);
     // The journal's fsynced copy is authoritative before transport can observe it.
     // A route outage or a second persistence step must not make send() reject
     // after the durable receipt has already been committed.
-    if (queued.newlyQueued || this.journal.pending(to, channel).some(item => item.id === id)) {
-      void this.flushPeer(to).catch(() => undefined);
+    if (queued.newlyQueued || this.journal.pending(to, channel).some(item => item.id === id && item.epoch === pairedPeer.epoch && !!item.urgent === urgent)) {
+      void this.flushPeer(to, urgent).catch(() => undefined);
     }
     return { id, seq: queued.seq, persisted: true };
   }
 
-  sendEphemeral<TBody>(to: PeerDeviceId, channel: LinkChannel, type: string, body: TBody): boolean {
+  sendEphemeral<TBody extends LinkStreamPosition>(to: PeerDeviceId, channel: LinkChannel, type: string, body: TBody): boolean {
     this.assertSendable(to);
+    if (!body || typeof body.streamId !== 'string' || !body.streamId || !Number.isSafeInteger(body.offset) || body.offset < 0) {
+      throw new TypeError('MacLink ephemeral body must include a streamId and non-negative integer offset');
+    }
     const encoded = this.bodyGuard.encode(body);
     const frame: LinkEphemeralFrame<TBody> = {
       channel,
@@ -142,7 +164,11 @@ export class RealMacLink implements MacLink {
   handle<TBody>(channel: LinkChannel, handler: LinkHandler<TBody>): () => void {
     if (this.handlers.has(channel)) throw new Error(`A durable handler is already registered for channel ${ channel }`);
     this.handlers.set(channel, handler as LinkHandler);
-    for (const peer of this.peersById.keys()) void this.drain(peer, channel).catch(() => undefined);
+    for (const peer of this.peersById.keys()) {
+      for (const envelope of this.journal.pendingIncoming(peer, channel)) {
+        void this.drain(peer, channel, envelope.epoch, !!envelope.urgent).catch(() => undefined);
+      }
+    }
     return () => { if (this.handlers.get(channel) === handler) this.handlers.delete(channel) };
   }
 
@@ -176,15 +202,19 @@ export class RealMacLink implements MacLink {
     for (const unsubscribe of this.routeUnsubscribers) unsubscribe();
     for (const handle of this.drainRetryTimers.values()) this.clock.clearTimeout(handle);
     this.drainRetryTimers.clear();
+    await this.directoryChangeTask;
     for (const peerId of this.peersById.keys()) for (const route of this.routes) route.close(peerId);
     await this.journal.close();
   }
 
-  private assertSendable(to: PeerDeviceId): void {
+  private assertSendable(to: PeerDeviceId): PairedPeerRecord {
     if (this.closed) throw new MacLinkError('closed', 'MacLink is closed');
     if (to === this.localId) throw new MacLinkError('self_target', 'Cannot send to this Mac');
     if (this.revoked.has(to)) throw new MacLinkError('revoked', `Device ${ to } has been revoked`);
-    if (!this.directory.get(to) || !this.peersById.has(to)) throw new MacLinkError('not_paired', `Device ${ to } is not paired`);
+    const peer = this.directory.get(to);
+    if (!peer || !this.peersById.has(to)) throw new MacLinkError('not_paired', `Device ${ to } is not paired`);
+    if (this.peerEpochs.get(to) !== peer.epoch) throw new MacLinkError('offline', `Device ${ to } is reconnecting after pairing changed`);
+    return peer;
   }
 
   private async openRoutes(peers: PairedPeerRecord[]): Promise<void> {
@@ -198,33 +228,66 @@ export class RealMacLink implements MacLink {
     }
   }
 
+  private async preparePeers(peers: PairedPeerRecord[]): Promise<void> {
+    const active = new Map(peers.map(peer => [peer.deviceId, peer]));
+    for (const peerId of this.journal.peerIds()) {
+      const paired = active.get(peerId);
+      try {
+        if (!paired) await this.journal.dropPeer(peerId);
+        else {
+          for (const epoch of this.journal.epochsForPeer(peerId)) {
+            if (epoch !== paired.epoch) await this.journal.dropPeerEpoch(peerId, epoch);
+          }
+        }
+      } catch { /* Epoch checks below still prevent stale journal entries from crossing routes. */ }
+    }
+    await this.openRoutes(peers);
+  }
+
   private async onDirectoryChanged(records: PairedPeerRecord[]): Promise<void> {
+    if (this.closed) return;
     const active = new Set(records.map(peer => peer.deviceId));
     for (const deviceId of [...this.peersById.keys()]) {
       if (active.has(deviceId)) continue;
       if (this.revoked.has(deviceId)) continue;
       this.revoked.add(deviceId);
       this.peersById.delete(deviceId);
+      this.peerEpochs.delete(deviceId);
       for (const route of this.routes) route.close(deviceId);
-      for (const [key, timer] of this.drainRetryTimers) {
-        if (!key.startsWith(`${ deviceId }\u0000`)) continue;
-        this.clock.clearTimeout(timer);
-        this.drainRetryTimers.delete(key);
-        this.retryAttempts.delete(key);
-      }
-      try { await this.journal.dropPeer(deviceId) } catch { /* Refusal is immediate even if storage is temporarily unavailable. */ }
-      for (const key of this.sentTimes.keys()) if (key.startsWith(`${ deviceId }\u0000`)) this.sentTimes.delete(key);
+      this.connected.delete(deviceId);
+      this.routeLastSeen.delete(deviceId);
+      this.pings.delete(deviceId);
+      this.clearPeerTimers(deviceId);
+      this.clearEphemeralOffsets(deviceId);
       this.emit({ type: 'peer-revoked', deviceId });
+      try { await this.journal.dropPeer(deviceId) } catch { /* Refusal is immediate even if storage is temporarily unavailable. */ }
     }
     for (const record of records) {
       this.revoked.delete(record.deviceId);
       const previous = this.peersById.get(record.deviceId);
-      const next = this.toLinkPeer(record, previous);
+      const previousEpoch = this.peerEpochs.get(record.deviceId);
+      const epochChanged = previousEpoch !== undefined && previousEpoch !== record.epoch;
+      if (epochChanged) {
+        for (const route of this.routes) route.close(record.deviceId);
+        this.connected.delete(record.deviceId);
+        this.routeLastSeen.delete(record.deviceId);
+        this.pings.delete(record.deviceId);
+        this.clearPeerTimers(record.deviceId);
+        this.clearEphemeralOffsets(record.deviceId);
+        try { await this.journal.dropPeerEpoch(record.deviceId, previousEpoch) } catch { /* Stale epochs are filtered before transport. */ }
+      }
+      this.peerEpochs.set(record.deviceId, record.epoch);
+      const next = this.toLinkPeer(record, epochChanged ? undefined : previous);
       this.peersById.set(record.deviceId, next);
       if (!previous) this.emit({ type: 'peer-added', peer: { ...next } });
-      else this.emit({ type: 'peer-updated', peer: { ...next } });
+      else {
+        if (epochChanged && previous.route !== 'offline') {
+          this.emit({ type: 'route-changed', deviceId: record.deviceId, from: previous.route, to: 'offline' });
+        }
+        this.emit({ type: 'peer-updated', peer: { ...next } });
+      }
     }
-    await this.openRoutes(records);
+    if (!this.closed) await this.openRoutes(records);
   }
 
   private async onRouteState(route: LinkRoute, event: LinkRouteStateEvent): Promise<void> {
@@ -232,9 +295,13 @@ export class RealMacLink implements MacLink {
     const states = this.connected.get(event.peerId) ?? new Map<LinkRoute, boolean>();
     states.set(route, event.connected);
     this.connected.set(event.peerId, states);
+    const routeTimes = this.routeLastSeen.get(event.peerId) ?? new Map<LinkRoute, number>();
+    if (event.connected) routeTimes.set(route, event.lastSeenAt ?? this.clock.now());
+    else routeTimes.delete(route);
+    this.routeLastSeen.set(event.peerId, routeTimes);
     const current = this.peersById.get(event.peerId)!;
     if (event.connected) current.lastSeenAt = event.lastSeenAt ?? this.clock.now();
-    if (event.lastSeenAt) current.lastSeenAt = event.lastSeenAt;
+    if (event.lastSeenAt !== undefined) current.lastSeenAt = event.lastSeenAt;
     if (event.rttMs !== undefined) current.rttMs = event.rttMs;
     this.updatePeerRoute(event.peerId);
     if (event.connected) {
@@ -245,44 +312,71 @@ export class RealMacLink implements MacLink {
 
   private async receive(event: LinkRouteFrameEvent, route: LinkRoute): Promise<void> {
     const peerId = event.peerId;
-    if (this.closed || this.revoked.has(peerId) || !this.directory.get(peerId)) return;
+    const paired = this.directory.get(peerId);
+    if (this.closed || this.revoked.has(peerId) || !paired || this.peerEpochs.get(peerId) !== paired.epoch) return;
     const peer = this.peersById.get(peerId);
     if (!peer) return;
     peer.lastSeenAt = this.clock.now();
     const routeStates = this.connected.get(peerId) ?? new Map<LinkRoute, boolean>();
     routeStates.set(route, true);
     this.connected.set(peerId, routeStates);
+    const routeTimes = this.routeLastSeen.get(peerId) ?? new Map<LinkRoute, number>();
+    routeTimes.set(route, peer.lastSeenAt);
+    this.routeLastSeen.set(peerId, routeTimes);
     this.updatePeerRoute(peerId);
     this.emit({ type: 'peer-updated', peer: { ...peer } });
     const frame = event.frame;
     if (frame.kind === 'env') {
       const envelope = frame.envelope;
-      if (envelope.from !== peerId || envelope.to !== this.localId) return;
+      if (envelope.from !== peerId || envelope.to !== this.localId || envelope.epoch !== paired.epoch ||
+          !Number.isSafeInteger(envelope.seq) || envelope.seq < 1 || !envelope.id || !envelope.type) return;
       try { this.bodyGuard.encode(envelope.body) } catch { return }
       let stored: 'stored' | 'duplicate';
       try { stored = await this.journal.storeIncoming(envelope) } catch { return }
       if (stored === 'stored' || stored === 'duplicate') {
-        const cumulative = this.journal.storedAck(peerId, envelope.channel);
-        if (cumulative) this.sendFrame(peerId, { kind: 'ack', channel: envelope.channel, seq: cumulative.seq, id: cumulative.id });
-        void this.drain(peerId, envelope.channel).catch(() => undefined);
+        const urgent = !!envelope.urgent;
+        const cumulative = this.journal.storedAck(peerId, envelope.channel, envelope.epoch, urgent);
+        if (cumulative) this.sendFrame(peerId, { kind: 'ack', channel: envelope.channel, epoch: envelope.epoch, urgent, seq: cumulative.seq, id: cumulative.id });
+        if (stored === 'duplicate') {
+          const status = this.journal.incomingStatus(peerId, envelope.epoch, envelope.id);
+          if (status?.consumed) {
+            this.sendFrame(peerId, {
+              kind: 'done', id: envelope.id, channel: status.channel, epoch: status.epoch, urgent: status.urgent,
+              seq: status.seq, ...(status.deadLetter === undefined ? {} : { deadLetter: status.deadLetter }),
+            });
+          }
+        }
+        void this.drain(peerId, envelope.channel, envelope.epoch, urgent).catch(() => undefined);
       }
       return;
     }
     if (frame.kind === 'ack') {
-      const delivered = await this.journal.markDeliveredThrough(peerId, frame.channel, frame.seq, frame.id);
-      for (const item of delivered) {
-        if (item.expired) this.sentTimes.delete(`${ peerId }\u0000${ item.envelope.id }`);
-        else this.emitDelivered(peerId, item.envelope);
-      }
+      if (frame.epoch !== paired.epoch) return;
+      const urgent = !!frame.urgent;
+      const delivered = await this.journal.markDeliveredThrough(peerId, frame.channel, frame.epoch, urgent, frame.seq, frame.id);
+      for (const item of delivered) if (!item.expired) this.emitDelivered(peerId, item.envelope);
       return;
     }
     if (frame.kind === 'done') {
-      const identity = this.journal.outgoingIdentity(peerId, frame.id);
-      if (identity) await this.emitConsumedThrough(peerId, identity.channel, identity.seq);
+      if (frame.epoch !== paired.epoch) return;
+      const urgent = !!frame.urgent;
+      const identity = this.journal.outgoingIdentity(peerId, frame.epoch, frame.id);
+      if (!identity || identity.channel !== frame.channel || identity.seq !== frame.seq || identity.urgent !== urgent) return;
+      const delivered = await this.journal.markDeliveredThrough(peerId, frame.channel, frame.epoch, urgent, frame.seq, frame.id);
+      for (const item of delivered) if (!item.expired) this.emitDelivered(peerId, item.envelope);
+      if (frame.deadLetter !== undefined) await this.markRemoteDeadLetter(peerId, frame.channel, frame.epoch, urgent, frame.seq, frame.deadLetter);
+      await this.emitConsumedThrough(peerId, frame.channel, frame.epoch, urgent, frame.seq);
       return;
     }
     if (frame.kind === 'eph') {
       if (frame.frame.from !== peerId || frame.frame.to !== this.localId) return;
+      const body = frame.frame.body as LinkStreamPosition;
+      if (!body || typeof body.streamId !== 'string' || !body.streamId || !Number.isSafeInteger(body.offset) || body.offset < 0) return;
+      try { this.bodyGuard.encode(frame.frame.body) } catch { return }
+      const offsetKey = this.ephemeralOffsetKey(peerId, frame.frame.channel, body.streamId);
+      const priorOffset = this.ephemeralOffsets.get(offsetKey);
+      if (priorOffset !== undefined && body.offset <= priorOffset) return;
+      this.ephemeralOffsets.set(offsetKey, body.offset);
       for (const listener of this.ephemeral.get(frame.frame.channel) ?? []) {
         try { listener(frame.frame) } catch { /* A listener cannot disrupt other channels. */ }
       }
@@ -302,32 +396,38 @@ export class RealMacLink implements MacLink {
       return;
     }
     if (frame.kind === 'resume') {
-      await this.reconcileResume(peerId, frame.stored, frame.consumed);
+      await this.reconcileResume(peerId, paired.epoch, frame);
     }
   }
 
   private async reconcileResume(
     peerId: PeerDeviceId,
-    stored: Record<string, number>,
-    consumed: Record<string, number> = {},
+    currentEpoch: string,
+    frame: Extract<LinkWireFrame, { kind: 'resume' }>,
   ): Promise<void> {
     const pending = this.journal.pending(peerId);
-    const channels = new Set([...pending.map(envelope => envelope.channel), ...Object.keys(stored), ...Object.keys(consumed)]);
-    for (const channel of channels) {
-      const peerStored = Math.max(0, Number(stored[channel]) || 0);
-      const snapshot = pending.filter(envelope => envelope.channel === channel).sort((a, b) => a.seq - b.seq);
+    const scopes = new Set([...pending.map(envelope => LinkJournal.resumeKey(envelope.channel, envelope.epoch, !!envelope.urgent)),
+      ...Object.keys(frame.stored), ...Object.keys(frame.consumed ?? {}), ...Object.keys(frame.deadLetters ?? {})]);
+    for (const key of scopes) {
+      const scope = LinkJournal.parseResumeKey(key);
+      if (!scope || scope.epoch !== currentEpoch) continue;
+      const { channel, epoch, urgent } = scope;
+      const peerStored = Math.max(0, Number(frame.stored[key]) || 0);
+      const snapshot = pending.filter(envelope => envelope.channel === channel && envelope.epoch === epoch && !!envelope.urgent === urgent)
+        .sort((a, b) => a.seq - b.seq);
       const acknowledged = snapshot.filter(envelope => envelope.seq <= peerStored);
       const target = acknowledged[acknowledged.length - 1];
       if (target) {
-        const delivered = await this.journal.markDeliveredThrough(peerId, channel, target.seq, target.id);
-        for (const item of delivered) {
-          if (item.expired) this.sentTimes.delete(`${ peerId }\u0000${ item.envelope.id }`);
-          else this.emitDelivered(peerId, item.envelope);
-        }
+        const delivered = await this.journal.markDeliveredThrough(peerId, channel, epoch, urgent, target.seq, target.id);
+        for (const item of delivered) if (!item.expired) this.emitDelivered(peerId, item.envelope);
       }
       for (const envelope of snapshot) if (envelope.seq > peerStored) await this.flushEnvelope(peerId, envelope);
-      const peerConsumed = Math.min(peerStored, Math.max(0, Number(consumed[channel]) || 0));
-      if (peerConsumed) await this.emitConsumedThrough(peerId, channel, peerConsumed);
+      const peerConsumed = Math.min(peerStored, Math.max(0, Number(frame.consumed?.[key]) || 0));
+      for (const deadLetter of frame.deadLetters?.[key] ?? []) {
+        if (!Number.isSafeInteger(deadLetter.seq) || deadLetter.seq < 1 || deadLetter.seq > peerConsumed) continue;
+        await this.markRemoteDeadLetter(peerId, channel, epoch, urgent, deadLetter.seq, deadLetter.error);
+      }
+      if (peerConsumed) await this.emitConsumedThrough(peerId, channel, epoch, urgent, peerConsumed);
     }
   }
 
@@ -336,77 +436,97 @@ export class RealMacLink implements MacLink {
       kind: 'resume',
       stored: this.journal.storedThrough(peerId),
       consumed: this.journal.consumedThrough(peerId),
+      deadLetters: this.journal.deadLettersThrough(peerId),
     });
   }
 
-  private async emitConsumedThrough(peerId: PeerDeviceId, channel: LinkChannel, seq: number): Promise<void> {
-    const consumed = await this.journal.markOutgoingConsumedThrough(peerId, channel, seq);
+  private async emitConsumedThrough(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number): Promise<void> {
+    const consumed = await this.journal.markOutgoingConsumedThrough(peerId, channel, epoch, urgent, seq);
     for (const item of consumed) {
       if (!item.expired) this.emit({ type: 'consumed', deviceId: peerId, id: item.id, channel: item.channel, seq: item.seq });
     }
   }
 
-  private async flushPeer(peerId: PeerDeviceId): Promise<void> {
-    for (const envelope of this.journal.pending(peerId)) await this.flushEnvelope(peerId, envelope);
+  private async markRemoteDeadLetter(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number, error: string): Promise<void> {
+    const message = error.slice(0, 256) || DEAD_LETTER_ERROR;
+    const result = await this.journal.markOutgoingDeadLetter(peerId, channel, epoch, urgent, seq, message);
+    if (result?.newlyDeadLettered) this.emit({ type: 'dead-letter', deviceId: peerId, id: result.id, channel, error: message });
+  }
+
+  private async flushPeer(peerId: PeerDeviceId, urgent?: boolean): Promise<void> {
+    const epoch = this.directory.get(peerId)?.epoch;
+    if (!epoch || this.revoked.has(peerId)) return;
+    for (const envelope of this.journal.pending(peerId)) {
+      if (envelope.epoch === epoch && (urgent === undefined || !!envelope.urgent === urgent)) await this.flushEnvelope(peerId, envelope);
+    }
   }
 
   private async flushEnvelope(peerId: PeerDeviceId, envelope: LinkEnvelope): Promise<void> {
-    const expiry = this.journal.expiresAt(peerId, envelope.id);
+    if (this.directory.get(peerId)?.epoch !== envelope.epoch || this.revoked.has(peerId)) return;
+    const urgent = !!envelope.urgent;
+    const expiry = this.journal.expiresAt(peerId, envelope.epoch, envelope.id);
     if (expiry !== null && expiry <= this.clock.now()) {
-      const expired = await this.journal.expire(peerId, envelope.channel, envelope.seq, envelope.id);
+      const expired = await this.journal.expire(peerId, envelope.channel, envelope.epoch, urgent, envelope.seq, envelope.id);
       if (expired) {
         if (expired.newlyExpired) {
-          this.sentTimes.delete(`${ peerId }\u0000${ envelope.id }`);
           this.emit({ type: 'expired', deviceId: peerId, id: envelope.id, channel: envelope.channel });
         }
-        this.sendFrame(peerId, { kind: 'env', envelope: expired.envelope });
+        const route = this.selectedRoute(peerId);
+        route?.send(peerId, { kind: 'env', envelope: expired.envelope });
         return;
       }
-      if (!this.journal.pending(peerId, envelope.channel).some(item => item.id === envelope.id && item.seq === envelope.seq)) return;
+      if (!this.journal.pending(peerId, envelope.channel).some(item => item.id === envelope.id && item.epoch === envelope.epoch && !!item.urgent === urgent && item.seq === envelope.seq)) return;
     }
     const route = this.selectedRoute(peerId);
     if (!route) return;
     // Record the attempt before writing the frame. If the process dies between
     // these steps, conservative TTL handling still avoids replacing a possibly
     // stored envelope with a tombstone on the next boot.
-    await this.journal.markAttempted(peerId, envelope.channel, envelope.seq, envelope.id);
-    const sent = route.send(peerId, { kind: 'env', envelope });
-    const timingKey = `${ peerId }\u0000${ envelope.id }`;
-    if (sent && !this.sentTimes.has(timingKey)) this.rememberSentAt(peerId, envelope.id, this.clock.now());
+    await this.journal.markAttempted(peerId, envelope.channel, envelope.epoch, urgent, envelope.seq, envelope.id);
+    route.send(peerId, { kind: 'env', envelope });
   }
 
   private emitDelivered(peerId: PeerDeviceId, envelope: LinkEnvelope): void {
-    const sentAt = this.sentAt(peerId, envelope.id) ?? envelope.sentAt;
-    this.recordLatency(Math.max(0, this.clock.now() - sentAt));
-    this.sentTimes.delete(`${ peerId }\u0000${ envelope.id }`);
+    this.recordLatency(Math.max(0, this.clock.now() - envelope.sentAt));
     this.emit({ type: 'delivered', deviceId: peerId, id: envelope.id, channel: envelope.channel, seq: envelope.seq, deliveredAt: this.clock.now() });
   }
 
-  private async drain(peerId: PeerDeviceId, channel: LinkChannel): Promise<void> {
-    const key = `${ peerId }\u0000${ channel }`;
+  private async drain(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean): Promise<void> {
+    const key = `${ peerId }\u0000${ LinkJournal.resumeKey(channel, epoch, urgent) }`;
     if (this.closed || this.draining.has(key) || this.revoked.has(peerId)) return;
     this.draining.add(key);
     try {
       while (!this.revoked.has(peerId)) {
-        const envelope = this.journal.nextIncoming(peerId, channel);
+        if (this.directory.get(peerId)?.epoch !== epoch) return;
+        const envelope = this.journal.nextIncoming(peerId, channel, epoch, urgent);
         const handler = this.handlers.get(channel);
         if (!envelope || (envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE && !handler)) return;
         try {
           if (envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE) await handler!(envelope);
         } catch {
           const attempt = (this.retryAttempts.get(key) ?? 0) + 1;
+          if (attempt > MAX_HANDLER_RETRIES) {
+            this.retryAttempts.delete(key);
+            const deadLettered = await this.journal.markDeadLetterIncoming(peerId, channel, epoch, urgent, envelope.seq, envelope.id, DEAD_LETTER_ERROR);
+            if (!deadLettered) return;
+            this.emit({ type: 'dead-letter', deviceId: peerId, id: envelope.id, channel, error: DEAD_LETTER_ERROR });
+            this.sendFrame(peerId, {
+              kind: 'done', id: envelope.id, channel, epoch, urgent, seq: envelope.seq, deadLetter: DEAD_LETTER_ERROR,
+            });
+            continue;
+          }
           this.retryAttempts.set(key, attempt);
-          const delay = Math.min(5_000, 250 * 2 ** Math.min(attempt - 1, 5));
+          const delay = Math.min(5_000, 250 * 2 ** Math.min(attempt - 1, MAX_HANDLER_RETRIES - 1));
           const timer = this.clock.setTimeout(() => {
             this.drainRetryTimers.delete(key);
-            void this.drain(peerId, channel).catch(() => undefined);
+            void this.drain(peerId, channel, epoch, urgent).catch(() => undefined);
           }, delay);
           this.drainRetryTimers.set(key, timer);
           return;
         }
         this.retryAttempts.delete(key);
-        if (!await this.journal.markConsumed(peerId, channel, envelope.seq, envelope.id)) return;
-        this.sendFrame(peerId, { kind: 'done', id: envelope.id });
+        if (!await this.journal.markConsumed(peerId, channel, epoch, urgent, envelope.seq, envelope.id)) return;
+        this.sendFrame(peerId, { kind: 'done', id: envelope.id, channel, epoch, urgent, seq: envelope.seq });
       }
     } finally { this.draining.delete(key) }
   }
@@ -414,20 +534,17 @@ export class RealMacLink implements MacLink {
   private async heartbeatTick(): Promise<void> {
     const now = this.clock.now();
     for (const peer of this.peersById.values()) {
-      if (!peer.online) continue;
-      if (peer.lastSeenAt > 0 && now - peer.lastSeenAt >= PEER_SILENCE_MS) {
-        const selected = this.selectedRoute(peer.deviceId);
-        if (selected) {
-          const states = this.connected.get(peer.deviceId);
-          states?.set(selected, false);
-          this.updatePeerRoute(peer.deviceId);
-          const record = this.directory.get(peer.deviceId);
-          if (record) {
-            selected.close(peer.deviceId);
-            void selected.open(record);
-          }
-        }
-        continue;
+      const states = this.connected.get(peer.deviceId);
+      const routeTimes = this.routeLastSeen.get(peer.deviceId);
+      for (const [route, isConnected] of states ?? []) {
+        const lastSeenAt = routeTimes?.get(route);
+        if (!isConnected || lastSeenAt === undefined || now - lastSeenAt < PEER_SILENCE_MS) continue;
+        states?.set(route, false);
+        routeTimes?.delete(route);
+        this.updatePeerRoute(peer.deviceId);
+        route.close(peer.deviceId);
+        const record = this.directory.get(peer.deviceId);
+        if (record) void route.open(record);
       }
       const selected = this.selectedRoute(peer.deviceId);
       if (!selected) continue;
@@ -446,7 +563,8 @@ export class RealMacLink implements MacLink {
 
   private async expirePending(peerId: PeerDeviceId): Promise<void> {
     for (const envelope of this.journal.pending(peerId)) {
-      const expiresAt = this.journal.expiresAt(peerId, envelope.id);
+      if (envelope.epoch !== this.directory.get(peerId)?.epoch) continue;
+      const expiresAt = this.journal.expiresAt(peerId, envelope.epoch, envelope.id);
       if (expiresAt !== null && expiresAt <= this.clock.now()) {
         await this.flushEnvelope(peerId, envelope);
       }
@@ -503,12 +621,26 @@ export class RealMacLink implements MacLink {
     }
   }
 
-  // Delivery timing is keyed per peer/id and intentionally bounded to live outbox work.
-  private readonly sentTimes = new Map<string, number>();
-  private sentAt(peerId: PeerDeviceId, id: string): number | null { return this.sentTimes.get(`${ peerId }\u0000${ id }`) ?? null }
-  private rememberSentAt(peerId: PeerDeviceId, id: string, sentAt: number): void { this.sentTimes.set(`${ peerId }\u0000${ id }`, sentAt) }
+  private clearPeerTimers(peerId: PeerDeviceId): void {
+    for (const [key, timer] of this.drainRetryTimers) {
+      if (!key.startsWith(`${ peerId }\u0000`)) continue;
+      this.clock.clearTimeout(timer);
+      this.drainRetryTimers.delete(key);
+      this.retryAttempts.delete(key);
+    }
+  }
+
+  private clearEphemeralOffsets(peerId: PeerDeviceId): void {
+    const prefix = `${ peerId }\u0000`;
+    for (const key of this.ephemeralOffsets.keys()) if (key.startsWith(prefix)) this.ephemeralOffsets.delete(key);
+  }
+
+  private ephemeralOffsetKey(peerId: PeerDeviceId, channel: LinkChannel, streamId: string): string {
+    return `${ peerId }\u0000${ channel }\u0000${ streamId }`;
+  }
+
   private recordLatency(value: number): void {
-    if (!Number.isFinite(value) || value <= 0) return;
+    if (!Number.isFinite(value) || value < 0) return;
     this.latencySamples.push(value);
     if (this.latencySamples.length > MAX_LATENCY_SAMPLES) this.latencySamples.shift();
   }
