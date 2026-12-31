@@ -622,7 +622,7 @@ export class OoxmlWorksheetPart {
       ...(source.hasFormula && source.formulaType && source.formulaType !== 'normal' ? {
         unevaluated: true,
         formulaRepresentation: source.formulaType === 'shared' ? 'shared' : source.formulaType === 'array' ? 'array' : 'data-table',
-      } : source.hasFormula && !source.hasValue ? { unevaluated: true } : {}),
+      } : source.hasFormula && (!source.hasValue || (value.kind === 'error' && value.code === '#NAME?')) ? { unevaluated: true } : {}),
       ...(source.token.attributes.s !== undefined ? { styleRef: Number(source.token.attributes.s) } : {}),
     };
     const node: OoxmlCellNode = {
