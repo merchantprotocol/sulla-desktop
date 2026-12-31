@@ -9,6 +9,7 @@ import { documentEditorExtensions, documentEditorTypeIdForPath, type DocumentEdi
 import MarkdownEditingArea from './MarkdownEditingArea.vue';
 import TextEditingArea from './TextEditingArea.vue';
 import HtmlEditingArea from './HtmlEditingArea.vue';
+import CodeEditingArea from './CodeEditingArea.vue';
 
 export interface DocumentProperties { [key:string]: string }
 export interface ParsedDocument { content:string; properties:DocumentProperties }
@@ -39,6 +40,7 @@ const types:DocumentEditorType[] = [
   { id: 'markdown', label: 'Markdown', extensions: [...documentEditorExtensions.markdown], component: MarkdownEditingArea, parse: parseMarkdown, serialize: document => document.content },
   { id: 'text', label: 'Text', extensions: [...documentEditorExtensions.text], component: TextEditingArea, parse: identity, serialize: document => document.content },
   { id: 'html', label: 'HTML', extensions: [...documentEditorExtensions.html], component: HtmlEditingArea, parse: identity, serialize: document => document.content },
+  { id: 'code', label: 'Code', extensions: [...documentEditorExtensions.code], component: CodeEditingArea, parse: identity, serialize: document => document.content },
 ];
 
 export function editorTypeForPath(path:string):DocumentEditorType | undefined {
