@@ -57,6 +57,14 @@
       <button type="button" class="spreadsheet-chart-action" :aria-pressed="chartPanelOpen" @click="toggleChartPanel">Chart</button>
     </div>
 
+    <SpreadsheetSortFilterToolbar
+      :state="state.sortFilter"
+      :disabled="state.loading || !activeSheet || activeSheetReadOnly"
+      @sort="runSort"
+      @toggle-filter="toggleFilter"
+      @refresh="controller.refreshSortFilter()"
+    />
+
     <div class="spreadsheet-structure-toolbar" role="toolbar" aria-label="Insert or remove spreadsheet rows and columns">
       <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.insertRows()">Insert row above</button>
       <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.deleteRows()">Delete selected row(s)</button>
@@ -107,8 +115,20 @@
       </div>
     </nav>
 
-    <div class="spreadsheet-grid-frame">
+    <div class="spreadsheet-grid-frame" @wheel.capture="onGridWheel">
       <div ref="gridRoot" class="spreadsheet-grid" />
+      <SpreadsheetFilterHeaderOverlay
+        :key="state.activeSheetId"
+        :enabled="state.sortFilter.enabled"
+        :columns="state.sortFilter.columns"
+        :controller="controller"
+        :grid-width="gridWidth"
+        :scroll-left="headerScrollLeft"
+        @sort="sortFromFilter"
+        @apply="applyFilterSelection"
+        @clear="clearFilterSelection"
+      />
+      <div v-if="toastMessage" class="spreadsheet-sort-toast" role="status" aria-live="polite">{{ toastMessage }}</div>
       <SpreadsheetChartOverlay :charts="state.charts" :active-sheet-id="state.activeSheetId" />
       <section v-if="chartPanelOpen" class="spreadsheet-chart-panel" aria-label="Create a chart">
         <header class="spreadsheet-chart-panel-header">
@@ -145,7 +165,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetCodec';
 import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
@@ -157,8 +177,11 @@ import { SpreadsheetFileGateway } from './io/SpreadsheetFileGateway';
 import { SpreadsheetSaveSchedulerFactory } from './io/SpreadsheetSaveSchedulerFactory';
 import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFactory';
 import SpreadsheetChartOverlay from './SpreadsheetChartOverlay.vue';
+import SpreadsheetFilterHeaderOverlay from './SpreadsheetFilterHeaderOverlay.vue';
+import SpreadsheetSortFilterToolbar from './SpreadsheetSortFilterToolbar.vue';
 
 import type { SpreadsheetEditorSnapshot } from './SpreadsheetEditorController';
+import type { SpreadsheetSortDirection } from './SpreadsheetSortFilterController';
 import type { BrowserTab } from '@pkg/composables/useBrowserTabs';
 import type { SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
@@ -177,6 +200,9 @@ const freezeCols = ref(0);
 const chartPanelOpen = ref(false);
 const chartType = ref<SpreadsheetChartType>('bar');
 const chartTitle = ref('');
+const headerScrollLeft = ref(0);
+const gridWidth = ref(0);
+const toastMessage = ref('');
 const chartTypes = [
   { value:'bar', label:'Bar' },
   { value:'line', label:'Line' },
@@ -189,11 +215,14 @@ const state = ref<SpreadsheetEditorSnapshot>({
   charts:[],
   activeSheetId:'',
   save:{ status:'saved', label:'Saved', versionId:'' },
+  sortFilter:{ enabled:false, active:false, visibleRows:0, totalRows:0, selectedColumn:0, selectedColumnLabel:'Column A', selectedColumnNumeric:false, columns:[] },
   error:'',
   notice:'',
   remoteUpdate:null,
 });
 let unregisterCloseGuard:(() => void) | undefined;
+let resizeObserver:ResizeObserver | undefined;
+let toastTimer:number | undefined;
 const controller = new SpreadsheetEditorController(
   props.documentFile,
   new SpreadsheetFileGateway(new DesktopSpreadsheetFileIoPort()),
@@ -208,17 +237,27 @@ const activeVisibleSheetIndex = computed(() => visibleSheets.value.findIndex(she
 const activeSheetReadOnly = computed(() => activeSheet.value?.readOnly ?? false);
 const supportsSheetStructure = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFile.path));
 const fallbackName = computed(() => props.documentFile.path.split('/').at(-1) || 'Spreadsheet');
-
 onMounted(() => {
-  window.addEventListener('keydown', onKeydown);
+  window.addEventListener('keydown', onKeydown, true);
   unregisterCloseGuard = registerBrowserTabCloseGuard(props.tabId, () => controller.saveNow());
-  if (gridRoot.value) void controller.open(gridRoot.value);
+  if (gridRoot.value) {
+    gridWidth.value = gridRoot.value.clientWidth;
+    resizeObserver = new ResizeObserver(() => { gridWidth.value = gridRoot.value?.clientWidth ?? 0; });
+    resizeObserver.observe(gridRoot.value);
+    void controller.open(gridRoot.value);
+  }
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown);
+  window.removeEventListener('keydown', onKeydown, true);
+  resizeObserver?.disconnect();
+  if (toastTimer !== undefined) window.clearTimeout(toastTimer);
   unregisterCloseGuard?.();
   void controller.flushAndDispose();
+});
+
+watch(() => state.value.activeSheetId, () => {
+  headerScrollLeft.value = 0;
 });
 
 function activateSheet(sheetId:string):void {
@@ -286,10 +325,65 @@ function insertChart():void {
 }
 
 function onKeydown(event:KeyboardEvent):void {
-  if ((event.metaKey || event.ctrlKey) && event.key.toLocaleLowerCase('en-US') === 's') {
-    event.preventDefault();
-    saveNow();
+  if (!(event.metaKey || event.ctrlKey)) {
+    return;
   }
+  const key = event.key.toLocaleLowerCase('en-US');
+
+  if (key === 's') {
+    event.preventDefault();
+    event.stopPropagation();
+    saveNow();
+    return;
+  }
+  if (key === 'z') {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.shiftKey) controller.redo();
+    else controller.undo();
+    return;
+  }
+  if (key === 'y' && event.ctrlKey) {
+    event.preventDefault();
+    event.stopPropagation();
+    controller.redo();
+  }
+}
+
+function toggleFilter():void {
+  controller.toggleFilter(!state.value.sortFilter.enabled);
+}
+
+function applyFilterSelection(column:number, values:string[]):void {
+  controller.applyFilter(column, values);
+}
+
+function clearFilterSelection(column:number):void {
+  controller.clearFilter(column);
+}
+
+function sortFromFilter(column:number, direction:SpreadsheetSortDirection):void {
+  runSort(direction, column);
+}
+
+function runSort(direction:SpreadsheetSortDirection, column?:number):void {
+  const name = column === undefined ? state.value.sortFilter.selectedColumnLabel
+    : state.value.sortFilter.columns.find(item => item.index === column)?.label ?? `Column ${ column + 1 }`;
+
+  if (!controller.sortColumn(direction, column)) return;
+  toastMessage.value = `Sorted by ${ name }. Undo with ⌘Z.`;
+  if (toastTimer !== undefined) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => { toastMessage.value = ''; }, 2600);
+}
+
+function onGridWheel(event:WheelEvent):void {
+  const horizontalDelta = event.shiftKey && event.deltaX === 0 ? event.deltaY : event.deltaX;
+
+  if (!horizontalDelta) return;
+  const totalWidth = state.value.sortFilter.columns.reduce((sum, column) => sum + column.width, 0);
+  const maxOffset = Math.max(0, totalWidth - Math.max(0, gridWidth.value - 46));
+
+  headerScrollLeft.value = Math.min(maxOffset, Math.max(0, headerScrollLeft.value + horizontalDelta));
 }
 </script>
 
@@ -376,6 +470,21 @@ function onKeydown(event:KeyboardEvent):void {
 
 .spreadsheet-format-toolbar input[type="number"] {
   width: 70px;
+}
+
+.spreadsheet-sort-toast {
+  position: absolute;
+  z-index: 9;
+  right: 12px;
+  bottom: 12px;
+  max-width: calc(100% - 24px);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 9px 12px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-md, 0 6px 20px rgb(15 23 42 / 14%));
+  font-size: 12px;
 }
 
 .spreadsheet-save-button:disabled {

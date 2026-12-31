@@ -15,7 +15,7 @@ import { OoxmlChartPackage } from './OoxmlChartPackage';
 import { OoxmlSpreadsheetPackageSaver } from './OoxmlSpreadsheetPackageSaver';
 import { OoxmlStylesPart } from './OoxmlStylesPart';
 import { OoxmlWorkbookIndex, type OoxmlSheetInfo } from './OoxmlWorkbookIndex';
-import type { OoxmlStructuralEdit } from './OoxmlFormulaReferenceMapper';
+import { OoxmlFormulaReferenceMapper, type OoxmlStructuralEdit } from './OoxmlFormulaReferenceMapper';
 import { OoxmlWorksheetPart } from './OoxmlWorksheetPart';
 import { OoxmlZipWriter } from './OoxmlZipWriter';
 
@@ -46,6 +46,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
   private readonly chartPackage: OoxmlChartPackage;
   private readonly saver: OoxmlSpreadsheetPackageSaver;
   private readonly dependencies = new OoxmlFormulaDependency();
+  private readonly sortFormulaReferences = new OoxmlFormulaReferenceMapper();
   private state: OoxmlDocumentState;
   private editLog: SpreadsheetEdit[] = [];
 
@@ -317,7 +318,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     if (edit.op === 'set-freeze') return this.setFreeze(sheet, edit);
     if (edit.op === 'merge' || edit.op === 'unmerge') return this.block(edit, 'Merged cells are blocked until the codec can prove no occupied cells or preserved references would be lost', sheet.info.name);
     if (edit.op === 'add-chart') return this.addChart(state, sheet, edit);
-    if (edit.op === 'sort-rows') return this.block(edit, 'Structural cell moves are blocked until formulas and preserved ranges can be rewritten safely');
+    if (edit.op === 'sort-rows') return this.sortRows(state, sheet, edit);
     if (edit.op === 'insert-rows' || edit.op === 'delete-rows' || edit.op === 'insert-cols' || edit.op === 'delete-cols') {
       return this.applyStructuralCellEdit(state, sheet, edit);
     }
@@ -480,6 +481,161 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     }
 
     return { changed };
+  }
+
+  private sortRows(
+    state:OoxmlDocumentState,
+    target:OoxmlSheetState,
+    edit:Extract<SpreadsheetEdit, { op:'sort-rows' }>,
+  ):{ changed:boolean; blocked?:SpreadsheetBlockedEdit } {
+    const rowCount = this.rowCount(target);
+    const columnCount = this.columnCount(target);
+    const startRow = edit.range.start.row;
+    const endRow = edit.range.end.row;
+    const rowTotal = endRow - startRow + 1;
+
+    if (!this.validRange(edit.range) || startRow < 1 || endRow >= rowCount || !rowTotal
+      || edit.range.start.col !== 0 || edit.range.end.col < columnCount - 1
+      || rowTotal * columnCount > 250_000 || edit.order.length !== rowTotal) {
+      return this.block(edit, 'Sort must cover complete data rows below the header and stay within the safe 250,000-cell limit.', target.info.name);
+    }
+    const seen = new Set<number>();
+    const newRowForOld = new Map<number, number>();
+
+    for (const [destination, source] of edit.order.entries()) {
+      if (!Number.isInteger(source) || source < startRow || source > endRow || seen.has(source)) {
+        return this.block(edit, 'The sort order must contain each data row in the selected range exactly once.', target.info.name);
+      }
+      seen.add(source);
+      newRowForOld.set(source, startRow + destination);
+    }
+
+    const formulaRewrites = new Map<string, string>();
+
+    for (const sheet of state.sheets) {
+      for (const item of this.sortableCells(state, sheet)) {
+        const cell = item.cell;
+        const moved = sheet === target && item.address.row >= startRow && item.address.row <= endRow;
+
+        if (cell.formulaSharedIndex !== undefined || cell.unevaluated) {
+          if (moved) return this.block(edit, 'A shared or array formula is inside the rows being sorted and cannot be moved safely.', sheet.info.name);
+          continue;
+        }
+        if (cell.formula === undefined) continue;
+        const rewritten = this.sortFormulaReferences.rewriteForRowSort(
+          cell.formula,
+          sheet.info.name,
+          target.info.name,
+          startRow,
+          endRow,
+          newRowForOld,
+        );
+
+        if (rewritten.blocked) return this.block(edit, rewritten.blocked, sheet.info.name);
+        if (rewritten.formula !== cell.formula) {
+          if (sheet.info.readOnly) return this.block(edit, 'A read-only worksheet contains a formula that references rows being sorted.', sheet.info.name);
+          formulaRewrites.set(this.cellIdentity(sheet.info.id, item.address), rewritten.formula);
+        }
+      }
+    }
+
+    const sourceRows = new Map<number, SpreadsheetCell[]>();
+
+    for (let row = startRow; row <= endRow; row++) {
+      sourceRows.set(row, Array.from({ length:columnCount }, (_, col) => this.readCellFromState(state, target, { row, col })));
+    }
+    const nextOverrides = new Map(target.overrides);
+
+    for (const [destinationOffset, sourceRow] of edit.order.entries()) {
+      const destination = startRow + destinationOffset;
+      const cells = sourceRows.get(sourceRow) ?? [];
+
+      for (let col = 0; col < columnCount; col++) {
+        const cell = this.copyCell(cells[col] ?? { value:{ kind:'empty' } });
+        const rewritten = formulaRewrites.get(this.cellIdentity(target.info.id, { row:sourceRow, col }));
+        const moved = rewritten === undefined ? cell : { ...cell, formula:rewritten };
+        const key = target.part.cellKey({ row:destination, col });
+        const base = target.part.cells.get(target.part.ref({ row:destination, col }))?.cell;
+        const shouldRemove = moved.value.kind === 'empty' && moved.formula === undefined
+          && moved.formulaSharedIndex === undefined && moved.styleRef === undefined;
+
+        if (shouldRemove) {
+          if (base) nextOverrides.set(key, null);
+          else nextOverrides.delete(key);
+        }
+        else if (this.sameCell(moved, base)) nextOverrides.delete(key);
+        else nextOverrides.set(key, moved);
+      }
+    }
+
+    for (const sheet of state.sheets) {
+      for (const item of this.sortableCells(state, sheet)) {
+        if (sheet === target && item.address.row >= startRow && item.address.row <= endRow) continue;
+        const formula = formulaRewrites.get(this.cellIdentity(sheet.info.id, item.address));
+
+        if (formula === undefined) continue;
+        const next = { ...this.copyCell(item.cell), formula };
+        const key = sheet.part.cellKey(item.address);
+        const base = sheet.part.cells.get(sheet.part.ref(item.address))?.cell;
+
+        if (sheet === target) {
+          if (this.sameCell(next, base)) nextOverrides.delete(key);
+          else nextOverrides.set(key, next);
+        } else if (!sheet.info.readOnly) {
+          if (this.sameCell(next, base)) sheet.overrides.delete(key);
+          else sheet.overrides.set(key, next);
+        }
+      }
+    }
+
+    target.overrides = nextOverrides;
+
+    return { changed:true };
+  }
+
+  private sortableCells(state:OoxmlDocumentState, sheet:OoxmlSheetState):Array<{ address:CellAddress; cell:SpreadsheetCell }> {
+    const cells = new Map<string, { address:CellAddress; cell:SpreadsheetCell }>();
+
+    for (const node of sheet.part.cells.values()) cells.set(sheet.part.cellKey(node.address), {
+      address:node.address,
+      cell:this.readCellFromState(state, sheet, node.address),
+    });
+    for (const [key, cell] of sheet.overrides) {
+      if (!cell) cells.delete(key);
+      else cells.set(key, { address:this.addressFromKey(key), cell:this.readCellFromState(state, sheet, this.addressFromKey(key)) });
+    }
+
+    return [...cells.values()];
+  }
+
+  private rowCount(sheet:OoxmlSheetState):number {
+    let count = sheet.part.rowCount;
+
+    for (const [key, cell] of sheet.overrides) {
+      if (!cell) continue;
+      const [row] = key.split(':').map(Number);
+
+      count = Math.max(count, row + 1);
+    }
+
+    return count;
+  }
+
+  private columnCount(sheet:OoxmlSheetState):number {
+    let count = sheet.part.colCount;
+
+    for (const [key, cell] of sheet.overrides) {
+      if (!cell) continue;
+      const [, col] = key.split(':').map(Number);
+
+      count = Math.max(count, col + 1);
+    }
+
+    return count;
+  }
+
+  private cellIdentity(sheetId:string, address:CellAddress):string {
+    return `${ sheetId }:${ address.row }:${ address.col }`;
   }
 
   private setStyle(

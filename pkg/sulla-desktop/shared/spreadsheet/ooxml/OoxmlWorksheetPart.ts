@@ -608,7 +608,7 @@ export class OoxmlWorksheetPart {
     let opening = node?.openingTag ?? `<${ openingName } r="${ ref }"/>`;
 
     opening = this.setAttribute(opening, 'r', ref);
-    if (cell.styleRef !== undefined) opening = this.setAttribute(opening, 's', String(cell.styleRef));
+    opening = cell.styleRef === undefined ? this.removeAttribute(opening, 's') : this.setAttribute(opening, 's', String(cell.styleRef));
     let type = '';
     let contents = '';
 

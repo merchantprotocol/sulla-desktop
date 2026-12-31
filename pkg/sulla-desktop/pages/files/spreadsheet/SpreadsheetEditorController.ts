@@ -9,6 +9,7 @@ import { SpreadsheetSaveSchedulerFactory } from './io/SpreadsheetSaveSchedulerFa
 import { SpreadsheetCodecRegistry } from './SpreadsheetCodecRegistry';
 import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFactory';
 import { SpreadsheetLiveRefreshController, type SpreadsheetRemoteUpdate } from './SpreadsheetLiveRefreshController';
+import type { SpreadsheetFilterValue, SpreadsheetSortDirection, SpreadsheetSortFilterSnapshot } from './SpreadsheetSortFilterController';
 
 import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch, SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import { SpreadsheetChartModelBuilder, type SpreadsheetChartType, type SpreadsheetChartViewModel } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
@@ -21,6 +22,7 @@ export interface SpreadsheetEditorSnapshot {
   charts:readonly SpreadsheetChartViewModel[];
   activeSheetId:string;
   save:SpreadsheetSaveSnapshot;
+  sortFilter:SpreadsheetSortFilterSnapshot;
   error:string;
   notice:string;
   remoteUpdate:SpreadsheetRemoteUpdate | null;
@@ -46,6 +48,7 @@ export class SpreadsheetEditorController {
     charts:[],
     activeSheetId:'',
     save:{ status:'saved', label:'Saved', versionId:'' },
+    sortFilter:{ enabled:false, active:false, visibleRows:0, totalRows:0, selectedColumn:0, selectedColumnLabel:'Column A', selectedColumnNumeric:false, columns:[] },
     error:'',
     notice:'',
     remoteUpdate:null,
@@ -110,6 +113,7 @@ export class SpreadsheetEditorController {
         message => this.publish({ error:message }),
         activeSheetId => this.refreshGrid(activeSheetId),
       );
+      this.publish({ sortFilter:this.grid.filterSnapshot() });
       this.liveRefresh.connect(fileRef);
     }
     catch (error) {
@@ -123,7 +127,65 @@ export class SpreadsheetEditorController {
     const sheet = this.document.sheets.find(candidate => candidate.id === sheetId);
 
     if (!sheet || sheet.hidden || !this.grid.activateSheet(sheetId)) return;
-    this.publish({ activeSheetId:sheetId });
+    this.publish({ activeSheetId:sheetId, sortFilter:this.grid.filterSnapshot() });
+  }
+
+  refreshSortFilter():void {
+    if (!this.grid || this.disposed) return;
+
+    this.publish({ sortFilter:this.grid.filterSnapshot() });
+  }
+
+  sortColumn(direction:SpreadsheetSortDirection, column?:number):boolean {
+    if (!this.grid || this.disposed) return false;
+    const sorted = this.grid.sortColumn(direction, column);
+
+    if (sorted) this.publish({ sortFilter:this.grid.filterSnapshot() });
+    return sorted;
+  }
+
+  toggleFilter(enabled:boolean):boolean {
+    if (!this.grid || this.disposed) return false;
+    const changed = this.grid.toggleFilter(enabled);
+
+    if (changed) this.publish({ sortFilter:this.grid.filterSnapshot() });
+    return changed;
+  }
+
+  filterValues(column:number):readonly SpreadsheetFilterValue[] {
+    return this.grid?.filterValues(column) ?? [];
+  }
+
+  filterSelection(column:number):readonly string[] {
+    return this.grid?.filterSelection(column) ?? [];
+  }
+
+  isNumericColumn(column:number):boolean {
+    return this.grid?.isNumericColumn(column) ?? false;
+  }
+
+  applyFilter(column:number, values:readonly string[]):boolean {
+    if (!this.grid || this.disposed) return false;
+    const changed = this.grid.applyFilter(column, values);
+
+    if (changed) this.publish({ sortFilter:this.grid.filterSnapshot() });
+    return changed;
+  }
+
+  clearFilter(column:number):boolean {
+    if (!this.grid || this.disposed) return false;
+    const changed = this.grid.clearFilter(column);
+
+    if (changed) this.publish({ sortFilter:this.grid.filterSnapshot() });
+    return changed;
+  }
+
+  undo():boolean {
+    return this.grid?.undo() ?? false;
+  }
+
+  redo():boolean {
+    return this.grid?.redo() ?? false;
   }
 
   applyStyle(style:SpreadsheetStylePatch):boolean {
@@ -310,7 +372,7 @@ export class SpreadsheetEditorController {
       return false;
     }
 
-    this.publish({ charts:this.chartViews(), sheets:this.document.sheets });
+    this.publish({ charts:this.chartViews(), sheets:this.document.sheets, sortFilter:this.grid?.filterSnapshot() ?? this.stateValue.sortFilter });
 
     let saved:ReturnType<SpreadsheetDocument['save']>;
 
@@ -445,7 +507,12 @@ export class SpreadsheetEditorController {
         ?? this.document.sheets[0];
 
       if (active) this.grid.activateSheet(active.id);
-      this.publish({ sheets:this.document.sheets, charts:this.chartViews(), activeSheetId:active?.id ?? '' });
+      this.publish({
+        sheets:this.document.sheets,
+        charts:this.chartViews(),
+        activeSheetId:active?.id ?? '',
+        sortFilter:this.grid.filterSnapshot(),
+      });
       return true;
     }
     catch (error) {

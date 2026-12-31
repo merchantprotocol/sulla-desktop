@@ -112,17 +112,22 @@ export class SpreadsheetDocumentUniverAdapter {
     return [...pending.values()];
   }
 
+  rangeData(sheetId:string, range:CellRange):ICellData[][] {
+    const rows = this.document.readRange(sheetId, range);
+
+    return rows.map(row => row.map(cell => this.cellData(cell) ?? { v:null, f:null }));
+  }
+
   restoreRanges(workbook:UniverWorkbook, sheetId:string, event:ISheetValueChangedEventParams):void {
     const worksheet = workbook.getSheetBySheetId(sheetId);
 
     if (!worksheet) return;
     for (const range of event.effectedRanges) {
       const bounds = range.getRange();
-      const rows = this.document.readRange(sheetId, {
+      const grid = this.rangeData(sheetId, {
         start:{ row:bounds.startRow, col:bounds.startColumn },
         end:{ row:bounds.endRow, col:bounds.endColumn },
       });
-      const grid = rows.map(row => row.map(cell => this.cellData(cell) ?? { v:null, f:null }));
 
       if (grid.length && grid[0]?.length) {
         worksheet.getRange(bounds.startRow, bounds.startColumn, grid.length, grid[0].length).setValues(grid);
