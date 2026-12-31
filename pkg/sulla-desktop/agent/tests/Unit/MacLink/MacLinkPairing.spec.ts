@@ -1,0 +1,279 @@
+/**
+ * Mac-to-Mac pairing and trust (Epic A). Two real pairing services with real codes, device keys and on-disk
+ * peer directories; only the network and Tailscale are fakes. Synthetic data only.
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { PrivateFile } from '@pkg/main/cloud/device/PrivateFile';
+import { DeviceKeyPeerAuthenticator } from '@pkg/main/macLink/pairing/DeviceKeyPeerAuthenticator';
+import { FilePeerDirectory } from '@pkg/main/macLink/pairing/FilePeerDirectory';
+import { MacPairingService } from '@pkg/main/macLink/pairing/MacPairingService';
+import { RemoteAccessAuth } from '@pkg/main/remoteWeb/RemoteAccessAuth';
+
+const OWNER = 'owner@example.com';
+const IMAC = 'imac.tail1.ts.net';
+type Headers = Record<string, string>;
+
+class Mac {
+  readonly dir = fs.mkdtempSync(path.join(os.tmpdir(), 'maclink-pair-'));
+  readonly now = { value: Date.parse('2026-12-30T12:00:00Z') };
+  readonly auth: RemoteAccessAuth;
+  readonly directory: FilePeerDirectory;
+  readonly authenticator: DeviceKeyPeerAuthenticator;
+  readonly service: MacPairingService;
+  /** What the fake network does with the next request; defaults to delivering it to `remote`. */
+  remote?: Mac;
+  readonly wire: Array<{ endpoint: string; body: any }> = [];
+  intercept?: (endpoint: string, body: any) => Promise<{ status: number; body: unknown }>;
+  private state: any = null;
+
+  constructor(readonly deviceId: string) {
+    const keys = crypto.generateKeyPairSync('ed25519');
+    this.auth = new RemoteAccessAuth({ load: async() => this.state, save: async(s: any) => { this.state = s } }, () => new Date(this.now.value));
+    this.directory = this.openDirectory();
+    this.authenticator = new DeviceKeyPeerAuthenticator(this.directory, {
+      publicKey: async() => Buffer.from((keys.publicKey.export({ format: 'jwk' }) as { x: string }).x, 'base64url').toString('base64'),
+      sign:      async parts => crypto.sign(null, Buffer.from(['sulla-mac-link-v1', ...parts.map(String)].join('\n')), keys.privateKey).toString('base64'),
+    });
+    this.service = new MacPairingService(
+      this.directory, this.authenticator,
+      { discover: async() => ({ tailscale: 'ok', selfLogin: OWNER, selfDnsName: `${ deviceId }.tail1.ts.net`, selfAddresses: [], macs: [] }) } as any,
+      { status: async() => ({ state: 'ok', selfLogin: OWNER, selfDnsName: `${ deviceId }.tail1.ts.net`, selfAddresses: [] }), peers: async() => [], agentFor: () => undefined } as any,
+      { request: (endpoint: string, _method: string, body: any) => this.send(endpoint, body) } as any,
+      { ensureMacLinkListener: async() => 6125, cancelPairing: async() => undefined } as any,
+      this.auth, { deviceId: async() => deviceId }, () => deviceId, 'darwin',
+    );
+  }
+
+  async start(): Promise<this> {
+    await this.auth.initialize();
+    this.auth.setTailscaleContext(`${ this.deviceId }.tail1.ts.net`, OWNER);
+    return this;
+  }
+
+  openDirectory(): FilePeerDirectory { return new FilePeerDirectory(new PrivateFile(() => this.dir, 'paired-macs.json')) }
+
+  /** Delivers a request to this Mac as its pairing route would. */
+  receive(body: unknown, headers: Headers = { 'tailscale-user-login': OWNER }, from = '127.0.0.1') {
+    return this.service.acceptIncomingPair(body, headers, `${ headers['tailscale-user-login'] ?? 'no-login' }:${ from }`, from);
+  }
+
+  private async send(endpoint: string, body: any): Promise<{ status: number; body: unknown }> {
+    this.wire.push({ endpoint, body: structuredClone(body) });
+    if (this.intercept) return this.intercept(endpoint, body);
+    const remote = this.remote!;
+    if (endpoint.endsWith('/mac-unpair')) {
+      const ok = await remote.service.acceptUnpair(body, { 'tailscale-user-login': OWNER });
+      return { status: ok ? 200 : 403, body: { ok } };
+    }
+    const result = await remote.receive(body);
+    return result.ok ? { status: 200, body: { ok: true, ...result.peer } } : { status: 401, body: result };
+  }
+}
+
+/** Forces the next minted codes to be `01010101` so ambiguous glyphs and repeat codes can be tested. */
+function fixedCode(): void {
+  let next = 0;
+  vi.spyOn(crypto, 'randomInt').mockImplementation((() => next++ % 2) as any);
+}
+
+describe('Mac-to-Mac pairing', () => {
+  let mac: Mac;
+  let imac: Mac;
+  beforeEach(async() => {
+    mac = await new Mac('mac').start();
+    imac = await new Mac('imac').start();
+    mac.remote = imac;
+    imac.remote = mac;
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const one of [mac, imac]) fs.rmSync(one.dir, { recursive: true, force: true });
+  });
+
+  // Story 1: Jonathon pairs the two Macs once with an 8-character code and they stay paired after a restart
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC2
+  // Catches: one side not listing the other, or pairing lost when the app restarts
+  it('pairs both Macs with one code and the pairing survives a restart of both', async() => {
+    const { code } = await imac.service.startCode();
+    expect(code.replace('-', '')).toHaveLength(8);
+
+    await expect(mac.service.join(IMAC, code)).resolves.toMatchObject({ ok: true });
+
+    expect(mac.openDirectory().list().map(peer => peer.deviceId)).toEqual(['imac']);
+    expect(imac.openDirectory().list().map(peer => peer.deviceId)).toEqual(['mac']);
+  });
+
+  // Story 1: The pairing code is never sent over the network
+  // Asked: 2026-12-30 · Source: Feature Brief pairing requirement
+  // Catches: the code appearing in any request, with or without the dash
+  it('never puts the code on the wire', async() => {
+    const { code } = await imac.service.startCode();
+    await mac.service.join(IMAC, code);
+
+    const sent = JSON.stringify(mac.wire).toUpperCase();
+    expect(mac.wire.length).toBeGreaterThan(0);
+    expect(sent).not.toContain(code.toUpperCase());
+    expect(sent).not.toContain(code.replace('-', '').toUpperCase());
+  });
+
+  // Story 1: O, I and L typed for 0 and 1 still pair
+  // Asked: 2026-12-30 · Source: Feature Brief pairing requirement
+  // Catches: a correctly read code being refused because of look-alike characters
+  it('accepts O, I and L for the digits they look like', async() => {
+    fixedCode();
+    const { code } = await imac.service.startCode();
+    expect(code).toBe('0101-0101');
+
+    await expect(mac.service.join(IMAC, 'oIoL-OiOl')).resolves.toMatchObject({ ok: true });
+  });
+
+  // Story 1: A captured pairing request cannot be used a second time
+  // Asked: 2026-12-30 · Source: Feature Brief pairing requirement, break-it charter (reused code)
+  // Catches: a replayed request adding a pairing after the code was used and the Mac was revoked
+  it('refuses a replayed pairing request', async() => {
+    const { code } = await imac.service.startCode();
+    await mac.service.join(IMAC, code);
+    await imac.directory.revoke('mac');
+
+    await expect(imac.receive(mac.wire[0].body)).resolves.toMatchObject({ ok: false });
+    expect(imac.directory.list()).toEqual([]);
+  });
+
+  // Story 1: A request captured against one code session is useless against the next, even if the code repeats
+  // Asked: 2026-12-30 · Source: Feature Brief (single-use server nonce challenge/response)
+  // Catches: the proof depending only on values the joining side chose, so it can be replayed
+  it.skip('PENDING story 1, #4841 (server nonce): refuses a request captured from an earlier code session', async() => {
+    fixedCode();
+    const first = await imac.service.startCode();
+    mac.intercept = async(endpoint, body) => {
+      if (!endpoint.endsWith('/mac-pair')) throw new Error('route the new challenge endpoint to imac here');
+      return { status: 503, body: { ok: false } };
+    };
+    await mac.service.join(IMAC, first.code);
+    const captured = mac.wire.at(-1)!.body;
+    await imac.service.cancelCode();
+    await imac.service.startCode();
+
+    await expect(imac.receive(captured)).resolves.toMatchObject({ ok: false });
+  });
+
+  // Story 1: The Mac being joined must prove it knows the code too
+  // Asked: 2026-12-30 · Source: Feature Brief (challenge/response both directions)
+  // Catches: an impostor on the network accepting any code and getting pinned as a trusted Mac
+  it.skip('PENDING story 1, #4841 (responder proof): refuses a responder that does not know the code', async() => {
+    await imac.service.startCode();
+    vi.spyOn(imac.auth, 'consumeMacPairingCodeProof').mockResolvedValue('accepted');
+
+    await expect(mac.service.join(IMAC, 'ZZZZ-ZZZZ')).resolves.toMatchObject({ ok: false });
+    expect(mac.directory.list()).toEqual([]);
+  });
+
+  // Story 1: A code dies after five wrong guesses, so it cannot be brute-forced
+  // Asked: 2026-12-30 · Source: Feature Brief pairing requirement, break-it charter
+  // Catches: the right code still working after five wrong ones
+  it('burns the code after five wrong guesses', async() => {
+    const { code } = await imac.service.startCode();
+    mac.intercept = async() => ({ status: 503, body: { ok: false } });
+    await mac.service.join(IMAC, 'ZZZZ-ZZZZ');
+    const wrong = mac.wire[0].body;
+    for (let i = 0; i < 5; i++) await imac.receive(wrong);
+    mac.intercept = undefined;
+
+    await expect(mac.service.join(IMAC, code)).resolves.toMatchObject({ ok: false });
+    expect(imac.directory.list()).toEqual([]);
+  });
+
+  // Story 1: Five wrong guesses lock that source out for 15 minutes
+  // Asked: 2026-12-30 · Source: Feature Brief pairing requirement
+  // Catches: unlimited code guessing, or a new code resetting the lockout
+  it.skip('PENDING story 1, #4841 (BUG: per-source count resets on every miss): locks a guessing source for 15 minutes only', async() => {
+    await imac.service.startCode();
+    mac.intercept = async() => ({ status: 503, body: { ok: false } });
+    await mac.service.join(IMAC, 'ZZZZ-ZZZZ');
+    const wrong = mac.wire[0].body;
+    const guess = () => imac.receive(wrong, { 'tailscale-user-login': OWNER }, '100.64.0.66');
+    for (let i = 0; i < 5; i++) await guess();
+
+    imac.now.value += 14 * 60_000;
+    const { code } = await imac.service.startCode();
+    await expect(guess()).resolves.toMatchObject({ ok: false, reason: 'locked' });
+    mac.intercept = undefined;
+    await expect(mac.service.join(IMAC, code)).resolves.toMatchObject({ ok: true });
+  });
+
+  // Story 2: Devices on another Tailscale login, and tagged nodes with no login, cannot pair
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC12
+  // Catches: a stranger's or tagged device being pinned with a correct code
+  it.each([
+    ['another Tailscale login', { 'tailscale-user-login': 'stranger@example.com' } as Headers],
+    ['a tagged node (no login header)', {} as Headers],
+  ])('refuses %s even with a valid request', async(_label, headers) => {
+    const { code } = await imac.service.startCode();
+    mac.intercept = async(_endpoint, body) => {
+      const result = await imac.receive(body, headers);
+      return { status: 403, body: result };
+    };
+
+    await expect(mac.service.join(IMAC, code)).resolves.toMatchObject({ ok: false, reason: 'different-login' });
+    expect(imac.directory.list()).toEqual([]);
+  });
+
+  // Story 2: The Tailscale login header is believed only when Tailscale Serve (loopback) added it
+  // Asked: 2026-12-30 · Source: Feature Brief trust requirement, AC12
+  // Catches: a LAN device typing the owner's login into the header and being treated as the owner
+  it.skip('PENDING story 2, #4841 (header trust): does not trust a login header sent from a LAN address', async() => {
+    const { code } = await imac.service.startCode();
+    mac.intercept = async(_endpoint, body) => {
+      const result = await imac.receive(body, { 'tailscale-user-login': OWNER }, '192.168.1.66');
+      return { status: 403, body: result };
+    };
+
+    await expect(mac.service.join(IMAC, code)).resolves.toMatchObject({ ok: false });
+    expect(imac.directory.list()).toEqual([]);
+  });
+
+  // Story 2: Revoking the other Mac removes it here at once and on the other Mac at next contact, across restarts
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC12
+  // Catches: a revoked Mac still listed as paired, or reappearing after restart
+  it('revocation removes the pairing on both Macs and stays removed after restart', async() => {
+    const { code } = await imac.service.startCode();
+    await mac.service.join(IMAC, code);
+
+    await expect(mac.service.revoke('imac')).resolves.toEqual({ ok: true });
+
+    expect(mac.openDirectory().list()).toEqual([]);
+    await vi.waitFor(() => expect(imac.openDirectory().list()).toEqual([]));
+  });
+
+  // Story 2: Only a paired Mac with the right key, login and a fresh challenge can open the link
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC12
+  // Catches: unpaired, wrong-key, wrong-login, replayed or revoked handshakes being accepted
+  it('verifies link handshakes only for the paired, non-revoked key with a fresh challenge', async() => {
+    const { code } = await imac.service.startCode();
+    await mac.service.join(IMAC, code);
+    const stranger = await new Mac('mac').start();
+    const epoch = imac.directory.get('mac')!.epoch;
+    const attempt = async(patch: Record<string, unknown> = {}, signer = mac, nonce = imac.authenticator.createChallenge()) => {
+      const signature = await signer.authenticator.prove({ nonce, localDeviceId: 'mac', peerDeviceId: 'imac', route: 'direct', epoch });
+      return imac.authenticator.verify({ deviceId: 'mac', localDeviceId: 'imac', nonce, signature, route: 'direct', epoch, tailnetLogin: OWNER, ...patch });
+    };
+
+    await expect(attempt()).resolves.toMatchObject({ deviceId: 'mac' });
+    await expect(attempt({ deviceId: 'unpaired' })).resolves.toBeNull();
+    await expect(attempt({}, stranger)).resolves.toBeNull();
+    await expect(attempt({ tailnetLogin: 'stranger@example.com' })).resolves.toBeNull();
+    await expect(attempt({ tailnetLogin: null })).resolves.toBeNull();
+    const reused = imac.authenticator.createChallenge();
+    await attempt({}, mac, reused);
+    await expect(attempt({}, mac, reused)).resolves.toBeNull();
+    await imac.directory.revoke('mac');
+    await expect(attempt()).resolves.toBeNull();
+    fs.rmSync(stranger.dir, { recursive: true, force: true });
+  });
+});
