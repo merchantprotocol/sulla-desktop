@@ -48,7 +48,9 @@ export class MarkdownSourceSplicer {
       const blockInsertion = range.from === range.to
         && currentTo > currentFrom
         && !this.isInlineRange(state, currentFrom, currentTo);
-      const mapped = blockInsertion ? null : sourceMap.sourceRangeForPm(range.from, range.to);
+      const mapped = blockInsertion || this.isCodeBlockRange(state, currentFrom, currentTo)
+        ? null
+        : sourceMap.sourceRangeForPm(range.from, range.to);
 
       if (mapped) {
         const patch = this.inlinePatch(sourceMap, state, range, mapped, currentFrom, currentTo, mapPosition, unmapPosition);
@@ -126,24 +128,46 @@ export class MarkdownSourceSplicer {
     const positioned = this.positionedTopLevelNodes(state);
     const current = positioned.filter(({ node, pos }) => {
       if (touched.some(entry => this.nodeHasSourceRange(node, entry.sourceRange))) return true;
+      const range = node.attrs.sourceRange as MarkdownSourceRange | null | undefined;
+      if (range && touched.some(entry => this.rangeWithin(range, entry.sourceRange))) return true;
       const end = pos + node.nodeSize;
-      return end > currentFrom && pos < currentTo && node.attrs.sourceRange == null;
+      return !range && end > currentFrom && pos < currentTo;
     });
 
     if (!current.length) return this.deleteTopLevelBlocks(sourceMap, blocks, first, last);
 
-    const serialized = current.map(({ node, pos }) => ({
-      text: this.serializeBlock(sourceMap, state, node, pos, mapPosition, unmapPosition, allDirtyRanges, undefined, this.eolAt(sourceMap.source, first.sourceRange.from, sourceMap.eol)),
-      entry: touched.find(entry => this.nodeHasSourceRange(node, entry.sourceRange)),
-    }));
+    const serialized = current.map(({ node, pos }) => {
+      const entry = touched.find(candidate => this.nodeHasSourceRange(node, candidate.sourceRange));
+      const range = node.attrs.sourceRange as MarkdownSourceRange | null | undefined;
+      return {
+        text: this.serializeBlock(
+          sourceMap,
+          state,
+          node,
+          pos,
+          mapPosition,
+          unmapPosition,
+          allDirtyRanges,
+          range && !entry ? '' : undefined,
+          this.eolAt(sourceMap.source, first.sourceRange.from, sourceMap.eol),
+        ),
+        entry,
+        node,
+      };
+    });
     let text = '';
     for (const [index, item] of serialized.entries()) {
       if (index > 0) {
         const previous = serialized[index - 1];
         const gap = previous.entry && item.entry && previous.entry.sourceRange.to <= item.entry.sourceRange.from
           ? sourceMap.source.slice(previous.entry.sourceRange.to, item.entry.sourceRange.from)
-          : this.eolAt(sourceMap.source, first.sourceRange.from, sourceMap.eol);
-        text += gap || this.eolAt(sourceMap.source, first.sourceRange.from, sourceMap.eol);
+          : '';
+        text += gap || this.separatorRemainder(
+          previous.node.type.name,
+          item.node.type.name,
+          this.eolAt(sourceMap.source, first.sourceRange.from, sourceMap.eol),
+          previous.text,
+        );
       }
       text += item.text;
     }
@@ -178,11 +202,59 @@ export class MarkdownSourceSplicer {
     const next = blocks.find(entry => entry.pmFrom >= dirtyRange.from);
     const anchor = next?.sourceRange.from ?? previous?.sourceRange.to ?? 0;
     const eol = this.eolAt(sourceMap.source, anchor, sourceMap.eol);
-    const rendered = inserted.map(({ node, pos }) => this.serializeBlock(sourceMap, state, node, pos, (position) => position, unmapPosition, dirtyRanges, undefined, eol)).join(eol);
-    const prefix = next || !previous ? '' : previous.nodeType === 'table' ? `${ eol }${ eol }` : eol;
-    const suffix = next?.nodeType === 'table' ? `${ eol }${ eol }` : next ? eol : '';
+    const renderedBlocks = inserted.map(({ node, pos }) => this.serializeBlock(sourceMap, state, node, pos, (position) => position, unmapPosition, dirtyRanges, undefined, eol));
+    let rendered = '';
+    for (const [index, block] of renderedBlocks.entries()) {
+      if (index > 0) rendered += this.separatorRemainder(inserted[index - 1].node.type.name, inserted[index].node.type.name, eol, rendered);
+      rendered += block;
+    }
+    const prefix = previous
+      ? next
+        ? this.separatorRemainder(previous.nodeType, inserted[0].node.type.name, eol, sourceMap.source.slice(previous.sourceRange.from, next.sourceRange.from))
+        : this.separatorRemainder(previous.nodeType, inserted[0].node.type.name, eol, sourceMap.source.slice(previous.sourceRange.from, previous.sourceRange.to))
+      : '';
+    const suffix = next
+      ? this.separatorRemainder(inserted.at(-1)!.node.type.name, next.nodeType, eol, renderedBlocks.at(-1)!)
+      : '';
     const text = `${ prefix }${ rendered }${ suffix }`;
     return { from: anchor, to: anchor, text, pmFrom: currentFrom, pmTo: currentTo, structural: true };
+  }
+
+  private isCodeBlockRange(state: EditorState, from: number, to: number): boolean {
+    try {
+      const start = state.doc.resolve(Math.min(from, state.doc.content.size));
+      const end = state.doc.resolve(Math.min(to, state.doc.content.size));
+      return start.parent === end.parent
+        && (start.parent.type.spec.code === true || start.parent.type.name === 'codeBlock');
+    } catch {
+      return false;
+    }
+  }
+
+  private rangeWithin(range: MarkdownSourceRange, outer: MarkdownSourceRange): boolean {
+    return range.from >= outer.from && range.to <= outer.to;
+  }
+
+  private separatorRemainder(previousType: string, nextType: string, eol: string, previousText: string): string {
+    const missing = this.requiredSeparatorLineBreaks(previousType, nextType) - this.trailingLineBreakCount(previousText);
+    return eol.repeat(Math.max(0, missing));
+  }
+
+  private requiredSeparatorLineBreaks(previousType: string, nextType: string): number {
+    const previousIsList = previousType === 'list' || previousType === 'bulletList' || previousType === 'orderedList';
+    const previousIsDivider = previousType === 'thematicBreak' || previousType === 'horizontalRule';
+    const previousNeedsBlankBeforeParagraph = previousIsList || previousType === 'blockquote' || previousIsDivider;
+    return previousType === 'paragraph'
+      || previousType === 'table'
+      || nextType === 'table'
+      || (nextType === 'paragraph' && previousNeedsBlankBeforeParagraph)
+      ? 2
+      : 1;
+  }
+
+  private trailingLineBreakCount(value: string): number {
+    const trailing = /(?:\r\n|\r|\n)+$/.exec(value)?.[0] ?? '';
+    return trailing.match(/\r\n|\r|\n/g)?.length ?? 0;
   }
 
   private deleteTopLevelBlocks(sourceMap: MarkdownSourceMap, blocks: MarkdownSourceEntry[], first: MarkdownSourceEntry, last: MarkdownSourceEntry): SourcePatch {
@@ -470,8 +542,8 @@ export class MarkdownSourceSplicer {
     const sampleRaw = sample ? sourceMap.source.slice(sample.sourceRange.from, sample.sourceRange.to) : '';
     const sampleLeading = /^\s*\|/.test(sampleRaw);
     const sampleTrailing = /\|\s*$/.test(sampleRaw);
-    const leading = entry ? (cells[0]?.node.attrs.leadingPipe as boolean | undefined) ?? sampleLeading : sampleLeading;
-    const trailing = entry ? (cells.at(-1)?.node.attrs.trailingPipe as boolean | undefined) ?? sampleTrailing : sampleTrailing;
+    const leading = entry ? (cells[0]?.node.attrs.leadingPipe as boolean | undefined) ?? sampleLeading : sample ? sampleLeading : true;
+    const trailing = entry ? (cells.at(-1)?.node.attrs.trailingPipe as boolean | undefined) ?? sampleTrailing : sample ? sampleTrailing : true;
     const rendered: string[] = [];
     for (const [index, cell] of cells.entries()) {
       const sourceCell = entry && sourceMap.entries().find(candidate => candidate.kind === 'tableCell'
