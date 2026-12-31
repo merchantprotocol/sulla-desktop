@@ -132,7 +132,7 @@ export class RealMacLink implements MacLink {
     body: TBody,
     options: LinkSendOptions = {},
   ): Promise<LinkSendReceipt> {
-    const pairedPeer = this.assertSendable(to, channel);
+    const pairedPeer = this.assertSendable(to, channel, options.notice === 'terminal', type);
     if (options.requireOnline && !this.hasFreshRoute(to)) throw new MacLinkError('offline', `Device ${ to } is offline`);
     if (type === LINK_EXPIRED_ENVELOPE_TYPE || type === LINK_REJECTED_ENVELOPE_TYPE) throw new Error('MacLink envelope type is reserved');
     const encoded = this.bodyGuard.encode(body);
@@ -147,6 +147,7 @@ export class RealMacLink implements MacLink {
       seq: 0,
       epoch: pairedPeer.epoch,
       ...(options.urgent ? { urgent: true } : {}),
+      ...(options.notice === 'terminal' ? { notice: 'terminal' as const } : {}),
       from: this.localId,
       to,
       sentAt: now,
@@ -232,14 +233,17 @@ export class RealMacLink implements MacLink {
     await this.journal.close();
   }
 
-  private assertSendable(to: PeerDeviceId, channel: LinkChannel): PairedPeerRecord {
+  private assertSendable(to: PeerDeviceId, channel: LinkChannel, terminalNotice = false, type?: string): PairedPeerRecord {
     if (this.closed) throw new MacLinkError('closed', 'MacLink is closed');
     if (to === this.localId) throw new MacLinkError('self_target', 'Cannot send to this Mac');
     if (this.revoked.has(to) || this.revoking.has(to)) throw new MacLinkError('revoked', `Device ${ to } has been revoked`);
     const peer = this.directory.get(to);
     if (!peer || !this.peersById.has(to)) throw new MacLinkError('not_paired', `Device ${ to } is not paired`);
     if (peer.revokedAt) throw new MacLinkError('revoked', `Device ${ to } has been revoked`);
-    if (!this.hasChannelGrant(peer, channel, 'outbound')) {
+    if (terminalNotice && !this.isAllowedTerminalNotice(channel, type)) {
+      throw new TypeError('Terminal notices are restricted to reply-channel notices');
+    }
+    if (!terminalNotice && !this.hasChannelGrant(peer, channel, 'outbound')) {
       const direction = this.isReplyChannel(channel) ? 'has not been granted access to this Mac' : 'has not granted this Mac access';
       throw new MacLinkError('not_granted', `Device ${ to } ${ direction }`);
     }
@@ -701,10 +705,12 @@ export class RealMacLink implements MacLink {
     const paired = this.directory.get(peerId);
     if (!paired || paired.revokedAt || paired.epoch !== envelope.epoch || this.revoked.has(peerId) || this.revoking.has(peerId)) return;
     const urgent = !!envelope.urgent;
-    if (!this.hasChannelGrant(paired, envelope.channel, 'outbound')) {
-      const result = await this.journal.markOutgoingDeadLetter(peerId, envelope.channel, envelope.epoch, urgent, envelope.seq, 'not_granted');
-      if (result?.newlyDeadLettered) this.emit({ type: 'dead-letter', deviceId: peerId, id: result.id, channel: envelope.channel, error: 'not_granted' });
-      return;
+    if (!this.isAllowedTerminalNotice(envelope.channel, envelope.type, envelope.notice === 'terminal')) {
+      if (!this.hasChannelGrant(paired, envelope.channel, 'outbound')) {
+        const result = await this.journal.markOutgoingDeadLetter(peerId, envelope.channel, envelope.epoch, urgent, envelope.seq, 'not_granted');
+        if (result?.newlyDeadLettered) this.emit({ type: 'dead-letter', deviceId: peerId, id: result.id, channel: envelope.channel, error: 'not_granted' });
+        return;
+      }
     }
     const expiry = this.journal.expiresAt(peerId, envelope.epoch, envelope.id, envelope.seq);
     if (expiry !== null && expiry <= this.clock.now()) {
@@ -897,6 +903,11 @@ export class RealMacLink implements MacLink {
 
   private isReplyChannel(channel: LinkChannel): boolean {
     return channel === MAC_LINK_CHAT_REPLY_CHANNEL || channel === MAC_LINK_JOBS_REPLY_CHANNEL;
+  }
+
+  private isAllowedTerminalNotice(channel: LinkChannel, type?: string, requested = true): boolean {
+    if (!requested || !this.isReplyChannel(channel)) return false;
+    return channel === MAC_LINK_CHAT_REPLY_CHANNEL || type === 'job.rejected' || type === 'job.stopped';
   }
 
   private async deadLetterIncoming(peerId: PeerDeviceId, envelope: LinkEnvelope, reason: string): Promise<boolean> {
