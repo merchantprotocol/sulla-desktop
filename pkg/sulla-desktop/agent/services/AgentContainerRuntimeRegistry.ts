@@ -11,6 +11,7 @@ import type { ToolExecutionContext } from '../tools/executionContext';
 import type { ToolExecutionTarget } from '../tools/executionTargets';
 import type { BaseThreadState } from '../nodes/Graph';
 import type { ProviderBridgeLeasePool } from './ProviderBridgeLeasePool';
+import { DecisionAskerJobId } from '../../shared/DecisionAskerJobId';
 import { AgentDefinitionToolPolicy } from './AgentDefinitionToolPolicy';
 import { agentContainerOwnershipGuard } from './AgentContainerOwnership';
 
@@ -158,7 +159,7 @@ export class AgentContainerRuntimeRegistry {
     const binding = this.current();
     if (!binding) return false;
     const registration = this.launchedBindings.get(binding);
-    return Boolean(registration && binding.desktopChat && binding.threadId === threadId && binding.jobId === `chat-${ threadId }` &&
+    return Boolean(registration && binding.desktopChat && binding.threadId === threadId && binding.jobId === DecisionAskerJobId.forTopLevelChat(threadId) &&
       this.bindings.get(binding.podId) === registration);
   }
 
