@@ -48,8 +48,8 @@ export class DesktopTabAccessPolicy {
     if (tab.openedByCallerId && tab.openedByCallerId !== callerId) {
       return { value: false, reason: `Refused: "${ tab.title || tab.id }" was opened by another agent (${ tab.openedByCallerId }). Only that agent may close it.` };
     }
-    if (tab.openedByAgent && tab.active) {
-      return { value: false, reason: `Refused: "${ tab.title || tab.id }" is the active tab. Switch away before closing it so an in-use tab cannot be removed.` };
+    if (tab.openedByAgent && tab.kind === 'files' && tab.active) {
+      return { value: false, reason: `Refused: "${ tab.title || tab.id }" is the Files tab currently in view. Switch away before closing it so a document in use cannot be removed.` };
     }
     if (tab.openedByAgent) return { value: true };
     return { value: false, reason: `Refused: "${ tab.title || tab.id }" is the human's own tab. Agents may close only tabs an agent opened.` };
