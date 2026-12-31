@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import type { MacLink, MacLinkEvent } from '../../../../main/macLink/MacLinkContract';
 import { RemoteJobInbox } from './RemoteJobInbox';
-import { RemoteJobInboxProcessor, type RemoteJobInboxHandler } from './RemoteJobInboxProcessor';
+import { RemoteJobInboxProcessor, type RemoteJobInboxHandler, type RemoteJobInboxRecordFilter } from './RemoteJobInboxProcessor';
 import type { RemoteJobInboxRecord } from '../../Repositories/RemoteJobInboxRepository';
 import type { AgentJobRemoteLink, AgentJobRemoteLinkStore } from '../../Repositories/AgentJobRemoteLinkRepository';
 import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
@@ -36,6 +36,7 @@ import type { JobRuntimeRegistry } from '../JobRuntimeRegistry';
 import type { JobStopService } from '../JobStopService';
 import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
 import { RemoteJobPeerGrant } from './RemoteJobPeerGrant';
+import { RemoteJobChannelPolicy } from './RemoteJobChannelPolicy';
 
 export interface RemoteJobMirrorDependencies {
   link: MacLink | (() => MacLink);
@@ -58,6 +59,7 @@ export interface RemoteJobMirrorDependencies {
 
 /** Applies remote executor events to the local durable mirror and its parent wake path. */
 export class RemoteJobMirror {
+  private readonly channelPolicy = new RemoteJobChannelPolicy();
   private readonly codec: RemoteJobPayloadCodec;
   private readonly notifier: ReportProgressParentNotifier;
   private readonly now: () => number;
@@ -126,11 +128,11 @@ export class RemoteJobMirror {
   }
 
   private registerHandlers(): void {
-    const register = (type: RemoteJobMessageType, handler: RemoteJobInboxHandler): void => {
+    const register = (type: RemoteJobMessageType, handler: RemoteJobInboxHandler, accepts?: RemoteJobInboxRecordFilter): void => {
       this.unsubs.push(this.deps.processor.register(type, async record => {
         if (!await this.authorizeRecord(record)) return;
         await handler(record);
-      }));
+      }, accepts));
     };
     register('job.accepted', row => this.accepted(row));
     register('job.rejected', row => this.rejected(row));
@@ -138,7 +140,8 @@ export class RemoteJobMirror {
     register('job.checkin', row => this.checkin(row));
     register('job.result', row => this.result(row));
     register('job.stopped', row => this.stopped(row));
-    register('job.sync', row => this.sync(row));
+    // The executor's job.sync probe handler shares this type; this Mirror only takes the executor's answers.
+    register('job.sync', row => this.sync(row), row => this.channelPolicy.isSyncReply(row.body));
     this.unsubs.push(this.deps.processor.registerDeadLetterHandler('job.result', record => this.deadLetterResult(record)));
   }
 

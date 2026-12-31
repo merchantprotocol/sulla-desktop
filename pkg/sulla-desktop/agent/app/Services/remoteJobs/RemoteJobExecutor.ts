@@ -19,6 +19,7 @@ import type { RemoteJobStopHandler } from './RemoteJobStopHandler';
 import { normalizeContract, assertContractSchema } from '../../../tools/agents/contract';
 import type { RemoteJobPeerBinding } from './RemoteJobPeerAuthorization';
 import { RemoteJobPeerGrant } from './RemoteJobPeerGrant';
+import { RemoteJobChannelPolicy } from './RemoteJobChannelPolicy';
 
 export interface RemoteTaskLaunchRequest {
   job: AgentJob;
@@ -98,13 +99,15 @@ export class RemoteJobExecutor {
     private readonly peerGrant: Pick<RemoteJobPeerGrant, 'allowsJobs'> = new RemoteJobPeerGrant(),
   ) {}
 
+  private readonly channelPolicy = new RemoteJobChannelPolicy();
+
   start(processor: RemoteJobInboxProcessor): void {
     if (this.unregister.length) return;
     this.unregister = [
       processor.register('job.spawn', record => this.handleSpawn(record)),
       processor.register('job.message', record => this.handleMessage(record)),
       processor.register('job.stop', record => this.stops.handle(record)),
-      processor.register('job.sync', record => this.handleSync(record)),
+      processor.register('job.sync', record => this.handleSync(record), record => !this.channelPolicy.isSyncReply(record.body)),
     ];
     void this.recoverPendingLaunches().catch(error => {
       console.error('[RemoteJobExecutor] queued executor launch recovery failed:', error);

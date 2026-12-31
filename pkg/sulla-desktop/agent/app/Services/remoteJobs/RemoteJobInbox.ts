@@ -9,6 +9,7 @@ import { MacLinkPort } from './MacLinkPort';
 import { RemoteJobInboxRepository } from '../../Repositories/RemoteJobInboxRepository';
 import { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
 import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
+import { RemoteJobChannelPolicy } from './RemoteJobChannelPolicy';
 
 /** Persists durable jobs and jobs.reply envelopes before acknowledging the link. */
 export class RemoteJobInbox {
@@ -21,6 +22,7 @@ export class RemoteJobInbox {
     private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkPort.instance(),
     private readonly now: () => number = Date.now,
     private readonly authorization = new RemoteJobPeerAuthorization(linkSource),
+    private readonly channelPolicy: RemoteJobChannelPolicy = new RemoteJobChannelPolicy(),
   ) {}
 
   start(processor: RemoteJobInboxProcessor): void {
@@ -29,6 +31,11 @@ export class RemoteJobInbox {
       for (const unsubscribe of this.unsubscribes.splice(0)) unsubscribe();
       this.activeLink = link;
       const persist = async(envelope: LinkEnvelope): Promise<void> => {
+        if (!this.channelPolicy.allows(envelope)) {
+          // Acknowledge and drop: retrying a type on the wrong channel can never become valid.
+          console.warn(`[RemoteJobInbox] dropped ${ envelope.type } that arrived on ${ envelope.channel }; that type is not allowed on this channel.`);
+          return;
+        }
         const binding = this.authorization.capture(envelope);
         if (!binding) throw new Error('Jobs-channel envelope no longer belongs to a currently paired Mac.');
         await this.persistBeforeAck(envelope, binding);

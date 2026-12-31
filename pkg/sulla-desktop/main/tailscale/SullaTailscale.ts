@@ -163,6 +163,7 @@ export class SullaTailscale {
       this.startMonitor();
       await this.refreshAndPublish();
     } catch (error) {
+      await this.notifyBeforeDaemonStop();
       await this.stopNetd().catch(() => undefined);
       await this.daemon.stop().catch(() => undefined);
       this.activeRoute = null;
@@ -231,6 +232,7 @@ export class SullaTailscale {
       this.startMonitor();
       return await this.status();
     } catch (error) {
+      await this.notifyBeforeDaemonStop();
       await this.stopNetd().catch(() => undefined);
       await this.daemon.stop().catch(() => undefined);
       if (error instanceof TailscaleError) throw error;
@@ -456,6 +458,8 @@ export class SullaTailscale {
       this.runtimeError = this.safeError(error);
       return this.currentNetdState;
     }
+    // Run Mac-link pre-stop cleanup while the route and Cloud session still resolve.
+    if (!signedIn && wasSignedIn && this.daemon.isRunning) await this.notifyBeforeDaemonStop();
     this.signedIn = signedIn;
     if (!signedIn) {
       this.accessToken = '';
@@ -752,11 +756,23 @@ export class SullaTailscale {
     } finally { this.monitorRunning = false }
   }
 
+  private static readonly BEFORE_STOP_LISTENER_TIMEOUT_MS = 5_000;
+
+  /** Best-effort, time-bounded: a stalled listener must never keep the daemon from stopping. */
   private async notifyBeforeDaemonStop(): Promise<void> {
     for (const listener of [...this.beforeDaemonStopListeners]) {
-      try { await listener() }
-      catch (error) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => listener()),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('pre-stop cleanup timed out')), SullaTailscale.BEFORE_STOP_LISTENER_TIMEOUT_MS);
+          }),
+        ]);
+      } catch (error) {
         console.warn('[Tailscale] Pre-stop cleanup did not complete:', error instanceof Error ? error.message : 'unknown error');
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
   }
