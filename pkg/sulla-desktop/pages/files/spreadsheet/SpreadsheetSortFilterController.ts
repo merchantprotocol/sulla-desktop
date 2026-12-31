@@ -50,6 +50,9 @@ export interface SpreadsheetSortReplay {
 
 /** Keeps grid-only filter state and translates sort/undo choices into document edits. */
 export class SpreadsheetSortFilterController {
+  /** CSV cells are always text; plain decimal numbers in them sort numerically. */
+  private static readonly NUMERIC_TEXT = /^\s*[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?\s*$/;
+
   private readonly filters = new Map<string, SheetFilterState>();
   private readonly sortHistory:SortHistoryEntry[] = [];
   private historyCursor = 0;
@@ -232,6 +235,8 @@ export class SpreadsheetSortFilterController {
     const rightNumeric = this.numericValue(right);
 
     if (leftNumeric !== null && rightNumeric !== null) return (leftNumeric - rightNumeric) * factor;
+    if (leftNumeric !== null) return -factor;
+    if (rightNumeric !== null) return factor;
 
     return this.sortText(left).localeCompare(this.sortText(right)) * factor;
   }
@@ -243,6 +248,7 @@ export class SpreadsheetSortFilterController {
   private numericValue(value:CellValue):number | null {
     if (value.kind === 'number') return value.value;
     if (value.kind === 'date') return value.serial;
+    if (value.kind === 'text' && SpreadsheetSortFilterController.NUMERIC_TEXT.test(value.text)) return Number(value.text.trim());
 
     return null;
   }
