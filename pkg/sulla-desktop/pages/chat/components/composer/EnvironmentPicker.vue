@@ -6,14 +6,14 @@
 -->
 <template>
   <div ref="container" class="environment-picker" @keydown="onKeydown" @focusout="onFocusout">
-    <button ref="toggle" type="button" class="environment-pill" aria-label="Choose chat environment"
+    <button ref="toggle" type="button" class="environment-pill" aria-label="Environment"
       aria-haspopup="menu" :aria-expanded="open" @click="toggleMenu" @mousedown.stop>
       <svg viewBox="0 0 16 16" aria-hidden="true"><path :d="selectedDisplay ? remoteIcon : localIcon" /></svg>
       <span class="environment-pill-name">{{ selectedDisplay?.name ?? 'This device' }}</span>
       <DeviceRouteBadge v-if="selectedRoute" :route="selectedRoute" :rtt-ms="selectedDisplay?.rttMs" />
       <span class="environment-caret" aria-hidden="true">⌄</span>
     </button>
-    <div v-if="open" ref="menu" class="environment-menu" :class="{ 'align-right': alignRight }" role="menu" aria-label="Environment">
+    <div v-if="open" ref="menu" class="environment-menu" :class="{ 'align-right': alignRight }" role="menu" aria-label="Environment options">
       <strong>Environment</strong>
       <button type="button" role="menuitemradio" :aria-pressed="!selected" @click="choose(undefined)">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path :d="localIcon" /></svg>
