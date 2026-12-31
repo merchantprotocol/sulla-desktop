@@ -5,13 +5,30 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 const wrapper = fileURLToPath(new URL('../yarn-cache-wrapper.sh', import.meta.url));
+const sweep = fileURLToPath(new URL('../yarn-cache-sweep.sh', import.meta.url));
+const entrypoint = fileURLToPath(new URL('../entrypoint.sh', import.meta.url));
+
+/** A PID that no process holds: a child that already exited. */
+function deadPid() {
+  const result = spawnSync('sh', ['-c', 'echo $$']);
+  return Number(String(result.stdout).trim());
+}
+
+/** Plants a per-call cache the way the wrapper builds it, owned by `pid`. */
+function plantCallCache(cacheFolder, suffix, pid) {
+  const dir = path.join(cacheFolder, `call.${ suffix }`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'cache-marker'), 'x');
+  if (pid !== undefined) writeFileSync(path.join(dir, '.sulla-yarn-pid'), `${ pid }\n`);
+  return dir;
+}
 
 function leftovers(cacheFolder) {
   return existsSync(cacheFolder) ? readdirSync(cacheFolder) : [];
@@ -50,6 +67,7 @@ exit \${SULLA_TEST_EXIT_CODE:-${ exitCode }}
       ...process.env,
       YARN_CACHE_FOLDER: cacheFolder,
       SULLA_YARN_COREPACK_BIN: corepack,
+      SULLA_YARN_CACHE_SWEEP_BIN: sweep,
       SULLA_TEST_ARGS_FILE: path.join(root, 'args.bin'),
       SULLA_TEST_YARN_VERSION: version,
       SULLA_TEST_EXIT_CODE: String(exitCode),
@@ -142,6 +160,91 @@ test('runs simultaneous Yarn Classic calls independently with separate caches', 
     assert.deepEqual(midway, ['start:long', 'start:short', 'end:short']);
     const finished = await long;
     assert.equal(finished.code, 0, finished.stderr);
+    assert.deepEqual(leftovers(setup.cacheFolder), []);
+  } finally {
+    rmSync(setup.root, { recursive: true, force: true });
+  }
+});
+
+test('sweeps an orphaned call cache whose wrapper died on the next Yarn call', () => {
+  // risk: disk exhaustion — a killed call or a stopped container strands a multi-GB cache forever
+  const setup = fixture();
+  try {
+    plantCallCache(setup.cacheFolder, 'orphan', deadPid());
+    plantCallCache(setup.cacheFolder, 'nopid1');
+    plantCallCache(setup.cacheFolder, 'reusedpid', `${ process.pid } 1`);
+    const staleStaging = path.join(setup.cacheFolder, '.new.stale1');
+    mkdirSync(staleStaging);
+    const old = new Date(Date.now() - 5 * 60_000);
+    utimesSync(staleStaging, old, old);
+    const result = runWrapper(setup.env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(leftovers(setup.cacheFolder), []);
+  } finally {
+    rmSync(setup.root, { recursive: true, force: true });
+  }
+});
+
+test('never sweeps the call cache of a Yarn call that is still running', async() => {
+  // risk: a concurrent install must not lose its cache mid-download to another call's sweep
+  const setup = fixture();
+  try {
+    const live = plantCallCache(setup.cacheFolder, 'living', process.pid);
+    const freshStaging = path.join(setup.cacheFolder, '.new.fresh1');
+    mkdirSync(freshStaging);
+    const long = runWrapperAsync({ ...setup.env, SULLA_TEST_RUN_ID: 'long', SULLA_TEST_SLEEP: '1' });
+    for (let waited = 0; !existsSync(setup.logFile) && waited < 5000; waited += 25) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    const running = leftovers(setup.cacheFolder).filter(name => name.startsWith('call.') && name !== 'call.living');
+    assert.equal(running.length, 1);
+    const short = await runWrapperAsync({ ...setup.env, SULLA_TEST_ARGS_FILE: '' });
+    assert.equal(short.code, 0, short.stderr);
+    assert.ok(existsSync(path.join(setup.cacheFolder, running[0], 'cache-marker')), 'live call cache was swept');
+    assert.ok(existsSync(path.join(live, 'cache-marker')), 'live planted cache was swept');
+    assert.ok(existsSync(freshStaging), 'a cache being created was swept');
+    const finished = await long;
+    assert.equal(finished.code, 0, finished.stderr);
+    assert.deepEqual(leftovers(setup.cacheFolder).sort(), ['.new.fresh1', 'call.living']);
+  } finally {
+    rmSync(setup.root, { recursive: true, force: true });
+  }
+});
+
+test('sweep --all clears every call cache and refuses paths outside the allowlist', () => {
+  // risk: cleanup scope — the before-stop sweep must clear live caches but never a workspace
+  const setup = fixture();
+  try {
+    plantCallCache(setup.cacheFolder, 'living', process.pid);
+    mkdirSync(path.join(setup.cacheFolder, '.new.fresh1'));
+    const result = spawnSync(sweep, ['--all'], { encoding: 'utf8', env: setup.env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(leftovers(setup.cacheFolder), []);
+    const sentinel = path.join(setup.root, 'must-survive');
+    plantCallCache(sentinel, 'keep');
+    const refused = spawnSync(sweep, ['--all', sentinel], { encoding: 'utf8', env: setup.env });
+    assert.equal(refused.status, 64);
+    assert.ok(existsSync(path.join(sentinel, 'call.keep', 'cache-marker')));
+  } finally {
+    rmSync(setup.root, { recursive: true, force: true });
+  }
+});
+
+test('the container entrypoint clears orphaned call caches on boot', () => {
+  // risk: a restarted container keeps the caches its previous run stranded
+  const setup = fixture();
+  try {
+    plantCallCache(setup.cacheFolder, 'orphan', deadPid());
+    plantCallCache(setup.cacheFolder, 'reused', process.pid);
+    const bin = path.join(setup.root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n');
+    chmodSync(path.join(bin, 'sleep'), 0o755);
+    const result = spawnSync('sh', [entrypoint], {
+      encoding: 'utf8',
+      env: { ...setup.env, PATH: `${ bin }:${ process.env.PATH }`, SULLA_AGENT_MODE: 'transport', SULLA_AGENT_MANAGED: '' },
+    });
+    assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(leftovers(setup.cacheFolder), []);
   } finally {
     rmSync(setup.root, { recursive: true, force: true });
