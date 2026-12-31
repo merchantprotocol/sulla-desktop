@@ -25,6 +25,10 @@
       ref="mainSurface"
       class="main editor-main"
       tabindex="-1"
+      @dragenter.stop
+      @dragover.stop
+      @dragleave.stop
+      @drop.stop
     >
       <slot name="editor" />
     </main>
