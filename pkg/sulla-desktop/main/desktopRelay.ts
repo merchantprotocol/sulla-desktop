@@ -36,6 +36,7 @@
 import { DesktopRelayClient } from '@pkg/main/cloud/relay/DesktopRelayClient';
 import { DesktopRelayServiceProvider } from '@pkg/main/cloud/relay/DesktopRelayServiceProvider';
 import type { PeerDirectory } from '@pkg/main/macLink/PeerDirectory';
+import { MacLinkServices } from '@pkg/main/macLink/pairing/MacLinkServices';
 
 // The implementation lives in main/cloud/relay/: DesktopRelayTransport (socket,
 // backoff, heartbeat, suspend/resume, durable queue), DesktopRelayConversationOutbox
@@ -50,32 +51,38 @@ export { DesktopRelayClient, DesktopRelayServiceProvider };
 // Main-process service-provider binding. Relay state belongs to the client instance, never a module-level object graph.
 export const desktopRelayProvider = new DesktopRelayServiceProvider(new DesktopRelayClient());
 
-type PairingServicesModule = { MacLinkServices?: { current(): { directory: Pick<PeerDirectory, 'get'> } | null } };
-
-/** Late-binds S1's durable directory after its provider is installed at startup. */
-class DesktopRelayPeerDirectoryBinder {
-  bind(client: DesktopRelayClient): void {
-    const services = this.pairingServices();
-    if (services?.directory) client.setPairedPeerDirectory(services.directory);
-  }
-
-  private pairingServices(): { directory: Pick<PeerDirectory, 'get'> } | null {
-    try {
-      // Keep this runtime-only: S1 owns this module and may not be present on
-      // older epic bases. If it is absent, paired routes already fail closed.
-      const modulePath = ['./macLink', 'pairing', 'MacLinkServices'].join('/');
-      const loaded = module.require(modulePath) as PairingServicesModule;
-      return loaded.MacLinkServices?.current() ?? null;
-    } catch {
-      return null;
-    }
+/**
+ * Fail-closed view of S1's durable directory. Resolves the installed
+ * MacLinkServices on every lookup, so startup order doesn't matter: before
+ * pairing installs its services every peer reads as unknown (refused).
+ * A static import keeps this bundler-resolved; a runtime module.require of a
+ * built path never resolves in the webpack main bundle.
+ */
+class InstalledPeerDirectoryView implements Pick<PeerDirectory, 'get'> {
+  get(deviceId: Parameters<PeerDirectory['get']>[0]): ReturnType<PeerDirectory['get']> {
+    return MacLinkServices.current()?.directory.get(deviceId);
   }
 }
+
+/** Binds the paired-peer directory view into the relay client once per client. */
+class DesktopRelayPeerDirectoryBinder {
+  private readonly bound = new WeakSet<DesktopRelayClient>();
+
+  constructor(private readonly view: Pick<PeerDirectory, 'get'>) {}
+
+  bind(client: DesktopRelayClient): void {
+    if (this.bound.has(client)) return;
+    client.setPairedPeerDirectory(this.view);
+    this.bound.add(client);
+  }
+}
+
+const peerDirectoryBinder = new DesktopRelayPeerDirectoryBinder(new InstalledPeerDirectoryView());
 
 /** Compatibility exports retained for current main-process callers. */
 export function getDesktopRelayClient(): DesktopRelayClient {
   const client = desktopRelayProvider.getClient();
-  new DesktopRelayPeerDirectoryBinder().bind(client);
+  peerDirectoryBinder.bind(client);
   return client;
 }
 
