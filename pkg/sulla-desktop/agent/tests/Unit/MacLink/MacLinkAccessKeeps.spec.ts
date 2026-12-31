@@ -138,7 +138,7 @@ describe('Accepting a Mac that is already linked', () => {
     await link.send(to.deviceId, 'chat', 'chat.command', { text: 'queued' }, { id: 'queued-1' });
 
     await askAndAccept(requester, host);
-    await settle();
+    await vi.advanceTimersByTimeAsync(50);
 
     return {
       epochs: [from.directory.get(to.deviceId)!.epoch, to.directory.get(from.deviceId)!.epoch],
