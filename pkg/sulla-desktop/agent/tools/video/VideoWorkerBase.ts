@@ -19,11 +19,15 @@ export abstract class VideoWorkerBase extends BaseTool {
 
   protected async runWithInput(
     input: any,
-    action: (runtime: VideoToolRuntime, catalog: MediaCatalogService) => Promise<Record<string, unknown>>,
+    action: (runtime: VideoToolRuntime, catalog: MediaCatalogService, signal?: AbortSignal) => Promise<Record<string, unknown>>,
   ): Promise<ToolResponse> {
     const runtime = input?.target === 'vm' ? new VideoToolRuntime('vm') : this.runtime;
     const catalog = runtime === this.runtime ? this.catalog : new MediaCatalogService(runtime.validation, runtime.probes, runtime.sessions);
-    return this.run(() => action(runtime, catalog));
+    const metadata = (this.state as any)?.metadata;
+    const signals = [this.approvalSignal, metadata?.options?.abort?.signal]
+      .filter((signal): signal is AbortSignal => Boolean(signal && typeof signal.addEventListener === 'function'));
+    const signal = signals.length ? AbortSignal.any(signals) : undefined;
+    return this.run(() => action(runtime, catalog, signal));
   }
 
   protected async run(action: () => Promise<Record<string, unknown>>): Promise<ToolResponse> {
