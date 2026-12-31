@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { BooleanNumber, CellValueType, Univer, UniverInstanceType, WorksheetHiddenState } from '@univerjs/core';
 import type { ICellData, IWorkbookData, IWorksheetData, ObjectMatrix } from '@univerjs/core';
 import {
-  ICalculateFormulaService, FormulaDataModel, FormulaExecutedStateType, IDefinedNamesService, ISuperTableService,
+  ERROR_TYPE_SET, ErrorType, ICalculateFormulaService, FormulaDataModel, FormulaExecutedStateType, IDefinedNamesService, ISuperTableService,
   UniverFormulaEnginePlugin,
 } from '@univerjs/engine-formula';
 import type { IAllRuntimeData } from '@univerjs/engine-formula';
@@ -42,7 +42,7 @@ export class UniverSpreadsheetFormulaEvaluator {
       this.registerWorkbookMetadata(injector, unitId, document);
       const formulaDataModel = injector.get(FormulaDataModel);
       const calculator = injector.get(ICalculateFormulaService);
-      subscription = calculator.executionCompleteListener$.subscribe(data => { results = data; });
+      subscription = calculator.executionCompleteListener$.subscribe((data:IAllRuntimeData) => { results = data; });
       const calculateData = formulaDataModel.getCalculateData();
       const config = {
         ...calculateData,
@@ -179,8 +179,8 @@ export class UniverSpreadsheetFormulaEvaluator {
             : value.kind === 'boolean' ? { v:value.value, t:CellValueType.BOOLEAN }
               : { v:value.code, t:CellValueType.FORCE_STRING };
 
-    if (cell.formula !== undefined) data.f = cell.formula.startsWith('=') ? cell.formula : `=${ cell.formula }`;
-    if (cell.formulaSharedIndex !== undefined) data.si = cell.formulaSharedIndex;
+    if (cell.formula !== undefined && cell.formulaRepresentation === undefined) data.f = cell.formula.startsWith('=') ? cell.formula : `=${ cell.formula }`;
+    if (cell.formulaSharedIndex !== undefined && cell.formulaRepresentation === undefined) data.si = cell.formulaSharedIndex;
     if (value.kind === 'empty' && cell.formula === undefined && cell.formulaSharedIndex === undefined) return undefined;
 
     return data;
@@ -189,6 +189,9 @@ export class UniverSpreadsheetFormulaEvaluator {
   private results(document:SpreadsheetDocument, unitId:string, runtime:IAllRuntimeData | undefined):SpreadsheetFormulaEvaluation[] {
     const results:SpreadsheetFormulaEvaluation[] = [];
     const canUseRuntime = runtime?.functionsExecutedState === FormulaExecutedStateType.SUCCESS;
+    const representedDependents = document instanceof OoxmlSpreadsheetDocument
+      ? document.formulaCellsDependingOnRepresentations()
+      : new Set<string>();
 
     for (const sheet of document.sheets) {
       const matrix = canUseRuntime ? runtime?.unitData[unitId]?.[sheet.id] as ObjectMatrix<ICellData | null> | undefined : undefined;
@@ -206,7 +209,16 @@ export class UniverSpreadsheetFormulaEvaluator {
             const source = cells[row][col];
 
             if (source.formula === undefined && source.formulaSharedIndex === undefined) continue;
-            if (source.formulaRepresentation) continue;
+            if (source.formulaRepresentation !== undefined) continue;
+            if (representedDependents.has(this.cellIdentity(sheet.id, { row:startRow + row, col }))) {
+              results.push({
+                sheetId:sheet.id,
+                address:{ row:startRow + row, col },
+                value:{ kind:'empty' },
+                unevaluated:true,
+              });
+              continue;
+            }
             const computed = matrix?.getValue(startRow + row, col);
             const result = this.cellValue(computed);
 
@@ -226,14 +238,30 @@ export class UniverSpreadsheetFormulaEvaluator {
 
   private cellValue(data:ICellData | null | undefined):{ value:CellValue; unevaluated?:boolean } | undefined {
     if (!data || data.v === null || data.v === undefined) return undefined;
+    if (data.t === CellValueType.BOOLEAN) return { value:{ kind:'boolean', value:data.v === 1 || data.v === true } };
+    if (data.t === CellValueType.FORCE_STRING) return typeof data.v === 'string' ? { value:{ kind:'text', text:data.v } } : undefined;
+    if (data.t === CellValueType.STRING) return typeof data.v === 'string' ? this.stringCellValue(data.v) : undefined;
+    if (data.t === CellValueType.NUMBER) return typeof data.v === 'number' && Number.isFinite(data.v)
+      ? { value:{ kind:'number', value:data.v } }
+      : undefined;
     if (typeof data.v === 'number') return Number.isFinite(data.v) ? { value:{ kind:'number', value:data.v } } : undefined;
     if (typeof data.v === 'boolean') return { value:{ kind:'boolean', value:data.v } };
     if (typeof data.v !== 'string') return undefined;
-    if (/^#NAME\??$/iu.test(data.v)) return { value:{ kind:'empty' }, unevaluated:true };
-    if (/^#(?:NULL!|DIV\/0!|VALUE!|REF!|N\/A|NUM!|NAME\?|SPILL!|CALC!|CIRCULAR!|ERROR!)/iu.test(data.v)) {
-      return { value:{ kind:'error', code:data.v } };
+
+    return this.stringCellValue(data.v);
+  }
+
+  private stringCellValue(value:string):{ value:CellValue; unevaluated?:boolean } {
+    if (ERROR_TYPE_SET.has(value as ErrorType)) {
+      return value === ErrorType.CYCLE
+        ? { value:{ kind:'empty' }, unevaluated:true }
+        : { value:{ kind:'error', code:value } };
     }
 
-    return { value:{ kind:'text', text:data.v } };
+    return { value:{ kind:'text', text:value } };
+  }
+
+  private cellIdentity(sheetId:string, address:CellAddress):string {
+    return `${ sheetId }:${ address.row }:${ address.col }`;
   }
 }

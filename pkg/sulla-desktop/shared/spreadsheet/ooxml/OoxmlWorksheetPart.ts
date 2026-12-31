@@ -283,14 +283,14 @@ export class OoxmlWorksheetPart {
 
     for (const node of this.cells.values()) {
       if (removedCells.has(this.cellKey(node.address)) || node.cell.formula === undefined) continue;
-      if (shiftCells && node.cell.unevaluated) {
+      if (shiftCells && (node.cell.formulaSharedIndex !== undefined || node.cell.formulaRepresentation !== undefined)) {
         return { bytes:new Uint8Array(this.originalBytes), changed:false, blocked:'This worksheet has a shared or array formula that cannot be shifted safely.' };
       }
       const mapped = this.formulaReferences.rewrite(node.cell.formula, formulaSheetName, targetSheetName, edit);
 
       if (mapped.blocked) return { bytes:new Uint8Array(this.originalBytes), changed:false, blocked:mapped.blocked };
       if (mapped.formula === node.cell.formula) continue;
-      if (node.cell.unevaluated) {
+      if (node.cell.formulaSharedIndex !== undefined || node.cell.formulaRepresentation !== undefined) {
         return { bytes:new Uint8Array(this.originalBytes), changed:false, blocked:'A shared or array formula reference cannot be shifted safely.' };
       }
       const formulaPatch = this.formulaPatch(node, mapped.formula);

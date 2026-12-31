@@ -177,6 +177,8 @@ export type SpreadsheetOpenResult =
 export interface SpreadsheetDocument extends SpreadsheetWorkbookView {
   /** Number of accepted edits in the replayable log, used to track rollback savepoints. */
   readonly editCount:number;
+  /** Accepted edits in replay order; consumers use this to keep history and recalculation aligned. */
+  readonly edits:readonly SpreadsheetEdit[];
   /** Validate an edit against the current state without applying it (UI greys out / agent gets reason). */
   check(edit: SpreadsheetEdit): SpreadsheetBlockedEdit | null;
   /** Widths of explicitly-sized columns, in grid layout pixels. */

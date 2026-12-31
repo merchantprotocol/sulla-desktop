@@ -8,6 +8,11 @@ import type { OoxmlDefinedName } from './OoxmlWorkbookIndex';
 import type { OoxmlTableDefinition } from './OoxmlTablePart';
 import type { OoxmlDocumentState, OoxmlSheetState } from './OoxmlSpreadsheetDocument';
 
+interface OoxmlDefinedNameMatcher {
+  token:RegExp;
+  qualified?:RegExp;
+}
+
 /** Tracks the formula dependency closure used to admit session-local result edits. */
 export class OoxmlFormulaDependency {
   isDownstreamOfEdit(
@@ -18,10 +23,31 @@ export class OoxmlFormulaDependency {
     definedNames:readonly OoxmlDefinedName[] = [],
     tables:readonly OoxmlTableDefinition[] = [],
   ):boolean {
-    const affected = new Set<string>();
+    return this.downstreamFormulaCells(state, prior, definedNames, tables).has(this.identity(targetSheet.info.id, target));
+  }
 
-    for (const edit of prior) if (edit.op === 'set-cell' || edit.op === 'set-cell-result') affected.add(this.identity(edit.sheetId, edit.address));
-    if (!affected.size) return false;
+  downstreamFormulaCells(
+    state:OoxmlDocumentState,
+    prior:readonly SpreadsheetEdit[],
+    definedNames:readonly OoxmlDefinedName[] = [],
+    tables:readonly OoxmlTableDefinition[] = [],
+  ):ReadonlySet<string> {
+    const seeds = new Set<string>();
+
+    for (const edit of prior) if (edit.op === 'set-cell' || edit.op === 'set-cell-result') seeds.add(this.identity(edit.sheetId, edit.address));
+
+    return this.formulaCellsDependingOn(state, seeds, definedNames, tables);
+  }
+
+  formulaCellsDependingOn(
+    state:OoxmlDocumentState,
+    seeds:ReadonlySet<string>,
+    definedNames:readonly OoxmlDefinedName[] = [],
+    tables:readonly OoxmlTableDefinition[] = [],
+  ):ReadonlySet<string> {
+    const affected = new Set(seeds);
+    if (!affected.size) return new Set<string>();
+    const definedNameMatchers = this.compileDefinedNameMatchers(state, definedNames);
     let changed = true;
 
     while (changed) {
@@ -31,14 +57,32 @@ export class OoxmlFormulaDependency {
           if (!cell.cell.formula) continue;
           const identity = this.identity(sheet.info.id, cell.address);
 
-          if (affected.has(identity) || !this.referencesAffected(cell.cell.formula, sheet, state, affected, definedNames, tables, new Set())) continue;
+          if (affected.has(identity) || !this.referencesAffected(
+            cell.cell.formula,
+            sheet,
+            state,
+            affected,
+            definedNames,
+            tables,
+            definedNameMatchers,
+            new Set(),
+          )) continue;
           affected.add(identity);
           changed = true;
         }
       }
     }
 
-    return affected.has(this.identity(targetSheet.info.id, target));
+    const formulas = new Set<string>();
+    for (const sheet of state.sheets) {
+      for (const cell of this.allCells(sheet)) {
+        if (cell.cell.formula !== undefined && affected.has(this.identity(sheet.info.id, cell.address))) {
+          formulas.add(this.identity(sheet.info.id, cell.address));
+        }
+      }
+    }
+
+    return formulas;
   }
 
   referencesSheet(state: OoxmlDocumentState, name: string): boolean {
@@ -57,6 +101,7 @@ export class OoxmlFormulaDependency {
     affected:ReadonlySet<string>,
     definedNames:readonly OoxmlDefinedName[],
     tables:readonly OoxmlTableDefinition[],
+    definedNameMatchers:ReadonlyMap<OoxmlDefinedName, OoxmlDefinedNameMatcher>,
     resolvingNames:ReadonlySet<string>,
   ):boolean {
     if (this.referencesCellsAffected(formula, formulaSheet, state, affected)) return true;
@@ -65,7 +110,7 @@ export class OoxmlFormulaDependency {
 
     const expression = this.withoutTextLiterals(formula);
     for (const name of definedNames) {
-      if (!this.referencesName(expression, name, formulaSheet, state)) continue;
+      if (!this.referencesName(expression, name, formulaSheet, definedNameMatchers)) continue;
       if (name.localSheetScopeUnknown) return true;
       const identity = `${ name.localSheetId ?? '*' }:${ name.name.toLocaleLowerCase('en-US') }`;
       if (resolvingNames.has(identity)) continue;
@@ -75,7 +120,7 @@ export class OoxmlFormulaDependency {
       if (!definitionSheet) return true;
       const nextNames = new Set(resolvingNames);
       nextNames.add(identity);
-      if (this.referencesAffected(name.formula, definitionSheet, state, affected, definedNames, tables, nextNames)) return true;
+      if (this.referencesAffected(name.formula, definitionSheet, state, affected, definedNames, tables, definedNameMatchers, nextNames)) return true;
     }
 
     return false;
@@ -135,18 +180,41 @@ export class OoxmlFormulaDependency {
     return false;
   }
 
-  private referencesName(formula:string, name:OoxmlDefinedName, formulaSheet:OoxmlSheetState, state:OoxmlDocumentState):boolean {
-    const token = new RegExp(`(^|[^\\p{L}\\p{N}_.])${ this.escapePattern(name.name) }($|[^\\p{L}\\p{N}_.])`, 'iu');
-    if (!token.test(formula)) return false;
+  private referencesName(
+    formula:string,
+    name:OoxmlDefinedName,
+    formulaSheet:OoxmlSheetState,
+    matchers:ReadonlyMap<OoxmlDefinedName, OoxmlDefinedNameMatcher>,
+  ):boolean {
+    const matcher = matchers.get(name);
+    if (!matcher?.token.test(formula)) return false;
     if (name.localSheetScopeUnknown || !name.localSheetId || name.localSheetId === formulaSheet.info.id) return true;
-    const definitionSheet = state.sheets.find(sheet => sheet.info.id === name.localSheetId);
-    if (!definitionSheet) return true;
-    const quoted = this.escapePattern(definitionSheet.info.name.replace(/'/g, "''"));
-    const escapedName = this.escapePattern(name.name);
-    const escapedSheet = this.escapePattern(definitionSheet.info.name);
-    const qualifier = new RegExp(`(?:'${ quoted }'|${ escapedSheet })!\\s*${ escapedName }($|[^\\p{L}\\p{N}_.])`, 'iu');
 
-    return qualifier.test(formula);
+    return matcher.qualified?.test(formula) ?? true;
+  }
+
+  private compileDefinedNameMatchers(
+    state:OoxmlDocumentState,
+    definedNames:readonly OoxmlDefinedName[],
+  ):ReadonlyMap<OoxmlDefinedName, OoxmlDefinedNameMatcher> {
+    const matchers = new Map<OoxmlDefinedName, OoxmlDefinedNameMatcher>();
+
+    for (const name of definedNames) {
+      const token = new RegExp(`(^|[^\\p{L}\\p{N}_.])${ this.escapePattern(name.name) }($|[^\\p{L}\\p{N}_.])`, 'iu');
+      const definitionSheet = name.localSheetId ? state.sheets.find(sheet => sheet.info.id === name.localSheetId) : undefined;
+
+      matchers.set(name, {
+        token,
+        ...(definitionSheet ? {
+          qualified:new RegExp(
+            `(?:'${ this.escapePattern(definitionSheet.info.name.replace(/'/g, "''")) }'|${ this.escapePattern(definitionSheet.info.name) })!\\s*${ this.escapePattern(name.name) }($|[^\\p{L}\\p{N}_.])`,
+            'iu',
+          ),
+        } : {}),
+      });
+    }
+
+    return matchers;
   }
 
   private rangeContainsAffected(sheetId:string, range:{ start:CellAddress; end:CellAddress }, affected:ReadonlySet<string>):boolean {
