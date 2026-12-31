@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-// TODO(Epic A engine): every spec here is skipped until EngineRoundTripAdapter is wired to the editor engine.
-// A skipped run is not a pass: A7/A8 are unproven until these execute.
 import { describe, expect, it } from 'vitest';
 
 import { EngineRoundTripAdapter } from './EngineRoundTripAdapter';
@@ -25,7 +23,7 @@ const saveEditedBlock = async(fixture: Fixture, edit: BlockEdit) => {
   return harness.editedBlock(original, edit.block, await harness.saveEdited(original, fixture.kind, edit));
 };
 
-describe.skipIf(!EngineRoundTripAdapter.wired)('editor round trip', () => {
+describe('editor round trip', () => {
   // Story: Jonathon can open and save a file without editing it and the bytes on disk are unchanged
   // Asked: 2026-12-30 · Source: Feature Brief A, criteria A7, A8, A9
   // Catches: reformatting on save (markers, padding, line endings, final newline, BOM) or dropped unknown syntax

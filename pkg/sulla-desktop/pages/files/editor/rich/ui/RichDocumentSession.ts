@@ -6,7 +6,7 @@
 import { baseKeymap, setBlockType, toggleMark, wrapIn } from 'prosemirror-commands';
 import { Fragment, Slice, type MarkType, type Node as ProseMirrorNode, type NodeType, type Schema } from 'prosemirror-model';
 import { keymap } from 'prosemirror-keymap';
-import { EditorState, TextSelection, type Transaction } from 'prosemirror-state';
+import { EditorState, TextSelection, type Command, type Transaction } from 'prosemirror-state';
 import { findWrapping, liftTarget } from 'prosemirror-transform';
 import { EditorView, type NodeViewConstructor } from 'prosemirror-view';
 import type { EditorCollaboration } from '../../codeMirror';
@@ -359,20 +359,20 @@ export class RichDocumentSession {
     },origin);
   }
 
-  private createKeymap(){
-    return[
-      {key:'Mod-b',run:()=>this.runCommand('bold')},
-      {key:'Mod-i',run:()=>this.runCommand('italic')},
-      {key:'Mod-e',run:()=>this.runCommand('code')},
-      {key:'Mod-k',run:()=>{this.openLinkEditor();return true}},
-      {key:'Shift-Mod-7',run:()=>this.runCommand('ordered-list')},
-      {key:'Shift-Mod-8',run:()=>this.runCommand('bullet-list')},
-      {key:'Mod-z',run:()=>{this.collaboration.undoManager.undo();return true}},
-      {key:'Shift-Mod-z',run:()=>{this.collaboration.undoManager.redo();return true}},
-      {key:'Mod-y',run:()=>{this.collaboration.undoManager.redo();return true}},
-      {key:'Tab',run:()=>this.moveTableCell(1)},
-      {key:'Shift-Tab',run:()=>this.moveTableCell(-1)},
-    ];
+  private createKeymap():Record<string,Command>{
+    return{
+      'Mod-b':()=>this.runCommand('bold'),
+      'Mod-i':()=>this.runCommand('italic'),
+      'Mod-e':()=>this.runCommand('code'),
+      'Mod-k':()=>{this.openLinkEditor();return true},
+      'Shift-Mod-7':()=>this.runCommand('ordered-list'),
+      'Shift-Mod-8':()=>this.runCommand('bullet-list'),
+      'Mod-z':()=>{this.collaboration.undoManager.undo();return true},
+      'Shift-Mod-z':()=>{this.collaboration.undoManager.redo();return true},
+      'Mod-y':()=>{this.collaboration.undoManager.redo();return true},
+      Tab:()=>this.moveTableCell(1),
+      'Shift-Tab':()=>this.moveTableCell(-1),
+    };
   }
 
   private runCommand(command:RichToolbarCommand):boolean{this.execute(command);return true}

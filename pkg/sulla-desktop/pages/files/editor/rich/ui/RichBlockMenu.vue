@@ -26,9 +26,8 @@
   </div>
 </template>
 
-<script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue';
-import { RichBlockMenuModel, type RichBlockMenuItem } from './RichBlockMenuModel';
+<script lang="ts">
+import type { RichBlockMenuItem } from './RichBlockMenuModel';
 
 const defaultItems:readonly RichBlockMenuItem[]=[
   {id:'heading-1',label:'Heading 1',description:'Title for a new section',group:'Text',keywords:'heading title h1',command:'heading-1'},
@@ -43,11 +42,18 @@ const defaultItems:readonly RichBlockMenuItem[]=[
   {id:'divider',label:'Divider',description:'A line between sections',group:'Insert',keywords:'horizontal rule separator',command:'divider'},
   {id:'image',label:'Image',description:'Upload or pick from Files',group:'Insert',keywords:'picture photo',command:'image'},
 ];
-const props=withDefaults(defineProps<{open:boolean;items?:readonly RichBlockMenuItem[]}>(),{items:()=>defaultItems});
+</script>
+
+<script setup lang="ts">
+import { computed, nextTick, reactive, ref, watch } from 'vue';
+import { RichBlockMenuModel } from './RichBlockMenuModel';
+
+
+const props=defineProps<{open:boolean;items?:readonly RichBlockMenuItem[]}>();
 const emit=defineEmits<{ insert:[item:RichBlockMenuItem]; close:[] }>();
-const model=reactive(new RichBlockMenuModel(props.items));
+const model=reactive(new RichBlockMenuModel(props.items??defaultItems));
 const searchInput=ref<HTMLInputElement>();
-watch(()=>props.items,items=>model.replaceItems(items));
+watch(()=>props.items,items=>model.replaceItems(items??defaultItems));
 watch(()=>props.open,async open=>{if(open){model.setQuery('');await nextTick();searchInput.value?.focus({preventScroll:true})}});
 const groups=computed(()=>{
   const grouped=new Map<string,RichBlockMenuItem[]>();

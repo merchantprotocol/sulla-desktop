@@ -4,6 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { BlockEdit, DocumentKind } from './RoundTripCorpus';
+import { DocumentTextDecoder } from '@pkg/pages/files/editor/DocumentTextDecoder';
+import { RoundTripFacade } from '@pkg/pages/files/editor/rich/engine/RoundTripFacade';
 
 /**
  * The only seam between the round-trip specs and the editor engine.
@@ -17,23 +19,25 @@ export interface RoundTripAdapter<Doc> {
 }
 
 /**
- * TODO(Epic A engine): wire this to the real editor engine's load / edit / save path once it lands,
- * then set `wired` to true. Route through the same code the editor uses to read and save a file
- * (including its bytes-to-text decoding), never a test-only shortcut. The engine specs are skipped
- * until then, so A7/A8 are NOT yet proven.
+ * Routes fixture bytes through the same UTF-8 decoder and rich engine facade as Files' editor.
  */
-export class EngineRoundTripAdapter implements RoundTripAdapter<never> {
-  static readonly wired: boolean = false;
+export class EngineRoundTripAdapter implements RoundTripAdapter<RoundTripFacade> {
+  static readonly wired: boolean = true;
+  private readonly decoder = new DocumentTextDecoder();
 
-  load(_bytes: Uint8Array, _kind: DocumentKind): Promise<never> {
-    return Promise.reject(new Error('The editor engine is not wired to the round-trip specs yet'));
+  async load(bytes: Uint8Array, kind: DocumentKind): Promise<RoundTripFacade> {
+    const decoded = this.decoder.decode(bytes);
+    if (!decoded.validUtf8) throw new Error('Round-trip fixtures must contain valid UTF-8 bytes');
+    return new RoundTripFacade().load(decoded.text, kind);
   }
 
-  editBlock(_doc: never, _edit: BlockEdit): Promise<never> {
-    return Promise.reject(new Error('The editor engine is not wired to the round-trip specs yet'));
+  async editBlock(doc: RoundTripFacade, edit: BlockEdit): Promise<RoundTripFacade> {
+    if (edit.type === 'replaceWord') return doc.replaceWord({ block: edit.block, word: edit.word }, edit.replacement);
+    if (edit.type === 'toggleBold') return doc.toggleBold({ block: edit.block, word: edit.word });
+    return doc.setTableCell(edit.row, edit.column, edit.text, edit.block);
   }
 
-  serialize(_doc: never): Promise<Uint8Array> {
-    return Promise.reject(new Error('The editor engine is not wired to the round-trip specs yet'));
+  async serialize(doc: RoundTripFacade): Promise<Uint8Array> {
+    return new TextEncoder().encode(doc.serialize());
   }
 }

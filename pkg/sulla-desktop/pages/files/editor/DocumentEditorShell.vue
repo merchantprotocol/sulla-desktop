@@ -63,7 +63,7 @@
         </section>
         <p v-if="remoteEditDraft!==null" class="source-warning" role="status">Your edits were preserved separately because they overlap the remote change. <button type="button" @click="restoreRemoteDraft">Restore my edits</button></p>
         <p v-if="restoreNotice" class="restore-notice" role="status">{{ restoreNotice }}</p>
-        <component :is="renderedEditorComponent" ref="area" v-model="content" :read-only="readOnly" :source-only="renderedEditorComponent===TextEditingArea&&(encodingReadOnly||overLiveLimit||mixedLineEndings)" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :files="props.files??[]" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :asset-base-url="editorType.id==='html'?effectiveHtmlAssetBaseUrl:undefined" :reload-key="editorType.id==='html'?htmlReloadSeq:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :on-request-edit="editorType.id==='html'?requestHtmlSource:undefined" :on-request-source="editorType.id==='html'?requestHtmlSource:undefined" :source-loaded="editorType.id==='html'?htmlSourceLoaded:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
+        <component :is="renderedEditorComponent" ref="area" v-model="content" :read-only="readOnly" :source-only="sourceOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :files="props.files??[]" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :asset-base-url="editorType.id==='html'?effectiveHtmlAssetBaseUrl:undefined" :reload-key="editorType.id==='html'?htmlReloadSeq:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :on-request-edit="editorType.id==='html'?requestHtmlSource:undefined" :on-request-source="editorType.id==='html'?requestHtmlSource:undefined" :source-loaded="editorType.id==='html'?htmlSourceLoaded:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
           <template
             #download
           >
@@ -124,6 +124,8 @@ import { FileDownloadAction } from '../FileDownloadAction';
 import TextEditingArea from './TextEditingArea.vue';
 import { DocumentLineEndings } from './DocumentLineEndings';
 import { DocumentTextDecoder } from './DocumentTextDecoder';
+import { DocumentTextEditingPolicy } from './DocumentTextEditingPolicy';
+import { DocumentRemoteEditResolver } from './DocumentRemoteEditResolver';
 import ShareSheet from '../ShareSheet.vue';
 import { documentEditorExtensions } from './editorTypes';
 import { editorTypeForPath } from './registry';
@@ -220,9 +222,11 @@ const effectiveHtmlAssetBaseUrl=computed(()=>htmlAssetBaseUrlResolver.resolve(ef
 const htmlSandboxFlags=computed(()=>filesAppSession.value?'allow-scripts allow-forms allow-modals':undefined);
 const extension=computed(()=>editorType.value.id==='code'?documentEditorExtensions.code.find(value=>fileName.value.toLowerCase().endsWith(value))??'':/\.sulla\.md$|\.(?:sulla|md|txt|html|htm)$/i.exec(fileName.value)?.[0]??'');
 const documentLineEndings=new DocumentLineEndings();
-const editorType=computed(()=>editorTypeForPath(props.item.path)!); const fileName=computed(()=>props.item.path.split('/').at(-1)??props.item.path); const title=computed(()=>fileName.value.slice(0,fileName.value.length-extension.value.length)); const properties=computed(()=>editorType.value.parse(content.value).properties); const mixedLineEndings=computed(()=>editorType.value.id!=='html'&&documentLineEndings.inspect(content.value).mixed); const overLiveLimit=computed(()=>new TextEncoder().encode(content.value).byteLength>8*1024*1024); const readOnly=computed(()=>encodingReadOnly.value||overLiveLimit.value||mixedLineEndings.value||liveEditingBlocked.value||(detail.value?.capabilities??props.item.capabilities)?.canEdit===false); const renderedEditorComponent=computed(()=>encodingReadOnly.value||overLiveLimit.value||mixedLineEndings.value?TextEditingArea:editorType.value.component); const ownerInitial=computed(()=>(props.item.ownerDisplayName||'J').trim()[0]?.toUpperCase()||'J'); const links=computed(()=>detail.value?.links??[]);
+const documentTextEditingPolicy=new DocumentTextEditingPolicy();
+const documentRemoteEditResolver=new DocumentRemoteEditResolver();
+const editorType=computed(()=>editorTypeForPath(props.item.path)!); const fileName=computed(()=>props.item.path.split('/').at(-1)??props.item.path); const title=computed(()=>fileName.value.slice(0,fileName.value.length-extension.value.length)); const properties=computed(()=>editorType.value.parse(content.value).properties); const mixedLineEndings=computed(()=>editorType.value.id!=='html'&&documentLineEndings.inspect(content.value).mixed); const overLiveLimit=computed(()=>documentTextEditingPolicy.isOverLiveLimit(content.value)); const sourceOnly=computed(()=>documentTextEditingPolicy.shouldUseSourceOnly(content.value,!encodingReadOnly.value,mixedLineEndings.value)); const readOnly=computed(()=>documentTextEditingPolicy.isReadOnly(content.value,{validUtf8:!encodingReadOnly.value,mixedLineEndings:mixedLineEndings.value,liveEditingBlocked:liveEditingBlocked.value,canEdit:(detail.value?.capabilities??props.item.capabilities)?.canEdit})); const renderedEditorComponent=computed(()=>sourceOnly.value?TextEditingArea:editorType.value.component); const ownerInitial=computed(()=>(props.item.ownerDisplayName||'J').trim()[0]?.toUpperCase()||'J'); const links=computed(()=>detail.value?.links??[]);
 const htmlPeers=computed(()=>peers.value.map(peer=>({id:peer.id,name:peer.name,kind:peer.kind==='user'?'user' as const:'agent' as const})));
-const remoteDiff=computed(()=>{const update=remoteEdit.value;if(!update)return null;const change=rangeDiff(update.before,update.after);return{removed:update.before.slice(change.from,change.to),inserted:change.insert}});
+const remoteDiff=computed(()=>{const update=remoteEdit.value;return update?documentRemoteEditResolver.diff(update.before,update.after):null});
 const remoteEditIsSulla=computed(()=>['agent','filesystem','restore'].includes(remoteEdit.value?.writer.kind??''));
 const remoteEditWriterLabel=computed(()=>remoteEditIsSulla.value?'Sulla updated this file':remoteEdit.value?.writer.kind==='user'||remoteEdit.value?.writer.kind==='device'?'Another person updated this file':'A collaborator updated this file');
 const saveLabel=computed(()=>liveState.value?(liveState.value==='live'?'Live':liveState.value==='syncing'?'Syncing…':'Offline'):saveState.value==='saving'?'Saving…':saveState.value==='merged'?`Merged · ${shortVersion(baseVersionId.value)}`:saveState.value==='conflict'?'Conflict':saveState.value==='error'?'Not saved':`Saved · ${shortVersion(baseVersionId.value)}`);
@@ -673,10 +677,6 @@ async function refreshInPlace(){
   }catch{}
 }
 function queueSave(){if(readOnly.value)return;if(editorType.value.id==='html'&&!htmlSourceLoaded.value)return;if(liveController.edit(content.value))return;localEditedBeforeLive=true;saveState.value='saving';conflict.value=null;saveError.value='';clearTimeout(timer);timer=setTimeout(saveNow,850)}
-// Single-range diff: enough to tell whether two edits touch the same span.
-function rangeDiff(from:string,to:string){let start=0;while(start<from.length&&start<to.length&&from[start]===to[start])start++;let end=0;while(end<from.length-start&&end<to.length-start&&from[from.length-1-end]===to[to.length-1-end])end++;return{from:start,to:from.length-end,insert:to.slice(start,to.length-end)}}
-// Applies the server's merged changes on top of text typed while the save was in flight; null when both touched the same span.
-function rebase(sent:string,merged:string,local:string):string|null{if(local===sent)return merged;const theirs=rangeDiff(sent,merged),mine=rangeDiff(sent,local);if(theirs.to<=mine.from)return local.slice(0,theirs.from)+theirs.insert+local.slice(theirs.to);if(theirs.from>=mine.to){const shift=mine.insert.length-(mine.to-mine.from);return local.slice(0,theirs.from+shift)+theirs.insert+local.slice(theirs.to+shift)}return null}
 async function saveNow(){
   if(saving){pendingSave=true;return}
   const requestGeneration=loadGeneration;const requestFileId=props.item.id;
@@ -696,7 +696,7 @@ async function saveNow(){
     if(unmounted||generation!==loadGeneration||props.item.id!==fileId)return;
     if(liveController.isActive){baseVersionId.value=result.versionId;emit('saved',{...props.item,currentVersionId:result.versionId,updatedAt:new Date().toISOString()});return}
     if(result.status==='merged'){
-      const next=rebase(sent,result.content,content.value);
+      const next=documentRemoteEditResolver.rebase(sent,result.content,content.value);
       if(next===null){conflict.value={currentVersionId:result.versionId};saveState.value='conflict';return}
       baseVersionId.value=result.versionId;savedContent.value=result.content;
       if(next!==content.value)content.value=next;
@@ -723,7 +723,7 @@ function showRestoreNotice(value:string){restoreNotice.value=value;clearTimeout(
 function keepMine(){
   const update=remoteEdit.value;
   if(update){
-    const next=rebase(update.after,update.before,content.value);
+    const next=documentRemoteEditResolver.keepMine(update,content.value);
     if(next===null){remoteEditDraft.value=content.value;return}
     applyEditorText(next);remoteEdit.value=null;remoteEditShown.value=false;showRestoreNotice('Kept your edits and reverted Sulla’s change.');return;
   }
@@ -733,8 +733,9 @@ function keepMine(){
 function useRemoteVersion(){
   const update=remoteEdit.value;if(!update)return;
   if(liveController.isActive){const writer=remoteEditIsSulla.value?'Sulla’s changes are already in the live document.':'Their changes are already in the live document.';remoteEdit.value=null;remoteEditShown.value=false;showRestoreNotice(writer);return;}
-  const next=rebase(update.before,update.after,content.value);
-  if(next===null){remoteEditDraft.value=content.value;applyEditorText(update.after)}else applyEditorText(next);
+  const resolution=documentRemoteEditResolver.useSullaVersion(update,content.value);
+  remoteEditDraft.value=resolution.preservedDraft??null;
+  applyEditorText(resolution.content);
   remoteEdit.value=null;remoteEditShown.value=false;
   showRestoreNotice(remoteEditDraft.value===null?'Applied Sulla’s version and kept your other edits.':'Applied Sulla’s version; your overlapping edits are saved separately.');
 }
@@ -750,7 +751,7 @@ async function restoreVersion(version:FilesVersion){
     detail.value=metadata;baseVersionId.value=restoredVersion;
     if(liveController.isActive){showRestoreNotice(`Restored ${shortVersion(version.id)}. Your live edits are being kept.`);versions.value=await props.dataSource.history(fileId,restoredVersion);return;}
     const preview=await props.dataSource.preview(fileId,restoredVersion);if(generation!==loadGeneration||props.item.id!==fileId)return;
-    const restored=decodeDocument(preview.data);const merged=rebase(baseline,restored,content.value);
+    const restored=decodeDocument(preview.data);const merged=documentRemoteEditResolver.rebase(baseline,restored,content.value);
     if(encodingReadOnly.value){showRestoreNotice('The restored file isn’t valid UTF-8 and remains read-only.');return;}
     if(merged===null){conflict.value={currentVersionId:restoredVersion};saveState.value='conflict';showRestoreNotice('Your in-flight edits were kept; resolve the overlapping restore change below.');return;}
     savedContent.value=restored;content.value=merged;saveState.value=merged===restored?'saved':'saving';

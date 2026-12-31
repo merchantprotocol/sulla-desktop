@@ -15,6 +15,7 @@ import type { FilesLiveJoin } from '../../../pkg/sulla-desktop/pages/files/liveT
 import type { FilesDataSource } from '../../../pkg/sulla-desktop/pages/files/types';
 
 import { editTextDocument, type TextDocument } from '../src/automergeText.js';
+import type { LiveEvent } from '../src/liveText.js';
 import { databaseUrl, FilesRoutesFixture } from './FilesAppFixture.js';
 
 vi.mock('@aws-sdk/client-s3', () => ({ S3Client:class {}, PutObjectCommand:class {}, GetObjectCommand:class {}, HeadObjectCommand:class {}, DeleteObjectCommand:class {}, ListObjectsV2Command:class {} }));
@@ -126,6 +127,48 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
     expect((await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='live-edit'", [fileId])).rows[0].n).toBe(1);
     const content = await fixture.request(`/v1/fuse/files/${ fileId }/content`);
     expect(content.body).toBe('edited live');
+  });
+
+  // risk: data integrity — agent, FUSE, and restore writers must publish their identity and exact head transition to an open editor.
+  it('emits writer identity and before/after heads for agent, FUSE, and restore writes while the document is open', async() => {
+    const path = 'live/writer-events.md';
+    const fileId = await fixture.createFile(path);
+    const originalVersion = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [fileId])).rows[0].current_version_id as string;
+    const opened = await fixture.request(`/v1/files/${ fileId }/live`, 'POST', { body: {} });
+    const events:LiveEvent[] = [];
+    const unsubscribe = fixture.liveTextSessions.subscribe(fileId, opened.body.peerId, event => events.push(event));
+    const remoteEvents = ():Array<Extract<LiveEvent,{type:'remote-edit'}>> => events.filter((event):event is Extract<LiveEvent,{type:'remote-edit'}> => event.type === 'remote-edit');
+    const expectLatestWriter = (name:string, kind:string) => {
+      const event = remoteEvents().at(-1);
+      expect(event).toMatchObject({ type: 'remote-edit', writer: { name, kind } });
+      expect(event?.headsBefore.length).toBeGreaterThan(0);
+      expect(event?.headsAfter.length).toBeGreaterThan(0);
+      expect(event?.headsAfter).not.toEqual(event?.headsBefore);
+    };
+
+    const agent = await fixture.request('/v1/agent-files', 'POST', {
+      token: fixture.token({ job_id: 'job-writer-events' }),
+      body: { collectionId: fixture.collectionId, path, fileId, expectedVersionId: originalVersion, content: 'agent replacement' },
+    });
+    expect(agent.status).toBe(201);
+    expectLatestWriter('job-writer-events', 'agent');
+
+    const afterAgent = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [fileId])).rows[0].current_version_id as string;
+    const filesystem = await fixture.request(`/v1/fuse/files/${ fileId }/content`, 'PUT', {
+      body: Buffer.from('filesystem replacement'),
+      headers: { 'content-type': 'text/plain', 'if-match': `"${ afterAgent }"`, 'x-sulla-source-hash': createHash('sha256').update('agent replacement').digest('hex') },
+    });
+    expect(filesystem.status).toBe(200);
+    expectLatestWriter('routes-user', 'filesystem');
+
+    const afterFilesystem = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [fileId])).rows[0].current_version_id as string;
+    const restored = await fixture.request(`/v1/files/${ fileId }/restore`, 'POST', { body: { versionId: originalVersion, expectedVersionId: afterFilesystem } });
+    expect(restored.status).toBe(200);
+    expectLatestWriter('routes-user', 'restore');
+    expect(remoteEvents()).toHaveLength(3);
+
+    unsubscribe();
+    expect((await fixture.request(`/v1/files/${ fileId }/live/${ opened.body.peerId }`, 'DELETE')).status).toBe(204);
   });
 
   it('refuses a stale live flush after replacement, then saves new web and live edits without old state', async() => {
