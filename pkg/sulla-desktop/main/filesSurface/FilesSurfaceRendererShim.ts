@@ -7,7 +7,7 @@ import type { WebContents } from 'electron';
 
 /** Installs interaction guards only in an agent-owned Files surface renderer. */
 export class FilesSurfaceRendererShim {
-  private readonly targetMessageListeners = new Map<WebContents, (event: Electron.Event, method: string, params: unknown) => void>();
+  private readonly targetMessageListeners = new Map<WebContents, (event: Electron.Event, method: string, params: unknown, sessionId?: string) => void>();
 
   async install(contents: WebContents): Promise<void> {
     if (contents.isDestroyed()) throw new Error('Files surface is closed');
@@ -18,7 +18,11 @@ export class FilesSurfaceRendererShim {
     if (contents.isDestroyed() || !contents.debugger.isAttached()) throw new Error('Files surface debugger is not attached');
     if (this.targetMessageListeners.has(contents)) return;
     const source = this.rendererSource();
-    const onMessage = (_event: Electron.Event, method: string, rawParams: unknown): void => {
+    const onMessage = (_event: Electron.Event, method: string, rawParams: unknown, eventSessionId?: string): void => {
+      if (method === 'Page.javascriptDialogOpening' || method === 'Page.fileChooserOpened') {
+        void this.backstopNativeDialog(contents, method, rawParams, eventSessionId);
+        return;
+      }
       if (method !== 'Target.attachedToTarget' || !rawParams || typeof rawParams !== 'object') return;
       const params = rawParams as { sessionId?: unknown; targetInfo?: { type?: unknown } };
       if (typeof params.sessionId !== 'string') return;
@@ -28,6 +32,7 @@ export class FilesSurfaceRendererShim {
     contents.debugger.on('message', onMessage);
     try {
       await contents.debugger.sendCommand('Page.enable');
+      await contents.debugger.sendCommand('Page.setInterceptFileChooserDialog', { enabled: true });
       await contents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source, runImmediately: true });
       await contents.debugger.sendCommand('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
     } catch (error) {
@@ -54,6 +59,7 @@ export class FilesSurfaceRendererShim {
     try {
       if (isFrame) {
         await contents.debugger.sendCommand('Page.enable', {}, sessionId);
+        await contents.debugger.sendCommand('Page.setInterceptFileChooserDialog', { enabled: true }, sessionId);
         await contents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source, runImmediately: true }, sessionId);
         await contents.debugger.sendCommand('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId);
       }
@@ -62,6 +68,25 @@ export class FilesSurfaceRendererShim {
     } finally {
       await contents.debugger.sendCommand('Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => undefined);
     }
+  }
+
+  /**
+   * Main-process backstop: a native file chooser is intercepted and never accepted, and any JavaScript dialog the
+   * in-page shim missed (initial about:blank frames, a debugger re-attach gap) is answered without showing on screen.
+   */
+  private async backstopNativeDialog(contents: WebContents, method: string, rawParams: unknown, sessionId?: string): Promise<void> {
+    if (contents.isDestroyed()) return;
+    const params = (rawParams && typeof rawParams === 'object' ? rawParams : {}) as { type?: unknown; message?: unknown; mode?: unknown };
+    if (method === 'Page.fileChooserOpened') {
+      await this.recordDialog(contents, 'file-chooser', String(params.mode ?? 'selectSingle'), false);
+      return;
+    }
+    const type = typeof params.type === 'string' ? params.type : 'alert';
+    const accept = type === 'beforeunload';
+    if (contents.debugger.isAttached()) {
+      await contents.debugger.sendCommand('Page.handleJavaScriptDialog', { accept }, sessionId).catch(() => undefined);
+    }
+    await this.recordDialog(contents, `native-${ type }`, String(params.message ?? ''), accept);
   }
 
   async recordDialog(contents: WebContents, type: string, message: string, result: boolean | null = false): Promise<void> {
@@ -134,6 +159,17 @@ export class FilesSurfaceRendererShim {
     document.addEventListener('mousedown', blockNativePopup, true);
     document.addEventListener('click', blockNativePopup, true);
     document.addEventListener('keydown', blockNativePopup, true);
+
+    // Script-driven pickers never pass through document listeners (detached inputs, showPicker()), so neutralize them at the prototype.
+    const pickerInputTypes = new Set(['file', 'color', 'date', 'time', 'datetime-local', 'month', 'week']);
+    const nativeInputClick = HTMLInputElement.prototype.click;
+    HTMLInputElement.prototype.click = function(this: HTMLInputElement): void {
+      if (pickerInputTypes.has(String(this.type).toLowerCase())) { recordDialog('picker', this.type, false); return; }
+      nativeInputClick.call(this);
+    };
+    const blockShowPicker = function(this: HTMLInputElement | HTMLSelectElement): void { recordDialog('picker', this instanceof HTMLSelectElement ? 'select' : this.type, false); };
+    if ('showPicker' in HTMLInputElement.prototype) HTMLInputElement.prototype.showPicker = blockShowPicker;
+    if ('showPicker' in HTMLSelectElement.prototype) (HTMLSelectElement.prototype as HTMLSelectElement & { showPicker: () => void }).showPicker = blockShowPicker;
 
     const copyEntries = (): ClipboardRecord => ({ ...state!.clipboard });
     const writeClipboard = (values: ClipboardRecord): void => { state!.clipboard = { ...values }; };

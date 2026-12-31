@@ -28,7 +28,7 @@ import { IntegrationGrantIpcController, IntegrationGrantPackageStore } from '../
 import { getIpcMainProxy } from '../ipcMain';
 import { MessageBusIpcController } from '../messageBusIpc';
 import { awaitDatabaseReady } from '../dbBootGate';
-import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
+import { agentWindowFromSender, isAgentFilesSurfaceSender } from '@pkg/window/agentWindowTrust';
 import { ModelDefaultsIpcController } from '../modelDefaultsIpc';
 import { ModelRoutingIpcController } from '../modelRoutingIpc';
 import { OrgConversationsIpcController } from '../orgConversationsIpc';
@@ -183,7 +183,7 @@ export class MainIpcControllersProvider {
       bookmarks:             bookmarkService as any,
       configureArtifactSync: () => configureChatArtifactBookmarkSync(getArtifactBookmarkSync()),
       listDockerLinks,
-      isAppWindow:           sender => !!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender),
+      isAppWindow:           sender => !isAgentFilesSurfaceSender(sender) && (!!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender)),
     });
     const dashboardPromptBridgeGuard = new DashboardPromptBridgeGuard();
     this.dashboardPromptBridge = new DashboardPromptBridgeIpc(raw, dashboardPromptBridgeGuard, {
