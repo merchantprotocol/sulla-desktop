@@ -38,7 +38,7 @@ export class RichMarkdownSchemaFactory {
       case'htmlInline':return['span',{class:'rich-opaque-chip','contenteditable':'false'},'Inline HTML'];
       case'footnoteRef':return['span',{class:'rich-opaque-chip','contenteditable':'false'},'Footnote reference'];
       case'footnoteDef':return['div',{class:'rich-opaque-chip','contenteditable':'false'},'Footnote definition'];
-      case'frontMatter':return['div',{class:'rich-opaque-chip','contenteditable':'false'},'Document properties'];
+      case'frontMatter':return['div',{class:'rich-front-matter-hidden','contenteditable':'false','aria-hidden':'true',style:'display:none'},''];
       case'mathInline':return['span',{class:'rich-opaque-chip','contenteditable':'false'},'Inline math'];
       case'mathBlock':return['div',{class:'rich-opaque-chip','contenteditable':'false'},'Math block'];
       case'refLink':return['span',{class:'rich-opaque-chip','contenteditable':'false'},'Reference link'];

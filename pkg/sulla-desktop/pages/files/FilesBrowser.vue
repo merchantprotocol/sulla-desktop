@@ -8,6 +8,7 @@
   <div
     ref="browserSurface"
     class="files-browser"
+    :class="{ 'files-browser-editor': Boolean($slots.editor) }"
     @dragenter.prevent="onBrowserDragEnter"
     @dragover.prevent="onBrowserDragOver"
     @dragleave="onDragLeave"
@@ -20,7 +21,20 @@
     </div>
 
     <main
-      v-if="!selected"
+      v-if="$slots.editor"
+      ref="mainSurface"
+      class="main editor-main"
+      tabindex="-1"
+      @dragenter.stop
+      @dragover.stop
+      @dragleave.stop
+      @drop.stop
+    >
+      <slot name="editor" />
+    </main>
+
+    <main
+      v-else-if="!selected"
       ref="mainSurface"
       class="main"
       tabindex="-1"
@@ -151,5 +165,6 @@ const { onTrashDetailOutcome } = browser.trash;
 
 <style scoped>
 .navigation-error{position:absolute;z-index:45;top:8px;right:16px;max-width:calc(100% - 32px);padding:8px 12px;border:1px solid var(--border-default);border-radius:8px;background:var(--bg-surface);color:var(--status-error)}
+.editor-main{display:flex;min-width:0;overflow:hidden}
 </style>
 <style scoped src="./browser/components/FilesBrowser.css"></style>

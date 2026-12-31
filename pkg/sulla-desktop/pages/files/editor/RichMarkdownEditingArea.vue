@@ -6,16 +6,18 @@
 -->
 <template>
   <div class="rich-markdown-editor" @contextmenu.stop @keydown.esc.stop="closePopups" @pointerdown.capture="handlePointerDown" @select.stop>
-    <RichEditorToolbar
-      :disabled="readOnly"
-      :source-mode="sourceMode"
-      :can-undo="uiState.canUndo"
-      :can-redo="uiState.canRedo"
-      :style-label="uiState.styleLabel"
-      :active="uiState.active"
-      @command="executeCommand"
-      @toggle-source="toggleSource"
-    />
+    <Teleport v-if="toolbarTarget" :to="toolbarTarget">
+      <RichEditorToolbar
+        :disabled="readOnly"
+        :source-mode="sourceMode"
+        :can-undo="uiState.canUndo"
+        :can-redo="uiState.canRedo"
+        :style-label="uiState.styleLabel"
+        :active="uiState.active"
+        @command="executeCommand"
+        @toggle-source="toggleSource"
+      />
+    </Teleport>
     <div class="rich-agent-banner-slot"><slot name="agent-edit-banner" /></div>
     <div ref="canvas" class="rich-editor-canvas">
       <div ref="pmHost" v-show="!sourceMode" class="rich-prose-host" aria-label="Markdown document" @contextmenu.prevent="openContextMenu" />
@@ -77,6 +79,7 @@ import RichSelectionToolbar from './rich/ui/RichSelectionToolbar.vue';
 const props=withDefaults(defineProps<{
   modelValue:string;
   readOnly:boolean;
+  toolbarTarget?:HTMLElement|null;
   live?:EditorCollaboration|null;
   filePath?:string;
   files?:FilesItem[];
@@ -272,7 +275,7 @@ function revealProperties():void{
   else{sourceMode.value=true;sourceGeneration.value+=1;closePopups()}
 }
 
-defineExpose({addProperty,revealProperties});
+defineExpose({addProperty,revealProperties,sourceMode});
 </script>
 
 <style scoped>
