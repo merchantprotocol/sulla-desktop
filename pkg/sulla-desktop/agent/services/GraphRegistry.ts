@@ -708,6 +708,8 @@ export function nextMessageId(): string {
 async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<AgentGraphState> {
   const { getModelDefaults, HEARTBEAT_AGENT_ID, legacyHeartbeatDefault } = await import('../languagemodels/modelDefaults');
   const { resolveRoutableAgent, isSullaRoute } = await import('./ChatAgentRouting');
+  const rawModelDefaults = await SullaSettingsModel.get('modelDefaults', null) as { heartbeat?: unknown } | null;
+  const allowLegacyHeartbeatPin = rawModelDefaults?.heartbeat === undefined || rawModelDefaults.heartbeat === null;
   const heartbeatAgentResolver = new HeartbeatAgentResolver({
     resolveAgent: resolveRoutableAgent,
     findAgent: agentId => agentDefinitionService.findBySlug(agentId),
@@ -734,7 +736,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   });
   let heartbeatResolution: Awaited<ReturnType<typeof heartbeatAgentResolver.resolve>>;
   try {
-    heartbeatResolution = await heartbeatAgentResolver.resolve(HEARTBEAT_AGENT_ID, (await getModelDefaults()).heartbeat);
+    heartbeatResolution = await heartbeatAgentResolver.resolve(HEARTBEAT_AGENT_ID, (await getModelDefaults()).heartbeat, allowLegacyHeartbeatPin);
   } catch {
     heartbeatResolution = heartbeatAgentResolver.skipForUnavailableSettings(HEARTBEAT_AGENT_ID);
   }
