@@ -79,22 +79,26 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
       return job;
     },
     async getJob(jobId: string) { return stored.get(jobId) },
-    async stopJobTask(jobId: string, taskIndex: number, principal?: { component?: string }, reason?: string) {
+    async stopJobTask(jobId: string, taskIndex: number) {
       const job = stored.get(jobId);
-      const previous = structuredClone(job);
       job.tasks[taskIndex].status = 'stopped';
       stopped.push(`${ jobId }#${ taskIndex }`);
       await save(job);
-      // Only the grant path needs the state forwarder to hear about the stop.
-      if (principal?.component !== 'peer-grant-revoked' || previous.tasks[taskIndex].status === 'stopped') return;
-      const attribution = { stoppedBy: { system: principal.component }, stopReason: reason };
-      Object.assign(job.tasks[taskIndex], attribution);
-      Object.assign(job, attribution, { status: 'stopped' });
-      jobChanged?.(previous, job);
     },
+    // Same contract as JobStopService.stopCascade + AgentStateService.stopCascade: a settled job is left
+    // alone, and the attribution and reason are recorded on the job only, never on its tasks.
     async stopJobCascade(jobId: string, principal?: { component?: string }, reason?: string) {
       cascaded.push(jobId);
-      for (let i = 0; i < stored.get(jobId).tasks.length; i++) await jobs.stopJobTask(jobId, i, principal, reason);
+      const job = stored.get(jobId);
+      if (!['running', 'parked'].includes(job.status)) return 'already-finished';
+      const previous = structuredClone(job);
+      Object.assign(job, { status: 'stopped', stoppedBy: { system: principal?.component }, stopReason: reason });
+      for (let i = 0; i < job.tasks.length; i++) {
+        if (['queued', 'running', 'parked'].includes(job.tasks[i].status)) await jobs.stopJobTask(jobId, i);
+      }
+      // Only the grant path needs the state forwarder to hear about the stop.
+      if (principal?.component === 'peer-grant-revoked') jobChanged?.(previous, job);
+      return 'stopped';
     },
     async markTaskCompletionDelivered() {},
     // Same contract as AgentJobService: only a queued task can be claimed for launch.
