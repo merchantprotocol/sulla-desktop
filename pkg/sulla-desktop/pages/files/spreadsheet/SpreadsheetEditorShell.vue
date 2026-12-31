@@ -133,6 +133,16 @@
       <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="useColumnTypes">Use column types</button>
     </div>
 
+    <SheetDatabaseViewBar
+      v-if="databaseTableActive && controller.sheetDatabase"
+      :database="controller.sheetDatabase!"
+      :sheet-id="state.activeSheetId"
+      :revision="state.databaseRevision"
+      :active-view-id="activeDatabaseViewId"
+      :apply-operations="controller.applyDatabaseOperations.bind(controller)"
+      @select="selectDatabaseView"
+    />
+
     <div class="spreadsheet-grid-frame" :class="{ 'spreadsheet-database-mode':databaseTableActive }" @wheel.capture="onGridWheel">
       <div ref="gridRoot" class="spreadsheet-grid" />
       <SpreadsheetFilterHeaderOverlay
@@ -181,12 +191,38 @@
       </section>
       <div v-if="databaseTableActive && controller.sheetDatabase" class="spreadsheet-database-overlay">
         <SheetDatabaseGridPanel
-          :database="controller.sheetDatabase!"
+          v-if="!activeDatabaseView || activeDatabaseView.kind === 'grid'"
+          :database="databaseForGridView!"
           :sheet-id="state.activeSheetId"
           :sheets="state.sheets"
           :actor="controller.sheetDatabaseActor"
           :revision="state.databaseRevision"
           :apply-operations="controller.applyDatabaseOperations.bind(controller)"
+        />
+        <component
+          :is="activeDatabaseViewComponent"
+          v-else-if="activeDatabaseView && activeDatabaseViewComponent"
+          :database="controller.sheetDatabase!"
+          :sheet-id="state.activeSheetId"
+          :view="activeDatabaseView"
+          :actor="controller.sheetDatabaseActor"
+          :revision="state.databaseRevision"
+          :apply-operations="controller.applyDatabaseOperations.bind(controller)"
+          @open-row="openDatabaseRow"
+        />
+        <div v-else class="spreadsheet-database-view-unavailable" role="status">
+          This view is registered by its view module but is not available in this build.
+        </div>
+        <SheetDatabaseViewRowCard
+          v-if="openDatabaseRowId && controller.sheetDatabase"
+          :database="controller.sheetDatabase!"
+          :sheet-id="openDatabaseSheetId"
+          :row-id="openDatabaseRowId"
+          :sheets="state.sheets"
+          :actor="controller.sheetDatabaseActor"
+          :revision="state.databaseRevision"
+          :apply-operations="controller.applyDatabaseOperations.bind(controller)"
+          @close="closeDatabaseRow"
         />
       </div>
       <div v-if="state.loading" class="spreadsheet-loading" role="status">Opening spreadsheet…</div>
@@ -204,6 +240,11 @@ import { SpreadsheetEditorController } from './SpreadsheetEditorController';
 import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvider';
 import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
 import SheetDatabaseGridPanel from './database/SheetDatabaseGridPanel.vue';
+import SheetDatabaseViewBar from './views/SheetDatabaseViewBar.vue';
+import SheetDatabaseViewRowCard from './views/SheetDatabaseViewRowCard.vue';
+import SheetBoardView from './views/SheetBoardView.vue';
+import { SheetDatabaseViewDataSource } from './views/SheetDatabaseViewDataSource';
+import { SheetViewRegistry } from './views/SheetViewRegistry';
 import { SpreadsheetCodecRegistry } from './SpreadsheetCodecRegistry';
 import { DesktopSpreadsheetFileIoPort } from './io/DesktopSpreadsheetFileIoPort';
 import { SpreadsheetFileGateway } from './io/SpreadsheetFileGateway';
@@ -289,7 +330,22 @@ const controller = new SpreadsheetEditorController(
   databaseProvider,
   databaseActorProvider,
 );
-const visibleSheets = computed(() => state.value.sheets.filter(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_')));
+const databaseViewRegistry = new SheetViewRegistry();
+databaseViewRegistry.register('board', SheetBoardView);
+const activeDatabaseViewId = ref('');
+const activeDatabaseView = computed(() => {
+  void state.value.databaseRevision;
+  return controller.sheetDatabase?.schema().views.find(view => view.id === activeDatabaseViewId.value && view.sheetId === state.value.activeSheetId);
+});
+const activeDatabaseViewComponent = computed(() => activeDatabaseView.value ? databaseViewRegistry.resolve(activeDatabaseView.value.kind) : undefined);
+const databaseForGridView = computed(() => {
+  const database = controller.sheetDatabase;
+  const view = activeDatabaseView.value?.kind === 'grid' ? activeDatabaseView.value : undefined;
+  return database ? new SheetDatabaseViewDataSource(database, view) : undefined;
+});
+const openDatabaseSheetId = ref('');
+const openDatabaseRowId = ref('');
+const visibleSheets = computed(() => state.value.sheets.filter(sheet => !sheet.hidden && !/^_sulla_/i.test(sheet.name.trim())));
 const activeSheet = computed(() => state.value.sheets.find(sheet => sheet.id === state.value.activeSheetId));
 const activeVisibleSheetIndex = computed(() => visibleSheets.value.findIndex(sheet => sheet.id === state.value.activeSheetId));
 const activeSheetReadOnly = computed(() => activeSheet.value?.readOnly ?? false);
@@ -367,7 +423,25 @@ function measureGridFrame():void {
 
 watch(() => state.value.activeSheetId, () => {
   headerScrollLeft.value = 0;
+  activeDatabaseViewId.value = '';
+  closeDatabaseRow();
 });
+
+function selectDatabaseView(viewId:string):void {
+  activeDatabaseViewId.value = viewId;
+  closeDatabaseRow();
+}
+
+function openDatabaseRow(sheetId:string, rowId:string):void {
+  if (!controller.sheetDatabase?.getRow(sheetId, rowId)) return;
+  openDatabaseSheetId.value = sheetId;
+  openDatabaseRowId.value = rowId;
+}
+
+function closeDatabaseRow():void {
+  openDatabaseSheetId.value = '';
+  openDatabaseRowId.value = '';
+}
 
 function activateSheet(sheetId:string):void {
   controller.activateSheet(sheetId);
@@ -899,6 +973,15 @@ function onGridWheel(event:WheelEvent):void {
   inset:0;
   overflow:hidden;
   background:var(--bg-surface);
+}
+
+.spreadsheet-database-view-unavailable {
+  display: grid;
+  height: 100%;
+  place-items: center;
+  padding: 20px;
+  color: var(--text-secondary);
+  text-align: center;
 }
 
 .spreadsheet-loading {
