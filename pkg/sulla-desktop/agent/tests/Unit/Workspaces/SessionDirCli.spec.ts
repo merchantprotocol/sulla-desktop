@@ -148,6 +148,17 @@ describe('agent container CLI self-check', () => {
     await expect(check(reply({ success: false, error: { code: 'scope', message: 'not allowed' } })).run(['-i', 'pod'])).resolves.toBeUndefined();
   });
 
+  // Catches: an empty or unrecognised reply being read as a working CLI
+  it.each([
+    ['an empty reply', ''],
+    ['a reply that is not JSON', '<html>502 Bad Gateway</html>'],
+    ['JSON without a success flag', '{"message":"ok"}'],
+    ['a success flag that is not a boolean', '{"success":"true"}'],
+    ['JSON that is not an object', 'null'],
+  ])('fails closed on %s', async(_name, stdout) => {
+    await expect(check(async() => ({ stdout, stderr: '' })).run(['-i', 'pod'])).rejects.toBeInstanceOf(AgentCliSelfCheckError);
+  });
+
   // Catches: a CLI that hangs being treated as working, so the agent starts anyway
   it('fails when the call times out on every attempt', async() => {
     const exec = vi.fn(async() => { throw Object.assign(new Error('x'), { exitCode: 124, stderr: '' }) });

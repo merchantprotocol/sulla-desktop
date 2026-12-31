@@ -385,16 +385,20 @@ describe('resuming a single-agent container created before the session folder fi
   it.each([
     ['with the old saved setting: drops it', ['SULLA_AGENT_SESSION_DIR=/run/secrets/sulla-agent'], ['env', '-u', 'SULLA_AGENT_SESSION_DIR']],
     ['without it: runs exactly as before', [], []],
+    ['with another saved value: left alone, so the CLI still refuses it', ['SULLA_AGENT_SESSION_DIR=/run/secrets/other'], []],
   ])('%s', async(_name, env, prefix) => {
     const guest = fakeGuest();
     await withHost(async() => {
       const first = await createAgentContainerLifecycle(run(), deps().dependencies);
       await first.close('delegated-task-parked');
       guest.retain(env);
-      const lifecycle = await createAgentContainerLifecycle(run({ recoverExistingWorkspace: true }), deps().dependencies);
+      const { dependencies, prep } = deps();
+      const lifecycle = await createAgentContainerLifecycle(run({ recoverExistingWorkspace: true }), dependencies);
       try {
         expect(guest.created()).toBeUndefined();
         expect(lifecycle.containerName).toBe(first.containerName);
+        const check = prep.probes.find(a => a.join(' ').endsWith('sulla files/collections {}'))!;
+        expect(check.slice(0, check.indexOf('timeout'))).toEqual(['docker', 'exec', '-i', lifecycle.containerName, ...prefix]);
         await lifecycle.execute(() => runCommand('echo', ['hi']));
         const tool = guest.guestArgs().find(a => a[1] === 'exec' && a.includes('/bin/bash'))!;
         expect(tool.slice(0, tool.indexOf('/bin/bash'))).toEqual(['docker', 'exec', '-i', lifecycle.containerName, ...prefix]);
