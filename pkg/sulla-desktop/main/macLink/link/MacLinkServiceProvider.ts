@@ -10,11 +10,13 @@ import { NetworkResumeMonitor, type NetworkResumePowerSource, type NetworkStatus
 import { MacLinkRegistry } from '../MacLinkRegistry';
 import type { PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
 import { DirectTailscaleRoute, type LinkReconnectSignals } from './DirectTailscaleRoute';
+import { CloudRelayLinkRouteAdapter } from './CloudRelayLinkRouteAdapter';
 import { LinkJournal } from './LinkJournal';
 import { MacLinkStatsIpcController, type MacLinkIpcMain } from './MacLinkStatsIpcController';
 import { RealMacLink } from './RealMacLink';
 import type { LinkRoute } from './LinkRoute';
 import { SystemLinkClock } from './LinkClock';
+import type { TailnetProviderRegistry } from './TailnetAgentRegistry';
 
 export interface LocalMacDeviceIdProvider { deviceId(): string | Promise<string> }
 
@@ -24,7 +26,9 @@ export interface MacLinkServiceDependencies {
   localDevice: LocalMacDeviceIdProvider;
   userDataPath: string;
   ipcMain?: MacLinkIpcMain;
-  /** CloudLinkRoute and future transports are injected here; direct remains highest priority. */
+  /** Resolved once for each direct dial so built-in/system Tailscale mode switches are observed. */
+  tailnetProviders?: TailnetProviderRegistry;
+  /** Other transports; the landed S5 Cloud route is wired by this provider. */
   additionalRoutes?: readonly LinkRoute[];
   reconnectSignals?: LinkReconnectSignals;
 }
@@ -131,6 +135,13 @@ export class MacLinkServiceProvider {
       () => localId,
       clock,
       reconnectSignals,
+      dependencies.tailnetProviders,
+    );
+    const cloud = new CloudRelayLinkRouteAdapter(
+      dependencies.peerDirectory,
+      dependencies.peerAuthenticator,
+      () => localId,
+      clock,
     );
     const link = new RealMacLink(
       dependencies.peerDirectory,
@@ -138,7 +149,7 @@ export class MacLinkServiceProvider {
       () => localId,
       journal,
       clock,
-      [direct, ...(dependencies.additionalRoutes ?? [])],
+      [direct, cloud, ...(dependencies.additionalRoutes ?? []).filter(route => route.kind !== 'cloud')],
     );
     this.directRoute = direct;
     this.link = link;

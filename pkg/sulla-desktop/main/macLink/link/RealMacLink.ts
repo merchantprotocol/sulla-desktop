@@ -33,8 +33,8 @@ export interface LinkStats {
   p95Ms: number | null;
 }
 
-const HEARTBEAT_INTERVAL_MS = 1_000;
-const PEER_SILENCE_MS = 5_000;
+const HEARTBEAT_INTERVAL_MS = 2_000;
+const PEER_SILENCE_MS = 4_000;
 const MAX_LATENCY_SAMPLES = 200;
 const MAX_HANDLER_RETRIES = 5;
 const DEAD_LETTER_ERROR = 'Handler failed after bounded retries';
@@ -52,6 +52,11 @@ export class RealMacLink implements MacLink {
   private readonly drainRetryTimers = new Map<string, unknown>();
   private readonly pings = new Map<PeerDeviceId, { id: string; sentAt: number; route: LinkRoute }>();
   private readonly peerEpochs = new Map<PeerDeviceId, string>();
+  private readonly pairedRecords = new Map<PeerDeviceId, PairedPeerRecord>();
+  private readonly revocationsReceived = new Set<PeerDeviceId>();
+  private readonly revoking = new Set<PeerDeviceId>();
+  private readonly pendingRevocations = new Map<PeerDeviceId, { epoch: string; route: LinkRoute; finish: () => void }>();
+  private readonly incomingRevocationChallenges = new Map<PeerDeviceId, { epoch: string; route: LinkRoute; nonce: string; expiresAt: number }>();
   private readonly ephemeralOffsets = new Map<string, number>();
   private readonly latencySamples: number[] = [];
   private readonly routeUnsubscribers: Array<() => void> = [];
@@ -66,7 +71,7 @@ export class RealMacLink implements MacLink {
 
   constructor(
     private readonly directory: PeerDirectory,
-    authenticator: PeerAuthenticator,
+    private readonly authenticator: PeerAuthenticator,
     localDeviceId: () => PeerDeviceId,
     private readonly journal: LinkJournal,
     clock: LinkClock = new SystemLinkClock(),
@@ -83,6 +88,7 @@ export class RealMacLink implements MacLink {
     for (const peer of directory.list()) {
       this.peersById.set(peer.deviceId, this.toLinkPeer(peer));
       this.peerEpochs.set(peer.deviceId, peer.epoch);
+      this.pairedRecords.set(peer.deviceId, peer);
     }
     for (const route of routes) {
       this.routeUnsubscribers.push(route.onFrame(event => { void this.receive(event, route).catch(() => undefined) }));
@@ -250,9 +256,13 @@ export class RealMacLink implements MacLink {
     for (const deviceId of [...this.peersById.keys()]) {
       if (active.has(deviceId)) continue;
       if (this.revoked.has(deviceId)) continue;
+      const receivedFromPeer = this.revocationsReceived.delete(deviceId);
+      if (!receivedFromPeer) await this.sendRevocationNotice(deviceId);
+      this.revoking.delete(deviceId);
       this.revoked.add(deviceId);
       this.peersById.delete(deviceId);
       this.peerEpochs.delete(deviceId);
+      this.pairedRecords.delete(deviceId);
       for (const route of this.routes) route.close(deviceId);
       this.connected.delete(deviceId);
       this.routeLastSeen.delete(deviceId);
@@ -277,6 +287,7 @@ export class RealMacLink implements MacLink {
         try { await this.journal.dropPeerEpoch(record.deviceId, previousEpoch) } catch { /* Stale epochs are filtered before transport. */ }
       }
       this.peerEpochs.set(record.deviceId, record.epoch);
+      this.pairedRecords.set(record.deviceId, record);
       const next = this.toLinkPeer(record, epochChanged ? undefined : previous);
       this.peersById.set(record.deviceId, next);
       if (!previous) this.emit({ type: 'peer-added', peer: { ...next } });
@@ -313,7 +324,8 @@ export class RealMacLink implements MacLink {
   private async receive(event: LinkRouteFrameEvent, route: LinkRoute): Promise<void> {
     const peerId = event.peerId;
     const paired = this.directory.get(peerId);
-    if (this.closed || this.revoked.has(peerId) || !paired || this.peerEpochs.get(peerId) !== paired.epoch) return;
+    if (this.closed || this.revoked.has(peerId) || (this.revoking.has(peerId) && event.frame.kind !== 'unpair-challenge') ||
+        !paired || this.peerEpochs.get(peerId) !== paired.epoch) return;
     const peer = this.peersById.get(peerId);
     if (!peer) return;
     peer.lastSeenAt = this.clock.now();
@@ -326,6 +338,58 @@ export class RealMacLink implements MacLink {
     this.updatePeerRoute(peerId);
     this.emit({ type: 'peer-updated', peer: { ...peer } });
     const frame = event.frame;
+    if (frame.kind === 'unpair') {
+      if (frame.from !== peerId || frame.to !== this.localId || frame.epoch !== paired.epoch) return;
+      const nonce = this.authenticator.createChallenge();
+      this.incomingRevocationChallenges.set(peerId, {
+        epoch: paired.epoch,
+        route,
+        nonce,
+        expiresAt: this.clock.now() + 5_000,
+      });
+      await this.sendRouteFrame(route, peerId, { kind: 'unpair-challenge', from: this.localId, to: peerId, epoch: paired.epoch, nonce });
+      return;
+    }
+    if (frame.kind === 'unpair-challenge') {
+      const pending = this.pendingRevocations.get(peerId);
+      if (frame.from !== peerId || frame.to !== this.localId || !pending || pending.epoch !== frame.epoch || pending.route !== route) return;
+      try {
+        const signature = await this.authenticator.prove({
+          nonce: frame.nonce,
+          localDeviceId: this.localId,
+          peerDeviceId: peerId,
+          route: route.kind,
+          epoch: frame.epoch,
+        });
+        await this.sendRouteFrame(route, peerId, {
+          kind: 'unpair-proof', from: this.localId, to: peerId, epoch: frame.epoch, nonce: frame.nonce, signature,
+        });
+      } catch { /* A refused handshake on the peer's next contact still revokes it there. */ }
+      pending.finish();
+      return;
+    }
+    if (frame.kind === 'unpair-proof') {
+      const challenge = this.incomingRevocationChallenges.get(peerId);
+      if (frame.from !== peerId || frame.to !== this.localId || frame.epoch !== paired.epoch || !challenge ||
+          challenge.epoch !== frame.epoch || challenge.route !== route || challenge.nonce !== frame.nonce || challenge.expiresAt < this.clock.now()) return;
+      this.incomingRevocationChallenges.delete(peerId);
+      let verified: PairedPeerRecord | null;
+      try {
+        verified = await this.authenticator.verify({
+          deviceId: peerId,
+          localDeviceId: this.localId,
+          nonce: frame.nonce,
+          signature: frame.signature,
+          route: route.kind,
+          epoch: frame.epoch,
+          tailnetLogin: (route.kind === 'direct' ? (paired.tailnetLogin ?? null) : null) as Parameters<PeerAuthenticator['verify']>[0]['tailnetLogin'],
+        });
+      } catch { return }
+      if (!verified || verified.deviceId !== peerId || verified.epoch !== paired.epoch) return;
+      this.revocationsReceived.add(peerId);
+      await this.directory.markRevokedByPeer(peerId);
+      return;
+    }
     if (frame.kind === 'env') {
       const envelope = frame.envelope;
       if (envelope.from !== peerId || envelope.to !== this.localId || envelope.epoch !== paired.epoch ||
@@ -429,6 +493,39 @@ export class RealMacLink implements MacLink {
       }
       if (peerConsumed) await this.emitConsumedThrough(peerId, channel, epoch, urgent, peerConsumed);
     }
+  }
+
+  /** Send the signed one-way revocation while an existing authenticated route is still open. */
+  private async sendRevocationNotice(peerId: PeerDeviceId): Promise<void> {
+    const peer = this.pairedRecords.get(peerId);
+    const route = this.selectedRoute(peerId);
+    if (!peer || !route) return;
+    this.revoking.add(peerId);
+    let timer: unknown;
+    let finish = (): void => undefined;
+    const response = new Promise<void>(resolve => {
+      finish = () => {
+        this.clock.clearTimeout(timer);
+        if (this.pendingRevocations.get(peerId)?.finish === finish) this.pendingRevocations.delete(peerId);
+        resolve();
+      };
+      timer = this.clock.setTimeout(finish, 1_000);
+      this.pendingRevocations.set(peerId, { epoch: peer.epoch, route, finish });
+    });
+    try {
+      let sendTimeout: unknown;
+      const sent = await Promise.race([
+        this.sendRouteFrame(route, peerId, { kind: 'unpair', from: this.localId, to: peerId, epoch: peer.epoch }),
+        new Promise<boolean>(resolve => { sendTimeout = this.clock.setTimeout(() => resolve(false), 500) }),
+      ]);
+      this.clock.clearTimeout(sendTimeout);
+      if (!sent) finish();
+    } catch { finish() }
+    await response;
+  }
+
+  private sendRouteFrame(route: LinkRoute, peerId: PeerDeviceId, frame: LinkWireFrame): Promise<boolean> {
+    return route.sendWithAck ? route.sendWithAck(peerId, frame) : Promise.resolve(route.send(peerId, frame));
   }
 
   private async sendResume(peerId: PeerDeviceId): Promise<void> {

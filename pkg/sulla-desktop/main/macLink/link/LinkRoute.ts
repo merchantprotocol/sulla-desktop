@@ -14,6 +14,10 @@ export type LinkWireFrame =
   | { kind: 'env'; envelope: LinkEnvelope }
   | { kind: 'ack'; channel: LinkChannel; epoch: string; urgent?: boolean; seq: number; id: string }
   | { kind: 'done'; id: string; channel: LinkChannel; epoch: string; urgent?: boolean; seq: number; deadLetter?: string }
+  /** Revocation exchange; only the final proof is accepted after the route-independent key handshake. */
+  | { kind: 'unpair'; from: PeerDeviceId; to: PeerDeviceId; epoch: string }
+  | { kind: 'unpair-challenge'; from: PeerDeviceId; to: PeerDeviceId; epoch: string; nonce: string }
+  | { kind: 'unpair-proof'; from: PeerDeviceId; to: PeerDeviceId; epoch: string; nonce: string; signature: string }
   | { kind: 'eph'; frame: LinkEphemeralFrame }
   | { kind: 'ping'; id: string; sentAt: number }
   | { kind: 'pong'; id: string; sentAt: number }
@@ -59,6 +63,8 @@ export interface LinkRoute {
   close(peerId: PeerDeviceId): void;
   /** Send one already-authenticated protocol frame; false means not writable. */
   send(peerId: PeerDeviceId, frame: LinkWireFrame): boolean;
+  /** Optional transport drain used for short signed control exchanges before revocation shutdown. */
+  sendWithAck?(peerId: PeerDeviceId, frame: LinkWireFrame): Promise<boolean>;
   onFrame(listener: (event: LinkRouteFrameEvent) => void): () => void;
   onState(listener: (event: LinkRouteStateEvent) => void): () => void;
 }

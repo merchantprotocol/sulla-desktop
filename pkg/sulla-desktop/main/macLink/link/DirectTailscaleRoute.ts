@@ -6,21 +6,29 @@
 import type { IncomingMessage } from 'node:http';
 import { WebSocket } from 'ws';
 
-import { MAC_LINK_SIGNATURE_PURPOSE, type PeerDeviceId } from '../MacLinkContract';
+import type { PeerDeviceId } from '../MacLinkContract';
 import type { PairedPeerRecord, PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
 import { SystemLinkClock, type LinkClock } from './LinkClock';
+import { LinkHandshakeSession } from './LinkHandshakeSession';
+import { LinkWireFrameValidator } from './LinkWireFrameValidator';
 import type { LinkRoute, LinkRouteFrameEvent, LinkRouteStateEvent, LinkUpgradeEndpoint, LinkWireFrame } from './LinkRoute';
+import type { TailnetProviderRegistry } from './TailnetAgentRegistry';
 
 const LINK_PATH = '/api/remote/v1/link';
 const CONNECT_TIMEOUT_MS = 5_000;
-const INITIAL_RETRY_MS = 250;
-const MAX_RETRY_MS = 5_000;
+const INITIAL_RETRY_MS = 2_000;
+const MAX_RETRY_MS = 30_000;
 const MAX_FRAME_BYTES = 600 * 1024;
-
-interface HelloFrame { kind: 'hello'; deviceId: string; nonce: string; tailnetLogin: string; route: 'direct'; epoch: string; purpose: string }
-interface ProofFrame { kind: 'proof'; deviceId: string; nonce: string; signature: string; route: 'direct'; epoch: string; purpose: string }
 type Direction = 'inbound' | 'outbound';
 interface SessionReady { peerId: PeerDeviceId; epoch: string }
+interface PeerWithAddresses extends PairedPeerRecord { addresses?: string[] }
+
+interface DirectEndpoint {
+  url: string;
+  tailnet: boolean;
+  host: string;
+  port: number;
+}
 
 export interface LinkReconnectSignals {
   onReconnect(listener: () => void): () => void;
@@ -37,6 +45,7 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
   private readonly frames = new Set<(event: LinkRouteFrameEvent) => void>();
   private readonly states = new Set<(event: LinkRouteStateEvent) => void>();
   private readonly unsubscribeReconnect?: () => void;
+  private readonly unsubscribeTailnet?: () => void;
 
   constructor(
     private readonly directory: PeerDirectory,
@@ -44,14 +53,17 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
     private readonly localDeviceId: () => PeerDeviceId,
     private readonly clock: LinkClock = new SystemLinkClock(),
     reconnectSignals?: LinkReconnectSignals,
+    private readonly tailnetProviders?: TailnetProviderRegistry,
   ) {
     this.unsubscribeReconnect = reconnectSignals?.onReconnect(() => this.reconnectNow());
+    this.unsubscribeTailnet = tailnetProviders?.onChange?.(() => this.reconnectNow());
   }
 
   async open(peer: PairedPeerRecord): Promise<void> {
     const previous = this.desiredPeers.get(peer.deviceId);
     this.desiredPeers.set(peer.deviceId, peer);
-    const endpointChanged = previous && (previous.dnsName !== peer.dnsName || previous.httpsPort !== peer.httpsPort || previous.epoch !== peer.epoch);
+    const endpointChanged = previous && (previous.dnsName !== peer.dnsName || previous.httpsPort !== peer.httpsPort ||
+      previous.epoch !== peer.epoch || JSON.stringify((previous as PeerWithAddresses).addresses) !== JSON.stringify((peer as PeerWithAddresses).addresses));
     if (endpointChanged) {
       const session = this.sessions.get(peer.deviceId);
       if (session) {
@@ -83,6 +95,8 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
     return this.sessions.get(peerId)?.send(frame) ?? false;
   }
 
+  async sendWithAck(peerId: PeerDeviceId, frame: LinkWireFrame): Promise<boolean> { return this.send(peerId, frame) }
+
   onFrame(listener: (event: LinkRouteFrameEvent) => void): () => void {
     this.frames.add(listener);
     return () => this.frames.delete(listener);
@@ -96,10 +110,6 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
   /** Called only by RemoteAccessServer after its existing noServer upgrade accepts this exact path. */
   handleConnection(request: IncomingMessage, socket: WebSocket): void {
     const login = this.header(request.headers['tailscale-user-login']);
-    if (!login) {
-      socket.close(1008, 'Missing Tailscale identity');
-      return;
-    }
     new LinkSocketSession(
       socket,
       'inbound',
@@ -130,6 +140,7 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
 
   shutdown(): void {
     this.unsubscribeReconnect?.();
+    this.unsubscribeTailnet?.();
     for (const peerId of [...this.desiredPeers.keys()]) this.close(peerId);
     this.frames.clear();
     this.states.clear();
@@ -154,19 +165,37 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
   private dial(peer: PairedPeerRecord): void {
     if (!this.desiredPeers.has(peer.deviceId) || this.localDeviceId() >= peer.deviceId) return;
     if (this.sessions.get(peer.deviceId)?.isActive()) return;
-    const hostname = peer.dnsName.trim();
-    if (!/^[a-z0-9.-]+$/i.test(hostname) || hostname.startsWith('.') || hostname.endsWith('.')) {
+    void this.dialCandidate(peer, this.endpoints(peer), 0);
+  }
+
+  private async dialCandidate(peer: PairedPeerRecord, endpoints: DirectEndpoint[], index: number): Promise<void> {
+    if (!this.desiredPeers.has(peer.deviceId) || this.localDeviceId() >= peer.deviceId) return;
+    const endpoint = endpoints[index];
+    if (!endpoint) {
       this.attempts.set(peer.deviceId, (this.attempts.get(peer.deviceId) ?? 0) + 1);
       this.scheduleDial(peer, false);
       return;
     }
-    const port = Number(peer.httpsPort);
-    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-      this.attempts.set(peer.deviceId, (this.attempts.get(peer.deviceId) ?? 0) + 1);
-      this.scheduleDial(peer, false);
+    let socket: WebSocket;
+    try {
+      const agent = endpoint.tailnet ? await this.tailnetAgent(endpoint) : undefined;
+      if (!this.desiredPeers.has(peer.deviceId) || this.localDeviceId() >= peer.deviceId) return;
+      if (endpoint.tailnet && agent === null) return this.dialCandidate(peer, endpoints, index + 1);
+      const url = new URL(endpoint.url);
+      const hostHeader = endpoint.tailnet && this.isTailnetIp(endpoint.host) && peer.dnsName
+        ? `${ peer.dnsName }:${ endpoint.port }`
+        : undefined;
+      socket = new WebSocket(url.toString(), {
+        handshakeTimeout: CONNECT_TIMEOUT_MS,
+        maxPayload: MAX_FRAME_BYTES,
+        ...(agent ? { agent } : {}),
+        ...(endpoint.tailnet && this.isTailnetIp(endpoint.host) && peer.dnsName ? { servername: peer.dnsName } : {}),
+        ...(hostHeader ? { headers: { Host: hostHeader } } : {}),
+      });
+    } catch {
+      await this.dialCandidate(peer, endpoints, index + 1);
       return;
     }
-    const socket = new WebSocket(`wss://${ hostname }:${ port }${ LINK_PATH }`, { handshakeTimeout: CONNECT_TIMEOUT_MS, maxPayload: MAX_FRAME_BYTES });
     const session = new LinkSocketSession(
       socket,
       'outbound',
@@ -178,7 +207,7 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
       this.clock,
       (session, ready) => this.installSession(session, 'outbound', ready),
       (peerId, frame) => this.emitFrame(peerId, frame),
-      peerId => this.sessionClosed(socket, peerId, 'outbound'),
+      peerId => this.sessionClosed(socket, peerId, 'outbound', peer, endpoints, index),
     );
     this.sessions.set(peer.deviceId, session);
     socket.once('open', () => session.beginOutbound());
@@ -208,7 +237,14 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
     this.emitState({ peerId, connected: true, lastSeenAt: this.clock.now() });
   }
 
-  private sessionClosed(socket: WebSocket, peerId: PeerDeviceId, direction: Direction): void {
+  private sessionClosed(
+    socket: WebSocket,
+    peerId: PeerDeviceId,
+    direction: Direction,
+    dialPeer?: PairedPeerRecord,
+    endpoints: DirectEndpoint[] = [],
+    endpointIndex = 0,
+  ): void {
     const current = this.sessions.get(peerId);
     const wasCurrent = current?.socket === socket;
     if (wasCurrent) {
@@ -216,6 +252,10 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
       this.emitState({ peerId, connected: false });
     }
     if (!wasCurrent || direction !== 'outbound' || !this.desiredPeers.has(peerId) || this.localDeviceId() >= peerId) return;
+    if (dialPeer && endpointIndex + 1 < endpoints.length) {
+      void this.dialCandidate(dialPeer, endpoints, endpointIndex + 1);
+      return;
+    }
     this.attempts.set(peerId, (this.attempts.get(peerId) ?? 0) + 1);
     const record = this.directory.get(peerId);
     if (record) this.scheduleDial(record, false);
@@ -238,49 +278,122 @@ export class DirectTailscaleRoute implements LinkRoute, LinkUpgradeEndpoint {
     const login = typeof first === 'string' ? first.trim().toLowerCase() : '';
     return login || null;
   }
+
+  private endpoints(peer: PairedPeerRecord): DirectEndpoint[] {
+    const addressed = peer as PeerWithAddresses;
+    const values = Array.isArray(addressed.addresses) && addressed.addresses.length
+      ? addressed.addresses
+      : [`https://${ peer.dnsName }:${ peer.httpsPort }`];
+    const results: DirectEndpoint[] = [];
+    for (const candidate of values) {
+      try {
+        const trimmed = candidate.trim();
+        const bareHost = trimmed.startsWith('[') ? trimmed.slice(1, trimmed.indexOf(']')) : trimmed.split(':')[0];
+        const scheme = this.isLocalHost(bareHost) ? 'http' : 'https';
+        const source = trimmed.includes('://') ? trimmed : `${ scheme }://${ trimmed }`;
+        const parsed = new URL(source);
+        if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.hostname || parsed.username || parsed.password ||
+            (parsed.pathname !== '/' && parsed.pathname !== '') || parsed.search || parsed.hash) continue;
+        const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        const port = Number(parsed.port || (parsed.protocol === 'https:' ? peer.httpsPort : 6125));
+        if (!Number.isInteger(port) || port < 1 || port > 65_535) continue;
+        const tailnet = this.isTailnetHost(host);
+        if (tailnet && parsed.protocol !== 'https:') continue;
+        parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+        parsed.port = String(port);
+        parsed.pathname = LINK_PATH;
+        results.push({ url: parsed.toString(), tailnet, host, port });
+      } catch { /* Ignore malformed or unsafe peer addresses and try the next paired address. */ }
+    }
+    return results;
+  }
+
+  /** Resolve on every dial; a disabled built-in provider must never fall through to normal networking. */
+  private async tailnetAgent(endpoint: DirectEndpoint): Promise<import('node:http').Agent | undefined | null> {
+    const provider = this.tailnetProviders?.current();
+    if (!provider) return null;
+    const agentUrl = new URL(endpoint.url);
+    agentUrl.protocol = 'https:';
+    try {
+      const status = await provider.status();
+      if (status.state !== 'ok') return null;
+      return provider.agentFor(agentUrl.toString());
+    }
+    catch (error) {
+      const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+      if (code === 'not_enabled' || code === 'peer_unreachable' || code === 'timeout') return null;
+      return null;
+    }
+  }
+
+  private isTailnetHost(host: string): boolean {
+    return host.endsWith('.ts.net') || this.isTailnetIp(host);
+  }
+
+  private isTailnetIp(host: string): boolean {
+    const parts = host.split('.').map(Number);
+    return parts.length === 4 && parts.every(part => Number.isInteger(part) && part >= 0 && part <= 255) &&
+      parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+  }
+
+  private isLocalHost(host: string): boolean {
+    const normalized = host.toLowerCase();
+    if (normalized === 'localhost' || normalized.endsWith('.local')) return true;
+    const parts = normalized.split('.').map(Number);
+    if (parts.length !== 4 || !parts.every(part => Number.isInteger(part) && part >= 0 && part <= 255)) return false;
+    return parts[0] === 10 || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+      (parts[0] === 192 && parts[1] === 168);
+  }
 }
 
 /** One WebSocket handshake and authenticated frame parser. */
 class LinkSocketSession {
-  private peerId?: PeerDeviceId;
-  private localNonce?: string;
-  private remoteNonce?: string;
-  private remoteEpoch?: string;
-  private remoteLogin: string | null = null;
-  private authenticated = false;
   private failed = false;
   private processing: Promise<void> = Promise.resolve();
-  private timeout: unknown;
+  private readonly handshake: LinkHandshakeSession;
+  private readonly frameValidator = new LinkWireFrameValidator();
 
   constructor(
     readonly socket: WebSocket,
     private readonly direction: Direction,
     private readonly expectedPeer: PairedPeerRecord | undefined,
-    private readonly requestLogin: string | null,
-    private readonly localDeviceId: () => PeerDeviceId,
-    private readonly directory: PeerDirectory,
-    private readonly authenticator: PeerAuthenticator,
-    private readonly clock: LinkClock,
+    requestLogin: string | null,
+    localDeviceId: () => PeerDeviceId,
+    directory: PeerDirectory,
+    authenticator: PeerAuthenticator,
+    clock: LinkClock,
     private readonly ready: (linkSession: LinkSocketSession, session: SessionReady) => void,
     private readonly frame: (peerId: PeerDeviceId, frame: LinkWireFrame) => void,
     private readonly closed: (peerId: PeerDeviceId) => void,
   ) {
-    if (socket.readyState === WebSocket.OPEN) this.armHandshakeTimeout();
-    else socket.once('open', () => this.armHandshakeTimeout());
+    this.handshake = new LinkHandshakeSession({
+      route: 'direct',
+      direction,
+      expectedPeer,
+      requestTailnetLogin: requestLogin,
+      localDeviceId,
+      directory,
+      authenticator,
+      clock,
+      timeoutMs: CONNECT_TIMEOUT_MS,
+      send: value => this.socket.send(JSON.stringify(value)),
+      ready: (peerId, epoch) => this.ready(this, { peerId, epoch }),
+      failed: reason => this.fail(reason),
+    });
+    if (socket.readyState === WebSocket.OPEN) this.handshake.beginInbound();
+    else socket.once('open', () => { if (this.direction === 'inbound') this.handshake.beginInbound() });
     socket.on('message', raw => {
       this.processing = this.processing.then(() => this.receive(raw)).catch(() => this.fail('Invalid link frame'));
     });
     socket.once('close', () => this.onClose());
   }
 
-  isOpen(): boolean { return this.authenticated && this.socket.readyState === WebSocket.OPEN }
+  isOpen(): boolean { return this.handshake.isAuthenticated && this.socket.readyState === WebSocket.OPEN }
   isActive(): boolean { return !this.failed && this.socket.readyState < WebSocket.CLOSING }
 
   beginOutbound(): void {
-    if (this.direction !== 'outbound' || !this.expectedPeer || this.failed) return;
-    this.peerId = this.expectedPeer.deviceId;
-    this.localNonce = this.authenticator.createChallenge();
-    this.sendHello(this.expectedPeer.tailnetLogin, this.expectedPeer.epoch);
+    if (this.failed) return;
+    this.handshake.beginOutbound();
   }
 
   send(frame: LinkWireFrame): boolean {
@@ -291,7 +404,7 @@ class LinkSocketSession {
   close(): void {
     if (this.failed) return;
     this.failed = true;
-    this.clock.clearTimeout(this.timeout);
+    this.handshake.close();
     try { this.socket.close(1000, 'Link closed') } catch { this.socket.terminate() }
   }
 
@@ -301,161 +414,27 @@ class LinkSocketSession {
     if (Buffer.byteLength(text) > MAX_FRAME_BYTES) return this.fail('Link frame too large');
     let parsed: unknown;
     try { parsed = JSON.parse(text) } catch { return this.fail('Malformed link frame') }
-    if (parsed && typeof parsed === 'object' && (parsed as { kind?: string }).kind === 'hello') return this.onHello(parsed as HelloFrame);
-    if (parsed && typeof parsed === 'object' && (parsed as { kind?: string }).kind === 'proof') return this.onProof(parsed as ProofFrame);
-    if (!this.authenticated || !this.peerId) return this.fail('Application frame before authentication');
-    if (this.isWireFrame(parsed)) this.frame(this.peerId, parsed);
-  }
-
-  private armHandshakeTimeout(): void {
-    if (this.failed || this.authenticated) return;
-    this.timeout = this.clock.setTimeout(() => this.fail('Handshake timeout'), CONNECT_TIMEOUT_MS);
-  }
-
-  private async onHello(hello: HelloFrame): Promise<void> {
-    if (!this.validHello(hello) || hello.deviceId === this.localDeviceId()) return this.fail('Invalid peer challenge');
-    if (this.expectedPeer && hello.deviceId !== this.expectedPeer.deviceId) return this.fail('Unexpected peer identity');
-    if (this.peerId && this.peerId !== hello.deviceId) return this.fail('Peer identity changed during handshake');
-    const record = this.directory.get(hello.deviceId);
-    if (!record || record.revokedAt || record.epoch !== hello.epoch) return this.fail('Peer is not paired in this epoch');
-    const peerId = hello.deviceId;
-    const remoteNonce = hello.nonce;
-    this.peerId = peerId;
-    this.remoteNonce = remoteNonce;
-    this.remoteEpoch = hello.epoch;
-    this.remoteLogin = typeof hello.tailnetLogin === 'string' ? hello.tailnetLogin.trim().toLowerCase() : null;
-    if (!this.localNonce) {
-      this.localNonce = this.authenticator.createChallenge();
-      this.sendHello(record.tailnetLogin, record.epoch);
-    }
-    const signature = await this.authenticator.prove({
-      nonce: remoteNonce,
-      localDeviceId: this.localDeviceId(),
-      peerDeviceId: peerId,
-      route: 'direct',
-      epoch: record.epoch,
-    });
-    if (this.failed) return;
-    try {
-      this.socket.send(JSON.stringify({
-        kind: 'proof', deviceId: this.localDeviceId(), nonce: remoteNonce, signature,
-        route: 'direct', epoch: record.epoch, purpose: MAC_LINK_SIGNATURE_PURPOSE,
-      }));
-    }
-    catch { this.fail('Unable to send link proof') }
-  }
-
-  private async onProof(proof: ProofFrame): Promise<void> {
-    const peerId = this.peerId;
-    const nonce = this.localNonce;
-    const epoch = this.remoteEpoch;
-    if (!peerId || !nonce || !epoch || proof.deviceId !== peerId || proof.nonce !== nonce || proof.epoch !== epoch ||
-        proof.route !== 'direct' || proof.purpose !== MAC_LINK_SIGNATURE_PURPOSE || typeof proof.signature !== 'string') {
-      return this.fail('Invalid peer proof');
-    }
-    const tailnetLogin = this.direction === 'inbound' ? this.requestLogin : this.remoteLogin;
-    if (!tailnetLogin) return this.fail('Missing peer Tailscale identity');
-    const verified = await this.authenticator.verify({
-      deviceId: peerId,
-      localDeviceId: this.localDeviceId(),
-      nonce,
-      signature: proof.signature,
-      route: 'direct',
-      epoch,
-      tailnetLogin,
-    });
-    if (this.failed) return;
-    if (!verified || verified.deviceId !== peerId || verified.epoch !== epoch) return this.fail('Peer proof refused');
-    this.remoteLogin = tailnetLogin;
-    this.authenticated = true;
-    this.clock.clearTimeout(this.timeout);
-    this.ready(this, { peerId, epoch });
-  }
-
-  private sendHello(tailnetLogin: string, epoch: string): void {
-    if (!this.localNonce) return;
-    const hello: HelloFrame = {
-      kind: 'hello', deviceId: this.localDeviceId(), nonce: this.localNonce, tailnetLogin,
-      route: 'direct', epoch, purpose: MAC_LINK_SIGNATURE_PURPOSE,
-    };
-    try { this.socket.send(JSON.stringify(hello)) } catch { this.fail('Unable to send link challenge') }
-  }
-
-  private validHello(value: HelloFrame): boolean {
-    return value?.kind === 'hello' && typeof value.deviceId === 'string' && value.deviceId.length > 0 &&
-      typeof value.nonce === 'string' && value.nonce.length >= 16 && value.nonce.length <= 512 &&
-      typeof value.tailnetLogin === 'string' && value.tailnetLogin.length > 0 &&
-      value.route === 'direct' && typeof value.epoch === 'string' && value.epoch.length > 0 &&
-      value.purpose === MAC_LINK_SIGNATURE_PURPOSE;
-  }
-
-  private isWireFrame(value: unknown): value is LinkWireFrame {
-    if (!value || typeof value !== 'object') return false;
-    const frame = value as Record<string, unknown>;
-    if (frame.kind === 'env') {
-      const envelope = frame.envelope as Record<string, unknown> | null;
-      return !!envelope && typeof envelope === 'object' && typeof envelope.id === 'string' &&
-        typeof envelope.channel === 'string' && typeof envelope.type === 'string' &&
-        Number.isSafeInteger(envelope.seq) && Number(envelope.seq) > 0 &&
-        typeof envelope.epoch === 'string' && envelope.epoch.length > 0 &&
-        (envelope.urgent === undefined || typeof envelope.urgent === 'boolean') &&
-        typeof envelope.from === 'string' && typeof envelope.to === 'string' &&
-        typeof envelope.sentAt === 'number' && Object.prototype.hasOwnProperty.call(envelope, 'body');
-    }
-    if (frame.kind === 'ack') {
-      return typeof frame.channel === 'string' && Number.isSafeInteger(frame.seq) &&
-        Number(frame.seq) > 0 && typeof frame.id === 'string' && typeof frame.epoch === 'string' &&
-        frame.epoch.length > 0 && (frame.urgent === undefined || typeof frame.urgent === 'boolean');
-    }
-    if (frame.kind === 'done') {
-      return typeof frame.id === 'string' && typeof frame.channel === 'string' &&
-        typeof frame.epoch === 'string' && frame.epoch.length > 0 && Number.isSafeInteger(frame.seq) &&
-        Number(frame.seq) > 0 && (frame.urgent === undefined || typeof frame.urgent === 'boolean') &&
-        (frame.deadLetter === undefined || typeof frame.deadLetter === 'string');
-    }
-    if (frame.kind === 'eph') {
-      const ephemeral = frame.frame as Record<string, unknown> | null;
-      const body = ephemeral?.body as Record<string, unknown> | null;
-      return !!ephemeral && typeof ephemeral === 'object' && typeof ephemeral.channel === 'string' &&
-        typeof ephemeral.type === 'string' && typeof ephemeral.from === 'string' &&
-        typeof ephemeral.to === 'string' && typeof ephemeral.sentAt === 'number' &&
-        !!body && typeof body === 'object' && typeof body.streamId === 'string' &&
-        Number.isSafeInteger(body.offset) && Number(body.offset) >= 0 &&
-        Object.prototype.hasOwnProperty.call(ephemeral, 'body');
-    }
-    if (frame.kind === 'ping' || frame.kind === 'pong') {
-      return typeof frame.id === 'string' && typeof frame.sentAt === 'number';
-    }
-    if (frame.kind === 'resume') {
-      if (!frame.stored || typeof frame.stored !== 'object' || Array.isArray(frame.stored)) return false;
-      const validWatermarks = (value: unknown): value is Record<string, number> => !!value &&
-        typeof value === 'object' && !Array.isArray(value) &&
-        Object.values(value as Record<string, unknown>).every(item => Number.isSafeInteger(item) && Number(item) >= 0);
-      const validDeadLetters = (value: unknown): boolean => !!value && typeof value === 'object' && !Array.isArray(value) &&
-        Object.values(value as Record<string, unknown>).every(items => Array.isArray(items) && items.every(item => !!item &&
-          typeof item === 'object' && Number.isSafeInteger((item as Record<string, unknown>).seq) &&
-          Number((item as Record<string, unknown>).seq) > 0 && typeof (item as Record<string, unknown>).error === 'string'));
-      return validWatermarks(frame.stored) && (frame.consumed === undefined || validWatermarks(frame.consumed)) &&
-        (frame.deadLetters === undefined || validDeadLetters(frame.deadLetters));
-    }
-    return false;
+    const control = await this.handshake.receive(parsed);
+    if (control || this.failed) return;
+    const peerId = this.handshake.remoteDeviceId;
+    if (!this.handshake.isAuthenticated || !peerId) return this.fail('Application frame before authentication');
+    if (this.frameValidator.isValid(parsed)) this.frame(peerId, parsed);
   }
 
   private fail(reason: string): void {
     if (this.failed) return;
     this.failed = true;
-    this.authenticated = false;
-    this.clock.clearTimeout(this.timeout);
+    this.handshake.close();
     try { this.socket.close(1008, reason.slice(0, 120)) } catch { this.socket.terminate() }
   }
 
   private onClose(): void {
-    this.clock.clearTimeout(this.timeout);
+    this.handshake.close();
     this.failed = true;
     // A failed TCP/WebSocket connect can close before the outbound hello runs,
     // so peerId has not been authenticated/assigned yet. The expected paired
     // peer is still safe to use for retry bookkeeping (but not for trust).
-    const retryPeerId = this.peerId ?? this.expectedPeer?.deviceId;
+    const retryPeerId = this.handshake.remoteDeviceId ?? this.expectedPeer?.deviceId;
     if (retryPeerId) this.closed(retryPeerId);
   }
 }
