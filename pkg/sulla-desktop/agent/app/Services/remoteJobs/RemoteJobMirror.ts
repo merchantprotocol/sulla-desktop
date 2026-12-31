@@ -78,13 +78,14 @@ export class RemoteJobMirror {
 
   /** Registers handlers before the durable link handler starts, then repairs mirror state. */
   async start(): Promise<void> {
-    if (!this.started) {
+    const firstStart = !this.started;
+    if (firstStart) {
       this.started = true;
       this.registerHandlers();
     }
-    this.bindLink();
+    const linkChanged = this.bindLink();
     this.deps.inbox.start(this.deps.processor);
-    await this.rehydrate();
+    if (firstStart || linkChanged) await this.rehydrate();
   }
 
   stop(): void {
@@ -146,14 +147,15 @@ export class RemoteJobMirror {
     await this.failMirror(link, 'Remote job result could not be processed after five attempts; the payload was withheld.');
   }
 
-  private bindLink(): void {
+  private bindLink(): boolean {
     const link = this.link();
-    if (this.activeLink === link) return;
+    if (this.activeLink === link) return false;
     this.linkUnsubscribe?.();
     this.activeLink = link;
     this.linkUnsubscribe = link.on(event => {
       void this.onLinkEvent(event).catch(error => console.warn('[RemoteJobMirror] Mac Link event handling failed:', (error as Error).message));
     });
+    return true;
   }
 
   private async rehydrate(): Promise<void> {
@@ -183,10 +185,13 @@ export class RemoteJobMirror {
     if (!job || !task) return;
     // A durable stop may have committed just before shutdown, after the task
     // was locally settled; it still needs an abort scope to replay that stop.
-    const scope = new RemoteMirrorAbortScope(job.jobId, link.localTaskIndex, this.deps.links, () => this.link(), this.codec, this.now, this.createId);
+    const existingScope = this.deps.runtime.abortScopes.get(job.jobId);
+    const scope = existingScope instanceof RemoteMirrorAbortScope
+      ? existingScope
+      : new RemoteMirrorAbortScope(job.jobId, link.localTaskIndex, this.deps.links, () => this.link(), this.codec, this.now, this.createId);
     const active = ['queued', 'running', 'parked'].includes(task.status) && ['running', 'parked'].includes(job.status);
     const stopPending = Boolean(link.stopId && link.stopSentAt && !link.stopReceipt);
-    if (active || stopPending) this.deps.runtime.abortScopes.set(job.jobId, scope);
+    if ((active || stopPending) && existingScope !== scope) this.deps.runtime.abortScopes.set(job.jobId, scope);
     if (link.stopId && link.stopSentAt && !link.stopReceipt) {
       await scope.resendPendingStop();
     } else if (task.status !== 'stopped' && task.status !== 'lost' && ['running', 'parked'].includes(job.status)) {
