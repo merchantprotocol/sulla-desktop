@@ -7,7 +7,7 @@ import path from 'node:path';
 
 import { FilesApiError } from './sullaFilesClient';
 import type { SullaFilesIpcApi, SullaFilesIpcRegistrar } from './SullaFilesIpcSupport';
-import { isAgentWindowSender } from '@pkg/window/agentWindowTrust';
+import { isAgentWindowSenderForChannel } from '@pkg/window/agentWindowTrust';
 
 export type SullaFilesPreviewKind = 'html' | 'markdown' | 'code' | 'csv' | 'image' | 'pdf' | 'audio' | 'video';
 
@@ -240,7 +240,7 @@ export class SullaFilesIpcPreviewReadService {
 
   register(ipc:SullaFilesIpcRegistrar):void {
     ipc.handle('sulla-files:preview-read', async (event, input:unknown) => {
-      if (!isAgentWindowSender(event.sender) || event.senderFrame !== event.sender.mainFrame) throw new Error('Untrusted preview-read sender');
+      if (!isAgentWindowSenderForChannel(event.sender, 'sulla-files:preview-read') || event.senderFrame !== event.sender.mainFrame) throw new Error('Untrusted preview-read sender');
       if (!input || typeof input !== 'object' || Object.keys(input).length !== 2
         || typeof (input as { fileId?:unknown }).fileId !== 'string'
         || !this.validRequestId((input as { requestId?:unknown }).requestId)) throw new Error('Invalid preview-read input');
@@ -257,7 +257,7 @@ export class SullaFilesIpcPreviewReadService {
       }
     });
     ipc.handle('sulla-files:preview-read-cancel', (event, input:unknown) => {
-      if (!isAgentWindowSender(event.sender) || event.senderFrame !== event.sender.mainFrame) throw new Error('Untrusted preview-read sender');
+      if (!isAgentWindowSenderForChannel(event.sender, 'sulla-files:preview-read-cancel') || event.senderFrame !== event.sender.mainFrame) throw new Error('Untrusted preview-read sender');
       if (!input || typeof input !== 'object' || Object.keys(input).length !== 1
         || !this.validRequestId((input as { requestId?:unknown }).requestId)) throw new Error('Invalid preview-read cancellation input');
       const requestId = (input as { requestId:string }).requestId;

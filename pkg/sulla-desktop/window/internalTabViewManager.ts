@@ -46,6 +46,7 @@ interface InternalTabView {
   activityForwarded: boolean;
   descriptor?: unknown;
   agentFilesSurface?: boolean;
+  agentFilesSurfaceLoadStarted?: boolean;
 }
 
 export interface InternalTabViewManagerOptions {
@@ -119,7 +120,7 @@ export class InternalTabViewManager {
     });
   }
 
-  private createView(tabId: string, tab: InternalTabView): WebContentsView {
+  private createView(tabId: string, tab: InternalTabView, loadImmediately = true): WebContentsView {
     const view = new WebContentsView({ webPreferences: {
       devTools: !Electron.app.isPackaged,
       nodeIntegration: true,
@@ -183,12 +184,16 @@ export class InternalTabViewManager {
       this.notifyHostDisposed(tabId);
       if (!tab.owner.isDestroyed()) tab.owner.webContents.send('internal-tab-view:crashed', tabId);
     });
+    if (loadImmediately) this.loadView(tabId, tab, view);
+
+    return view;
+  }
+
+  private loadView(tabId: string, tab: InternalTabView, view: WebContentsView): void {
     const timingQuery = this.isChatTabOpenTimingDescriptor(tab.descriptor) ? '&tabOpenTiming=1' : '';
     const url = agentWindowUrl(`tabHost=1&tabId=${ encodeURIComponent(tabId) }&windowKey=${ encodeURIComponent(tab.windowKey) }&startupId=${ encodeURIComponent(AppStartupTelemetry.startupId) }${ timingQuery }`);
     this.tabOpenTelemetry.mark(tabId, 'loadURLStart');
     void view.webContents.loadURL(url);
-
-    return view;
   }
 
   /** Mount a non-tab-strip Paper renderer for agent QA, parked beyond the owner window. */
@@ -228,7 +233,7 @@ export class InternalTabViewManager {
     this.tabs.set(tabId, tab);
     this.trackOwner(owner);
     try {
-      const view = this.createView(tabId, tab);
+      const view = this.createView(tabId, tab, false);
       // This view is compositor-visible to Chromium but entirely off the owner
       // window's content area. It is intentionally absent from the tab strip.
       this.attach(tab);
@@ -237,6 +242,15 @@ export class InternalTabViewManager {
       this.destroy(owner, tabId);
       throw error;
     }
+  }
+
+  /** Starts the first navigation only after the hidden Files shim is installed. */
+  startAgentFilesSurface(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab?.agentFilesSurface || !tab.view) throw new Error('Files surface not found');
+    if (tab.agentFilesSurfaceLoadStarted) return;
+    tab.agentFilesSurfaceLoadStarted = true;
+    this.loadView(tabId, tab, tab.view);
   }
 
   activate(owner: Electron.BrowserWindow, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown, shellStart = Date.now()): void {
@@ -1035,7 +1049,7 @@ export class InternalTabViewManager {
   }
 
   resolveOwner(sender: Electron.WebContents): Electron.BrowserWindow | null {
-    for (const tab of this.tabs.values()) if (tab.view?.webContents === sender && !tab.owner.isDestroyed()) return tab.owner;
+    for (const tab of this.tabs.values()) if (!tab.agentFilesSurface && tab.view?.webContents === sender && !tab.owner.isDestroyed()) return tab.owner;
     return null;
   }
 

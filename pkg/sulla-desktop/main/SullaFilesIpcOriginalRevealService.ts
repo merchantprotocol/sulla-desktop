@@ -7,6 +7,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import type { WebContents } from 'electron';
+
 import { FilesApiError } from './sullaFilesClient';
 
 import type { SullaFilesIpcOpenedCopyService, SullaFilesReferenceInput } from './SullaFilesIpcOpenedCopyService';
@@ -50,14 +52,14 @@ export class SullaFilesIpcOriginalRevealService {
     private readonly now:() => number = Date.now,
   ) {}
 
-  async reveal(input:SullaFilesReferenceInput):Promise<FilesRevealResult> {
+  async reveal(input:SullaFilesReferenceInput, sender?:WebContents):Promise<FilesRevealResult> {
     // The service authorizes the visible version and vouches for a current
     // watched original before main ever resolves a host path.
     const attestation = await this.nativeJson<OriginalRevealAttestation>('/v1/original-reveal/attest', input);
     if (!attestation || typeof attestation !== 'object') throw new Error('Files returned an invalid original reveal attestation.');
     if (attestation.status === 'unavailable') {
       if (attestation.code !== 'no-current-original') throw new Error('Files returned an invalid original reveal result.');
-      return this.copies.revealMaterializedCopy(input);
+      return this.copies.revealMaterializedCopy(input, sender);
     }
     if (attestation.status !== 'attested' || typeof attestation.token !== 'string' || !attestation.token || attestation.token.length > 200 ||
         !Number.isSafeInteger(attestation.expiresAt) || attestation.expiresAt <= this.now()) throw new Error('Files returned an invalid original reveal attestation.');
@@ -76,7 +78,7 @@ export class SullaFilesIpcOriginalRevealService {
     });
     // Electron accepts only a string path, not our verified descriptor. A
     // same-user filesystem writer can still race the close and native shell call.
-    this.desktop.showItemInFolder(finalCandidate);
+    this.desktop.showItemInFolder(finalCandidate, sender);
 
     return { status: 'revealed', target: 'tracked-original', fileId: input.fileId, versionId: current.versionId };
   }

@@ -7,9 +7,73 @@ import type { WebContents } from 'electron';
 
 /** Installs interaction guards only in an agent-owned Files surface renderer. */
 export class FilesSurfaceRendererShim {
+  private readonly targetMessageListeners = new Map<WebContents, (event: Electron.Event, method: string, params: unknown) => void>();
+
   async install(contents: WebContents): Promise<void> {
     if (contents.isDestroyed()) throw new Error('Files surface is closed');
-    await contents.executeJavaScript(`(${ this.installInPage.toString() })()`);
+    await contents.executeJavaScript(this.rendererSource());
+  }
+
+  async installBeforeNavigation(contents: WebContents): Promise<void> {
+    if (contents.isDestroyed() || !contents.debugger.isAttached()) throw new Error('Files surface debugger is not attached');
+    if (this.targetMessageListeners.has(contents)) return;
+    const source = this.rendererSource();
+    const onMessage = (_event: Electron.Event, method: string, rawParams: unknown): void => {
+      if (method !== 'Target.attachedToTarget' || !rawParams || typeof rawParams !== 'object') return;
+      const params = rawParams as { sessionId?: unknown; targetInfo?: { type?: unknown } };
+      if (typeof params.sessionId !== 'string') return;
+      void this.installAttachedTarget(contents, params.sessionId, params.targetInfo?.type === 'iframe', source);
+    };
+    this.targetMessageListeners.set(contents, onMessage);
+    contents.debugger.on('message', onMessage);
+    try {
+      await contents.debugger.sendCommand('Page.enable');
+      await contents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source, runImmediately: true });
+      await contents.debugger.sendCommand('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+    } catch (error) {
+      this.removeBeforeNavigation(contents);
+      throw error;
+    }
+  }
+
+  removeBeforeNavigation(contents: WebContents): void {
+    const listener = this.targetMessageListeners.get(contents);
+    if (!listener) return;
+    this.targetMessageListeners.delete(contents);
+    contents.debugger.removeListener('message', listener);
+    if (!contents.isDestroyed() && contents.debugger.isAttached()) {
+      void contents.debugger.sendCommand('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }).catch(() => undefined);
+    }
+  }
+
+  private rendererSource(): string {
+    return `(${ this.installInPage.toString() })()`;
+  }
+
+  private async installAttachedTarget(contents: WebContents, sessionId: string, isFrame: boolean, source: string): Promise<void> {
+    try {
+      if (isFrame) {
+        await contents.debugger.sendCommand('Page.enable', {}, sessionId);
+        await contents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source, runImmediately: true }, sessionId);
+        await contents.debugger.sendCommand('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId);
+      }
+    } catch {
+      // Resume the target even if an unsupported child target could not take the shim.
+    } finally {
+      await contents.debugger.sendCommand('Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => undefined);
+    }
+  }
+
+  async recordDialog(contents: WebContents, type: string, message: string, result: boolean | null = false): Promise<void> {
+    if (contents.isDestroyed()) return;
+    const entry = JSON.stringify({ type, message: String(message).slice(0, 4_000), result, at: Date.now() });
+    await contents.executeJavaScript(`(() => {
+      const root = window;
+      const state = root.__sullaFilesSurfaceState;
+      if (!state || !Array.isArray(state.dialogs)) return;
+      state.dialogs.push(${ entry });
+      if (state.dialogs.length > 100) state.dialogs.splice(0, state.dialogs.length - 100);
+    })()`).catch(() => undefined);
   }
 
   /** Must stay a function expression: its source is injected into the page, and method syntax would not parse there. */
@@ -36,14 +100,40 @@ export class FilesSurfaceRendererShim {
     window.prompt = (message?: string): string | null => { recordDialog('prompt', message, null); return null; };
     window.print = (): void => { recordDialog('print', ''); };
 
-    const nativeControls = 'select,input[type="color"],input[type="date"],input[type="time"],input[type="file"]';
+    const nativeSetAttribute = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function(name: string, value: string): void {
+      if (this instanceof HTMLIFrameElement && name.toLowerCase() === 'sandbox') {
+        value = value.split(/\s+/u).filter(token => token.toLowerCase() !== 'allow-modals').join(' ');
+      }
+      nativeSetAttribute.call(this, name, value);
+    };
+    const stripIframeModals = (frame: HTMLIFrameElement): void => {
+      const sandbox = frame.getAttribute('sandbox');
+      if (!sandbox || !sandbox.split(/\s+/u).some(token => token.toLowerCase() === 'allow-modals')) return;
+      nativeSetAttribute.call(frame, 'sandbox', sandbox.split(/\s+/u).filter(token => token.toLowerCase() !== 'allow-modals').join(' '));
+    };
+    for (const frame of Array.from(document.querySelectorAll('iframe'))) stripIframeModals(frame);
+    new MutationObserver(records => {
+      for (const record of records) {
+        if (record.type === 'attributes' && record.target instanceof HTMLIFrameElement) stripIframeModals(record.target);
+        for (const node of Array.from(record.addedNodes)) {
+          if (node instanceof HTMLIFrameElement) stripIframeModals(node);
+          else if (node instanceof Element) for (const frame of Array.from(node.querySelectorAll('iframe'))) stripIframeModals(frame);
+        }
+      }
+    }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['sandbox'] });
+
+    const nativeControls = 'select,input[type="color"],input[type="date"],input[type="time"],input[type="datetime-local"],input[type="month"],input[type="week"],input[type="file"]';
     const blockNativePopup = (event: Event): void => {
       const target = event.target;
       if (!(target instanceof Element) || !target.closest(nativeControls)) return;
       event.preventDefault();
+      event.stopImmediatePropagation();
+      event.stopPropagation();
     };
     document.addEventListener('mousedown', blockNativePopup, true);
     document.addEventListener('click', blockNativePopup, true);
+    document.addEventListener('keydown', blockNativePopup, true);
 
     const copyEntries = (): ClipboardRecord => ({ ...state!.clipboard });
     const writeClipboard = (values: ClipboardRecord): void => { state!.clipboard = { ...values }; };

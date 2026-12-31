@@ -30,7 +30,7 @@ export class SullaFilesIpcUploadHandlers {
       const destination = typeof input === 'string' ? input : input.destination ?? '';
       const collectionId = typeof input === 'string' ? undefined : input.collectionId;
       const owner = this.desktop.ownerWindow(event.sender);
-      const picked = await this.desktop.showOpenDialog(owner, { title: 'Upload to Sulla Files', properties: ['openFile', 'multiSelections'] });
+      const picked = await this.desktop.showOpenDialog(owner, { title: 'Upload to Sulla Files', properties: ['openFile', 'multiSelections'] }, event.sender);
       if (picked.canceled) return 0;
 
       try {

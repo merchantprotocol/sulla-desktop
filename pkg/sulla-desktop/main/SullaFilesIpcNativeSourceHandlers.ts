@@ -46,7 +46,7 @@ export class SullaFilesIpcNativeSourceHandlers {
     ipc.handle('files-experiment:pick-native-source', async(event) => {
       if (!this.mountManager.status().ready) throw new Error('Native Files runtime is not ready');
       const owner = this.desktop.ownerWindow(event.sender);
-      const picked = await this.desktop.showOpenDialog(owner, this.sourceDialogOptions('Choose a file to link into Sulla Files'));
+      const picked = await this.desktop.showOpenDialog(owner, this.sourceDialogOptions('Choose a file to link into Sulla Files'), event.sender);
       if (picked.canceled || !picked.filePaths[0]) return undefined;
       await this.services.watcher().prepareNativeSourceSession();
       const release = this.securityScopedRelease(picked.bookmarks);
@@ -96,7 +96,7 @@ export class SullaFilesIpcNativeSourceHandlers {
     const source = (await watcher().listNativeSources()).find(item => item.fileId === fileId);
     if (source?.state !== 'reselect-required') throw new Error('Native Files source does not require reselection');
     const owner = this.desktop.ownerWindow(sender);
-    const picked = await this.desktop.showOpenDialog(owner, this.sourceDialogOptions(`Reselect ${ source.name }`));
+    const picked = await this.desktop.showOpenDialog(owner, this.sourceDialogOptions(`Reselect ${ source.name }`), sender);
     if (picked.canceled || !picked.filePaths[0]) return undefined;
     await watcher().prepareNativeSourceSession();
     const release = this.securityScopedRelease(picked.bookmarks);

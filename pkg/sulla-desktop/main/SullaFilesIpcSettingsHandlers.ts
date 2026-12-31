@@ -88,7 +88,7 @@ export class SullaFilesIpcSettingsHandlers {
         defaultId: 1,
         cancelId:  1,
         noLink:    true,
-      });
+      }, event.sender);
       return result.response === 0 ? cleanup().execute(plan.id) : cleanup().cancel(plan.id);
     });
   }

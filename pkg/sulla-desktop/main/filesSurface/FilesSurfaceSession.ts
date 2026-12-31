@@ -84,9 +84,11 @@ export class FilesSurfaceSession {
       this.onTerminated();
     });
     this.contents.on('render-process-gone', () => this.terminate());
+    this.contents.on('will-prevent-unload', event => event.preventDefault());
     this.contents.debugger.on('detach', () => {
       if (this.disposed) return;
       this.debuggerOwned = false;
+      this.shim.removeBeforeNavigation(this.contents);
       if (!this.contents.isDestroyed() && !this.contents.isLoading()) {
         void this.prepareRenderer().catch(() => this.terminate());
       }
@@ -97,6 +99,12 @@ export class FilesSurfaceSession {
   }
 
   async initialize(): Promise<void> {
+    if (!this.contents.debugger.isAttached()) {
+      this.contents.debugger.attach('1.3');
+      this.debuggerOwned = true;
+    }
+    await this.shim.installBeforeNavigation(this.contents);
+    this.tabManager.startAgentFilesSurface(this.id);
     await this.waitForLoad();
     await this.prepareRenderer();
     await this.waitForEditorReady();
@@ -159,6 +167,7 @@ export class FilesSurfaceSession {
   async type(text: string): Promise<{ characters: number }> {
     this.assertLive();
     if (typeof text !== 'string' || text.length > 100_000) throw new Error('text must be a string no longer than 100,000 characters');
+    if (await this.hasNativePickerFocus()) throw new Error('Keyboard input is unavailable for native picker controls on the hidden Files surface; use files_surface_set_value instead.');
     const lines = text.replace(/\r\n?/gu, '\n').split('\n');
     for (let index = 0; index < lines.length; index++) {
       if (lines[index]) {
@@ -183,6 +192,7 @@ export class FilesSurfaceSession {
 
   async press(key: string, modifiers: FilesSurfaceModifiers = {}): Promise<Record<string, unknown>> {
     this.assertLive();
+    if (await this.hasNativePickerFocus()) throw new Error('Keyboard input is unavailable for native picker controls on the hidden Files surface; use files_surface_set_value instead.');
     const normalized = this.normalizeKey(key);
     this.assertAllowedShortcut(normalized, modifiers);
     const shortcut = normalized.toLowerCase();
@@ -250,8 +260,8 @@ export class FilesSurfaceSession {
     const result = await this.contents.executeJavaScript(`(() => {
       const element = document.querySelector(${ selectorJson });
       if (!element) throw new Error('No element matched selector');
-      const supported = element instanceof HTMLSelectElement || (element instanceof HTMLInputElement && ['color','date','time'].includes(element.type));
-      if (!supported) throw new Error('set_value supports select, color, date, and time controls only; file inputs are not supported');
+      const supported = element instanceof HTMLSelectElement || (element instanceof HTMLInputElement && ['color','date','datetime-local','month','time','week'].includes(element.type));
+      if (!supported) throw new Error('set_value supports select, color, date, time, month, week, and datetime-local controls only; file inputs are not supported');
       if (element.disabled) throw new Error('Cannot set a disabled control');
       const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
       Object.getOwnPropertyDescriptor(prototype, 'value')?.set?.call(element, ${ valueJson });
@@ -307,6 +317,7 @@ export class FilesSurfaceSession {
     this.disposed = true;
     this.clipboard.clear();
     try { this.emulation.clear(this.contents); } catch { /* renderer teardown may have raced viewport cleanup */ }
+    this.shim.removeBeforeNavigation(this.contents);
     if (this.debuggerOwned && !this.contents.isDestroyed() && this.contents.debugger.isAttached()) {
       try { this.contents.debugger.detach(); } catch { /* renderer teardown may already have detached it */ }
     }
@@ -344,6 +355,7 @@ export class FilesSurfaceSession {
         this.contents.debugger.attach('1.3');
         this.debuggerOwned = true;
       }
+      await this.shim.installBeforeNavigation(this.contents);
       await this.shim.install(this.contents);
       await this.contents.executeJavaScript(`window.__sullaFilesSurfaceState.confirmDefault = ${ this.confirmDefault };`);
       await this.contents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
@@ -368,6 +380,14 @@ export class FilesSurfaceSession {
       const element = document.activeElement;
       if (!element || (element instanceof HTMLInputElement && (element.disabled || element.readOnly))) return false;
       return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element.isContentEditable;
+    })()`);
+    return result === true;
+  }
+
+  private async hasNativePickerFocus(): Promise<boolean> {
+    const result = await this.contents.executeJavaScript(`(() => {
+      const element = document.activeElement;
+      return element instanceof HTMLSelectElement || (element instanceof HTMLInputElement && ['color','date','datetime-local','month','time','week','file'].includes(element.type));
     })()`);
     return result === true;
   }
@@ -502,7 +522,7 @@ export class FilesSurfaceSession {
 
   private async waitForLoad(): Promise<void> {
     if (this.contents.isDestroyed()) throw new Error('Files surface closed while loading');
-    if (!this.contents.isLoading() && this.contents.getURL()) return;
+    if (!this.contents.isLoading() && this.contents.getURL() && this.contents.getURL() !== 'about:blank') return;
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
         clearTimeout(timer);
