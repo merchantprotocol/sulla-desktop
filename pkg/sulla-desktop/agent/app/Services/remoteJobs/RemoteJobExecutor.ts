@@ -18,6 +18,7 @@ import { RemoteJobPrincipal } from './RemoteJobPrincipal';
 import type { RemoteJobStopHandler } from './RemoteJobStopHandler';
 import { normalizeContract, assertContractSchema } from '../../../tools/agents/contract';
 import type { RemoteJobPeerBinding } from './RemoteJobPeerAuthorization';
+import { RemoteJobPeerGrant } from './RemoteJobPeerGrant';
 
 export interface RemoteTaskLaunchRequest {
   job: AgentJob;
@@ -94,6 +95,7 @@ export class RemoteJobExecutor {
     private readonly isPairBindingCurrent: (binding: RemoteJobPeerBinding) => boolean = () => false,
     private readonly syncReplayer?: RemoteJobSyncReplayer,
     private readonly defaultAgentResolver: RemoteDefaultAgentResolver = new GraphRegistryRemoteDefaultAgentResolver(),
+    private readonly peerGrant: Pick<RemoteJobPeerGrant, 'allowsJobs'> = new RemoteJobPeerGrant(),
   ) {}
 
   start(processor: RemoteJobInboxProcessor): void {
@@ -123,13 +125,18 @@ export class RemoteJobExecutor {
       const link = await this.links.findByLocalTask(pending.jobId, pending.taskIndex);
       if (!job || !task || task.status !== 'queued' || !parent || parent.deviceId !== pending.peerDeviceId || !link ||
         link.requestId !== pending.requestId || !this.isPeerPaired(parent.deviceId) || !this.isPairBindingCurrent(link) ||
+        !this.peerGrant.allowsJobs(parent.deviceId) ||
         job.parentChannel !== 'remote' || job.parentThreadId !== pending.parentThreadId) continue;
       this.scheduleLaunch(job, pending.taskIndex, link);
     }
   }
 
   private async handleSpawn(record: RemoteJobInboxRecord): Promise<void> {
-    if (!this.isAuthorized(record)) return;
+    if (!this.isPairAuthorized(record)) return;
+    if (!this.peerGrant.allowsJobs(record.peerDeviceId)) {
+      await this.rejectNotGranted(record);
+      return;
+    }
     if (!RemoteJobProtocol.validate(record.type, record.body)) {
       const candidate = record.body && typeof record.body === 'object' && !Array.isArray(record.body)
         ? (record.body as Record<string, unknown>).requestId
@@ -234,7 +241,11 @@ export class RemoteJobExecutor {
   }
 
   private async handleMessage(record: RemoteJobInboxRecord): Promise<void> {
-    if (!this.isAuthorized(record)) return;
+    if (!this.isPairAuthorized(record)) return;
+    if (!this.peerGrant.allowsJobs(record.peerDeviceId)) {
+      await this.rejectNotGranted(record);
+      return;
+    }
     if (!RemoteJobProtocol.validate(record.type, record.body)) return;
     const body = record.body as RemoteJobMessageBody;
     if (body.parentDeviceId !== record.peerDeviceId) return;
@@ -260,7 +271,12 @@ export class RemoteJobExecutor {
   }
 
   private async handleSync(record: RemoteJobInboxRecord): Promise<void> {
-    if (!this.isAuthorized(record) || !RemoteJobProtocol.validate(record.type, record.body)) return;
+    if (!this.isPairAuthorized(record)) return;
+    if (!this.peerGrant.allowsJobs(record.peerDeviceId)) {
+      await this.rejectNotGranted(record);
+      return;
+    }
+    if (!RemoteJobProtocol.validate(record.type, record.body)) return;
     const body = record.body as RemoteJobSyncBody;
     if (body.parentDeviceId !== record.peerDeviceId) return;
     const link = await this.links.findByRequest(record.peerDeviceId, body.requestId);
@@ -291,8 +307,26 @@ export class RemoteJobExecutor {
     }, { id: this.ids.create(`${ peerDeviceId }:${ body.requestId }:sync:unknown:${ body.remoteJobId }`) });
   }
 
-  private isAuthorized(record: RemoteJobInboxRecord): boolean {
+  private isPairAuthorized(record: RemoteJobInboxRecord): boolean {
     return this.isPeerPaired(record.peerDeviceId) && this.isPairBindingCurrent(record);
+  }
+
+  private isAuthorized(record: RemoteJobInboxRecord): boolean {
+    return this.isPairAuthorized(record) && this.peerGrant.allowsJobs(record.peerDeviceId);
+  }
+
+  private async rejectNotGranted(record: RemoteJobInboxRecord): Promise<void> {
+    const requestId = this.requestId(record);
+    if (!requestId) return;
+    const name = this.peerName(record.peerDeviceId).trim() || record.peerDeviceId;
+    await this.reject(record.peerDeviceId, requestId, 'not_granted',
+      `This Mac hasn't allowed ${ name } to use it. Allow it in Settings on this Mac.`);
+  }
+
+  private requestId(record: RemoteJobInboxRecord): string | undefined {
+    if (!record.body || typeof record.body !== 'object' || Array.isArray(record.body)) return undefined;
+    const value = (record.body as Record<string, unknown>).requestId;
+    return typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : undefined;
   }
 
   private async admitAgent(slug: string): Promise<{ code: string; message: string } | undefined> {

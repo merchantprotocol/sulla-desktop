@@ -9,7 +9,7 @@ import { MacLinkPort } from './MacLinkPort';
 
 export interface RemoteDeviceSummary {
   deviceId: string; name: string; self: boolean; online: boolean; route: 'direct' | 'cloud' | 'offline';
-  lastSeenAt: number; rttMs?: number;
+  lastSeenAt: number; allowsYouToRun?: 'unknown'; rttMs?: number;
 }
 export type RemoteDeviceResolution = { ok: true; device: RemoteDeviceSummary } | { ok: false; error: string };
 export type MacLinkSource = MacLink | (() => MacLink);
@@ -40,6 +40,7 @@ export class RemoteDeviceDirectory {
 
   private toSummary(peer: LinkPeer): RemoteDeviceSummary {
     return { deviceId: peer.deviceId, name: peer.name, self: false, online: peer.online, route: peer.route, lastSeenAt: peer.lastSeenAt,
+      allowsYouToRun: 'unknown',
       ...(peer.rttMs !== undefined ? { rttMs: peer.rttMs } : {}) };
   }
 
