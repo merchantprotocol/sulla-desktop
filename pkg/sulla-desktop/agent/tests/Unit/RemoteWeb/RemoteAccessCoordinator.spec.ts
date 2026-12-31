@@ -27,10 +27,10 @@ class RecordingNotifier implements RemotePairingNotifier {
 const snapshot = {
   installed:          true,
   connected:          true,
-  dnsName:            'seths-mac.acct1234.n.sulladesktop.com',
+  dnsName:            'seths-mac.acct-test.n.sulladesktop.com',
   tailscaleUserLogin: 'seth@example.com',
   serveActive:        true,
-  serveUrl:           'https://seths-mac.acct1234.n.sulladesktop.com:8443',
+  serveUrl:           'https://seths-mac.acct-test.n.sulladesktop.com:8443',
   issues:             [],
 } as unknown as TailscaleStatusSnapshot;
 
@@ -52,7 +52,7 @@ function build(now: () => Date) {
   return { auth, coordinator, notifier, pushes };
 }
 
-const tsHeaders = { host: 'seths-mac.acct1234.n.sulladesktop.com:8443', 'tailscale-user-login': 'seth@example.com' };
+const tsHeaders = { host: 'seths-mac.acct-test.n.sulladesktop.com:8443', 'tailscale-user-login': 'seth@example.com' };
 
 describe('RemoteAccessCoordinator pairing visibility', () => {
   afterEach(() => { vi.useRealTimers(); });

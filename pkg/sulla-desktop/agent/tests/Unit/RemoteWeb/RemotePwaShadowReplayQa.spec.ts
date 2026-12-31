@@ -270,7 +270,7 @@ describe.skipIf(!HAS_REAL_POSTGRES)('Pack 5: Read-Only Real-Postgres Shadow Repl
     const auth = new RemoteAccessAuth(new MemoryStorage());
     await auth.initialize();
     await auth.updateConfig({ requireTailscaleLogin: false });
-    auth.setTailscaleContext('seths-mac.acct1234.n.sulladesktop.com', 'seth@example.com');
+    auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'seth@example.com');
 
     const tabs = new RemoteTabRegistry({ sendCommand: () => true });
     tabs.updateSnapshot({

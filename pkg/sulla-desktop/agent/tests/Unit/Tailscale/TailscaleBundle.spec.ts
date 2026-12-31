@@ -52,7 +52,7 @@ describe('bundled Sulla network packaging check (E1b, E4)', () => {
     fs.writeFileSync(path.join(resources, 'sulla-netd'), 'synthetic sulla-netd', { mode: 0o755 });
     write('LICENSE', 'license');
     write('NOTICE', 'notice');
-    write('CHECKSUMS.json', JSON.stringify({
+    const manifest = JSON.stringify({
       schema:          1,
       version:         pin.version,
       commit:          pin.commit,
@@ -70,7 +70,9 @@ describe('bundled Sulla network packaging check (E1b, E4)', () => {
         tailscale: { module: 'tailscale.com', version: pin.version, commit: pin.commit, goModuleSum: pin.goModuleSum, goModSum: pin.goModSum },
       },
       license:         { path: 'LICENSE', sha256: sha('license') },
-    }));
+    });
+    write('CHECKSUMS.json', manifest);
+    write('tailscale-checksums-arm64.json', manifest);
     const bundler = new TailscaleBinaryBundler(process.cwd());
 
     expect(bundler.problems(resources, 'arm64')).toEqual([]);
