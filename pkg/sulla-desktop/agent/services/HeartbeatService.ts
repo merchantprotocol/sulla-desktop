@@ -10,6 +10,7 @@ import { redisClient } from '../database/RedisClient';
 import { HeartbeatRunAuditModel, type HeartbeatRunProvenance } from '../database/models/HeartbeatRunAuditModel';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { ProviderQuotaWaitActive, ProviderRateLimitWaitActive } from '../languagemodels/quota/ProviderQuotaWaitActive';
+import { redactLLMFailureMessage } from '../languagemodels/providerRecovery';
 import { runCommand } from '../tools/util/CommandRunner';
 import { MeterableUsageNormalizer } from '../app/Services/ProviderUsage/UsageSourceStrategies';
 import { UsageRecordCodec } from '../app/Services/ProviderUsage/UsageRecordCodec';
@@ -26,6 +27,7 @@ import { HeartbeatThreadIdentity, type HeartbeatWakeRequester } from './Heartbea
 import { HeartbeatWakeCoalescer, type HeartbeatWakeBatch } from './HeartbeatWakeCoalescer';
 import { formatCompletionBatch, heartbeatCompletionInbox, type HeartbeatInboxEntry } from './AgentCompletionInbox';
 import { HeartbeatInboxPromptSection } from './HeartbeatInboxPromptSection';
+import { combineAborts } from './AbortService';
 
 import { SullaDockerEnvironment } from '@pkg/utils/SullaDockerEnvironment';
 
@@ -700,6 +702,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       state.metadata.waitingForUser = false;
       (state.metadata as any).agent = undefined;
       (state.metadata as any).agentLoopCount = 0;
+      ((state.metadata as any).options ??= {}).abort = combineAborts(signal);
       (state.metadata as any).abortSignal = signal;
       (state.metadata as any).heartbeatWakeStartedMs = triggerStart;
       (state.metadata as any).heartbeatIdleGuardFired = false;
@@ -739,7 +742,18 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         return;
       }
 
-      await graph.execute(state, 'input_handler');
+      // Use the normal chat-owned container lifecycle for this stable heartbeat
+      // thread. It installs the provider transport and runtime scope around the
+      // graph just as it does for an ordinary chat turn.
+      const { getBackendGraphWebSocketService } = await import('./BackendGraphWebSocketService');
+      await getBackendGraphWebSocketService().executeOwnerApiGraph(
+        state,
+        HEARTBEAT_CHANNEL,
+        HeartbeatThreadIdentity.THREAD_ID,
+        () => graph.execute(state, 'input_handler'),
+        undefined,
+        signal,
+      );
       if (signal.aborted) throw new Error('Heartbeat cycle was aborted during graph execution.');
       cycle.succeeded = true;
       await this.acknowledgeHeartbeatInbox(inboxEntries);
@@ -812,7 +826,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         this.totalErrors++;
         this.consecutiveFailures++;
         const durationMs = Date.now() - triggerStart;
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = this.auditErrorMessage(err);
         actualProviderId = runState ? this.actualProviderId(runState) : actualProviderId;
         await this.recordRunAudit({
           runId,
@@ -862,6 +876,28 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       current = (current as { cause?: unknown }).cause;
     }
     return null;
+  }
+
+  /** Keep provider/lifecycle cause details in audit rows without leaking tokens or unbounded errors. */
+  private auditErrorMessage(error: unknown): string {
+    const messages: string[] = [];
+    const seen = new Set<unknown>();
+    let current: unknown = error;
+    for (let depth = 0; current !== undefined && current !== null && depth < 4; depth++) {
+      if ((typeof current === 'object' || typeof current === 'function') && seen.has(current)) break;
+      if (typeof current === 'object' || typeof current === 'function') seen.add(current);
+      const rawMessage = current instanceof Error
+        ? current.message
+        : typeof current === 'string'
+          ? current
+          : current && typeof current === 'object' && typeof (current as { message?: unknown }).message === 'string'
+            ? (current as { message: string }).message
+            : String(current);
+      const safeMessage = redactLLMFailureMessage(rawMessage).replace(/\s+/g, ' ').trim();
+      if (safeMessage && safeMessage !== '[object Object]') messages.push(safeMessage.slice(0, 240));
+      current = current && typeof current === 'object' ? (current as { cause?: unknown }).cause : undefined;
+    }
+    return (messages.join(' <- ') || 'Unknown error').slice(0, 800);
   }
 
   private mergeLeaseWork(left: HeartbeatLeaseWork, right: HeartbeatLeaseWork): HeartbeatLeaseWork {

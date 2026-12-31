@@ -26,6 +26,14 @@ The system consists of two core components:
    - Captures the agent's outcome (DONE/BLOCKED/CONTINUE) and stores a cycle summary.
 5. The heartbeat graph's conditional edge decides whether to loop for another cycle or exit.
 
+## Agent container and capability parity
+
+Heartbeat keeps its dedicated graph and stable `heartbeat` thread identity, but each graph execution now enters the same container-backed owner API path as a normal chat turn. `BackendGraphWebSocketService.executeOwnerApiGraph` resolves the selected model provider, acquires the standard `AgentContainerLifecycle`, and runs the graph inside its runtime/provider transport scope. The lifecycle supplies the normal agent environment, including the Sulla CLI, the Files mount and Files actor, and provider-specific execution transport; Heartbeat is not run as an in-process-only agent or redirected to a special VM path.
+
+The fixed channel/thread identity gives Heartbeat the ordinary conversation persistence key and container reuse window. Runs reuse the live container while the standard idle policy keeps it open; after idle cleanup or restart, the normal lifecycle can recreate it against the same retained workspace. The Heartbeat definition uses container run location and the standard full agent tool set, including `ask_user_question` and `answer_decision`. Skills continue to use the normal `sulla skills/*` tools and the available-skill context supplied by `HeartbeatNode`.
+
+Provider choice remains owned by the existing Heartbeat resolver and preflight. Claude, Codex, Antigravity/Gemini, and other supported providers all use the same container lifecycle rather than a provider-specific bypass. A container start failure is recorded as that cycle's existing audit error; it does not add a hold or backoff, and the existing enabled/window/lease/interval behavior remains unchanged.
+
 ## Configuration
 
 The main heartbeat settings are:

@@ -8,7 +8,7 @@ import { SULLA_DESKTOP_CHANNEL_ID } from './ChatAgentRouting';
 import type { AgentGraphState } from '../nodes/Graph';
 
 export class AgentRunLocationResolver {
-  private static readonly vmOperatorChannels: ReadonlySet<string> = new Set([SULLA_DESKTOP_CHANNEL_ID, 'heartbeat', 'mobile-relay']);
+  private static readonly vmOperatorChannels: ReadonlySet<string> = new Set([SULLA_DESKTOP_CHANNEL_ID, 'mobile-relay']);
 
   constructor(private readonly normalize: (location: 'vm' | 'container') => 'vm' | 'container' = effectiveAgentRunLocation) {}
 

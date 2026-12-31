@@ -752,6 +752,8 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   }
   const llmLocal = false;
 
+  // Keep one chat-compatible identity across cycles so the normal container
+  // lifecycle can reuse this thread's provider homes and workspace.
   const threadId = HeartbeatThreadIdentity.THREAD_ID;
 
   const heartbeatTools = heartbeatResolution.deferred || heartbeatResolution.skipped || heartbeatResolution.failed
@@ -774,9 +776,10 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       waitingForUser:       false,
       isSubAgent:           false,
       subAgentDepth:        0,
+      isTrustedUser:        'trusted',
       llmModel,
       llmLocal,
-      options:              {},
+      options:              { abort: undefined },
       currentNodeId:        'input_handler',
       consecutiveSameNode:  0,
       iterations:           0,
