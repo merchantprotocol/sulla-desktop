@@ -4,16 +4,21 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { TailnetProvider, TailnetProviderStatus } from './TailnetProvider';
+import { DEFAULT_REMOTE_LOCAL_PORT } from '../../remoteWeb/RemoteAccessAuth';
 
 /** Keeps the embedded node's TCP Serve rule aligned with pairing/link listener lifetime. */
 export class MacLinkTailnetForward {
   private forwardedPort: number | null = null;
   private lastFailure = '';
+  private legacyPortCleared = false;
 
   constructor(private readonly tailnet: TailnetProvider) {}
 
-  async reconcile(active: boolean, port: number, status: TailnetProviderStatus): Promise<void> {
+  async reconcile(active: boolean, port: number, status: TailnetProviderStatus, legacyPort = DEFAULT_REMOTE_LOCAL_PORT): Promise<void> {
     if (status.mode !== 'built-in') return;
+    if (!this.legacyPortCleared && port !== legacyPort) {
+      this.legacyPortCleared = await this.remove(legacyPort);
+    }
     if (!active || status.state !== 'ok') {
       await this.remove(this.forwardedPort ?? port);
       return;
@@ -35,13 +40,15 @@ export class MacLinkTailnetForward {
     await this.remove(this.forwardedPort);
   }
 
-  private async remove(port: number): Promise<void> {
+  private async remove(port: number): Promise<boolean> {
     try {
       await this.configure(port, null);
       if (this.forwardedPort === port) this.forwardedPort = null;
       this.lastFailure = '';
+      return true;
     } catch (error) {
       this.logFailure(error);
+      return false;
     }
   }
 

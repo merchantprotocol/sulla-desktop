@@ -8,7 +8,7 @@ import net from 'node:net';
 import os from 'node:os';
 
 import type { RemoteAccessAuth } from '../../remoteWeb/RemoteAccessAuth';
-import { DEFAULT_REMOTE_LOCAL_PORT } from '../../remoteWeb/RemoteAccessAuth';
+import { DEFAULT_MAC_LINK_LOCAL_PORT, DEFAULT_REMOTE_LOCAL_PORT } from '../../remoteWeb/RemoteAccessAuth';
 import { MacLinkRegistry } from '../MacLinkRegistry';
 import type { LinkRoute, PeerDeviceId } from '../MacLinkContract';
 import type { PairedPeerRecord, PeerDirectory } from '../PeerDirectory';
@@ -114,6 +114,7 @@ export class MacPairingService implements ILanLinkSurface {
 
   async initialize(): Promise<void> {
     await this.auth.initialize();
+    await this.migrateLegacyPairingAddresses();
     await this.reconcileMacLinkListener();
   }
 
@@ -208,10 +209,29 @@ export class MacPairingService implements ILanLinkSurface {
       return;
     }
     const status = await this.tailnet.status();
-    await this.tailnetForward.reconcile(false, this.auth.getConfig().localPort, status);
+    const config = this.auth.getConfig();
+    await this.tailnetForward.reconcile(false, config.macLinkPort ?? DEFAULT_MAC_LINK_LOCAL_PORT, status, config.localPort);
     this.macLinkListenerPort = undefined;
     this.syncLanDiscovery(false);
     await this.coordinator.stopMacLinkListener();
+  }
+
+  private async migrateLegacyPairingAddresses(): Promise<void> {
+    // Earlier Mac-Link builds stored direct endpoints on the PWA's default 6125 port.
+    const linkPort = DEFAULT_MAC_LINK_LOCAL_PORT;
+    for (const peer of this.directory.list()) {
+      let changed = false;
+      const addresses = peer.addresses.map(address => {
+        try {
+          const parsed = new URL(address);
+          if (parsed.port !== String(DEFAULT_REMOTE_LOCAL_PORT)) return address;
+          parsed.port = String(linkPort);
+          changed = true;
+          return parsed.origin;
+        } catch { return address }
+      });
+      if (changed) await this.directory.update(peer.deviceId, { addresses });
+    }
   }
 
   private async ensureMacLinkListener(): Promise<{ port: number; status: TailnetProviderStatus }> {
@@ -219,7 +239,7 @@ export class MacPairingService implements ILanLinkSurface {
     const includeTailnetInterfaces = status.mode === 'system';
     const port = await this.coordinator.ensureMacLinkListener(includeTailnetInterfaces, this.networkTrusted);
     const active = this.auth.hasActiveMacPairing() || this.directory.list().some(peer => peer.revokedAt === undefined);
-    await this.tailnetForward.reconcile(active, port, status);
+    await this.tailnetForward.reconcile(active, port, status, this.auth.getConfig().localPort);
     this.macLinkListenerPort = port;
     this.syncLanDiscovery(true);
     return { port, status };
@@ -694,7 +714,7 @@ export class MacPairingService implements ILanLinkSurface {
     if (host.endsWith('.ts.net')) return null;
     const tailnet = this.isTailscaleIp(host);
     if (portText !== null && !/^\d{1,5}$/.test(portText)) return null;
-    const port = portText === null ? DEFAULT_REMOTE_LOCAL_PORT : Number(portText);
+    const port = portText === null ? (this.auth.getConfig().macLinkPort ?? DEFAULT_MAC_LINK_LOCAL_PORT) : Number(portText);
     if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
     const urlHost = family === 6 ? `[${host}]` : host;
     let url: URL;

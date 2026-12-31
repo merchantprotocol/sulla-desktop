@@ -110,7 +110,7 @@ export class RemoteAccessServer {
   }
 
   async startMacPairingListener(port: number, includeTailnetInterfaces = true, includeLanInterfaces = false): Promise<number> {
-    if (this.macPairingServer && this.macPairingPort !== null &&
+    if (this.macPairingServer && this.macPairingPort === port &&
         this.macPairingIncludesTailnetInterfaces === includeTailnetInterfaces &&
         this.macPairingIncludesLanInterfaces === includeLanInterfaces) return this.macPairingPort;
     if (this.macPairingServer) await this.stopMacPairingListener();
