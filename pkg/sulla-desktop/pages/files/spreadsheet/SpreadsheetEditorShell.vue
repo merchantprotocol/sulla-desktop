@@ -239,6 +239,7 @@ import { registerBrowserTabCloseGuard } from '@pkg/composables/useBrowserTabs';
 import { SpreadsheetEditorController } from './SpreadsheetEditorController';
 import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvider';
 import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
+import { WorkbookSheetDatabaseOpener } from '@pkg/shared/spreadsheet/database/WorkbookSheetDatabaseOpener';
 import SheetDatabaseGridPanel from './database/SheetDatabaseGridPanel.vue';
 import SheetDatabaseViewBar from './views/SheetDatabaseViewBar.vue';
 import SheetDatabaseRowCard from './database/SheetDatabaseRowCard.vue';
@@ -303,7 +304,7 @@ const state = ref<SpreadsheetEditorSnapshot>({
 let unregisterCloseGuard:(() => void) | undefined;
 let resizeObserver:ResizeObserver | undefined;
 let toastTimer:number | undefined;
-const databaseProvider = new SheetDatabaseProvider();
+const databaseProvider = new SheetDatabaseProvider(new WorkbookSheetDatabaseOpener());
 const databaseActorProvider = new SheetDatabaseActorProvider(async () => {
   try {
     const [account, savedName] = await Promise.all([
