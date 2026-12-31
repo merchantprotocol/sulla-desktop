@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <div class="rich-toolbar-scroll">
+  <div class="rich-toolbar-scroll" :class="{'menu-open':headingOpen||moreOpen}">
     <div class="rich-toolbar" role="toolbar" aria-label="Formatting">
       <template v-if="!sourceMode">
       <button class="rich-tool" type="button" title="Undo · ⌘Z" aria-label="Undo" :disabled="disabled || !canUndo" @mousedown.prevent @click="emit('command','undo')">
@@ -94,8 +94,9 @@ function chooseOverflow(command:RichToolbarCommand){moreOpen.value=false;emit('c
 </script>
 
 <style scoped>
-.rich-toolbar-scroll{position:sticky;top:52px;z-index:9;padding:0 22px 8px;background:var(--editor-paper,var(--bg-page));overflow-x:auto;scrollbar-width:thin}
-.rich-toolbar{display:flex;align-items:center;gap:2px;width:max-content;min-width:min(100%,820px);max-width:820px;margin:0 auto;padding:4px;border:1px solid var(--editor-line,var(--border-default));border-radius:12px;background:var(--editor-card,var(--bg-surface));box-shadow:var(--shadow-sm,0 1px 2px rgba(0,0,0,.05));}
+.rich-toolbar-scroll{position:sticky;top:52px;z-index:9;width:100%;container-type:inline-size;padding:6px 0 8px;background:var(--editor-card,var(--bg-surface));overflow:visible}
+.rich-toolbar-scroll.menu-open{z-index:40}
+.rich-toolbar{display:flex;align-items:center;gap:2px;width:100%;min-width:0;max-width:820px;box-sizing:border-box;margin:0 auto;padding:4px;border:1px solid var(--editor-line,var(--border-default));border-radius:12px;background:var(--editor-card,var(--bg-surface));box-shadow:var(--shadow-sm,0 1px 2px rgba(0,0,0,.05));}
 .rich-tool{position:relative;display:grid;place-items:center;flex:none;min-width:30px;height:30px;padding:0 6px;border:0;border-radius:8px;background:transparent;color:var(--editor-muted,var(--text-secondary));cursor:pointer;transition:background 120ms ease,color 120ms ease,transform 120ms ease}
 .rich-tool svg,.rich-source-toggle svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
 .rich-tool:hover:not(:disabled),.rich-source-toggle:hover:not(:disabled){background:var(--bg-hover,rgba(0,0,0,.04));color:var(--editor-text,var(--text-primary))}
@@ -115,20 +116,22 @@ function chooseOverflow(command:RichToolbarCommand){moreOpen.value=false;emit('c
 .rich-switch{position:relative;width:26px;height:16px;border-radius:999px;background:var(--border-strong,#cbd5e1);transition:background 160ms ease}
 .rich-switch::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform 200ms cubic-bezier(.16,1,.3,1)}
 .rich-source-toggle[aria-pressed=true] .rich-switch{background:var(--editor-accent,var(--accent-primary))}.rich-source-toggle[aria-pressed=true] .rich-switch::after{transform:translateX(10px)}
-.rich-source-mode{display:flex;align-items:center;gap:8px;padding:0 8px;color:var(--editor-muted,var(--text-secondary));font-size:12.5px;white-space:nowrap}.rich-pill{padding:1px 8px;border:1px solid var(--editor-line,var(--border-default));border-radius:999px;color:var(--editor-muted,var(--text-secondary));font-size:11.5px}
+.rich-source-mode{display:flex;align-items:center;gap:8px;min-width:0;overflow:hidden;padding:0 8px;color:var(--editor-muted,var(--text-secondary));font-size:12.5px;white-space:nowrap}.rich-source-mode>span:last-child{overflow:hidden;text-overflow:ellipsis}.rich-pill{flex:none;padding:1px 8px;border:1px solid var(--editor-line,var(--border-default));border-radius:999px;color:var(--editor-muted,var(--text-secondary));font-size:11.5px}
 .rich-more-wrap{position:relative;display:none;flex:none}
 .rich-more-menu{left:auto;right:0;min-width:170px}
 .rich-more-menu button[aria-pressed=true]{background:var(--editor-accent-soft,var(--bg-info));color:var(--editor-accent,var(--accent-primary-hover))}
-@media(max-width:640px){
-  .rich-toolbar-scroll{top:48px;padding:0 10px 8px;overflow:visible}
-  .rich-toolbar{width:100%;min-width:0;max-width:100%;margin:0;box-sizing:border-box}
+@container (max-width: 790px) {
+  .rich-ov,.rich-ov-sep{display:none}
+  .rich-more-wrap{display:block}
+}
+@media (max-width: 640px) {
+  .rich-toolbar-scroll{top:48px;padding:6px 0 8px;background:var(--editor-paper,var(--bg-page));overflow:visible}
+  .rich-toolbar{max-width:100%;margin:0}
   .rich-ov,.rich-ov-sep{display:none}
   .rich-more-wrap{display:block}
   .rich-style{width:auto;min-width:0;gap:4px}
   .rich-source-toggle>span{display:none}
   .rich-source-toggle{padding:0 8px;margin-left:auto}
   .rich-source-toggle[aria-pressed=true]{background:var(--editor-accent-soft,var(--bg-info));color:var(--editor-accent,var(--accent-primary-hover))}
-  .rich-source-mode{min-width:0;overflow:hidden}
-  .rich-source-mode>span:last-child{overflow:hidden;text-overflow:ellipsis}
 }
 </style>

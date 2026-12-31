@@ -8,7 +8,7 @@
   <section class="code-area">
     <div v-if="validationIssue" class="code-validation-warning" role="alert" :title="validationIssue.message">
       <span class="warning-icon" aria-hidden="true">!</span>
-      <span><b>Invalid {{ validationIssue.kind }}</b> · {{ validationIssue.line }}:{{ validationIssue.column }}</span>
+      <span class="validation-location"><b>Invalid {{ validationIssue.kind }}</b> · {{ validationIssue.line }}:{{ validationIssue.column }}</span>
       <span class="validation-detail">{{ validationIssue.message }}</span>
     </div>
     <div ref="host" class="code-editor-host" />
@@ -162,5 +162,6 @@ defineExpose({ flushPendingSnapshot });
 .code-editor-host :deep(.cm-content){padding:14px 0 48px}
 .code-validation-warning{display:flex;align-items:center;gap:8px;min-height:34px;padding:6px 10px;border:1px solid var(--border-error);border-radius:8px;background:var(--bg-error);color:var(--status-error);font-size:12px}
 .warning-icon{display:grid;width:16px;height:16px;flex:none;place-items:center;border:1px solid currentColor;border-radius:50%;font-size:11px;font-weight:700}
+.validation-location{flex:none;white-space:nowrap}
 .validation-detail{min-width:0;overflow:hidden;color:var(--text-secondary);text-overflow:ellipsis;white-space:nowrap}
 </style>
