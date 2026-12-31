@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Cross-story holder id unification (epic #4703 R1 fix, PR #4725): a job's foreground leases interoperate
 // across desktop_tabs, spawn_agent / promote_to_tab and BrowserTabForegroundPolicy. Since QA path #5040
-// desktop_tabs identifies callers per task (jobId#taskIndex).
+// tab custody (close/list/read) is per task (jobId#taskIndex) while the foreground lease stays per job (#5047).
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
@@ -44,15 +44,15 @@ function setup() {
 
 // Story: an agent job that borrows the screen through focus_tab gives it back automatically when it returns, and can keep using its own foreground slot
 // Asked: 2026-12-28 · Source: epic #4703 R1 review fixes (PR #4725), Jonathon chat Dec 28; identity is per task (jobId#taskIndex) since QA path #5040
-// Catches: a task's focus_tab lease surviving the task's return, or a job's own slot (taken via spawn/browser tab) refused as cap_reached/not_holder
-describe('desktop_tabs holder id is the job task', () => {
+// Catches: focus_tab leasing under "job#0" so job return never frees it, or a job's own slot (taken via spawn/browser tab) refused as cap_reached/not_holder
+describe('desktop_tabs foreground lease holder is the job, custody is the task', () => {
   const state = { jobId: 'job-42', taskIndex: 0, threadId: 't-1' };
 
-  it('focus_tab leases under the job task id, so the task return/stop release frees it', async() => {
+  it('focus_tab leases under the job id, so the job return/stop release frees it, and the task\'s surfaces close', async() => {
     const { lease, worker } = setup();
     const result = await worker('focus_tab', state).validatedCall({ tabId: 't-a', reason: REASON });
     expect(result.successBoolean).toBe(true);
-    expect(lease.active()?.holderId).toBe('job-42#0');
+    expect(lease.active()?.holderId).toBe('job-42');
     const send = vi.fn(() => true);
     new AgentChatTabCloser(send, () => lease).closeTask({ jobId: 'job-42', visibility: 'hidden', tasks: [{ threadId: 't-1' }] } as any, 0, 'returned');
     expect(lease.active()).toBeNull();
@@ -65,8 +65,8 @@ describe('desktop_tabs holder id is the job task', () => {
     const { lease, worker } = setup();
     lease.request({ holderId: 'job-42', tabId: 'job-42', reason: REASON });
     const focused = await worker('focus_tab', state).validatedCall({ tabId: 't-a', reason: REASON });
-    expect(focused.successBoolean, JSON.stringify(focused)).toBe(true);
-    expect(lease.active()).toMatchObject({ tabId: 't-a' });
+    expect(focused.successBoolean).toBe(true);
+    expect(lease.active()).toMatchObject({ holderId: 'job-42', tabId: 't-a' });
     const restored = await worker('restore_active_tab', state).validatedCall({});
     expect(restored.successBoolean).toBe(true);
     expect(lease.active()).toBeNull();
