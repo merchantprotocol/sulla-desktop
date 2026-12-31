@@ -15,7 +15,10 @@ import { AgentLifecycleLivenessVerifier, ContainerOwnershipReleasePolicy, type L
 import { CapabilityRevocationDetector, CapabilityRevocationStreamObserver } from './CapabilityRevocationDetector';
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
 import { AgentContainerEventStream, GuestDockerEventSource, type AgentContainerGoneDetail } from './AgentContainerEventStream';
-import type { AgentContainerExecTarget } from './AgentContainerExecTarget';
+import { AgentContainerExecArgs, type AgentContainerExecTarget } from './AgentContainerExecTarget';
+import { AgentContainerCliSelfCheck, BackgroundAgentContainerCliSelfCheck } from './AgentContainerCliSelfCheck';
+import { StalledWorkBlockerReporter } from './StalledWorkBlockerReporter';
+import { AgentSessionDirectory } from './AgentSessionDirectory';
 import { agentExecutionReadiness } from './AgentExecutionReadiness';
 import { AgentRuntimeWorkloads } from './AgentRuntimeWorkloads';
 import { BranchWriterBusyError, SharedWorkspaceSessionBusyError } from './workspaces/SharedWorkspaceErrors';
@@ -46,7 +49,7 @@ import {
 } from './AgentContainerWorkspacePolicy';
 import { AgentContainerAlreadyRunningError, AgentContainerNameGenerator, AgentContainerWorkspaceRecovery, type RetainedAgentContainer } from './AgentContainerWorkspaceRecovery';
 import { probeAgentMcpHost, retryIdempotent, StartCancellationPolicy, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
-import { currentAgentContainerRuntime, registerAgentContainerRuntime, withAgentContainerRuntime, type AgentContainerRuntimeBinding, type AgentContainerRuntimeSupervisor } from './AgentContainerRuntimeRegistry';
+import { agentContainerRuntimeRegistry, currentAgentContainerRuntime, registerAgentContainerRuntime, withAgentContainerRuntime, type AgentContainerRuntimeBinding, type AgentContainerRuntimeSupervisor } from './AgentContainerRuntimeRegistry';
 import { assertWorkspacePath, CONTAINER_PROVIDER_FILES_PATH, ContainerProviderFileTransport } from './ContainerProviderFileTransport';
 import { buildContainerProviderKillScript } from './containerProviderKill';
 import {
@@ -81,7 +84,8 @@ import { AntigravityDirectAuthService } from '../languagemodels/AntigravityDirec
 import { ANTIGRAVITY_CONTAINER_BIN, ANTIGRAVITY_CONTAINER_BIN_DIR, ANTIGRAVITY_CONTAINER_GEMINI_DIR } from '../languagemodels/antigravityCliConfig';
 import { ContainerLifecycleLostError, isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { providerSessionStore } from '../languagemodels/providerSessionStore';
-import { ProviderBridgeLeasePool } from './ProviderBridgeLeasePool';
+import { ClaudeCodeVaultNotConnectedError, ProviderBridgeLeasePool, type ProviderBridgeLeasePurpose } from './ProviderBridgeLeasePool';
+import { AgentContainerClaudeCliShim } from './AgentContainerClaudeCliShim';
 import { AgentLaunchDiskPressureNotice } from './AgentLaunchDiskPressureNotice';
 import { claudeCredentialResolver } from '../languagemodels/credentials/ClaudeCredentialResolver';
 import { vaultBrokerFailure } from '../languagemodels/failures';
@@ -1307,10 +1311,14 @@ interface ContainerProviderTransportOptions {
   containerName: string;
   workspacePath: string;
   secretDir:     string;
+  containerPath?: string;
+  bridgeEndpoint: string;
   /** In-container path of `secretDir`; default the per-container mount. */
   secretMountPath?: string;
   /** Shared-workspace session env (HOME, provider homes, tmp, session dir); passed as `docker exec --env` before the command's own env. */
   sessionEnv?:   Readonly<Record<string, string>>;
+  /** Runs in front of the provider command inside the container (AgentSessionDirectory.DROP_ENV). */
+  commandPrefix?: readonly string[];
   files:         ContainerProviderFileTransport;
   identity:      GuestRuntimeIdentity;
   bridgeFor(provider: ProviderName, launchModel?: string): Promise<ProviderCliBridgeLease>;
@@ -1419,8 +1427,16 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
       }
       environment[key] = value;
     }
+    if (this.options.bridgeEndpoint) environment[AgentContainerClaudeCliShim.BRIDGE_URL_ENV] = this.options.bridgeEndpoint;
+    if (this.options.secretMountPath) {
+      environment.PATH = AgentContainerClaudeCliShim.pathWithShim(
+        this.options.secretMountPath,
+        environment.PATH ?? this.options.sessionEnv?.PATH ?? this.options.containerPath,
+      );
+    }
     args.push(
       this.options.containerName,
+      ...(this.options.commandPrefix ?? []),
       '/bin/sh', '-c', [
         'set -eu',
         'IFS= read -r encoded_env',
@@ -1571,7 +1587,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
       const mcpUrl = agentContainerRelayUrl(getMCPServerHost().getVmReachableUrl());
       const ref = crypto.randomUUID();
       const configName = `mcp-${ ref }.json`;
-      const target = `${ this.options.secretMountPath ?? '/run/secrets/sulla-agent' }/${ configName }`;
+      const target = `${ this.options.secretMountPath ?? AgentSessionDirectory.DEFAULT }/${ configName }`;
       const payload = JSON.stringify({
         mcpServers: {
           // Claude expands ${VAR} references in MCP headers at process start.
@@ -1860,7 +1876,9 @@ export async function createAgentContainerLifecycle(
   let closeLifecycle: ((reason?: string, caller?: string) => Promise<AgentContainerCleanupReceipt>) | undefined;
   let workspacePath: string | undefined;
   let unregisterRuntime: (() => void) | undefined;
+  let unregisterProviderBridgePool: (() => void) | undefined;
   let providerBridges: ProviderBridgeLeasePool | undefined;
+  const claudeCliShim = new AgentContainerClaudeCliShim((args, input) => runGuest(args, input));
   const providerBridgeRefs = new Set<string>();
   const providerBridgeAuth = new Map<string, { integration: string; account: string; mode?: string }>();
   let toolSession: ReturnType<ReturnType<typeof getMCPServerHost>['registerSession']> | undefined;
@@ -2103,6 +2121,13 @@ export async function createAgentContainerLifecycle(
     });
     // Lifecycle-bound: no idle TTL, ended only by toolSession.revoke() on close or gone.
     toolSession = getMCPServerHost().registerLifecycleSession(run.state, toolBinding, version);
+    const mcpUrl = new URL(agentContainerRelayUrl(getMCPServerHost().getVmReachableUrl()));
+    const claudeBridgeUrl = mcpUrl.href.replace(/\/mcp$/, '/claude-code-bridge');
+    if (claudeBridgeUrl === mcpUrl.href) throw new Error('Agent container MCP endpoint is invalid');
+    const containerSecretMountPath = sharedJoin
+      ? sharedJoin.session.secretMountPath(capabilityJti)
+      : AgentContainerClaudeCliShim.SESSION_MOUNT_PATH;
+    const containerCliEnvironment = claudeCliShim.containerEnvironment(cliSettings.env, containerSecretMountPath, claudeBridgeUrl);
     const persistence = launchPersistence;
     const stableKey = persistence?.hash;
     const dirsTask = phase('dirs', async() => {
@@ -2183,6 +2208,10 @@ export async function createAgentContainerLifecycle(
     const antigravityBinDir = antigravityCliResult.value;
     providerFiles = providerFilesResult.value;
     secretDir = secretsResult.value;
+    // Nested `claude` runs are optional: a failed launcher install must not block the agent itself.
+    await claudeCliShim.install(secretDir, identity).catch(() => {
+      log.warn('[AgentContainer] Claude CLI launcher install failed; nested claude runs will use the plain CLI');
+    });
     workspacePath = dirs.workspace;
     const conversationId = metadata.threadId ?? '__default__';
     const hasStoredProviderSession = await new ProviderWorkspaceSessionDetector(providerSessionStore)
@@ -2221,13 +2250,14 @@ export async function createAgentContainerLifecycle(
         secretMountPath: sharedJoin.session.secretMountPath(capabilityJti),
         provider:        run.provider,
         model:           run.model,
-        egressEnv:       { ...egress.env, ...cliSettings.env },
+        egressEnv:       { ...egress.env, ...containerCliEnvironment },
       })
       : undefined;
     const sharedExec: AgentContainerExecTarget | undefined = sharedJoin && sharedSessionEnv
       ? { container: sharedJoin.session.containerName, workdir: sharedJoin.worktree.path, env: sharedSessionEnv }
       : undefined;
-    const binding: AgentContainerRuntimeBinding = { ...toolBinding, workspacePath, ...(sharedExec ? { exec: sharedExec } : {}) };
+    const dropSessionDirEnv = AgentSessionDirectory.namesDefault(retainedContainer?.details?.Config?.Env);
+    const binding: AgentContainerRuntimeBinding = { ...toolBinding, workspacePath, ...(sharedExec ? { exec: sharedExec } : {}), ...(dropSessionDirEnv ? { dropSessionDirEnv } : {}) };
     // Hold the shared CLI cache lease from the version check until the
     // container exists; its mounts then protect the versions it uses.
     cliAdmission = cliCache ? await cliCache.fence.admit(cliSettings.pinned.length, launchSignal) : undefined;
@@ -2244,14 +2274,14 @@ export async function createAgentContainerLifecycle(
     }
     const binds = isSubconsciousWriter
       ? [
-        `${ secretDir }:/run/secrets/sulla-agent:ro`,
+        `${ secretDir }:${ AgentSessionDirectory.DEFAULT }:ro`,
         providerFiles.bindMount,
         ...(antigravityBinDir ? [`${ antigravityBinDir }:${ ANTIGRAVITY_CONTAINER_BIN_DIR }:ro`] : []),
         ...egress.binds,
         ...cliSettings.binds,
       ]
       : [
-        `${ secretDir }:/run/secrets/sulla-agent:ro`,
+        `${ secretDir }:${ AgentSessionDirectory.DEFAULT }:ro`,
         providerFiles.bindMount,
         `${ memorySeedPath }:/opt/sulla-memory-seed:ro`,
         ...(antigravityBinDir ? [`${ antigravityBinDir }:${ ANTIGRAVITY_CONTAINER_BIN_DIR }:ro`] : []),
@@ -2309,7 +2339,7 @@ export async function createAgentContainerLifecycle(
           SULLA_AGENT_PROVIDER: run.provider,
           SULLA_AGENT_MODEL:    run.model ?? '',
           ...egress.env,
-          ...cliSettings.env,
+          ...containerCliEnvironment,
         },
         binds,
         network:     AGENT_NETWORK,
@@ -2386,6 +2416,14 @@ export async function createAgentContainerLifecycle(
       launchedContainerStartedAt = sharedDetails?.State?.StartedAt;
       containerStarted = true;
     }
+    await claudeCliShim.installLoginProfile(
+      containerName,
+      sharedJoin?.session.homeDir ?? '/home/sulla',
+      containerSecretMountPath,
+      identity,
+    ).catch(() => {
+      log.warn('[AgentContainer] Claude login profile install failed; login shells may not find the nested Claude launcher');
+    });
     await launchGate?.release();
     launchGate = undefined;
     if (workspaceRecoveryNotice) {
@@ -2394,7 +2432,6 @@ export async function createAgentContainerLifecycle(
     log.info(sharedJoin
       ? `[AgentContainer] ${ sharedJoin.session.sessionId } joined ${ containerName } at ${ sharedJoin.worktree.path }`
       : `[AgentContainer] ${ containerName } started on network ${ AGENT_NETWORK }`);
-    const mcpUrl = new URL(agentContainerRelayUrl(getMCPServerHost().getVmReachableUrl()));
     // Shared: the probe is the session's first exec in its worktree (W2's "first docker exec --workdir").
     const probeMcp = () => preparation.guestExec([
       'docker', 'exec', ...(sharedJoin ? ['--workdir', sharedJoin.worktree.path] : []), containerName, 'curl', '--fail', '--silent', '--show-error', '--max-time', '2',
@@ -2417,13 +2454,30 @@ export async function createAgentContainerLifecycle(
     }
     firstRunTrace('chat', 'agent container started', { provider: run.provider, ...phaseMs, totalMs: Date.now() - launchStartedAt });
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
+    try {
+      new BackgroundAgentContainerCliSelfCheck(
+        new AgentContainerCliSelfCheck(preparation.guestExec),
+        new StalledWorkBlockerReporter(),
+        message => log.warn(message),
+      ).start({
+        dockerExecArgs: () => new AgentContainerExecArgs().dockerExecArgs(binding),
+        secrets: [toolSession!.id],
+        signal: lifecycleAbort.signal,
+        threadId: metadata.threadId,
+        containerName,
+        jobId: run.jobId,
+        taskIndex: run.taskIndex,
+      });
+    } catch {
+      log.warn(`[AgentContainer] ${ containerName } could not start background CLI self-check`);
+    }
     const abortGraph = (reason: string) => {
       log.warn(`[AgentContainer] ${ containerName } failed: ${ reason }`);
       const graphAbort = run.state.metadata.options?.abort as { abort?: () => void } | undefined;
       try { graphAbort?.abort?.() } catch { /* graph is already unwinding */ }
       lifecycleAbort.abort();
     };
-    const createBridge = (provider: ProviderName, _pinnedModel: string | undefined): Promise<ProviderCliBridgeLease> => {
+    const createBridge = (provider: ProviderName, _pinnedModel: string | undefined, purpose: ProviderBridgeLeasePurpose): Promise<ProviderCliBridgeLease> => {
       return (async() => {
         if (provider === 'antigravity') {
           const { antigravityProfileAccountId } = await import('../languagemodels/antigravityProfile');
@@ -2453,7 +2507,22 @@ export async function createAgentContainerLifecycle(
           // stored token per request; it is not exposed as metadata, so no
           // Desktop-side metadata pre-check here (regression from #1843).
         } else {
-          const credential = await claudeCredentialResolver.resolve();
+          let credential;
+          try {
+            credential = await claudeCredentialResolver.resolve({
+              ...(purpose === 'container-shell-claude' ? { strictMetadata: true } : {}),
+            });
+          } catch (error) {
+            if (purpose === 'container-shell-claude' &&
+                (error as Error)?.message === 'No local vault account is configured for claude-code') {
+              throw new ClaudeCodeVaultNotConnectedError();
+            }
+            throw error;
+          }
+          if (purpose === 'container-shell-claude' &&
+              (credential.kind === 'none' || credential.source !== 'vault-broker' || !credential.accountId)) {
+            throw new ClaudeCodeVaultNotConnectedError();
+          }
           if (credential.kind !== 'none' && credential.accountId) {
             integrationId = 'claude-code';
             accountId = credential.accountId;
@@ -2523,7 +2592,7 @@ export async function createAgentContainerLifecycle(
           // Codex runs on a ChatGPT OAuth session; refresh it in the vault
           // before it expires instead of letting the upstream call 401.
           logTiming:      message => perf.info(message),
-          beforeUpstream: integrationId === 'codex'
+          beforeUpstream: integrationId === 'codex' || (integrationId === 'claude-code' && authMode === 'oauth')
             ? async() => {
               const { getOAuthService } = await import('./OAuthService');
               await getOAuthService().ensureVaultTokenFresh(integrationId, accountId);
@@ -2544,14 +2613,17 @@ export async function createAgentContainerLifecycle(
       create:      createBridge,
     });
     providerBridges = bridgePool;
+    unregisterProviderBridgePool = agentContainerRuntimeRegistry.registerProviderBridgePool(binding, bridgePool, claudeBridgeUrl);
     const bridgeFor = (provider: ProviderName, launchModel?: string): Promise<ProviderCliBridgeLease> => bridgePool.lease(provider, launchModel);
     const providerTransport = new ContainerProviderExecutionTransport({
       containerName,
       workspacePath:  providerWorkspace,
       secretDir,
-      ...(sharedJoin && sharedSessionEnv
-        ? { secretMountPath: sharedJoin.session.secretMountPath(capabilityJti), sessionEnv: sharedSessionEnv }
-        : {}),
+      containerPath: containerCliEnvironment.PATH,
+      bridgeEndpoint: claudeBridgeUrl,
+      secretMountPath: containerSecretMountPath,
+      ...(sharedJoin && sharedSessionEnv ? { sessionEnv: sharedSessionEnv } : {}),
+      ...(dropSessionDirEnv ? { commandPrefix: AgentSessionDirectory.DROP_ENV } : {}),
       files:          providerFiles,
       identity,
       bridgeFor,
@@ -2586,6 +2658,8 @@ export async function createAgentContainerLifecycle(
         lifecycleAbort.abort();
         void capabilityHold?.release();
         unwatchContainer?.();
+        unregisterProviderBridgePool?.();
+        unregisterProviderBridgePool = undefined;
         unregisterRuntime?.();
         unregisterRuntime = undefined;
         toolSession?.revoke();
@@ -2668,6 +2742,8 @@ export async function createAgentContainerLifecycle(
     lifecycleAbort.abort();
     void capabilityHold?.release();
     unwatchContainer?.();
+    unregisterProviderBridgePool?.();
+    unregisterProviderBridgePool = undefined;
     unregisterRuntime?.();
     toolSession?.revoke();
     await leases?.close();

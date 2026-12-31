@@ -7,6 +7,8 @@ import { createHash } from 'node:crypto';
 
 import type { App, Event as ElectronEvent, Session, WebContents, WebPreferences } from 'electron';
 
+import { INTEGRATION_PANEL_DATA_URL_MARKER } from '@pkg/shared/integrationPanelGuest';
+
 interface InlineHtmlPreviewSessionPolicyLogger {
   warn(message: string): void;
 }
@@ -47,15 +49,17 @@ const USER_GESTURE_WINDOW_MS = 1_000;
 export interface GuestSessionPolicyOptions {
   /** Prefix for log lines. */
   readonly label:   string;
-  readonly content: 'html-preview' | 'public-web';
+  readonly content: 'html-preview' | 'public-web' | 'integration-panel';
 }
 
-/** Main-process security policy for one dedicated, in-memory chat guest session. */
+/** Main-process security policy for one dedicated, in-memory HTML guest session. */
 export class InlineHtmlPreviewSessionPolicy {
   /** The inline chat HTML preview partition (the default; unchanged behavior). */
   static readonly HTML_PREVIEW: GuestSessionPolicyOptions = { label: 'InlineHtmlPreview', content: 'html-preview' };
   /** The chat pane's web browser partition. */
   static readonly PUBLIC_WEB: GuestSessionPolicyOptions = { label: 'ChatPaneWeb', content: 'public-web' };
+  /** Marketplace integration-panel documents in a dedicated, network-denied guest. */
+  static readonly INTEGRATION_PANEL: GuestSessionPolicyOptions = { label: 'IntegrationPanel', content: 'integration-panel' };
 
   private readonly blockedNetworks = new BlockList();
   private readonly recentLinkOpens: number[] = [];
@@ -174,8 +178,13 @@ export class InlineHtmlPreviewSessionPolicy {
     return this.options.content === 'public-web';
   }
 
+  private get isIntegrationPanel(): boolean {
+    return this.options.content === 'integration-panel';
+  }
+
   private isAllowedInitialSource(source: string): boolean {
     if (this.isPublicWeb) return source === 'about:blank' || this.isPublicWebUrl(source);
+    if (this.isIntegrationPanel) return this.isIntegrationPanelDataUrl(source);
     if (this.isPreviewDataUrl(source)) return true;
     return this.isAllowedPreviewUrl(source);
   }
@@ -185,12 +194,29 @@ export class InlineHtmlPreviewSessionPolicy {
   }
 
   private isPreviewIntentSource(source: string): boolean {
-    return this.isPreviewDataUrl(source)
+    if (this.isIntegrationPanel) return this.isIntegrationPanelDataUrl(source);
+    return (this.isPreviewDataUrl(source) && !this.isIntegrationPanelDataUrl(source))
       || /^sulla-files-preview:/i.test(source);
+  }
+
+  private isIntegrationPanelDataUrl(source: string): boolean {
+    return /^data:text\/html(?:[;,]|$)/i.test(source) && source.endsWith(INTEGRATION_PANEL_DATA_URL_MARKER);
   }
 
   private protectPreviewContents(contents: WebContents): void {
     contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    if (this.isIntegrationPanel) {
+      contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      contents.on('will-navigate', (event, url) => {
+        if (this.consumeInitialDataUrl(url)) return;
+        event.preventDefault();
+      });
+      contents.on('will-redirect', event => event.preventDefault());
+      contents.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+        if (isMainFrame && !isInPlace && !this.isIntegrationPanelDataUrl(url)) contents.stop();
+      });
+      return;
+    }
     contents.on('input-event', (_event, input) => {
       if (input.type === 'mouseUp' || input.type === 'keyDown') this.recentUserInputAt.set(contents, this.now());
     });
@@ -290,6 +316,8 @@ export class InlineHtmlPreviewSessionPolicy {
   private async shouldBlockRequest(candidate: string): Promise<boolean> {
     let url: URL;
     try { url = new URL(candidate) } catch { return true }
+
+    if (this.isIntegrationPanel) return url.protocol !== 'data:';
 
     if (url.protocol === 'app:' || url.protocol === 'file:') return true;
     if (url.protocol === 'sulla-files-preview:') return this.isPublicWeb || !this.isAllowedCapabilityOrigin(url);

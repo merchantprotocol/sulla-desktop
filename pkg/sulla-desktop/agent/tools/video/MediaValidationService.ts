@@ -9,9 +9,9 @@ import { ProbeService, type MediaProbe } from './ProbeService';
 export class MediaValidationService {
   constructor(private readonly files = new MediaOutputService(), private readonly probes = new ProbeService()) {}
 
-  async media(input: unknown, label = 'input', expected?: 'video' | 'audio'): Promise<{ path: string; probe: MediaProbe }> {
+  async media(input: unknown, label = 'input', expected?: 'video' | 'audio', signal?: AbortSignal): Promise<{ path: string; probe: MediaProbe }> {
     const file = await this.files.validateInput(input, label);
-    const probe = await this.probes.inspect(file, false);
+    const probe = await this.probes.inspect(file, false, signal);
     if (expected && !probe.streams.some(stream => stream.type === expected)) {
       throw new Error(`${ label } has no ${ expected } stream: ${ file }`);
     }

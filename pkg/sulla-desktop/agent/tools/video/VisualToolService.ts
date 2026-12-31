@@ -3,14 +3,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { randomUUID } from 'node:crypto';
+import path from 'node:path/posix';
+import { BackgroundOutputLock } from './BackgroundOutputLock';
 import { MediaOutputService } from './MediaOutputService';
 import { MediaProcessRunner } from './MediaProcessRunner';
 import { MediaResultService } from './MediaResultService';
 import { MediaToolchain } from './MediaToolchain';
 import { MediaValidationService } from './MediaValidationService';
+import { BackgroundRemovalPreflight } from './BackgroundRemovalPreflight';
 import { ProbeService } from './ProbeService';
 import { SubtitleBuilder } from './SubtitleBuilder';
 import { TranscriptService, type TranscriptData } from './TranscriptService';
+import type { MediaFileIdentity } from './ContainerMediaFileSystem';
 
 interface CaptionLayout { forceStyle: string; fontPixels: number; marginPixels: number; maxCharsPerLine: number }
 interface OverlayItem { type: string; text?: string; subtext?: string; image?: string; start: number; end: number; position?: string | { x?: number; y?: number }; style?: Record<string, unknown>; duration?: number }
@@ -25,7 +30,13 @@ export class VisualToolService {
     private readonly results = new MediaResultService(),
     private readonly transcripts = new TranscriptService(),
     private readonly subtitles = new SubtitleBuilder(),
-  ) {}
+    private readonly backgroundPreflight = new BackgroundRemovalPreflight(),
+    backgroundOutputLock?: BackgroundOutputLock,
+  ) {
+    this.backgroundOutputLock = backgroundOutputLock ?? new BackgroundOutputLock(files);
+  }
+
+  private readonly backgroundOutputLock: BackgroundOutputLock;
 
   async reframe(input: string, options: { aspect?: string; width?: number; height?: number; focus?: string | { x: number; y: number }; punchIn?: Array<{ start: number; end: number; zoom: number }>; output?: string } = {}): Promise<Record<string, unknown>> {
     const media = await this.validation.media(input, 'input', 'video');
@@ -54,33 +65,51 @@ export class VisualToolService {
     }
   }
 
-  async removeOrBlurBackground(input: string, options: { mode: 'blur' | 'remove' | 'replace'; background?: string; blur?: number; output?: string }): Promise<Record<string, unknown>> {
+  async removeOrBlurBackground(input: string, options: { mode: 'blur' | 'remove' | 'replace'; background?: string; blur?: number; output?: string }, signal?: AbortSignal): Promise<Record<string, unknown>> {
     if (options.mode === 'replace' && !options.background) throw new Error('replace mode requires background image or #RRGGBB color');
-    if (options.background && !/^#[0-9a-f]{6}$/i.test(options.background)) await this.validation.media(options.background, 'background image');
-    const media = await this.validation.media(input, 'input', 'video');
+    if (options.background && !/^#[0-9a-f]{6}$/i.test(options.background)) await this.validation.media(options.background, 'background image', undefined, signal);
+    const media = await this.validation.media(input, 'input', 'video', signal);
+    this.backgroundPreflight.assertFits(media.probe);
     const output = await this.files.allocate('background', 'mp4', options.output, [media.path], 3);
-    const temp = `${ output }.segmented.mp4`;
-    const segment = await this.toolchain.requireBinary('sulla-segment');
-    const python = await this.toolchain.requirePython();
-    await this.toolchain.requireModel('selfie_multiclass_256x256.tflite');
-    const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
+    if (signal?.aborted) throw new Error('Action cancelled; background-removal output was not published.');
+    const lock = await this.backgroundOutputLock.acquire(output);
+    const operationSignal = signal ? AbortSignal.any([signal, lock.signal]) : lock.signal;
+    const tempSegment = `${ output }.segmented-${ randomUUID() }.mp4`;
+    const tempOutput = this.tempOutputPath(output);
+    let publishedIdentity: MediaFileIdentity | undefined;
     try {
-      const args = [segment, '--input', media.path, '--output', temp, '--mode', options.mode];
+      if (await this.files.exists(output)) throw new Error(`Output already exists: ${ output }. Choose a new output path; this tool never overwrites.`);
+      const segment = await this.toolchain.requireBinary('sulla-segment');
+      const python = await this.toolchain.requirePython();
+      await this.toolchain.requireModel('selfie_multiclass_256x256.tflite');
+      const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
+      const args = [segment, '--input', media.path, '--output', tempSegment, '--mode', options.mode];
       if (options.background) args.push('--background', options.background);
       if (options.blur !== undefined) args.push('--blur', String(Math.max(0, Math.min(100, Number(options.blur)))));
-      const result = await this.runner.run(python, args, { timeoutMs: 60 * 60_000, inactivityMs: 60 * 60_000 });
+      const result = await this.runner.run(python, args, { timeoutMs: 30 * 60_000, inactivityMs: 60 * 60_000, signal: operationSignal });
       let segmentation: Record<string, unknown> = {};
       try { segmentation = JSON.parse(result.stdout.trim().split('\n').at(-1) || '{}'); } catch { throw new Error(`sulla-segment returned invalid JSON verification: ${ result.stdout.slice(-1000) }`); }
-      const tempProbe = await this.validation.media(temp, 'segmentation output', 'video');
+      const tempProbe = await this.validation.media(tempSegment, 'segmentation output', 'video', operationSignal);
       const audioArgs = media.probe.streams.some(stream => stream.type === 'audio') ? ['-i', media.path, '-map', '0:v:0', '-map', '1:a:0?'] : ['-map', '0:v:0', '-an'];
-      await this.runner.runFfmpeg(ffmpeg, ['-i', temp, ...audioArgs, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', output]);
-      return await this.results.output(output, { mode: options.mode, segmentation, sourceDuration: media.probe.duration, segmentedDuration: tempProbe.probe.duration });
+      await this.runner.runFfmpeg(ffmpeg, ['-i', tempSegment, ...audioArgs, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempOutput], { signal: operationSignal });
+      const verified = await this.results.output(tempOutput, { mode: options.mode, segmentation, sourceDuration: media.probe.duration, segmentedDuration: tempProbe.probe.duration }, [], operationSignal);
+      if (operationSignal?.aborted) throw new Error('Action cancelled; background-removal output was not published.');
+      publishedIdentity = await this.files.publish(tempOutput, output, { timeoutMs: 5_000, signal: operationSignal });
+      if (operationSignal?.aborted) throw new Error('Action cancelled; background-removal output was not published.');
+      return { ...verified, outputs: [output] };
     } catch (error) {
-      await this.files.cleanup([output]);
+      if (publishedIdentity) await this.files.cleanupPublished(output, publishedIdentity);
       throw this.diskError(error, output);
     } finally {
-      await this.files.cleanup([temp]);
+      await this.files.cleanup([tempSegment, tempOutput]);
+      await lock.release();
     }
+  }
+
+  private tempOutputPath(output: string): string {
+    const extension = path.extname(output) || '.mp4';
+    const stem = path.extname(output) ? output.slice(0, -extension.length) : output;
+    return `${ stem }.partial-${ randomUUID() }${ extension }`;
   }
 
   async captions(input: string, options: { output?: string; srtOutput?: string; burnIn?: boolean; video?: string; maxCharsPerLine?: number; maxLines?: number; style?: Record<string, unknown> } = {}): Promise<Record<string, unknown>> {

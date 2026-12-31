@@ -324,6 +324,10 @@ export interface IpcMainEvents {
  * invoke on the main process, i.e. ipcRenderer.invoke() -> ipcMain.handle()
  */
 export interface IpcMainInvokeEvents {
+  'tailscale:status': () => import('@pkg/shared/tailscale').TailnetStatus;
+  'tailscale:login': () => { authUrl: string | null };
+  'tailscale:logout': () => void;
+  'tailscale:set-enabled': (enabled: boolean) => import('@pkg/shared/tailscale').TailnetStatus;
   'remote-web:status': (options?: { probe?: boolean }) => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   'remote-web:enable': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   'remote-web:disable': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
@@ -420,6 +424,9 @@ export interface IpcMainInvokeEvents {
   'org-conversations:send': (input: { orgId: string; conversationId: string; toUserIds: string[]; text: string }) => { messageId: string; message: import('@sulla/domain').MessageEnvelope['data'] };
   'use-case-recall:query': (text: string, options: Partial<import('@pkg/main/AgentUseCaseRecallQuery').AgentRecallQueryOptions>) => import('@pkg/main/AgentUseCaseRecallQuery').AgentRecallSuggestionResponse;
   'extensions-ui:list': (slot?: import('@pkg/agent/extensions/ExtensionUIRegistry').ExtensionUISlot) => readonly import('@pkg/agent/extensions/ExtensionUIRegistry').ExtensionUIContribution[];
+  'extensions-ui:panel-document': (input: { extensionId: string; panelId: string }) => import('@pkg/agent/extensions/IntegrationPanelDocumentReader').IntegrationPanelDocumentResult;
+  'extensions-ui:panel-settings-get': (ref: import('@pkg/agent/extensions/IntegrationPanelSettingsStore').IntegrationPanelSettingsRef) => import('@pkg/agent/extensions/IntegrationPanelSettingsStore').IntegrationPanelSettingsResult;
+  'extensions-ui:panel-settings-set': (ref: import('@pkg/agent/extensions/IntegrationPanelSettingsStore').IntegrationPanelSettingsRef, values: unknown) => import('@pkg/agent/extensions/IntegrationPanelSettingsStore').IntegrationPanelSettingsResult;
   /** null while the database is not reachable yet; reload on `database:available`. */
   'extension-permissions:list': () => Array<{ extensionId:string; slug:string; name:string; description:string; publisher:string; version:string|null; hooks:import('@pkg/agent/extensions/HookRegistry').ExtensionHookName[]; grants:Partial<Record<import('@pkg/agent/extensions/HookRegistry').ExtensionHookName,boolean>>; ui:readonly import('@pkg/agent/extensions/ExtensionUIRegistry').ExtensionUIContribution[]; hiddenFromRail:boolean }> | null;
   /** Installed extensions read from disk (no DB, no grants). Renders before extension-permissions:list. */
@@ -597,6 +604,11 @@ export interface IpcMainInvokeEvents {
   'open-capture-studio':   () => void;
   'sulla-settings:get':    (key: string) => any;
   'sulla-settings:set':    (key: string, value: any, cast?: string) => any;
+  'slack-routing:list-channels': () => import('@pkg/main/cloud/slack/SlackWorkspaceChannelCatalog').SlackWorkspaceChannel[];
+  'slack-routing:list-users':    () => import('@pkg/main/cloud/slack/SlackWorkspaceChannelCatalog').SlackWorkspaceUser[];
+  'slack-routing:list-agents':   () => import('@pkg/main/cloud/slack/SlackWorkspaceChannelCatalog').SlackEnabledAgent[];
+  'slack-routing:recent-events': () => import('@pkg/agent/channels/types').SlackRoutingEvent[];
+  'slack-routing:status':        () => import('@pkg/main/cloud/slack/SlackWorkspaceRegistrar').SlackWorkspaceRegistrationStatus;
   'vault:read-account':    (data: { integrationId: string; accountId: string }) => import('@pkg/agent/services/vaultCredentialSchema').VaultCredentialReadResult;
 
   // DB-backed System Prompt editor (Language Model Settings)
@@ -1574,6 +1586,7 @@ export interface IpcMainInvokeEvents {
  * process, i.e. webContents.send() -> ipcRenderer.on().
  */
 export interface IpcRendererEvents {
+  'tailscale:status-changed': (status: import('@pkg/shared/tailscale').TailnetStatus) => void;
   'remote-web:status-changed': (status: import('@pkg/shared/remoteAccess').RemoteAccessStatus) => void;
   /** Any chat's heartbeat changed; Live Agents re-reads heartbeats-admin:list. */
   'heartbeats-admin:changed': () => void;

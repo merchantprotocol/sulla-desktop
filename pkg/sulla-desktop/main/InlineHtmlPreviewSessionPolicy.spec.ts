@@ -4,6 +4,8 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { InlineHtmlPreviewSessionPolicy } from './InlineHtmlPreviewSessionPolicy';
 
+import { INTEGRATION_PANEL_DATA_URL_MARKER, INTEGRATION_PANEL_GUEST_PARTITION } from '@pkg/shared/integrationPanelGuest';
+
 class FakeSession extends EventEmitter {
   constructor() { super(); }
   beforeRequest?: (details: { url: string }, callback: (response: { cancel: boolean }) => void) => void;
@@ -442,5 +444,109 @@ describe('InlineHtmlPreviewSessionPolicy', () => {
     expect(guest.stop).toHaveBeenCalledTimes(4);
     guest.emit('did-start-navigation', {}, 'https://example.com/', false, true);
     expect(guest.stop).toHaveBeenCalledTimes(4);
+  });
+});
+
+/** Both guest policies on one app, as Sulla installs them. */
+function createPanelPolicies() {
+  const preview = createPolicy();
+  const session = new FakeSession();
+  const openUrl = vi.fn();
+  new InlineHtmlPreviewSessionPolicy(
+    session as never,
+    preview.app as never,
+    openUrl,
+    () => false,
+    INTEGRATION_PANEL_GUEST_PARTITION,
+    { warn: vi.fn() },
+    undefined,
+    InlineHtmlPreviewSessionPolicy.INTEGRATION_PANEL,
+  ).install();
+  const host = new FakeWebContents(new FakeSession());
+  preview.app.emit('web-contents-created', {}, host);
+  const guest = new FakeWebContents(session, 'webview');
+  preview.app.emit('web-contents-created', {}, guest);
+  return { app: preview.app, session, openUrl, host, guest };
+}
+
+const panelSource = `data:text/html;charset=utf-8,panel${ INTEGRATION_PANEL_DATA_URL_MARKER }`;
+
+function attachGuest(host: FakeWebContents, partition: string, src: string, extra: Record<string, unknown> = {}) {
+  const preventDefault = vi.fn();
+  const preferences: Record<string, unknown> = {
+    nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, disableDialogs: true, disablePopups: true, ...extra,
+  };
+  const params: Record<string, string> = { partition, src };
+  host.emit('will-attach-webview', { preventDefault }, preferences, params);
+  return { rejected: preventDefault.mock.calls.length > 0, preferences, params };
+}
+
+describe('InlineHtmlPreviewSessionPolicy · integration panel guests', () => {
+  // Story: a person can open a plugin's integration panel and the chat HTML preview side by side
+// Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+// Catches: either policy rejecting the other's guest, so panels or previews never load
+  it('attaches the panel guest and the HTML preview guest under their own policies', () => {
+    const { host } = createPanelPolicies();
+    const panel = attachGuest(host, INTEGRATION_PANEL_GUEST_PARTITION, panelSource);
+    expect(panel.rejected).toBe(false);
+    expect(panel.preferences).toMatchObject({
+      partition: INTEGRATION_PANEL_GUEST_PARTITION, nodeIntegration: false, contextIsolation: true,
+      sandbox: true, webSecurity: true, disablePopups: true, webviewTag: false,
+    });
+    expect(panel.preferences.preload).toBeUndefined();
+
+    const preview = attachGuest(host, 'sulla-inline-html-preview', 'data:text/html,<p>preview</p>');
+    expect(preview.rejected).toBe(false);
+    expect(preview.preferences.partition).toBe('sulla-inline-html-preview');
+  });
+
+  // Story: a plugin's panel only ever runs as a locked-down guest of the panel document
+// Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+// Catches: a preload, weakened preferences, another source or another session being accepted for a panel
+  it('rejects weakened or foreign panel attachments and strips preloads', () => {
+    const { host } = createPanelPolicies();
+    const preload = attachGuest(host, INTEGRATION_PANEL_GUEST_PARTITION, panelSource, { preload: '/tmp/x.js', nodeIntegration: true });
+    expect(preload.rejected).toBe(true);
+    expect(preload.preferences.preload).toBeUndefined();
+    expect(preload.preferences.nodeIntegration).toBe(false);
+    for (const src of [
+      'data:text/html,<p>unmarked</p>',
+      `https://example.com/${ INTEGRATION_PANEL_DATA_URL_MARKER }`,
+      'about:blank',
+    ]) {
+      expect(attachGuest(host, INTEGRATION_PANEL_GUEST_PARTITION, src).rejected, src).toBe(true);
+    }
+    expect(attachGuest(host, 'persist:default', panelSource).rejected).toBe(true);
+    expect(attachGuest(host, 'sulla-inline-html-preview', panelSource).rejected).toBe(true);
+  });
+
+  // Story: a plugin's panel cannot use the network, the camera or downloads, open popups or leave its document
+// Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+// Catches: a panel request, permission, download, popup, redirect or navigation getting through
+  it('denies network, permissions, downloads, popups and navigation in the panel session', async() => {
+    const { session, guest, openUrl } = createPanelPolicies();
+    for (const url of ['https://example.com/a', 'http://127.0.0.1/', 'wss://example.com/s', 'file:///etc/passwd', 'app://./index.html', 'sulla-files-preview://valid-token/x', 'blob:null/1']) {
+      expect(await request(session, url), url).toEqual({ cancel: true });
+    }
+    expect(await request(session, panelSource)).toEqual({ cancel: false });
+
+    const permission = vi.fn();
+    session.permissionRequestHandler!(guest, 'media', permission, {});
+    expect(permission).toHaveBeenCalledWith(false);
+    expect(session.permissionCheckHandler!(guest, 'media', '', {})).toBe(false);
+    const download = vi.fn();
+    session.emit('will-download', { preventDefault: download }, {}, guest);
+    expect(download).toHaveBeenCalledOnce();
+
+    guest.emit('input-event', {}, { type: 'mouseUp' });
+    expect(guest.openHandler!({ url: 'https://example.com' })).toEqual({ action: 'deny' });
+    for (const event of ['will-navigate', 'will-redirect']) {
+      const preventDefault = vi.fn();
+      guest.emit(event, { preventDefault }, 'https://example.com/');
+      expect(preventDefault, event).toHaveBeenCalledOnce();
+    }
+    guest.emit('did-start-navigation', {}, 'https://example.com/', false, true);
+    expect(guest.stop).toHaveBeenCalledOnce();
+    expect(openUrl).not.toHaveBeenCalled();
   });
 });

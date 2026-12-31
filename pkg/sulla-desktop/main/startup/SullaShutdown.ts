@@ -36,6 +36,13 @@ export class SullaShutdown {
   }
 
   async end(mode: 'full' | 'restart' = 'full'): Promise<void> {
+    try {
+      const { SullaTailscale } = await import('@pkg/main/tailscale/SullaTailscale');
+      await SullaTailscale.instance().stop();
+    } catch (error) {
+      console.warn('[sullaEnd] Tailscale shutdown failed:', error instanceof Error ? error.message : 'unknown error');
+    }
+
     const { drainAgentExecution } = await import('@pkg/agent/services/BackendGraphWebSocketService');
     const { awaitWithBudget } = await import('@pkg/utils/awaitWithBudget');
     await awaitWithBudget('agent execution drain', drainAgentExecution(), 10000);

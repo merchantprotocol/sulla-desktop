@@ -295,7 +295,7 @@ export class DesktopRemoteDecisionBroker implements RemoteDecisionBroker {
   async resolve(input: {
     id:             string;
     conversationId: string;
-    action:         'approved' | 'denied' | 'answered';
+    action:         'approved' | 'denied' | 'answered' | 'deferred';
     answers?:       Array<{ question?: string; selected: string[] }>;
   }): Promise<{ accepted: boolean; reason?: string }> {
     const decisions = await decisionService.list();
@@ -324,7 +324,7 @@ export class DesktopRemoteDecisionBroker implements RemoteDecisionBroker {
       return { accepted: ok, reason: ok ? undefined : 'Question expired or already answered' };
     }
 
-    return { accepted: false, reason: 'Decision not found' };
+    return { accepted: false, reason: input.action === 'deferred' ? 'Only persisted decisions can be deferred' : 'Decision not found' };
   }
 }
 

@@ -7,12 +7,18 @@ import os from 'node:os';
 
 import type { Express, NextFunction, Request, Response } from 'express';
 
-import type { RemoteDiagnosticsReport, TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
+import type { RemoteCloudDeviceInfo, RemoteDiagnosticsReport, TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
 
 import type { AuthVerificationResult, RemoteAccessAuth } from './RemoteAccessAuth';
 import type { RemoteHeartbeatController } from './RemoteHeartbeatAdapter';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
+import { RemoteIdempotencyStore } from './RemoteIdempotencyStore';
+
+interface RemoteHttpResult {
+  status: number;
+  body:   unknown;
+}
 
 export type AuthenticatedRequest = Request & { remoteAuth?: AuthVerificationResult };
 
@@ -26,6 +32,7 @@ export interface RemoteAccessRoutesDeps {
   isSecureRequest:    (req: Request) => boolean;
   disconnectSession:  (sessionId: string) => void;
   notifyTabsChanged?: () => void;
+  getCloudDeviceInfo: () => Promise<RemoteCloudDeviceInfo>;
 }
 
 /**
@@ -33,7 +40,10 @@ export interface RemoteAccessRoutesDeps {
  * pairing, 4-point Tailscale diagnostics, open chat tabs, messages, and approvals.
  */
 export class RemoteAccessRoutes {
-  constructor(private readonly deps: RemoteAccessRoutesDeps) {}
+  constructor(
+    private readonly deps: RemoteAccessRoutesDeps,
+    private readonly idempotency = new RemoteIdempotencyStore(),
+  ) {}
 
   mount(app: Express): void {
     const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
@@ -126,6 +136,10 @@ export class RemoteAccessRoutes {
         },
       };
       res.json(report);
+    });
+
+    app.get('/api/remote/v1/device', requireAuth, async(_req: AuthenticatedRequest, res: Response) => {
+      res.json(await this.deps.getCloudDeviceInfo());
     });
 
     app.get('/api/remote/v1/config', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -260,23 +274,33 @@ export class RemoteAccessRoutes {
       }
     });
 
-    app.post('/api/remote/v1/threads/:threadId/messages', requireAuth, async(req: Request, res: Response) => {
-      try {
-        const sent = await this.deps.chat.sendMessage({
-          threadId: String(req.params.threadId),
-          content:  typeof req.body?.content === 'string' ? req.body.content : '',
-          agentId:  typeof req.body?.agentId === 'string' ? req.body.agentId : undefined,
-          inject:   Boolean(req.body?.inject),
-        });
-        res.status(202).json({ ok: true, ...sent });
-      } catch (error) {
-        res.status(400).json({ ok: false, error: error instanceof Error ? error.message : 'Failed to send message' });
-      }
+    app.post('/api/remote/v1/threads/:threadId/messages', requireAuth, async(req: AuthenticatedRequest, res: Response) => {
+      const input = {
+        threadId: String(req.params.threadId),
+        content:  typeof req.body?.content === 'string' ? req.body.content : '',
+        agentId:  typeof req.body?.agentId === 'string' ? req.body.agentId : undefined,
+        inject:   Boolean(req.body?.inject),
+      };
+      await this.respondIdempotently(req, res, { operation: 'send', ...input }, async() => {
+        try {
+          const sent = await this.deps.chat.sendMessage(input);
+          return { status: 202, body: { ok: true, runId: sent.messageId, ...sent } };
+        } catch (error) {
+          return { status: 400, body: { ok: false, error: error instanceof Error ? error.message : 'Failed to send message' } };
+        }
+      });
     });
 
-    app.post('/api/remote/v1/threads/:threadId/stop', requireAuth, (req: Request, res: Response) => {
-      this.deps.chat.stopRun(String(req.params.threadId));
-      res.json({ ok: true });
+    app.post('/api/remote/v1/threads/:threadId/stop', requireAuth, async(req: AuthenticatedRequest, res: Response) => {
+      const threadId = String(req.params.threadId);
+      await this.respondIdempotently(req, res, { operation: 'stop', threadId }, async() => {
+        try {
+          this.deps.chat.stopRun(threadId);
+          return { status: 200, body: { ok: true } };
+        } catch (error) {
+          return { status: 500, body: { ok: false, error: error instanceof Error ? error.message : 'Failed to stop run' } };
+        }
+      });
     });
 
     app.get('/api/remote/v1/agents', requireAuth, async(_req: Request, res: Response) => {
@@ -287,20 +311,66 @@ export class RemoteAccessRoutes {
       res.json({ decisions: await this.deps.chat.listPendingDecisions() });
     });
 
-    app.post('/api/remote/v1/decisions/:id/resolve', requireAuth, async(req: Request, res: Response) => {
+    app.post('/api/remote/v1/decisions/:id/resolve', requireAuth, async(req: AuthenticatedRequest, res: Response) => {
       const action = req.body?.action;
-      if (action !== 'approved' && action !== 'denied' && action !== 'answered') {
-        res.status(400).json({ ok: false, error: 'action must be approved, denied, or answered' });
+      if (action !== 'approved' && action !== 'denied' && action !== 'answered' && action !== 'deferred') {
+        res.status(400).json({ ok: false, error: 'action must be approved, denied, answered, or deferred' });
         return;
       }
-      const result = await this.deps.chat.resolveDecision({
+      const input = {
         id:             String(req.params.id),
         conversationId: String(req.body?.conversationId ?? ''),
         action,
         answers:        Array.isArray(req.body?.answers) ? req.body.answers : undefined,
+      } as const;
+      await this.respondIdempotently(req, res, { operation: 'resolve', ...input }, async() => {
+        const result = await this.deps.chat.resolveDecision(input);
+        return { status: result.accepted ? 200 : 409, body: result };
       });
-      res.status(result.accepted ? 200 : 409).json(result);
     });
+  }
+
+  private async respondIdempotently(
+    req: AuthenticatedRequest,
+    res: Response,
+    request: Record<string, unknown>,
+    action: () => Promise<RemoteHttpResult>,
+  ): Promise<void> {
+    const headerKey = req.header('Idempotency-Key');
+    const bodyKey = typeof req.body?.clientRequestId === 'string' ? req.body.clientRequestId : undefined;
+    const rawKey = headerKey ?? bodyKey;
+    if (rawKey === undefined) {
+      try {
+        const result = await action();
+        res.status(result.status).json(result.body);
+      } catch {
+        res.status(500).json({ ok: false, error: 'Remote action failed' });
+      }
+      return;
+    }
+    const key = rawKey.trim();
+    if (!key || key.length > 200) {
+      res.status(400).json({ ok: false, error: 'Idempotency-Key must contain 1–200 characters' });
+      return;
+    }
+    const sessionId = req.remoteAuth?.session?.sessionId;
+    if (!sessionId) {
+      res.status(401).json({ ok: false, error: 'Paired session is required' });
+      return;
+    }
+
+    try {
+      const result = await this.idempotency.execute(sessionId, key, request, action);
+      if (result.kind === 'conflict') {
+        res.status(409).json({ ok: false, error: 'Idempotency key was already used with a different request' });
+      } else if (result.kind === 'capacity') {
+        res.status(503).json({ ok: false, error: 'Idempotency capacity is full; retry with the same key shortly' });
+      } else {
+        res.status(result.value.status).json(result.value.body);
+      }
+    } catch {
+      res.status(500).json({ ok: false, error: 'Remote action failed' });
+    }
   }
 
   private tailscaleSummary(req: Request) {

@@ -5,7 +5,7 @@
 
 import { randomUUID } from 'node:crypto';
 import path from 'node:path/posix';
-import { ContainerMediaFileSystem, type MediaDirectoryEntry, type MediaFileInfo } from './ContainerMediaFileSystem';
+import { ContainerMediaFileSystem, type MediaDirectoryEntry, type MediaFileIdentity, type MediaFileInfo } from './ContainerMediaFileSystem';
 import { VideoContainerExecutionError } from './MediaCommandRunner';
 
 export class MediaOutputService {
@@ -80,6 +80,30 @@ export class MediaOutputService {
     await Promise.all(paths.map(file => this.fileSystem.remove([file]).catch(() => undefined)));
   }
 
+  rename(source: string, destination: string, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
+    return this.fileSystem.rename(source, destination, options);
+  }
+
+  publish(source: string, destination: string, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<MediaFileIdentity> {
+    return this.fileSystem.publish(source, destination, options);
+  }
+
+  cleanupPublished(filePath: string, identity: MediaFileIdentity): Promise<boolean> {
+    return this.fileSystem.removeIfMatches(filePath, identity).catch(() => false);
+  }
+
+  acquireLock(lockPath: string, token: string, staleAfterMs: number, options?: { timeoutMs?: number }): Promise<boolean> {
+    return this.fileSystem.acquireLock(lockPath, token, staleAfterMs, options);
+  }
+
+  refreshLock(lockPath: string, token: string, options?: { timeoutMs?: number }): Promise<boolean> {
+    return this.fileSystem.refreshLock(lockPath, token, options);
+  }
+
+  releaseLock(lockPath: string, token: string, options?: { timeoutMs?: number }): Promise<void> {
+    return this.fileSystem.releaseLock(lockPath, token, options);
+  }
+
   async inputBytes(paths: string[]): Promise<number> {
     let size = 0;
     for (const file of paths) {
@@ -94,6 +118,7 @@ export class MediaOutputService {
   resolvePath(filePath: string): Promise<string> { return this.fileSystem.resolve(filePath); }
   cwd(): Promise<string> { return this.workingDirectory ? Promise.resolve(this.workingDirectory) : this.fileSystem.cwd(); }
   access(filePath: string): Promise<void> { return this.fileSystem.access(filePath); }
+  exists(filePath: string): Promise<boolean> { return this.fileSystem.exists(filePath); }
   stat(filePath: string): Promise<MediaFileInfo> { return this.fileSystem.stat(filePath); }
   statfs(directory: string): Promise<{ bavail: number; bsize: number }> { return this.fileSystem.statfs(directory); }
   mkdir(directory: string): Promise<void> { return this.fileSystem.mkdir(directory); }
