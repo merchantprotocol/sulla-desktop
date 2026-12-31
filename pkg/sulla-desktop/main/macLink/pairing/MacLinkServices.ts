@@ -7,8 +7,9 @@ import type { PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
 import type { MacLinkEndpointHost } from '../link/LinkRoute';
 import type { MacPairingService } from './MacPairingService';
 import type { MacAccessService } from './MacAccessService';
-import type { ILanLinkSurface } from './LanLinkSurface';
 import type { TailnetProvider, TailnetProviderRegistry } from './TailnetProvider';
+import type { LanBonjourAdvertiser } from './LanBonjourAdvertiser';
+import type { LanBonjourPeerProvider } from './LanBonjourPeerProvider';
 
 /** Main-process handoff shared by the pairing routes and the link core. */
 export class MacLinkServices {
@@ -22,7 +23,8 @@ export class MacLinkServices {
     readonly tailnetProviderRegistry?: TailnetProviderRegistry,
     readonly macLinkEndpointHost?: MacLinkEndpointHost,
     readonly access?: MacAccessService,
-    readonly lanLinkSurfaces: ILanLinkSurface[] = [],
+    readonly lanBonjourAdvertiser?: LanBonjourAdvertiser,
+    readonly lanBonjourPeerProvider?: LanBonjourPeerProvider,
   ) {}
 
   static install(services: MacLinkServices): void { MacLinkServices.currentServices = services }

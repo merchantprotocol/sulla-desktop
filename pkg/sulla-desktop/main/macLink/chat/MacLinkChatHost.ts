@@ -14,6 +14,7 @@ import type { MacLinkChatViewer } from '@pkg/main/cloud/remoteChat/MacLinkChatVi
 
 type Frame = Record<string, unknown>;
 type Body = Frame;
+type HistoryPart = NonNullable<Awaited<ReturnType<MacLinkChatHistoryRepository['contentPart']>>>;
 const MAX_DURABLE_CHAT_FRAME_BYTES = 192 * 1024;
 const MAX_EPHEMERAL_SNAPSHOT_CHARS = 64 * 1024;
 

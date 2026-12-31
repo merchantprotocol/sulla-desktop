@@ -68,10 +68,10 @@ export class RemoteAccessServer {
   private macPairingServer: http.Server | null = null;
   private readonly macPairingServers: http.Server[] = [];
   private macPairingBoundHosts: string[] = [];
-  private macPairingApp: Express | null = null;
   private readonly macPairingUpgradeSockets = new Map<http.Server, Set<Duplex>>();
   private macPairingPort: number | null = null;
   private macPairingIncludesTailnetInterfaces: boolean | null = null;
+  private macPairingIncludesLanInterfaces: boolean | null = null;
   private readonly routes: RemoteAccessRoutes;
   /** Upgrade handler installed only on macPairingServers, never the PWA server. */
   private macPairingLinkUpgradeHandler: RemoteAccessMacLinkUpgradeHandler | null = null;
@@ -109,9 +109,12 @@ export class RemoteAccessServer {
     return this.listeningPort;
   }
 
-  async startMacPairingListener(port: number, includeTailnetInterfaces = true): Promise<number> {
-    if (this.macPairingServer && this.macPairingPort !== null && this.macPairingIncludesTailnetInterfaces === includeTailnetInterfaces) return this.macPairingPort;
+  async startMacPairingListener(port: number, includeTailnetInterfaces = true, includeLanInterfaces = false): Promise<number> {
+    if (this.macPairingServer && this.macPairingPort !== null &&
+        this.macPairingIncludesTailnetInterfaces === includeTailnetInterfaces &&
+        this.macPairingIncludesLanInterfaces === includeLanInterfaces) return this.macPairingPort;
     if (this.macPairingServer) await this.stopMacPairingListener();
+    const lanHosts = includeLanInterfaces ? this.selectLanHosts() : [];
     const tailnetHosts = this.selectTailnetHosts(includeTailnetInterfaces);
     const app = express();
     app.disable('x-powered-by');
@@ -125,9 +128,7 @@ export class RemoteAccessServer {
     app.use(express.json({ limit: '256kb' }));
     this.routes.mountMacPairingRoutes(app);
     app.use((_req: Request, res: Response) => { res.status(404).json({ ok: false, error: 'Not found' }); });
-    this.macPairingApp = app;
-
-    const hosts = ['127.0.0.1', ...tailnetHosts];
+    const hosts = ['127.0.0.1', ...lanHosts, ...tailnetHosts];
     const listening: http.Server[] = [];
     const boundHosts: string[] = [];
     for (const host of hosts) {
@@ -154,6 +155,7 @@ export class RemoteAccessServer {
     this.macPairingBoundHosts = boundHosts;
     this.macPairingPort = typeof address === 'object' && address ? address.port : port;
     this.macPairingIncludesTailnetInterfaces = includeTailnetInterfaces;
+    this.macPairingIncludesLanInterfaces = includeLanInterfaces;
     return this.macPairingPort;
   }
 
@@ -164,53 +166,13 @@ export class RemoteAccessServer {
       .map(host => `http://${net.isIP(host) === 6 ? `[${host}]` : host}:${this.macPairingPort}`);
   }
 
-  /** Bind LAN-only sockets while retaining loopback for the embedded-node forward. */
-  async startMacPairingLanInterfaces(port: number, includeTailnetInterfaces = false): Promise<void> {
-    if (!this.macPairingApp || this.macPairingPort === null) {
-      await this.startMacPairingListener(port, includeTailnetInterfaces);
-    }
-    if (this.macPairingPort !== port || this.macPairingIncludesTailnetInterfaces !== includeTailnetInterfaces) {
-      await this.stopMacPairingListener();
-      await this.startMacPairingListener(port, includeTailnetInterfaces);
-    }
-    const active = new Set(this.macPairingBoundHosts);
-    for (const host of this.selectLanHosts()) {
-      if (active.has(host)) continue;
-      const listener = this.createMacPairingHostListener(this.macPairingApp, port);
-      try {
-        await new Promise<void>((resolve, reject) => {
-          listener.once('error', reject);
-          listener.listen(port, host, () => { listener.removeListener('error', reject); resolve() });
-        });
-        this.macPairingServers.push(listener);
-        this.macPairingBoundHosts.push(host);
-      } catch {
-        this.macPairingUpgradeSockets.delete(listener);
-        await new Promise<void>(resolve => listener.close(() => resolve()));
-      }
-    }
-  }
-
-  /** Close LAN sockets only; loopback and tailnet listeners stay available. */
-  async stopMacPairingLanInterfaces(): Promise<void> {
-    const closing: http.Server[] = [];
-    for (let index = this.macPairingBoundHosts.length - 1; index >= 0; index--) {
-      if (!this.isPrivateLanAddress(this.macPairingBoundHosts[index])) continue;
-      const [server] = this.macPairingServers.splice(index, 1);
-      this.macPairingBoundHosts.splice(index, 1);
-      if (server) closing.push(server);
-    }
-    this.macPairingServer = this.macPairingServers[0] ?? null;
-    await Promise.all(closing.map(server => this.closeMacPairingHostListener(server)));
-  }
-
   async stopMacPairingListener(): Promise<void> {
     const servers = this.macPairingServers.splice(0);
     this.macPairingServer = null;
     this.macPairingPort = null;
     this.macPairingBoundHosts = [];
-    this.macPairingApp = null;
     this.macPairingIncludesTailnetInterfaces = null;
+    this.macPairingIncludesLanInterfaces = null;
     if (!servers.length) return;
     await Promise.all(servers.map(server => this.closeMacPairingHostListener(server)));
   }
@@ -470,12 +432,13 @@ export class RemoteAccessServer {
     for (const values of Object.values(os.networkInterfaces())) {
       for (const value of values ?? []) {
         if (value.internal) continue;
-        if (value.family === 'IPv6' || value.family === 6) {
+        const family = String(value.family);
+        if (family === 'IPv6' || family === '6') {
           const address = value.address.toLowerCase();
           if (/^(?:fc|fd)/.test(address) && !address.startsWith('fd7a:115c:a1e0:')) addresses.add(address);
           continue;
         }
-        if (value.family !== 'IPv4' && value.family !== 4) continue;
+        if (family !== 'IPv4' && family !== '4') continue;
         const octets = value.address.split('.').map(Number);
         const privateAddress = octets.length === 4 && (octets[0] === 10
           || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)

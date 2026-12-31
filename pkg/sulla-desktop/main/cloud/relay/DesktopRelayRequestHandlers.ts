@@ -268,6 +268,7 @@ export class DesktopRelayRequestHandlers {
     if ((['providerId', 'modelId', 'agentId'] as const).some(key => msg[key] != null && msg[key] !== (selection as Record<string, unknown>)[key])) {
       return reject('selection_unavailable');
     }
+    if (!selection.providerId || !selection.modelId) return reject('selection_unavailable');
     const content = transcriptText(turn);
     let acceptance: 'accepted' | 'duplicate' | 'conflict';
     try {

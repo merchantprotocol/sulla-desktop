@@ -972,7 +972,7 @@ export class RealMacLink implements MacLink {
       trustSource: record.trustSource,
       grants: { ...record.grants },
       isOtherAccount: record.isOtherAccount,
-      tailnetLogin: record.tailnetLogin,
+      tailnetLogin: record.tailnetLogin ?? '',
       pairedAt: record.pairedAt,
       online,
       route,

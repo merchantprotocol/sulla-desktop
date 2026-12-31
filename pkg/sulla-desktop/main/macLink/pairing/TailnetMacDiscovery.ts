@@ -66,7 +66,7 @@ export class TailnetMacDiscovery {
       && !(status.selfLogin && peer.userLogin && peer.userLogin.trim().toLowerCase() !== status.selfLogin.trim().toLowerCase())
       && peer.isSulla !== false
       && !peer.addresses.some(address => selfAddresses.has(this.normalizeHost(address))));
-    const results = await Promise.all(candidates.map(async peer => {
+    const results: Array<TailnetMacSummary | null> = await Promise.all(candidates.map(async peer => {
       if (!(await this.isSullaHealthResponder(peer, pairedByAddress))) return null;
       const tailnetAddresses = peer.addresses.filter(address => this.isTailnetIp(address));
       const matched = tailnetAddresses.map(address => pairedByAddress.get(this.normalizeHost(address))).find(Boolean);

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { app } from 'electron';
+import { app, powerMonitor } from 'electron';
 
 import { desktopDeviceIdentity } from '../../cloud/device/DesktopDeviceIdentity';
 import { getDevicePublicKey, signDeviceMessageExact } from '../../cloud/deviceKey';
@@ -16,7 +16,6 @@ import { PendingPeerRequests } from './PendingPeerRequests';
 import { MacAccessProtocol } from './MacAccessProtocol';
 import { MacAccessService } from './MacAccessService';
 import { NullAccountDeviceApprovals } from './AccountDeviceApprovals';
-import { MacPairingLanLinkSurface, type ILanLinkSurface } from './LanLinkSurface';
 import { DeviceKeyPeerAuthenticator } from './DeviceKeyPeerAuthenticator';
 import { MacLinkServices } from './MacLinkServices';
 import { MacPairingIpcController } from './MacPairingIpcController';
@@ -25,11 +24,21 @@ import { MacPairingHttpClient } from './MacPairingHttpClient';
 import { TailnetMacDiscovery } from './TailnetMacDiscovery';
 import { RegisteredTailnetProvider, SullaTailscaleProvider, TailnetProviderRegistry } from './TailnetProvider';
 import { RemoteAccessMacLinkEndpointHost } from '../link/RemoteAccessMacLinkEndpointHost';
+import { networkTrustProvider } from '../network/NetworkTrustServiceProvider';
+import type { ILanLinkSurface } from '../network/NetworkTrustGate';
+import { LanBonjourAdvertiser, type LanBonjourPowerMonitor } from './LanBonjourAdvertiser';
+import { LanBonjourPeerProvider } from './LanBonjourPeerProvider';
+import { SystemLanBonjourRuntime } from './LanBonjourRuntime';
+
+interface LanLinkSurfaceRegistrar {
+  registerLanLinkSurface(surface: ILanLinkSurface): () => void;
+}
 
 /** Composition root for durable peer trust, pairing routes and renderer IPC. */
 export class MacPairingServiceProvider {
   private initialized = false;
-  readonly lanLinkSurfaces: ILanLinkSurface[] = [];
+
+  constructor(private readonly networkTrust: LanLinkSurfaceRegistrar) {}
 
   register(): void {
     if (this.initialized) return;
@@ -47,6 +56,15 @@ export class MacPairingServiceProvider {
     const http = new MacPairingHttpClient();
     const discovery = new TailnetMacDiscovery(tailnetProvider, directory, http);
     const identity = { deviceId: async() => (await desktopDeviceIdentity().deviceId()).value };
+    const lanBonjourRuntime = new SystemLanBonjourRuntime();
+    const lanPowerMonitor: LanBonjourPowerMonitor = {
+      on: (event, listener) => { powerMonitor.on(event, listener) },
+      removeListener: (event, listener) => { powerMonitor.removeListener(event, listener) },
+    };
+    const lanBonjourAdvertiser = new LanBonjourAdvertiser(identity, () => authenticator.publicKey(), lanBonjourRuntime, lanPowerMonitor);
+    const lanBonjourPeerProvider = new LanBonjourPeerProvider(
+      () => identity.deviceId(), directory, lanBonjourRuntime, process.platform, console, lanPowerMonitor,
+    );
     const access = new MacAccessService(
       directory,
       new PendingPeerRequests(new PrivateFile(() => app.getPath('userData'), 'mac-link-pending.json')),
@@ -68,12 +86,27 @@ export class MacPairingServiceProvider {
       remoteAccessProvider.getCoordinator(),
       remoteAccessProvider.getAuth(),
       identity,
+      undefined,
+      process.platform,
+      undefined,
+      lanBonjourAdvertiser,
+      lanBonjourPeerProvider,
     );
     pairing.setPendingAccessRequestsProvider(() => access.hasPendingStatusRequests());
 
     const endpointHost = new RemoteAccessMacLinkEndpointHost(remoteAccessProvider.getCoordinator());
-    this.lanLinkSurfaces.push(new MacPairingLanLinkSurface(remoteAccessProvider.getCoordinator()));
-    MacLinkServices.install(new MacLinkServices(directory, authenticator, pairing, tailnetProvider, tailnetRegistry, endpointHost, access, this.lanLinkSurfaces));
+    this.networkTrust.registerLanLinkSurface(pairing);
+    MacLinkServices.install(new MacLinkServices(
+      directory,
+      authenticator,
+      pairing,
+      tailnetProvider,
+      tailnetRegistry,
+      endpointHost,
+      access,
+      lanBonjourAdvertiser,
+      lanBonjourPeerProvider,
+    ));
     SullaTailscale.instance().on((event) => {
       tailnetRegistry.notifyChanged();
       if (event.type === 'status-changed') {
@@ -87,4 +120,4 @@ export class MacPairingServiceProvider {
   }
 }
 
-export const macPairingProvider = new MacPairingServiceProvider();
+export const macPairingProvider = new MacPairingServiceProvider(networkTrustProvider);

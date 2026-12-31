@@ -13,7 +13,7 @@ import { MacLinkRegistry } from '../MacLinkRegistry';
 import type { LinkRoute, PeerDeviceId } from '../MacLinkContract';
 import type { PairedPeerRecord, PeerDirectory } from '../PeerDirectory';
 import { DeviceKeyPeerAuthenticator } from './DeviceKeyPeerAuthenticator';
-import { TailnetMacDiscovery, type TailnetMacDiscoveryResult } from './TailnetMacDiscovery';
+import { TailnetMacDiscovery, type TailnetMacDiscoveryResult, type TailnetMacSummary } from './TailnetMacDiscovery';
 import type { RemoteAccessCoordinator } from '../../remoteWeb/RemoteAccessCoordinator';
 import { MacPairingHttpClient } from './MacPairingHttpClient';
 import type { TailnetProvider } from './TailnetProvider';
@@ -21,6 +21,9 @@ import type { TailnetProviderStatus } from './TailnetProvider';
 import { MacLinkTailnetForward } from './MacLinkTailnetForward';
 import { TailnetSocketAgent } from '../link/TailnetSocketAgent';
 import { PeerKeyFingerprint } from './PeerKeyFingerprint';
+import type { ILanLinkSurface } from '../network/NetworkTrustGate';
+import type { LanBonjourAdvertiser } from './LanBonjourAdvertiser';
+import type { LanBonjourPeerProvider } from './LanBonjourPeerProvider';
 
 export interface PeerView {
   deviceId: string;
@@ -82,9 +85,12 @@ interface ParsedPeerAddress {
 }
 
 /** The mutual short-code pairing and revocation application service. */
-export class MacPairingService {
+export class MacPairingService implements ILanLinkSurface {
   private pairingListenerExpiry: ReturnType<typeof setTimeout> | null = null;
   private readonly tailnetForward: MacLinkTailnetForward;
+  private macLinkListenerPort: number | undefined;
+  private lanLinkRunning = false;
+  private networkTrusted = false;
 
   constructor(
     private readonly directory: PeerDirectory,
@@ -98,6 +104,8 @@ export class MacPairingService {
     private readonly hostName: () => string = os.hostname,
     private readonly platform: NodeJS.Platform = process.platform,
     tailnetForward?: MacLinkTailnetForward,
+    private readonly lanBonjourAdvertiser?: LanBonjourAdvertiser,
+    private readonly lanBonjourPeerProvider?: LanBonjourPeerProvider,
     private readonly fingerprints: PeerKeyFingerprint = new PeerKeyFingerprint(),
     private hasPendingAccessRequests: () => boolean = () => false,
   ) {
@@ -111,7 +119,42 @@ export class MacPairingService {
 
   setPendingAccessRequestsProvider(provider: () => boolean): void { this.hasPendingAccessRequests = provider }
 
-  discover(): Promise<TailnetMacDiscoveryResult> { return this.discovery.discover() }
+  async discover(): Promise<TailnetMacDiscoveryResult> {
+    const discovered = await this.discovery.discover();
+    const macs = new Map<string, TailnetMacSummary>(discovered.macs.map(mac => [mac.deviceId ?? `${mac.dnsName}:${mac.name}`, mac] as const));
+    for (const peer of this.lanBonjourPeerProvider?.discoveredPeers() ?? []) {
+      const addresses = peer.addresses.map(host => `http://${host.includes(':') ? `[${host}]` : host}:${peer.port}`);
+      const existing = macs.get(peer.deviceId);
+      macs.set(peer.deviceId, {
+        name: peer.name,
+        dnsName: existing?.dnsName ?? peer.addresses[0],
+        os: existing?.os ?? 'macOS',
+        online: true,
+        paired: true,
+        addresses: [...new Set([...addresses, ...(existing?.addresses ?? [])])],
+        deviceId: peer.deviceId,
+      });
+    }
+    return { ...discovered, macs: [...macs.values()].sort((left, right) => left.name.localeCompare(right.name)) };
+  }
+
+  /** Bonjour stays silent unless the real link is running as well as LAN trust being granted. */
+  setLinkRunning(running: boolean): void {
+    this.lanLinkRunning = running;
+    this.syncLanDiscovery(this.macLinkListenerPort !== undefined);
+  }
+
+  /** NetworkTrustGate owns this surface; untrusted networks keep only the tailnet/loopback listener. */
+  async start(): Promise<void> {
+    this.networkTrusted = true;
+    await this.reconcileMacLinkListener();
+  }
+
+  async stop(): Promise<void> {
+    this.networkTrusted = false;
+    this.syncLanDiscovery(false);
+    await this.reconcileMacLinkListener();
+  }
 
   async startCode(): Promise<{ code: string; expiresAt: number }> {
     if (this.pairingListenerExpiry) clearTimeout(this.pairingListenerExpiry);
@@ -160,22 +203,34 @@ export class MacPairingService {
       clearTimeout(this.pairingListenerExpiry);
       this.pairingListenerExpiry = null;
     }
-    if (hasActivePairing || hasPairedPeer) {
+    if (hasActivePairing || hasPairedPeer || this.networkTrusted) {
       await this.ensureMacLinkListener();
       return;
     }
     const status = await this.tailnet.status();
     await this.tailnetForward.reconcile(false, this.auth.getConfig().localPort, status);
+    this.macLinkListenerPort = undefined;
+    this.syncLanDiscovery(false);
     await this.coordinator.stopMacLinkListener();
   }
 
   private async ensureMacLinkListener(): Promise<{ port: number; status: TailnetProviderStatus }> {
     const status = await this.tailnet.status();
     const includeTailnetInterfaces = status.mode === 'system';
-    const port = await this.coordinator.ensureMacLinkListener(includeTailnetInterfaces);
+    const port = await this.coordinator.ensureMacLinkListener(includeTailnetInterfaces, this.networkTrusted);
     const active = this.auth.hasActiveMacPairing() || this.directory.list().some(peer => peer.revokedAt === undefined);
     await this.tailnetForward.reconcile(active, port, status);
+    this.macLinkListenerPort = port;
+    this.syncLanDiscovery(true);
     return { port, status };
+  }
+
+  private syncLanDiscovery(enabled: boolean): void {
+    const active = enabled && this.networkTrusted && this.macLinkListenerPort !== undefined;
+    this.lanBonjourPeerProvider?.setLinkRunning(this.lanLinkRunning);
+    this.lanBonjourPeerProvider?.setLanEnabled(active);
+    this.lanBonjourAdvertiser?.setLinkRunning(this.lanLinkRunning);
+    this.lanBonjourAdvertiser?.setLanEnabled(active, active ? this.macLinkListenerPort : undefined);
   }
 
   async join(address: string, code: string): Promise<PairJoinResult> {

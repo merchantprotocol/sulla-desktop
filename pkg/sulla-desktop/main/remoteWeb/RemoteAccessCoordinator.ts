@@ -150,10 +150,10 @@ export class RemoteAccessCoordinator {
   /**
    * Starts the restricted LAN pairing/link listener without rebinding or enabling the PWA/Remote Access server.
    */
-  async ensureMacLinkListener(includeTailnetInterfaces = true): Promise<number> {
+  async ensureMacLinkListener(includeTailnetInterfaces = true, includeLanInterfaces = false): Promise<number> {
     await this.auth.initialize();
     const cfg = this.auth.getConfig();
-    const localPort = await this.server.startMacPairingListener(cfg.localPort, includeTailnetInterfaces);
+    const localPort = await this.server.startMacPairingListener(cfg.localPort, includeTailnetInterfaces, includeLanInterfaces);
     this.emitStatus(this.buildStatusSnapshot());
     return localPort;
   }
@@ -164,17 +164,6 @@ export class RemoteAccessCoordinator {
 
   async stopMacLinkListener(): Promise<void> {
     await this.server.stopMacPairingListener();
-  }
-
-  /** Trusted-network gate surface: toggle only LAN interface sockets. */
-  async startMacPairingLanInterfaces(): Promise<void> {
-    await this.auth.initialize();
-    const status = await this.tailscale.status();
-    await this.server.startMacPairingLanInterfaces(this.auth.getConfig().localPort, status.mode === 'system');
-  }
-
-  async stopMacPairingLanInterfaces(): Promise<void> {
-    await this.server.stopMacPairingLanInterfaces();
   }
 
   setMacLinkUpgradeHandler(handler: RemoteAccessMacLinkUpgradeHandler | null): void {
