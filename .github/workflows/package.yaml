@@ -422,25 +422,20 @@ jobs:
             binary_details="$(codesign --display --verbose=4 "$binary" 2>&1)"
             grep -Fq "TeamIdentifier=$APPLE_TEAM_ID" <<<"$binary_details"
             grep -Eiq '^Flags=.*runtime' <<<"$binary_details"
-            build_info="$(vtool -show-build "$binary")"
-            printf '%s\n' "$build_info"
-            if ! awk -v binary="$binary" '
-              $1 == "minos" {
-                found = 1
-                split($2, version, ".")
-                if (version[1] + 0 > 13 || (version[1] + 0 == 13 && version[2] + 0 > 0)) {
-                  printf "::error::%s has macOS minos %s; maximum supported is 13.0\n", binary, $2
-                  invalid = 1
-                }
-              }
-              END {
-                if (!found) {
-                  printf "::error::vtool found no LC_BUILD_VERSION minos for %s\n", binary
-                  exit 2
-                }
-                if (invalid) exit 1
-              }
-            ' <<<"$build_info"; then
+            entitlements="$(codesign --display --entitlements :- "$binary" 2>/dev/null || true)"
+            if grep -Eq '<key>' <<<"$entitlements"; then
+              echo "::error::Tailscale binary has non-empty entitlements: $binary"
+              exit 1
+            fi
+            minos="$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" { print $2; exit }')"
+            if [[ -z "$minos" ]]; then
+              echo "::error::No LC_BUILD_VERSION minos found in $binary"
+              exit 1
+            fi
+            IFS=. read -r minos_major minos_minor minos_patch <<<"$minos"
+            minos_patch="${minos_patch:-0}"
+            if (( minos_major > 13 || (minos_major == 13 && (minos_minor > 0 || (minos_minor == 0 && minos_patch > 0))) )); then
+              echo "::error::Tailscale binary requires macOS $minos; maximum supported minos is 13.0: $binary"
               exit 1
             fi
           done

@@ -28,6 +28,7 @@ interface GoModuleDownload {
 interface TailscaleChecksumManifest {
   schema?: number;
   version?: string;
+  commit?: string;
   goVersion?: string;
   target?: { os?: string, arch?: string };
   source?: { module?: string, version?: string, commit?: string, goModuleSum?: string, goModSum?: string };
@@ -115,13 +116,9 @@ export class TailscaleBinaryBundler {
         throw new Error(`Go checksum database did not verify the pinned Tailscale module ${ pin.version }.`);
       }
 
-      const version = pin.version.slice(1);
-      const longStamp = `${ version }-t${ pin.commit.slice(0, 9) }`;
-      const ldflags = [
-        '-s', '-w',
-        `-X tailscale.com/version.longStamp=${ longStamp }`,
-        `-X tailscale.com/version.shortStamp=${ version }`,
-      ].join(' ');
+      const shortVersion = pin.version.slice(1);
+      const longVersion = `${ shortVersion }-${ pin.commit }`;
+      const ldflags = `-s -w -X tailscale.com/version.longStamp=${ longVersion } -X tailscale.com/version.shortStamp=${ shortVersion }`;
 
       for (const command of ['tailscale', 'tailscaled']) {
         await this.runner.run(
@@ -139,6 +136,7 @@ export class TailscaleBinaryBundler {
       const manifest = {
         schema: 1,
         version: pin.version,
+        commit: pin.commit,
         goVersion: pin.goVersion,
         target: { os: 'darwin', arch: targetArch },
         source: {
@@ -157,6 +155,7 @@ export class TailscaleBinaryBundler {
       await fs.promises.writeFile(path.join(stage, 'NOTICE'), [
         `Tailscale ${ pin.version } (tailscale.com), built from the pinned upstream Go module.`,
         'Source: https://github.com/tailscale/tailscale',
+        `Upstream commit: ${ pin.commit }`,
         'License: BSD 3-Clause; see LICENSE (also tracked as LICENSES/Tailscale-BSD-3-Clause.txt).',
         'CHECKSUMS.json records the Go checksum-database module sums and SHA-256 digests of the pre-sign binaries and license.',
         '',
@@ -186,10 +185,9 @@ export class TailscaleBinaryBundler {
     } catch {
       return ['tailscale/CHECKSUMS.json is missing or invalid'];
     }
-    if (manifest.schema !== 1 || manifest.version !== pin.version || manifest.goVersion !== pin.goVersion ||
+    if (manifest.schema !== 1 || manifest.version !== pin.version || manifest.commit !== pin.commit || manifest.goVersion !== pin.goVersion ||
       manifest.target?.os !== 'darwin' || manifest.target?.arch !== targetArch ||
-      manifest.source?.module !== 'tailscale.com' || manifest.source?.version !== pin.version ||
-      manifest.source?.commit !== pin.commit ||
+      manifest.source?.module !== 'tailscale.com' || manifest.source?.version !== pin.version || manifest.source?.commit !== pin.commit ||
       !manifest.source?.goModuleSum?.startsWith('h1:') || !manifest.source?.goModSum?.startsWith('h1:')) {
       problems.push(`tailscale/CHECKSUMS.json does not match the pinned ${ pin.version } darwin/${ targetArch } build`);
     }
@@ -231,9 +229,8 @@ export class TailscaleBinaryBundler {
   private readPin(): TailscaleVersionPin {
     const pin = JSON.parse(fs.readFileSync(this.pinPath, 'utf8')) as TailscaleVersionPin;
 
-    if (!/^v\d+\.\d+\.\d+$/.test(pin.version) || !/^[0-9a-f]{40}$/.test(pin.commit) ||
-      !/^\d+\.\d+\.\d+$/.test(pin.goVersion)) {
-      throw new Error(`${ this.pinPath } must pin a Tailscale release tag, full commit, and exact Go toolchain version.`);
+    if (!/^v\d+\.\d+\.\d+$/.test(pin.version) || !/^[0-9a-f]{40}$/.test(pin.commit) || !/^\d+\.\d+\.\d+$/.test(pin.goVersion)) {
+      throw new Error(`${ this.pinPath } must pin a Tailscale release tag, full commit SHA, and exact Go toolchain version.`);
     }
 
     return pin;
@@ -252,8 +249,24 @@ export class TailscaleBinaryBundler {
 
     if (!stat?.isFile() || stat.size < 1) throw new Error(`Go did not produce a non-empty binary at ${ file }.`);
     await fs.promises.chmod(file, 0o755);
+    await this.assertMinimumMacOSVersion(file);
 
     return { sha256: this.sha256(await fs.promises.readFile(file)), sizeBytes: stat.size };
+  }
+
+  private async assertMinimumMacOSVersion(file: string): Promise<void> {
+    const { stdout } = await spawnFile('xcrun', ['vtool', '-show-build', file], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const minimums = stdout.split('\n').flatMap(line => {
+      const match = line.match(/^\s*minos\s+(\d+)\.(\d+)(?:\.(\d+))?\s*$/);
+
+      return match ? [{ major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3] ?? 0), version: match[0].trim().replace(/^minos\s+/, '') }] : [];
+    });
+
+    if (minimums.length === 0) throw new Error(`Could not read LC_BUILD_VERSION minos with vtool for ${ file }.`);
+    const unsupported = minimums.find(minimum => minimum.major > 13 ||
+      (minimum.major === 13 && (minimum.minor > 0 || (minimum.minor === 0 && minimum.patch > 0))));
+
+    if (unsupported) throw new Error(`${ file } requires macOS ${ unsupported.version }; Sulla supports macOS 13.0 and later.`);
   }
 
   private sha256(bytes: Buffer): string {
