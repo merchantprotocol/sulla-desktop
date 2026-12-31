@@ -28,7 +28,7 @@ class UnavailableMacLink implements MacLink {
     _body: TBody,
     _options?: LinkSendOptions,
   ): Promise<LinkSendReceipt> {
-    return Promise.reject(new Error('Mac Link is unavailable in this runtime.'));
+    return Promise.reject(new Error('Device link is unavailable in this runtime.'));
   }
 
   sendEphemeral<TBody extends LinkStreamPosition>(

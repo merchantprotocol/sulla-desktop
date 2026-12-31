@@ -556,7 +556,7 @@ const filesImportError = ref('');
 
 // ─── Placeholder ────────────────────────────────────────────────────
 const placeholder = computed(() => {
-  if (remoteChat.remote.value) return `Message Sulla on ${ remoteSelected.value?.name ?? 'this Mac' }…`;
+  if (remoteChat.remote.value) return `Message Sulla on ${ remoteSelected.value?.name ?? 'this device' }…`;
   return statusRunActive.value
     ? 'send while Sulla is working — queued'
     : 'Ask Sulla anything…';

@@ -122,28 +122,28 @@ export class MacAccessService {
   async acceptRequest(input: unknown, sourceAddress: string): Promise<MacAccessRequestResult> {
     const source = this.normalizeSource(sourceAddress);
     const request = this.readRequest(input);
-    if (!source || !this.isLanAddress(source) || !request) return { ok: false, reason: 'invalid', message: 'The Mac access request is invalid or did not arrive from the local network.' };
+    if (!source || !this.isLanAddress(source) || !request) return { ok: false, reason: 'invalid', message: 'The device access request is invalid or did not arrive from the local network.' };
     const challenge = this.challenges.get(request.hostNonce);
     if (!challenge || challenge.expiresAt <= this.now() || challenge.sourceAddress !== source) {
-      return { ok: false, reason: 'error', message: 'The one-time Mac access challenge expired or was already used.' };
+      return { ok: false, reason: 'error', message: 'The one-time device access challenge expired or was already used.' };
     }
     if (!this.allowRate(this.requestSourceRates, source, ACCESS_REQUEST_LIMIT, ACCESS_REQUEST_WINDOW_MS) ||
         !this.allowRate(this.requestDeviceRates, request.deviceId, ACCESS_REQUEST_LIMIT, ACCESS_REQUEST_WINDOW_MS)) {
-      return { ok: false, reason: 'rate-limited', message: 'Too many Mac access requests for this device. Try again later.' };
+      return { ok: false, reason: 'rate-limited', message: 'Too many device access requests for this device. Try again later.' };
     }
 
     const hostDeviceId = await this.identity.deviceId();
     const transcriptFields = { hostNonce: request.hostNonce, requesterNonce: request.requesterNonce, deviceId: request.deviceId, publicKey: request.publicKey, hostDeviceId };
     if (!this.protocol.verify(request.publicKey, MacAccessProtocol.request(transcriptFields), request.sig)) {
-      return { ok: false, reason: 'invalid', message: 'The requesting Mac could not prove possession of its device key.' };
+      return { ok: false, reason: 'invalid', message: 'The requesting device could not prove possession of its device key.' };
     }
     // Verify before consuming the challenge, then re-check its identity to make
     // simultaneous replays single-use without letting invalid proofs burn it.
     if (this.challenges.get(request.hostNonce) !== challenge || challenge.expiresAt <= this.now() || challenge.sourceAddress !== source) {
-      return { ok: false, reason: 'error', message: 'The one-time Mac access challenge expired or was already used.' };
+      return { ok: false, reason: 'error', message: 'The one-time device access challenge expired or was already used.' };
     }
     this.challenges.delete(request.hostNonce);
-    if (request.deviceId === hostDeviceId) return { ok: false, reason: 'invalid', message: 'A Mac cannot request access to itself.' };
+    if (request.deviceId === hostDeviceId) return { ok: false, reason: 'invalid', message: 'A device cannot request access to itself.' };
 
     const existing = this.directory.get(request.deviceId);
     const storedNameMatch = this.directory.findByName?.(request.displayName);
@@ -161,17 +161,17 @@ export class MacAccessService {
         ...(expectedKey ? { expectedFingerprint: this.protocol.fingerprint(expectedKey) } : {}),
         presentedFingerprint: this.protocol.fingerprint(request.publicKey),
       });
-      return { ok: false, reason: 'key-mismatch', message: 'This device ID or name is already pinned to a different Mac.' };
+      return { ok: false, reason: 'key-mismatch', message: 'This device ID or name is already pinned to a different device.' };
     }
 
     const blocked = this.pending.incoming(request.deviceId);
     if (blocked && blocked.publicKey !== request.publicKey) {
       this.emit({ type: 'key-mismatch', deviceId: request.deviceId, displayName: request.displayName, sourceAddress: source,
         expectedFingerprint: blocked.keyFingerprint, presentedFingerprint: this.protocol.fingerprint(request.publicKey) });
-      return { ok: false, reason: 'key-mismatch', message: 'This device ID is already pinned to a different Mac key.' };
+      return { ok: false, reason: 'key-mismatch', message: 'This device ID is already pinned to a different device key.' };
     }
     if (blocked?.state === 'rejected') {
-      return { ok: false, reason: 'rejected', message: 'This Mac was rejected and is blocked for 24 hours.' };
+      return { ok: false, reason: 'rejected', message: 'This device was rejected and is blocked for 24 hours.' };
     }
 
     const hostPublicKey = await this.protocol.publicKey();
@@ -217,11 +217,11 @@ export class MacAccessService {
         grants: { useThisMac: false, thisMacCanUse: false },
       });
       if (queued.request.state !== 'pending') {
-        return { ok: false, reason: 'rejected', message: 'This Mac was rejected and is blocked for 24 hours.' };
+        return { ok: false, reason: 'rejected', message: 'This device was rejected and is blocked for 24 hours.' };
       }
       if (queued.created) this.emit({ type: 'pending-added', peer: this.toPendingView(queued.request) });
     } catch (error) {
-      return { ok: false, reason: 'error', message: error instanceof Error ? error.message : 'Could not queue the Mac access request.' };
+      return { ok: false, reason: 'error', message: error instanceof Error ? error.message : 'Could not queue the device access request.' };
     }
     return {
       ok: true,
@@ -327,23 +327,23 @@ export class MacAccessService {
 
   async requestAccess(address: string, displayName?: string): Promise<{ ok: boolean; deviceId?: string; fingerprint?: string; message?: string }> {
     const target = this.parseTarget(address);
-    if (!target) return { ok: false, message: 'Choose a private LAN address for the Mac you want to link.' };
+    if (!target) return { ok: false, message: 'Choose a private LAN address for the device you want to link.' };
     const localDeviceId = await this.identity.deviceId();
     const publicKey = await this.protocol.publicKey();
     let hostNonceResponse: { status: number; body: unknown };
     try { hostNonceResponse = await this.http.request(new URL('/api/remote/v1/mac-access/challenge', target).toString(), 'GET', undefined, undefined, 8_000) }
-    catch { return { ok: false, message: 'Could not reach the selected Mac on the local network.' } }
+    catch { return { ok: false, message: 'Could not reach the selected device on the local network.' } }
     const challengeBody = hostNonceResponse.body && typeof hostNonceResponse.body === 'object' ? hostNonceResponse.body as Record<string, unknown> : {};
     const hostNonce = typeof challengeBody.nonce === 'string' ? challengeBody.nonce : '';
     if (hostNonceResponse.status < 200 || hostNonceResponse.status >= 300 || !/^[A-Za-z0-9_-]{32,64}$/.test(hostNonce)) {
-      return { ok: false, message: 'The selected Mac is not accepting local access requests.' };
+      return { ok: false, message: 'The selected device is not accepting local access requests.' };
     }
     const requesterNonce = crypto.randomBytes(32).toString('base64url');
     const requestFields = { hostNonce, requesterNonce, deviceId: localDeviceId, publicKey, hostDeviceId: '' };
     // The host id is unknown until its signed response. The request carries no separate host id;
     // the protocol binds it after the host issues the challenge response below.
     const challengeIdentity = challengeBody.hostDeviceId;
-    if (typeof challengeIdentity !== 'string' || !challengeIdentity) return { ok: false, message: 'The selected Mac did not identify itself in the challenge.' };
+    if (typeof challengeIdentity !== 'string' || !challengeIdentity) return { ok: false, message: 'The selected device did not identify itself in the challenge.' };
     requestFields.hostDeviceId = challengeIdentity;
     const requestSig = await this.protocol.sign(MacAccessProtocol.request(requestFields));
     let result: { status: number; body: unknown };
@@ -356,16 +356,16 @@ export class MacAccessService {
         hostNonce,
         sig: requestSig,
       }, undefined, 8_000);
-    } catch { return { ok: false, message: 'Could not send the local access request to the selected Mac.' } }
+    } catch { return { ok: false, message: 'Could not send the local access request to the selected device.' } }
     if (result.status < 200 || result.status >= 300 || !result.body || typeof result.body !== 'object') {
-      return { ok: false, message: 'The selected Mac refused the local access request.' };
+      return { ok: false, message: 'The selected device refused the local access request.' };
     }
     const response = result.body as Record<string, unknown>;
     if (typeof response.hostDeviceId !== 'string' || response.hostDeviceId !== requestFields.hostDeviceId ||
         typeof response.hostPublicKey !== 'string' || typeof response.hostFingerprint !== 'string' || typeof response.sig !== 'string' ||
         this.protocol.fingerprint(response.hostPublicKey) !== response.hostFingerprint ||
         !this.protocol.verify(response.hostPublicKey, MacAccessProtocol.response({ ...requestFields, hostDeviceId: response.hostDeviceId }), response.sig)) {
-      return { ok: false, message: 'The selected Mac could not prove its device key.' };
+      return { ok: false, message: 'The selected device could not prove its device key.' };
     }
     const epoch = this.protocol.epoch(MacAccessProtocol.request({ ...requestFields, hostDeviceId: response.hostDeviceId }));
     try {
@@ -389,7 +389,7 @@ export class MacAccessService {
         grants: { useThisMac: false, thisMacCanUse: false },
       });
     } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : 'Could not save the pending Mac access request.' };
+      return { ok: false, message: error instanceof Error ? error.message : 'Could not save the pending device access request.' };
     }
     this.emit({ type: 'access-status', deviceId: response.hostDeviceId, state: 'pending' });
     this.schedulePoll(response.hostDeviceId);
@@ -442,7 +442,7 @@ export class MacAccessService {
       if (state === 'accepted') await this.pinAcceptedHost(pending, row.epoch);
       this.pending.dropOutgoing(deviceId);
     } catch (error) {
-      this.emit({ type: 'access-status', deviceId, state: 'error', message: error instanceof Error ? error.message : 'Could not check the Mac access request.' });
+      this.emit({ type: 'access-status', deviceId, state: 'error', message: error instanceof Error ? error.message : 'Could not check the device access request.' });
       this.schedulePoll(deviceId);
     }
   }
@@ -494,7 +494,7 @@ export class MacAccessService {
       });
       else await this.directory.add(record);
     } catch (error) {
-      this.emit({ type: 'access-status', deviceId: request.hostDeviceId, state: 'error', message: error instanceof Error ? error.message : 'Could not pin the accepted Mac.' });
+      this.emit({ type: 'access-status', deviceId: request.hostDeviceId, state: 'error', message: error instanceof Error ? error.message : 'Could not pin the accepted device.' });
     }
   }
 

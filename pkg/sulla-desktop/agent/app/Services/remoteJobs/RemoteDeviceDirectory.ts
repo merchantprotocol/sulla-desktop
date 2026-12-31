@@ -16,7 +16,7 @@ export type MacLinkSource = MacLink | (() => MacLink);
 
 /** Resolves only the local Mac or currently paired peers exposed by MacLink. */
 export class RemoteDeviceDirectory {
-  constructor(private readonly linkSource: MacLinkSource = () => MacLinkPort.instance(), private readonly selfName: () => string = () => hostname().split('.')[0] || 'This Mac') {}
+  constructor(private readonly linkSource: MacLinkSource = () => MacLinkPort.instance(), private readonly selfName: () => string = () => hostname().split('.')[0] || 'This device') {}
 
   list(): RemoteDeviceSummary[] {
     const link = this.link();
@@ -29,12 +29,12 @@ export class RemoteDeviceDirectory {
 
   resolve(target: string): RemoteDeviceResolution {
     const normalized = target.trim().toLocaleLowerCase();
-    if (!normalized) return { ok: false, error: 'targetDevice must be a paired Mac device id or exact name.' };
+    if (!normalized) return { ok: false, error: 'targetDevice must be a paired device id or exact name.' };
     const self = this.list()[0];
     if (normalized === self.deviceId.toLocaleLowerCase() || normalized === self.name.toLocaleLowerCase()) return { ok: true, device: self };
     const matches = this.link().peers().filter(peer => peer.deviceId.toLocaleLowerCase() === normalized || peer.name.trim().toLocaleLowerCase() === normalized);
-    if (!matches.length) return { ok: false, error: `Unknown or revoked device "${ target }". Use agents/list_paired_macs to see paired Macs.` };
-    if (matches.length > 1) return { ok: false, error: `Device name "${ target }" is ambiguous. Use its exact deviceId from agents/list_paired_macs.` };
+    if (!matches.length) return { ok: false, error: `Unknown or revoked device "${ target }". Use agents/list_paired_devices to see paired devices.` };
+    if (matches.length > 1) return { ok: false, error: `Device name "${ target }" is ambiguous. Use its exact deviceId from agents/list_paired_devices.` };
     return { ok: true, device: this.toSummary(matches[0]) };
   }
 

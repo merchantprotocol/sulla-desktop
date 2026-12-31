@@ -40,7 +40,7 @@
         stroke-width="2"
         stroke-linecap="round"
         stroke-linejoin="round"
-      ><path d="M12 16V5M7 10l5-5 5 5M4 19h16" /></svg><b>{{ uploading ? 'Uploading…' : 'Upload from Mac' }}</b>
+      ><path d="M12 16V5M7 10l5-5 5 5M4 19h16" /></svg><b>{{ uploading ? 'Uploading…' : 'Upload from this device' }}</b>
     </button>
     <button
       type="button"

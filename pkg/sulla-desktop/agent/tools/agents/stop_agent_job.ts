@@ -81,7 +81,7 @@ class RemoteStopFollowThrough {
 
     let startupWarning: string | undefined;
     try { await this.startRemoteJobs() }
-    catch { startupWarning = 'Paired-Mac recovery did not start; the stop intent is being persisted directly for rehydrate to resend.'; }
+    catch { startupWarning = 'Paired-device recovery did not start; the stop intent is being persisted directly for rehydrate to resend.'; }
 
     const linkedTargets = new Set(mirrorLinks.map(link => this.key(link.localJobId, link.localTaskIndex)));
     const warnings = [linkReadWarning, startupWarning];

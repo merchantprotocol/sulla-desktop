@@ -76,7 +76,7 @@ onMounted(() => { void refresh(); });
 <template>
   <PrefCard title="Networks">
     <div class="mac-network-trust">
-      <p class="mac-network-intro">Your Macs can find each other only on trusted networks. Public and undecided networks stay closed to local links.</p>
+      <p class="mac-network-intro">Your devices can find each other only on trusted networks. Public and undecided networks stay closed to local links.</p>
       <p v-if="networks.length" class="mac-network-count">{{ trustedCount }} trusted</p>
       <p v-if="!networks.length && !errorText" class="mac-network-muted">No network decisions saved yet.</p>
       <div role="list">

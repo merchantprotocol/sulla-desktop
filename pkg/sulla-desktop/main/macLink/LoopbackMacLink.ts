@@ -63,7 +63,7 @@ export class LoopbackMacLink implements MacLink {
   }
 
   async send<TBody>(to: PeerDeviceId, channel: LinkChannel, type: string, body: TBody, options: LinkSendOptions = {}): Promise<LinkSendReceipt> {
-    if (to === this.deviceId) throw new MacLinkError('self_target', 'Cannot send to this Mac');
+    if (to === this.deviceId) throw new MacLinkError('self_target', 'Cannot send to this device');
     const remote = this.remotes.get(to);
     if (!remote) throw new MacLinkError('not_paired', `Device ${ to } is not paired`);
     if (Buffer.byteLength(JSON.stringify(body ?? null)) > MAC_LINK_MAX_BODY_BYTES) throw new MacLinkError('body_too_large', 'Body too large');

@@ -65,12 +65,12 @@ export class MacAccessProtocol {
   }
 
   private encode(fields: MacAccessTranscript): Buffer {
-    if (!Array.isArray(fields) || fields.length < 1 || fields.length > 16) throw new TypeError('Invalid Mac access transcript.');
+    if (!Array.isArray(fields) || fields.length < 1 || fields.length > 16) throw new TypeError('Invalid device access transcript.');
     const encoded: Buffer[] = [];
     for (const field of fields) {
-      if (typeof field !== 'string') throw new TypeError('Mac access transcript fields must be strings.');
+      if (typeof field !== 'string') throw new TypeError('Device access transcript fields must be strings.');
       const bytes = Buffer.from(field, 'utf8');
-      if (bytes.length > MacAccessProtocol.MAX_FIELD_BYTES) throw new TypeError('Mac access transcript field is too large.');
+      if (bytes.length > MacAccessProtocol.MAX_FIELD_BYTES) throw new TypeError('Device access transcript field is too large.');
       const prefix = Buffer.allocUnsafe(4);
       prefix.writeUInt32BE(bytes.length);
       encoded.push(prefix, bytes);

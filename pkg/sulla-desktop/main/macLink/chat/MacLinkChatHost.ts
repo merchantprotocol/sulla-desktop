@@ -164,7 +164,7 @@ export class MacLinkChatHost {
     if (!context) return this.sendInventoryComplete(peerId, body.requestId, []);
     const result = await this.relay.pairedPeerChatInventory(peerId);
     const device = {
-      id: this.link.localDeviceId(), name: this.link.peer(peerId)?.name ?? 'Mac',
+      id: this.link.localDeviceId(), name: this.link.peer(peerId)?.name ?? 'Device',
       models: result?.models ?? [], threads: result?.threads ?? [], source: 'mac-link',
     };
     await this.sendFrame(peerId, { type: 'relay_inventory_device', requestId: body.requestId, device });

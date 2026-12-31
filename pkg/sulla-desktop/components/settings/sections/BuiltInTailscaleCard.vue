@@ -28,7 +28,7 @@ onBeforeUnmount(() => card.dispose());
 </script>
 
 <template>
-  <PrefCard title="Your Sulla network" subtitle="Built into Sulla. Connects your Macs and phones using your Sulla account.">
+  <PrefCard title="Your Sulla network" subtitle="Built into Sulla. Connects your devices using your Sulla account.">
     <template #actions>
       <span class="sn-pill" :class="card.statusTone" aria-live="polite">{{ card.statusLabel }}</span>
     </template>
@@ -36,7 +36,7 @@ onBeforeUnmount(() => card.dispose());
     <div class="sn-card-body">
       <template v-if="card.phase === 'connected'">
         <dl class="sn-kv">
-          <dt>This Mac</dt><dd>{{ card.nodeName }}</dd>
+          <dt>This device</dt><dd>{{ card.nodeName }}</dd>
           <dt>Network</dt><dd>{{ card.networkName }}</dd>
           <dt>Address</dt><dd class="sn-num">{{ card.nodeAddress }}</dd>
         </dl>
@@ -44,7 +44,7 @@ onBeforeUnmount(() => card.dispose());
           <div v-for="device in props.networkDevices.approvedDevices" :key="device.deviceId" class="sn-device" role="listitem">
             <span class="sn-device-name">
               {{ device.hostName }}
-              <small>{{ props.networkDevices.isCurrentDevice(device) ? 'This Mac' : props.networkDevices.presenceLabel(device) }}</small>
+              <small>{{ props.networkDevices.isCurrentDevice(device) ? 'This device' : props.networkDevices.presenceLabel(device) }}</small>
             </span>
             <span class="sn-route"><i :class="device.online ? 'online' : 'offline'" aria-hidden="true" />{{ props.networkDevices.routeLabel(device) }}</span>
           </div>
@@ -61,14 +61,14 @@ onBeforeUnmount(() => card.dispose());
       </template>
 
       <template v-else-if="card.phase === 'pending-approval'">
-        <div class="sn-state"><i class="sn-dot spin" aria-hidden="true" /><span><b>Waiting for approval.</b> Approve this Mac on one of your other devices.</span></div>
-        <p class="sn-lead">This Mac connects as soon as you approve it. No code is needed.</p>
+        <div class="sn-state"><i class="sn-dot spin" aria-hidden="true" /><span><b>Waiting for approval.</b> Approve this device on one of your other devices.</span></div>
+        <p class="sn-lead">This device connects as soon as you approve it. No code is needed.</p>
         <div class="sn-acts sn-split"><span class="sn-note">Signed in to Sulla</span><button type="button" class="sn-btn" :disabled="card.busy" @click="card.turnOff">Turn off</button></div>
       </template>
 
       <template v-else-if="card.phase === 'off'">
-        <div class="sn-state"><i class="sn-dot off" aria-hidden="true" /><span><b>Off.</b> This Mac isn't on your Sulla network, and nothing is listening.</span></div>
-        <p class="sn-lead">Remote Access and Mac to Mac are paused. Your devices stay approved, so turning it back on needs no new approval.</p>
+        <div class="sn-state"><i class="sn-dot off" aria-hidden="true" /><span><b>Off.</b> This device isn't on your Sulla network, and nothing is listening.</span></div>
+        <p class="sn-lead">Remote Access and device pairing are paused. Your devices stay approved, so turning it back on needs no new approval.</p>
         <div class="sn-acts"><button type="button" class="sn-btn primary" :disabled="card.busy" @click="card.turnOn">Turn on</button></div>
       </template>
 
@@ -78,18 +78,18 @@ onBeforeUnmount(() => card.dispose());
       </template>
 
       <template v-else-if="card.phase === 'denied' || card.phase === 'revoked'">
-        <div class="sn-state" role="status"><i class="sn-dot bad" aria-hidden="true" /><span><b>{{ card.phase === 'denied' ? 'This Mac was denied access.' : 'This Mac’s access was revoked.' }}</b> It can't reach your other devices.</span></div>
+        <div class="sn-state" role="status"><i class="sn-dot bad" aria-hidden="true" /><span><b>{{ card.phase === 'denied' ? 'This device was denied access.' : 'This device’s access was revoked.' }}</b> It can't reach your other devices.</span></div>
         <p class="sn-lead">Sign in again to request access on an already-approved device.</p>
       </template>
 
       <template v-else-if="card.phase === 'signed-out'">
-        <div class="sn-acts sn-split"><span>Sign in to Sulla to connect this Mac.</span><button type="button" class="sn-btn primary" @click="emit('open-account-settings')">Sign in to Sulla</button></div>
+        <div class="sn-acts sn-split"><span>Sign in to Sulla to connect this device.</span><button type="button" class="sn-btn primary" @click="emit('open-account-settings')">Sign in to Sulla</button></div>
       </template>
 
       <template v-else>
         <div class="sn-error" role="alert">
           <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" /><path d="M8 4.75v3.75M8 11h.01" /></svg>
-          <span>{{ card.errorMessage || "This Mac couldn't connect. Check that it's online, then try again." }}</span>
+          <span>{{ card.errorMessage || "This device couldn't connect. Check that it's online, then try again." }}</span>
         </div>
         <div class="sn-acts"><button type="button" class="sn-btn" :disabled="card.busy" @click="card.tryAgain">Try again</button></div>
       </template>
