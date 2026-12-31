@@ -5,6 +5,7 @@
 
 import type { Diagnostic } from '@codemirror/lint';
 import { parseDocument } from 'yaml';
+import { JsonDocumentErrorExplainer } from './JsonDocumentErrorExplainer';
 
 export interface CodeDocumentIssue {
   kind:'JSON' | 'YAML';
@@ -13,10 +14,13 @@ export interface CodeDocumentIssue {
   to:number;
   line:number;
   column:number;
+  missingCommaAt?:number;
 }
 
 /** Debounced editor caller uses this parser to flag JSON/YAML without blocking saves. */
 export class CodeDocumentValidator {
+  private readonly jsonErrorExplainer = new JsonDocumentErrorExplainer();
+
   validate(content:string, path:string):CodeDocumentIssue | null {
     const normalizedPath = path.toLowerCase();
     if (normalizedPath.endsWith('.json')) {
@@ -24,8 +28,9 @@ export class CodeDocumentValidator {
         JSON.parse(content);
         return null;
       } catch (cause) {
-        const message = cause instanceof Error ? cause.message : 'Invalid JSON syntax';
-        return this.issue(content, 'JSON', message, this.jsonErrorOffset(content, message));
+        const parserMessage = cause instanceof Error ? cause.message : 'Invalid JSON syntax';
+        const explanation = this.jsonErrorExplainer.explain(content, parserMessage);
+        return this.issue(content, 'JSON', explanation.message, explanation.offset, explanation.missingCommaAt);
       }
     }
     if (normalizedPath.endsWith('.yaml') || normalizedPath.endsWith('.yml')) {
@@ -42,16 +47,8 @@ export class CodeDocumentValidator {
     return null;
   }
 
-  diagnostic(issue:CodeDocumentIssue):Diagnostic {
-    return { from: issue.from, to: issue.to, severity: 'error', message: issue.message };
-  }
-
-  private jsonErrorOffset(content:string, message:string):number {
-    const position = /\bposition\s+(\d+)/i.exec(message) ?? /\boffset\s+(\d+)/i.exec(message);
-    if (position) return Math.min(content.length, Number(position[1]));
-    const lineColumn = /\bline\s+(\d+)\s+column\s+(\d+)/i.exec(message);
-    if (lineColumn) return this.offsetForLineColumn(content, Number(lineColumn[1]), Number(lineColumn[2])) ?? content.length;
-    return content.length;
+  diagnostic(issue:CodeDocumentIssue, from = issue.from, to = issue.to):Diagnostic {
+    return { from, to, severity: 'error', message: issue.message };
   }
 
   private offsetForLineColumn(content:string, line:number | undefined, column:number | undefined):number | undefined {
@@ -65,7 +62,7 @@ export class CodeDocumentValidator {
     return Math.min(content.length, offset + Math.max(0, column - 1));
   }
 
-  private issue(content:string, kind:CodeDocumentIssue['kind'], message:string, position:number):CodeDocumentIssue {
+  private issue(content:string, kind:CodeDocumentIssue['kind'], message:string, position:number, missingCommaAt?:number):CodeDocumentIssue {
     const from = Math.max(0, Math.min(content.length, position));
     let line = 1;
     let column = 1;
@@ -77,6 +74,6 @@ export class CodeDocumentValidator {
         column++;
       }
     }
-    return { kind, message, from, to: Math.min(content.length, from + 1), line, column };
+    return { kind, message, from, to: Math.min(content.length, from + 1), line, column, missingCommaAt };
   }
 }

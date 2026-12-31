@@ -8,19 +8,21 @@
   <section class="code-area">
     <div v-if="validationIssue" class="code-validation-warning" role="alert" :title="validationIssue.message">
       <span class="warning-icon" aria-hidden="true">!</span>
-      <span class="validation-location"><b>Invalid {{ validationIssue.kind }}</b> · {{ validationIssue.line }}:{{ validationIssue.column }}</span>
-      <span class="validation-detail">{{ validationIssue.message }}</span>
+      <span class="validation-detail"><b>This isn't valid {{ validationIssue.kind }}.</b> {{ validationIssue.message }}</span>
+      <button type="button" class="validation-action" @click="goToIssueLine">Go to line {{ validationIssue.line }}</button>
+      <button v-if="validationIssue.kind==='JSON' && validationIssue.missingCommaAt!==undefined && !readOnly" type="button" class="validation-action" @click="addMissingComma">Add the comma</button>
     </div>
     <div ref="host" class="code-editor-host" />
   </section>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { EditorState, Compartment, type Extension } from '@codemirror/state';
-import { EditorView } from '@codemirror/view';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { EditorSelection, EditorState, Compartment, type Extension } from '@codemirror/state';
+import { EditorView, lineNumbers } from '@codemirror/view';
 import { lintGutter, linter, setDiagnostics } from '@codemirror/lint';
 import { CodeDocumentValidator, type CodeDocumentIssue } from './CodeDocumentValidator';
+import { CodeDocumentPresentation } from './CodeDocumentPresentation';
 import { CodeLanguageExtensionFactory } from './CodeLanguageExtensionFactory';
 import { LogSyntaxLanguage } from './LogSyntaxLanguage';
 import { createEditor, textPatch, type EditorCollaboration, type EditorSnapshotDebounce } from './codeMirror';
@@ -32,25 +34,33 @@ const host = ref<HTMLElement>();
 const validationIssue = shallowRef<CodeDocumentIssue | null>(null);
 const readOnlyCompartment = new Compartment();
 const lineSeparatorCompartment = new Compartment();
+const wrapCompartment = new Compartment();
+const wrapEnabled = ref(false);
 const lineEndings = new DocumentLineEndings();
 let view:EditorView | undefined;
 let applying = false;
 let flushSnapshot:(() => string | undefined) | undefined;
 let validatedDocument:EditorState['doc'] | undefined;
 const validator = new CodeDocumentValidator();
+const presentation = new CodeDocumentPresentation(lineEndings);
+const canFormat = computed(() => props.filePath.toLowerCase().endsWith('.json') && !props.readOnly && validator.validate(props.modelValue, props.filePath) === null);
 
 function build():void {
   flushSnapshot?.();
   flushSnapshot = undefined;
   view?.destroy();
   view = undefined;
-  validationIssue.value = null;
+  validationIssue.value = validator.validate(props.modelValue, props.filePath);
   if (!host.value) return;
 
   const path = props.filePath;
   const normalizedPath = path.toLowerCase();
   validatedDocument = undefined;
-  const extensions:Extension[] = [EditorView.lineWrapping, ...new CodeLanguageExtensionFactory().create(path)];
+  const extensions:Extension[] = [
+    lineNumbers(),
+    wrapCompartment.of(wrapEnabled.value ? EditorView.lineWrapping : []),
+    ...new CodeLanguageExtensionFactory().create(path),
+  ];
   if (normalizedPath.endsWith('.log')) {
     extensions.push(new LogSyntaxLanguage().extension(), EditorView.theme({
       '.cm-log-timestamp': { color: 'var(--text-muted)' },
@@ -67,8 +77,11 @@ function build():void {
         const issue = validator.validate(editor.state.doc.toString(), path);
         validatedDocument = editor.state.doc;
         validationIssue.value = issue;
-        return issue ? [validator.diagnostic(issue)] : [];
+        if (!issue) return [];
+        const line = editor.state.doc.line(issue.line);
+        return [validator.diagnostic(issue, line.from, Math.min(line.to, line.from + 1))];
       }, { delay: 850 }),
+      EditorView.theme({ '.cm-line:has(.cm-lintRange-error)': { backgroundColor:'var(--bg-error)' } }),
     );
     extensions.push(EditorView.updateListener.of(update => {
       if (update.docChanged) validationIssue.value = null;
@@ -91,6 +104,44 @@ function build():void {
     lineSeparatorCompartment,
     snapshotDebounce,
   );
+}
+
+function toggleWrap():void {
+  wrapEnabled.value = !wrapEnabled.value;
+  view?.dispatch({ effects:wrapCompartment.reconfigure(wrapEnabled.value ? EditorView.lineWrapping : []) });
+}
+
+function formatDocument():void {
+  const editor = view;
+  if (!editor || !canFormat.value) return;
+  const formatted = presentation.formatJson(editor.state.doc.toString(), props.modelValue);
+  if (formatted === null) return;
+  applying = true;
+  editor.dispatch({ changes:{ from:0, to:editor.state.doc.length, insert:formatted } });
+  applying = false;
+  emit('update:modelValue', formatted);
+  validationIssue.value = null;
+}
+
+function goToIssueLine():void {
+  if (!view || !validationIssue.value) return;
+  const lineNumber = Math.max(1, Math.min(view.state.doc.lines, validationIssue.value.line));
+  const line = view.state.doc.line(lineNumber);
+  view.dispatch({
+    selection:EditorSelection.cursor(line.from),
+    effects:EditorView.scrollIntoView(line.from, { y:'center' }),
+  });
+  view.focus();
+}
+
+function addMissingComma():void {
+  if (!view || props.readOnly) return;
+  const issue = validator.validate(view.state.doc.toString(), props.filePath);
+  if (issue?.kind !== 'JSON' || issue.missingCommaAt === undefined) return;
+  const line = view.state.doc.line(issue.line);
+  const insertAt = line.to - (line.text.length - line.text.trimEnd().length);
+  view.dispatch({ changes:{ from:insertAt, insert:',' } });
+  view.focus();
 }
 
 async function flushPendingSnapshot():Promise<void> {
@@ -116,7 +167,8 @@ async function flushPendingSnapshot():Promise<void> {
     }
     validatedDocument = document;
     validationIssue.value = issue;
-    editor.dispatch(setDiagnostics(editor.state, issue ? [validator.diagnostic(issue)] : []));
+    const line = issue ? document.line(issue.line) : undefined;
+    editor.dispatch(setDiagnostics(editor.state, issue && line ? [validator.diagnostic(issue, line.from, Math.min(line.to, line.from + 1))] : []));
     return;
   }
 }
@@ -151,17 +203,19 @@ onBeforeUnmount(() => {
   flushSnapshot = undefined;
   view?.destroy();
 });
-defineExpose({ flushPendingSnapshot });
+defineExpose({ flushPendingSnapshot, toggleWrap, formatDocument, canFormat, wrapEnabled });
 </script>
 
 <style scoped>
 .code-area{display:flex;min-height:420px;flex-direction:column;gap:10px}
-.code-editor-host{height:min(70vh,820px);min-height:420px;overflow:hidden;border:1px solid var(--border-default);border-radius:10px;background:var(--bg-page)}
+.code-editor-host{height:min(70vh,820px);min-height:420px;overflow:hidden;border:1px solid var(--border-default);border-radius:12px;background:var(--bg-page)}
 .code-editor-host :deep(.cm-editor){height:100%;background:transparent}
 .code-editor-host :deep(.cm-scroller){overflow:auto!important}
 .code-editor-host :deep(.cm-content){padding:14px 0 48px}
-.code-validation-warning{display:flex;align-items:center;gap:8px;min-height:34px;padding:6px 10px;border:1px solid var(--border-error);border-radius:8px;background:var(--bg-error);color:var(--status-error);font-size:12px}
+.code-validation-warning{display:flex;align-items:center;gap:10px;min-height:34px;padding:9px 10px 9px 12px;border:1px solid var(--border-warning);border-radius:10px;background:var(--bg-warning);color:var(--text-primary);font-size:13px}
 .warning-icon{display:grid;width:16px;height:16px;flex:none;place-items:center;border:1px solid currentColor;border-radius:50%;font-size:11px;font-weight:700}
-.validation-location{flex:none;white-space:nowrap}
-.validation-detail{min-width:0;overflow:hidden;color:var(--text-secondary);text-overflow:ellipsis;white-space:nowrap}
+.validation-detail{flex:1;min-width:0;color:var(--text-secondary)}
+.validation-detail b{color:var(--text-primary);font-weight:600}
+.validation-action{flex:none;padding:5px 9px;border:1px solid var(--border-default);border-radius:7px;background:var(--bg-page);color:var(--text-primary);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.validation-action:hover{border-color:var(--border-warning);background:var(--bg-surface)}
 </style>

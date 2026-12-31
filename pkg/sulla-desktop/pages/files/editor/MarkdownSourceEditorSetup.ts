@@ -1,0 +1,27 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
+import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { tags } from '@lezer/highlight';
+import { EditorView, lineNumbers, type Extension } from '@codemirror/view';
+
+/** CodeMirror extensions and syntax palette for Markdown's editable source view. */
+export class MarkdownSourceEditorSetup {
+  private readonly sourceHighlighting = HighlightStyle.define([
+    { tag:[tags.heading1, tags.heading2, tags.heading3, tags.heading4, tags.heading5, tags.heading6], color:'var(--accent-primary-hover)', fontWeight:'600' },
+    { tag:[tags.processingInstruction, tags.punctuation], color:'var(--text-muted)' },
+    { tag:tags.strong, fontWeight:'700' },
+    { tag:tags.emphasis, fontStyle:'italic' },
+    { tag:tags.link, color:'var(--text-link)' },
+    { tag:tags.url, color:'var(--text-link)' },
+    { tag:tags.monospace, color:'var(--text-accent)' },
+    { tag:tags.quote, color:'var(--text-secondary)' },
+  ]);
+
+  extensions():Extension[] {
+    return [lineNumbers(), EditorView.lineWrapping, markdown({ base:markdownLanguage }), syntaxHighlighting(this.sourceHighlighting)];
+  }
+}
