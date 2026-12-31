@@ -16,6 +16,11 @@ export interface FilesOpenCommandTab {
   id: string;
 }
 
+/** The agent whose files/open call created a tab. Set only on tabs the call creates. */
+export interface FilesOpenCommandOpener {
+  callerId: string;
+}
+
 export interface FilesOpenCommandReply {
   opened: boolean;
   reason?: string;
@@ -27,9 +32,9 @@ export interface FilesOpenCommandReply {
 
 export interface FilesOpenCommandOperations {
   hasWindow(): boolean;
-  openDocumentTab(file: { fileId: string; path: string; collectionId?: string }, focus: boolean): FilesOpenCommandTab | null;
+  openDocumentTab(file: { fileId: string; path: string; collectionId?: string }, focus: boolean, agentOpener?: FilesOpenCommandOpener): FilesOpenCommandTab | null;
   findFilesTab(): FilesOpenCommandTab | undefined;
-  createFilesTab(navigation: FilesOpenCommandNavigation): FilesOpenCommandTab | null;
+  createFilesTab(navigation: FilesOpenCommandNavigation, agentOpener?: FilesOpenCommandOpener): FilesOpenCommandTab | null;
   updateFilesTab(tabId: string, navigation: FilesOpenCommandNavigation): void;
   ensureTabMounted(tabId: string): void;
   focusFilesTab(tabId: string): void;
@@ -64,10 +69,12 @@ export class FilesOpenCommandHandler {
     }
 
     const focus = command.focus !== false;
+    const openedBy = typeof command.openedBy === 'string' ? command.openedBy.trim() : '';
+    const agentOpener = openedBy ? { callerId: openedBy } : undefined;
     try {
       const requestedMode = command.mode === 'view' ? 'view' : 'edit';
       if (kind === 'file' && this.destinationRouter.resolve(path, requestedMode).destination === 'document-editor') {
-        const tab = this.operations.openDocumentTab({ fileId, path, collectionId }, focus);
+        const tab = this.operations.openDocumentTab({ fileId, path, collectionId }, focus, agentOpener);
         if (!tab?.id) throw new Error('The document tab could not be created.');
         this.operations.ensureTabMounted(tab.id);
         this.operations.reply(requestId, { opened: true, tabId: tab.id, path, how: 'document-editor' });
@@ -78,7 +85,7 @@ export class FilesOpenCommandHandler {
         ? { path, collectionId, openRequestId: requestId, openKind: 'folder' }
         : { fileId, path, collectionId, openRequestId: requestId, openKind: 'file' };
       const existing = this.operations.findFilesTab();
-      const tab = existing ?? this.operations.createFilesTab(navigation);
+      const tab = existing ?? this.operations.createFilesTab(navigation, agentOpener);
       if (!tab?.id) throw new Error('The File Manager tab could not be created.');
       if (existing) this.operations.updateFilesTab(tab.id, navigation);
       // AgentRouter keeps background tab pages unmounted until their first

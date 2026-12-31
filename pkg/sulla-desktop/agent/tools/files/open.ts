@@ -13,6 +13,7 @@ import { FilesOpenCallBudget } from './FilesOpenCallBudget';
 import { InlineFileReferenceMessageFactory } from './InlineFileReferenceMessage';
 import { recentFileOpenRegistry } from './RecentFileOpenRegistry';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import type { RecentFileOpenCoordinator } from './RecentFileOpenRegistry';
 import type { ChatPaneShowPort, ChatPaneShowResult } from '@pkg/main/chatPane/ChatPaneContracts';
@@ -349,7 +350,7 @@ export class FilesOpenWorker extends FilesTool {
         try {
           const requestedMode = input.mode ?? 'edit';
           const mode = fileKind === 'file' ? this.openDestinationRouter.resolve(resolvedPath, requestedMode).mode : requestedMode;
-          agentWindow.webContents.send('agent-command', { command: 'open-files-item', requestId, fileId, path: resolvedPath, collectionId, kind: fileKind, mode, focus: input.focus !== false });
+          agentWindow.webContents.send('agent-command', { command: 'open-files-item', requestId, fileId, path: resolvedPath, collectionId, kind: fileKind, mode, focus: input.focus !== false, openedBy: this.openerId() });
         } catch (error) {
           finish(undefined, error instanceof Error ? error : new Error(String(error)));
         }
@@ -368,6 +369,12 @@ export class FilesOpenWorker extends FilesTool {
         dispatch();
       }
     });
+  }
+
+  /** Same caller id desktop_tabs uses (jobId, else thread), so the opener can close the tab it created. */
+  private openerId():string {
+    const caller = TabCaller.fromToolState(this.state as any);
+    return caller.jobId || caller.executionThreadId || caller.threadId;
   }
 
   private isNotFound(error:unknown):boolean {
