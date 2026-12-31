@@ -279,20 +279,27 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
 
     lifecycle.registerOnce('mac-link-chat-host', ['remote-web'],
       async() => {
+        // Start the real link (direct + Cloud fallback) before the chat host so
+        // the iMac hosts chats even when no renderer ever opens the capsule.
         try {
           // Static import is required by the packaged main-process webpack bundle.
           // This edge guarantees the chat handler is registered before renderer IPC.
           const link = await macLinkServiceProvider.configureFromInstalledServices();
-          if (!link) return;
+          if (!link) {
+            console.warn('[Background] MacLink not started: pairing services are not installed; Cloud chat remains available');
+            return;
+          }
           startRemoteChatMacLinkHost();
-          console.log('[Background] MacLink chat host initialized');
+          console.log('[Background] MacLink and chat host initialized');
         } catch (error) {
-          // Keep legacy Cloud chat available if MacLink is not installed.
-          console.error('[Background] MacLink chat host initialization failed; Cloud chat remains available', error);
-          console.warn('[Background] MacLink chat host unavailable; Cloud chat remains available');
+          // Preserve the actual failure for diagnostics while legacy Cloud chat remains available.
+          console.error('[Background] MacLink failed to start; Cloud chat remains available', error);
         }
       },
-      async() => { stopRemoteChatMacLinkHost() },
+      async() => {
+        stopRemoteChatMacLinkHost();
+        await macLinkServiceProvider.stop();
+      },
     );
   }
 }

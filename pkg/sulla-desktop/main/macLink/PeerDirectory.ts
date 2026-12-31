@@ -43,6 +43,8 @@ export interface PeerLinkTranscript {
   responderId: PeerDeviceId;
   initiatorNonce: string;
   responderNonce: string;
+  initiatorIncarnation: string;
+  responderIncarnation: string;
   route: Exclude<LinkRoute, 'offline'>;
   epoch: string;
 }
@@ -52,6 +54,7 @@ export interface PeerLinkTranscriptContext {
   transport: 'serve' | 'lan' | 'cloud';
   sourceAddress: string;
   tailnetLogin: string | null;
+  tailnetIdentity?: 'confirmed' | 'unavailable' | 'tagged';
 }
 
 /** Durable store of paired Macs. Survives restarts. */

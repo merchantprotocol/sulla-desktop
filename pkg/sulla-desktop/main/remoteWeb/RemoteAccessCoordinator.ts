@@ -158,6 +158,10 @@ export class RemoteAccessCoordinator {
     return localPort;
   }
 
+  getMacLinkListenerAddresses(): string[] {
+    return this.server.getMacPairingAddresses();
+  }
+
   async stopMacLinkListener(): Promise<void> {
     await this.server.stopMacPairingListener();
   }

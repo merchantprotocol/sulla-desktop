@@ -244,6 +244,8 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
         typeof transcript.responderId !== 'string' || !transcript.responderId ||
         typeof transcript.initiatorNonce !== 'string' || transcript.initiatorNonce.length < 16 ||
         typeof transcript.responderNonce !== 'string' || transcript.responderNonce.length < 16 ||
+        typeof transcript.initiatorIncarnation !== 'string' || !transcript.initiatorIncarnation || transcript.initiatorIncarnation.length > 256 ||
+        typeof transcript.responderIncarnation !== 'string' || !transcript.responderIncarnation || transcript.responderIncarnation.length > 256 ||
         (transcript.route !== 'direct' && transcript.route !== 'cloud') ||
         typeof transcript.epoch !== 'string' || !transcript.epoch) return null;
     return JSON.stringify({
@@ -253,6 +255,8 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
       responderId: transcript.responderId,
       initiatorNonce: transcript.initiatorNonce,
       responderNonce: transcript.responderNonce,
+      initiatorIncarnation: transcript.initiatorIncarnation,
+      responderIncarnation: transcript.responderIncarnation,
       route: transcript.route,
       epoch: transcript.epoch,
     });
@@ -266,11 +270,15 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     if (transcript.route === 'cloud') return context.transport === 'cloud' && context.tailnetLogin === null;
     if (transcript.route !== 'direct') return false;
     if (context.transport === 'serve') {
-      if (peer.pairingRoute !== 'tailnet' || peer.tailnetLogin === null) return false;
-      // Only the inbound verifier sees Serve's injected owner login. An
-      // outbound verifier authenticates the responder by its pinned key.
-      if (transcript.role === 'responder') return context.tailnetLogin === null;
-      return !!context.tailnetLogin && this.sameLogin(peer.tailnetLogin, context.tailnetLogin);
+      if (context.tailnetIdentity === 'tagged') return false;
+      if (context.tailnetIdentity === 'confirmed') {
+        return peer.pairingRoute === 'tailnet' && peer.tailnetLogin !== null && context.tailnetLogin !== null &&
+          this.sameLogin(peer.tailnetLogin, context.tailnetLogin);
+      }
+      // An unavailable peer lookup may use only the pinned device key, and only
+      // for a peer paired under its pinned tailnet login or manually on LAN.
+      return context.tailnetLogin === null &&
+        ((peer.pairingRoute === 'tailnet' && peer.tailnetLogin !== null) || (peer.pairingRoute === 'lan' && peer.tailnetLogin === null));
     }
     return context.transport === 'lan' && peer.pairingRoute === 'lan' && peer.tailnetLogin === null &&
       context.tailnetLogin === null && !this.isLoopbackAddress(context.sourceAddress) &&

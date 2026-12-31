@@ -40,6 +40,7 @@ export interface LinkHandshakeSessionOptions {
   expectedPeer?: PairedPeerRecord;
   /** Actual Serve-injected identity; null is the mandatory device-key LAN path. */
   requestTailnetLogin?: string | null;
+  resolveTailnetIdentity?: () => Promise<{ status: 'confirmed' | 'unavailable' | 'tagged'; login: string | null }>;
   transport: LinkTransportKind;
   sourceAddress: string;
   localDeviceId: () => PeerDeviceId;
@@ -199,13 +200,19 @@ export class LinkHandshakeSession {
     const expectedRole = this.options.direction === 'inbound' ? 'initiator' : 'responder';
     if (proof.role !== expectedRole) return this.fail('Unexpected link proof role');
     const transcript = this.transcript(proof.role);
+    const tailnetIdentity = this.options.resolveTailnetIdentity
+      ? await this.options.resolveTailnetIdentity()
+      : this.options.requestTailnetLogin
+        ? { status: 'confirmed' as const, login: this.options.requestTailnetLogin }
+        : { status: 'unavailable' as const, login: null };
     let verified: PairedPeerRecord | null;
     try {
       verified = await this.options.proofProvider.verifyTranscript(
         transcript,
         proof.signature,
         {
-          tailnetLogin: this.options.direction === 'inbound' ? (this.options.requestTailnetLogin ?? null) : null,
+          tailnetLogin: tailnetIdentity.login,
+          tailnetIdentity: tailnetIdentity.status,
           transport: this.options.transport,
           sourceAddress: this.options.sourceAddress,
         },
@@ -258,6 +265,8 @@ export class LinkHandshakeSession {
       responderId: this.responderId!,
       initiatorNonce: this.initiatorNonce!,
       responderNonce: this.responderNonce!,
+      initiatorIncarnation: this.initiatorIncarnation!,
+      responderIncarnation: this.responderIncarnation!,
       route: this.options.route,
       epoch: this.remoteEpoch!,
     };
