@@ -16,7 +16,9 @@ import { DeviceKeyPeerAuthenticator } from './DeviceKeyPeerAuthenticator';
 import { MacLinkServices } from './MacLinkServices';
 import { MacPairingIpcController } from './MacPairingIpcController';
 import { MacPairingService } from './MacPairingService';
+import { MacPairingHttpClient } from './MacPairingHttpClient';
 import { TailnetMacDiscovery } from './TailnetMacDiscovery';
+import { SullaTailscaleProvider, SystemCliTailnetProvider, TailnetProviderFactory } from './TailnetProvider';
 
 /** Composition root for durable peer trust, pairing routes and renderer IPC. */
 export class MacPairingServiceProvider {
@@ -33,18 +35,22 @@ export class MacPairingServiceProvider {
     };
     const authenticator = new DeviceKeyPeerAuthenticator(directory, signer);
     const tailscale = new TailscaleServeService();
-    const discovery = new TailnetMacDiscovery(tailscale, directory);
+    const tailnetProvider = new TailnetProviderFactory(new SystemCliTailnetProvider(tailscale), () => SullaTailscaleProvider.tryCreate()).create();
+    const http = new MacPairingHttpClient();
+    const discovery = new TailnetMacDiscovery(tailnetProvider, directory, http);
     const identity = { deviceId: async() => (await desktopDeviceIdentity().deviceId()).value };
     const pairing = new MacPairingService(
       directory,
       authenticator,
       discovery,
+      tailnetProvider,
+      http,
       remoteAccessProvider.getCoordinator(),
       remoteAccessProvider.getAuth(),
       identity,
     );
 
-    MacLinkServices.install(new MacLinkServices(directory, authenticator, pairing));
+    MacLinkServices.install(new MacLinkServices(directory, authenticator, pairing, tailnetProvider));
     new MacPairingIpcController(directory, pairing).register();
   }
 }

@@ -29,18 +29,18 @@ export class FilePeerDirectory implements PeerDirectory {
   list(): PairedPeerRecord[] {
     const active = new Map<PeerDeviceId, PairedPeerRecord>();
     for (const record of this.records) if (record.revokedAt === undefined) active.set(record.deviceId, record);
-    return [...active.values()].map(record => ({ ...record }));
+    return [...active.values()].map(record => this.clone(record));
   }
 
   /** Returns the active record, or the most recent revocation tombstone when no active record exists. */
   get(deviceId: PeerDeviceId): PairedPeerRecord | undefined {
     for (let index = this.records.length - 1; index >= 0; index--) {
       const record = this.records[index];
-      if (record.deviceId === deviceId && record.revokedAt === undefined) return { ...record };
+      if (record.deviceId === deviceId && record.revokedAt === undefined) return this.clone(record);
     }
     for (let index = this.records.length - 1; index >= 0; index--) {
       const record = this.records[index];
-      if (record.deviceId === deviceId) return { ...record };
+      if (record.deviceId === deviceId) return this.clone(record);
     }
     return undefined;
   }
@@ -55,7 +55,7 @@ export class FilePeerDirectory implements PeerDirectory {
     if (this.records.some(record => record.deviceId === peer.deviceId && record.revokedAt === undefined)) {
       throw new Error('This Mac is already paired.');
     }
-    const next = [...this.records, { ...peer, revokedAt: undefined }];
+    const next = [...this.records, { ...peer, addresses: [...peer.addresses], revokedAt: undefined }];
     this.persist(next);
     this.records = next;
     this.emitChange();
@@ -79,7 +79,7 @@ export class FilePeerDirectory implements PeerDirectory {
     this.emitChange();
   }
 
-  async update(deviceId: PeerDeviceId, patch: Partial<Pick<PairedPeerRecord, 'name' | 'dnsName' | 'httpsPort'>>): Promise<void> {
+  async update(deviceId: PeerDeviceId, patch: Partial<Pick<PairedPeerRecord, 'name' | 'dnsName' | 'httpsPort' | 'addresses'>>): Promise<void> {
     let changed = false;
     const next = this.records.map(record => {
       if (record.deviceId !== deviceId || record.revokedAt !== undefined) return record;
@@ -89,6 +89,7 @@ export class FilePeerDirectory implements PeerDirectory {
         ...(typeof patch.name === 'string' && patch.name.trim() ? { name: patch.name.replace(/\s+/g, ' ').trim().slice(0, 60) } : {}),
         ...(typeof patch.dnsName === 'string' && patch.dnsName.trim() ? { dnsName: patch.dnsName.trim().toLowerCase().replace(/\.$/, '') } : {}),
         ...(Number.isInteger(patch.httpsPort) && patch.httpsPort! > 0 && patch.httpsPort! <= 65535 ? { httpsPort: patch.httpsPort } : {}),
+        ...(Array.isArray(patch.addresses) && patch.addresses.every(address => this.isAddress(address)) ? { addresses: this.normalizeAddresses(patch.addresses) } : {}),
       };
     });
     if (!changed) return;
@@ -106,19 +107,20 @@ export class FilePeerDirectory implements PeerDirectory {
     if (parsed.version !== 1 || !Array.isArray(parsed.peers)) {
       throw new Error('Paired Mac directory has an unsupported format; pairing is disabled to avoid losing revocation state.');
     }
-    if (!parsed.peers.every(record => this.isValid(record))) {
+    const peers = parsed.peers.map(record => this.migrateRecord(record));
+    if (peers.some(record => record === null)) {
       throw new Error('Paired Mac directory contains an invalid record; pairing is disabled to avoid losing revocation state.');
     }
-    const peers = parsed.peers as PairedPeerRecord[];
+    const validPeers = peers as PairedPeerRecord[];
     const activeIds = new Set<PeerDeviceId>();
-    for (const record of peers) {
+    for (const record of validPeers) {
       if (record.revokedAt !== undefined) continue;
       if (activeIds.has(record.deviceId)) {
         throw new Error('Paired Mac directory contains duplicate active device IDs; pairing is disabled to avoid ambiguous trust state.');
       }
       activeIds.add(record.deviceId);
     }
-    return peers.map(record => ({ ...record }));
+    return validPeers.map(record => this.clone(record));
   }
 
   private persist(peers: PairedPeerRecord[]): void {
@@ -142,11 +144,40 @@ export class FilePeerDirectory implements PeerDirectory {
       && (record.platform === 'darwin' || record.platform === 'win32' || record.platform === 'linux')
       && typeof record.publicKey === 'string' && Buffer.from(record.publicKey, 'base64').length === 32
       && typeof record.keyFingerprint === 'string' && !!record.keyFingerprint
-      && typeof record.tailnetLogin === 'string' && !!record.tailnetLogin
+      && (record.tailnetLogin === null || (typeof record.tailnetLogin === 'string' && !!record.tailnetLogin))
       && typeof record.dnsName === 'string' && !!record.dnsName
+      && Array.isArray(record.addresses) && record.addresses.length > 0 && record.addresses.every(address => this.isAddress(address))
       && typeof record.epoch === 'string' && !!record.epoch
       && Number.isInteger(record.httpsPort) && record.httpsPort! >= 1 && record.httpsPort! <= 65535
       && Number.isFinite(record.pairedAt)
       && (record.revokedAt === undefined || Number.isFinite(record.revokedAt));
+  }
+
+  private migrateRecord(value: unknown): PairedPeerRecord | null {
+    if (!value || typeof value !== 'object') return null;
+    const row = value as Partial<PairedPeerRecord>;
+    const addresses = row.addresses === undefined && typeof row.dnsName === 'string' && Number.isInteger(row.httpsPort)
+      ? [`https://${row.dnsName.trim().toLowerCase().replace(/\.$/, '')}:${row.httpsPort}`]
+      : row.addresses;
+    const candidate = { ...row, addresses };
+    return this.isValid(candidate) ? this.clone(candidate) : null;
+  }
+
+  private isAddress(value: unknown): value is string {
+    if (typeof value !== 'string' || !value.trim()) return false;
+    try {
+      const url = new URL(value);
+      return (url.protocol === 'http:' || url.protocol === 'https:')
+        && !!url.hostname && !url.username && !url.password
+        && (url.pathname === '' || url.pathname === '/') && !url.search && !url.hash;
+    } catch { return false }
+  }
+
+  private normalizeAddresses(addresses: string[]): string[] {
+    return [...new Set(addresses.map(address => new URL(address).origin))];
+  }
+
+  private clone(record: PairedPeerRecord): PairedPeerRecord {
+    return { ...record, addresses: [...record.addresses] };
   }
 }

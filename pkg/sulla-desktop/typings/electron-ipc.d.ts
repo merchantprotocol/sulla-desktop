@@ -327,11 +327,11 @@ export interface IpcMainInvokeEvents {
   'mac-link:discover': () => {
     tailscale: 'ok' | 'not-installed' | 'not-running' | 'logged-out';
     selfLogin?: string;
-    macs: Array<{ name: string; dnsName: string; os: string; online: boolean; paired: boolean; deviceId?: string }>;
+    macs: Array<{ name: string; dnsName: string; online: boolean; paired: boolean; deviceId?: string }>;
   };
-  'mac-link:pair-code-start': () => { code: string; expiresAt: string };
+  'mac-link:pair-code-start': () => { code: string; expiresAt: number };
   'mac-link:pair-code-cancel': () => void;
-  'mac-link:pair-join': (input: { dnsName: string; code: string }) => import('@pkg/main/macLink/pairing/MacPairingService').PairJoinResult;
+  'mac-link:pair-join': (input: { address: string; code: string }) => import('@pkg/main/macLink/pairing/MacPairingService').PairJoinResult;
   'mac-link:peers': () => import('@pkg/main/macLink/pairing/MacPairingService').PeerView[];
   'mac-link:revoke': (input: { deviceId: string }) => { ok: boolean };
   'mac-link:rename': (input: { deviceId: string; name: string }) => { ok: boolean };

@@ -49,8 +49,9 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     nonce: string;
     localDeviceId: PeerDeviceId;
     peerDeviceId: PeerDeviceId;
-    tailnetLogin: string;
+    tailnetLogin: string | null;
     epoch: string;
+    addresses: string[];
     publicKey: string;
     name: string;
     platform: string;
@@ -58,7 +59,8 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     httpsPort: number;
   }): Promise<string> {
     return this.signer.sign([
-      'pair-response', input.localDeviceId, input.peerDeviceId, input.nonce, input.tailnetLogin.trim().toLowerCase(), input.epoch,
+      'pair-response', input.localDeviceId, input.peerDeviceId, input.nonce, input.tailnetLogin?.trim().toLowerCase() ?? '', input.epoch,
+      input.addresses.length, ...input.addresses,
       input.publicKey, input.name, input.platform, input.dnsName.trim().toLowerCase().replace(/\.$/, ''), input.httpsPort,
     ]);
   }
@@ -68,7 +70,8 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     const peer = this.directory.get(input.deviceId);
     if (!peer || peer.revokedAt !== undefined || !challengeValid) return null;
     if (input.route === 'offline' || !this.sameLogin(peer.epoch, input.epoch)) return null;
-    if (input.route === 'direct' && (!input.tailnetLogin?.trim() || !this.sameLogin(peer.tailnetLogin, input.tailnetLogin))) return null;
+    if (input.route === 'direct' && input.tailnetLogin !== null
+      && (!peer.tailnetLogin || !input.tailnetLogin.trim() || !this.sameLogin(peer.tailnetLogin, input.tailnetLogin))) return null;
     if (input.route === 'cloud' && input.tailnetLogin !== null) return null;
     const valid = this.verifySignature(peer.publicKey, ['peer-proof', input.deviceId, input.localDeviceId, input.route, input.epoch, input.nonce], input.signature);
     return valid ? peer : null;
@@ -81,8 +84,9 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     localDeviceId: PeerDeviceId;
     nonce: string;
     signature: string;
-    tailnetLogin: string;
+    tailnetLogin: string | null;
     epoch: string;
+    addresses: string[];
     name: string;
     platform: string;
     dnsName: string;
@@ -90,7 +94,8 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
   }): boolean {
     if (!this.consumeChallenge(input.nonce)) return false;
     return this.verifySignature(input.publicKey, [
-      'pair-response', input.deviceId, input.localDeviceId, input.nonce, input.tailnetLogin.trim().toLowerCase(), input.epoch,
+      'pair-response', input.deviceId, input.localDeviceId, input.nonce, input.tailnetLogin?.trim().toLowerCase() ?? '', input.epoch,
+      input.addresses.length, ...input.addresses,
       input.publicKey, input.name, input.platform, input.dnsName.trim().toLowerCase().replace(/\.$/, ''), input.httpsPort,
     ], input.signature);
   }
@@ -114,7 +119,7 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     const age = this.now() - input.issuedAt;
     if (!peer || peer.revokedAt !== undefined || !Number.isFinite(age) || Math.abs(age) > 60_000) return null;
     if (!this.sameLogin(peer.epoch, input.epoch)) return null;
-    if (!input.tailnetLogin || !this.sameLogin(peer.tailnetLogin, input.tailnetLogin)) return null;
+    if (input.tailnetLogin !== null && (!peer.tailnetLogin || !input.tailnetLogin.trim() || !this.sameLogin(peer.tailnetLogin, input.tailnetLogin))) return null;
     this.prune(this.unpairNonces);
     const replayKey = `${input.deviceId}:${input.nonce}`;
     if (this.unpairNonces.has(replayKey)) return null;

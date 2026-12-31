@@ -12,6 +12,7 @@ export const DEFAULT_REMOTE_LOCAL_PORT = 6125;
 export const DEFAULT_REMOTE_HTTPS_PORT = 8443;
 /** A pairing code is single-use and only valid for this long after it was minted. */
 export const PAIRING_TOKEN_TTL_MS = 10 * 60 * 1000;
+export const MAC_PAIRING_LOCKOUT_MS = 15 * 60 * 1000;
 
 export interface RemoteSessionRecord {
   sessionId:      string;
@@ -82,6 +83,7 @@ export class RemoteAccessAuth {
   };
   private initialized = false;
   private readonly pairedListeners = new Set<(session: PairedDeviceSummary) => void>();
+  private readonly macPairingFailures = new Map<string, { count: number; lockedUntil: number; updatedAt: number }>();
   private ownerTailscaleLogin: string | null = null;
   private allowedDnsName: string | null = null;
 
@@ -189,10 +191,10 @@ export class RemoteAccessAuth {
     return this.getActivePairing()!;
   }
 
-  /** Mint a six-character Mac-to-Mac code using this same one-time pairing state. */
+  /** Mint an eight-character Crockford base32 Mac-to-Mac code using this one-time pairing state. */
   async startMacPairing(): Promise<ActivePairing> {
-    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    this.state.pairingToken = Array.from({ length: 6 }, () => alphabet[crypto.randomInt(alphabet.length)]).join('');
+    const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+    this.state.pairingToken = Array.from({ length: 8 }, () => alphabet[crypto.randomInt(alphabet.length)]).join('');
     this.state.pairingIssuedAt = this.now().toISOString();
     this.state.pairingKind = 'mac-link';
     this.state.pairingAttempts = 0;
@@ -207,16 +209,40 @@ export class RemoteAccessAuth {
     await this.persist();
   }
 
-  /** Checks and consumes a Mac code; five mismatches invalidate it. */
-  async consumeMacPairingCode(code: string): Promise<'accepted' | 'bad-code' | 'expired'> {
+  /** Checks and consumes a Mac code; five mismatches lock this source for fifteen minutes. */
+  async consumeMacPairingCode(code: string, sourceKey = 'unknown'): Promise<'accepted' | 'bad-code' | 'expired' | 'locked'> {
+    const now = this.now().getTime();
+    const source = sourceKey.trim().slice(0, 200) || 'unknown';
+    for (const [key, entry] of this.macPairingFailures) {
+      const expired = entry.lockedUntil > 0 ? entry.lockedUntil <= now : now - entry.updatedAt > PAIRING_TOKEN_TTL_MS;
+      if (expired) this.macPairingFailures.delete(key);
+    }
+    let prior = this.macPairingFailures.get(source);
+    if (prior && prior.lockedUntil > now) return 'locked';
+    if (prior && prior.lockedUntil <= now) {
+      this.macPairingFailures.delete(source);
+      prior = undefined;
+    }
+
     const active = this.getActivePairing();
     if (this.state.pairingKind !== 'mac-link' || !active) return 'expired';
-    if (!this.timingSafeEquals(code.trim().toUpperCase(), active.token)) {
-      this.state.pairingAttempts = (this.state.pairingAttempts ?? 0) + 1;
-      if (this.state.pairingAttempts >= 5) this.clearPairingToken();
+    const candidate = code.trim().replace(/[-\s]/g, '').toUpperCase();
+    const candidateBytes = Buffer.alloc(8);
+    Buffer.from(candidate, 'ascii').copy(candidateBytes, 0, 0, 8);
+    const matches = crypto.timingSafeEqual(candidateBytes, Buffer.from(active.token, 'ascii'));
+    const validFormat = /^[0-9A-HJKMNP-TV-Z]{8}$/.test(candidate);
+    if (!validFormat || !matches) {
+      const count = (prior?.count ?? 0) + 1;
+      if (count >= 5) {
+        this.macPairingFailures.set(source, { count, lockedUntil: now + MAC_PAIRING_LOCKOUT_MS, updatedAt: now });
+        await this.persist();
+        return 'locked';
+      }
+      this.macPairingFailures.set(source, { count, lockedUntil: 0, updatedAt: now });
       await this.persist();
       return 'bad-code';
     }
+    this.macPairingFailures.delete(source);
     this.clearPairingToken();
     await this.persist();
     return 'accepted';

@@ -27,7 +27,11 @@ export class MacPairingIpcController {
     ipcMain.handle('mac-link:discover', async(event) => {
       this.requireTrusted(event);
       const status = await this.pairing.discover();
-      return { tailscale: status.tailscale, ...(status.selfLogin ? { selfLogin: status.selfLogin } : {}), macs: status.macs };
+      return {
+        tailscale: status.tailscale,
+        ...(status.selfLogin ? { selfLogin: status.selfLogin } : {}),
+        macs: status.macs.map(mac => ({ name: mac.name, dnsName: mac.dnsName, online: mac.online, paired: mac.paired, ...(mac.deviceId ? { deviceId: mac.deviceId } : {}) })),
+      };
     });
     ipcMain.handle('mac-link:pair-code-start', async(event) => {
       this.requireTrusted(event);
@@ -41,10 +45,10 @@ export class MacPairingIpcController {
       this.requireTrusted(event);
       if (!input || typeof input !== 'object') return { ok: false, reason: 'error', message: 'Select a Mac and enter its pairing code.' };
       const value = input as Record<string, unknown>;
-      if (typeof value.dnsName !== 'string' || typeof value.code !== 'string') {
+      if (typeof value.address !== 'string' || typeof value.code !== 'string') {
         return { ok: false, reason: 'error', message: 'Select a Mac and enter its pairing code.' };
       }
-      return this.pairing.join(value.dnsName, value.code);
+      return this.pairing.join(value.address, value.code);
     });
     ipcMain.handle('mac-link:peers', (event) => {
       this.requireTrusted(event);

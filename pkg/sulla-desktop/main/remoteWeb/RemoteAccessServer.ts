@@ -51,8 +51,8 @@ export interface RemoteAccessServerOptions {
 }
 
 /**
- * Loopback-only HTTP + WebSocket server (127.0.0.1) serving the installable
- * mobile PWA and authenticated chat/tab APIs for Tailscale Serve.
+ * HTTP + WebSocket server. It defaults to loopback for Tailscale Serve; an
+ * explicit Mac-link pairing action may bind all interfaces for manual LAN peers.
  */
 export class RemoteAccessServer {
   private readonly app: Express;
@@ -60,6 +60,7 @@ export class RemoteAccessServer {
   private readonly clients = new Set<ConnectedClient>();
   private server: http.Server | null = null;
   private listeningPort: number | null = null;
+  private listeningHost: string | null = null;
   private unsubTabs: (() => void) | null = null;
   private unsubChat: (() => void) | null = null;
   private activityTimer: ReturnType<typeof setInterval> | null = null;
@@ -94,8 +95,8 @@ export class RemoteAccessServer {
     return this.clients.size;
   }
 
-  async start(port: number): Promise<number> {
-    if (this.server && this.listeningPort === port) return port;
+  async start(port: number, host = '127.0.0.1'): Promise<number> {
+    if (this.server && this.listeningPort === port && this.listeningHost === host) return port;
     if (this.server) await this.stop();
 
     this.options.chat.ensureStarted();
@@ -116,7 +117,7 @@ export class RemoteAccessServer {
 
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
-      server.listen(port, '127.0.0.1', () => {
+      server.listen(port, host, () => {
         server.removeListener('error', reject);
         resolve();
       });
@@ -126,6 +127,7 @@ export class RemoteAccessServer {
     const resolvedPort = typeof addr === 'object' && addr ? addr.port : port;
     this.server = server;
     this.listeningPort = resolvedPort;
+    this.listeningHost = host;
     return resolvedPort;
   }
 
@@ -149,6 +151,7 @@ export class RemoteAccessServer {
     const server = this.server;
     this.server = null;
     this.listeningPort = null;
+    this.listeningHost = null;
     if (!server) return;
 
     await new Promise<void>((resolve) => {
@@ -186,6 +189,11 @@ export class RemoteAccessServer {
       res.setHeader('X-Frame-Options', 'DENY');
       const isApi = req.path.startsWith('/api/');
       if (isApi) res.setHeader('Cache-Control', 'no-store');
+      const isMacPairingPost = req.method === 'POST'
+        && (req.path === '/api/remote/v1/mac-pair' || req.path === '/api/remote/v1/mac-unpair');
+      // These two machine-to-machine endpoints intentionally accept LAN Host headers. Pairing is code-gated;
+      // unpair is device-key-signed. All browser/PWA endpoints retain the strict Host/Origin check below.
+      if (isMacPairingPost) { next(); return }
       // State-changing API calls must prove they come from the PWA's own origin.
       const method = req.method.toUpperCase();
       const hostCheck = this.options.auth.verifyHostAndOrigin(req.headers, {

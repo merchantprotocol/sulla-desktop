@@ -5,6 +5,7 @@
 
 import type { PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
 import type { MacPairingService } from './MacPairingService';
+import type { TailnetProvider } from './TailnetProvider';
 
 /** Main-process handoff shared by the pairing routes and the link core. */
 export class MacLinkServices {
@@ -14,6 +15,7 @@ export class MacLinkServices {
     readonly directory: PeerDirectory,
     readonly authenticator: PeerAuthenticator,
     readonly pairing: MacPairingService,
+    readonly tailnetProvider: TailnetProvider,
   ) {}
 
   static install(services: MacLinkServices): void { MacLinkServices.currentServices = services }

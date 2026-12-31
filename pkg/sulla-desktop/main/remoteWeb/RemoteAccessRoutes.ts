@@ -83,16 +83,16 @@ export class RemoteAccessRoutes {
       res.json({ ok: true, session: result.session });
     });
 
-    // Mac pairing is intentionally sessionless: the short-lived, single-use code and the
-    // Tailscale-injected owner login are the gates. Do not place this behind requireAuth.
+    // Mac pairing is intentionally sessionless: the short-lived code gates manual LAN requests;
+    // when Tailscale injects a login, MacPairingService must match the exact pinned owner. Do not require a PWA session.
     app.post('/api/remote/v1/mac-pair', async(req: Request, res: Response) => {
       if (!this.allowMacPairRequest(req)) { res.status(429).json({ ok: false, reason: 'error', message: 'Too many pairing attempts. Wait one minute and retry.' }); return; }
       const services = MacLinkServices.current();
       if (!services) { res.status(503).json({ ok: false, reason: 'error', message: 'Mac pairing is not initialized on this Mac.' }); return; }
       try {
-        const result = await services.pairing.acceptIncomingPair(req.body, req.headers);
+        const result = await services.pairing.acceptIncomingPair(req.body, req.headers, this.macPairingSource(req));
         if (!result.ok) {
-          const status = result.reason === 'bad-code' ? 401 : result.reason === 'expired' ? 410 : result.reason === 'different-login' ? 403 : result.reason === 'already-paired' ? 409 : 400;
+          const status = result.reason === 'bad-code' ? 401 : result.reason === 'expired' ? 410 : result.reason === 'locked' ? 429 : result.reason === 'different-login' ? 403 : result.reason === 'already-paired' ? 409 : 400;
           res.status(status).json(result);
           return;
         }
@@ -366,5 +366,10 @@ export class RemoteAccessRoutes {
     }
     this.macPairRateBuckets.set(key, { startedAt: now, count: 1 });
     return true;
+  }
+
+  private macPairingSource(req: Request): string {
+    const login = this.deps.auth.getTailscaleLoginHeader(req.headers) ?? 'no-tailnet-login';
+    return `${login}:${req.socket.remoteAddress ?? 'unknown-address'}`;
   }
 }

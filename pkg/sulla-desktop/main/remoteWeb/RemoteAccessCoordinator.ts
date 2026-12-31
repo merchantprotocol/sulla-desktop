@@ -147,6 +147,29 @@ export class RemoteAccessCoordinator {
     return snap;
   }
 
+  /**
+   * Starts the paired-Mac HTTP/WS endpoint on LAN interfaces without requiring a Tailscale install or login.
+   * When Tailscale is already ready, Serve is enabled as an additional route; failure does not block LAN pairing.
+   */
+  async ensureMacLinkListener(): Promise<number> {
+    await this.auth.initialize();
+    const cfg = this.auth.getConfig();
+    const localPort = await this.server.start(cfg.localPort, '0.0.0.0');
+    await this.auth.updateConfig({ enabled: true, localPort });
+
+    this.lastTailscale = await this.tailscale.inspect(cfg.httpsPort, localPort, false);
+    this.auth.setTailscaleContext(this.lastTailscale.dnsName, this.lastTailscale.tailscaleUserLogin);
+    if (this.lastTailscale.connected && this.lastTailscale.httpsCertsEnabled && !this.lastTailscale.serveConflict) {
+      const served = await this.tailscale.enableServe(cfg.httpsPort, localPort).catch(() => null);
+      if (served) {
+        this.lastTailscale = served;
+        this.auth.setTailscaleContext(served.dnsName, served.tailscaleUserLogin);
+      }
+    }
+    this.emitStatus(this.buildStatusSnapshot());
+    return localPort;
+  }
+
   async disable(): Promise<RemoteAccessStatus> {
     await this.auth.initialize();
     this.lastError = null;
