@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { TestDatabase } from '../../Support/TestDatabase';
 import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
 import { modelRouter, recommendedState } from '../../../languagemodels/modelRouter';
+import { AgentCliSelfCheckError } from '../../../services/AgentContainerCliSelfCheck';
 import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
 import { AgentWaitRequest } from '../../../services/AgentWaitRequest';
@@ -19,6 +20,9 @@ import { TurnOutputCounter } from '../../../services/TurnOutputCounter';
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({ isInitialized: () => true, getPrimaryProvider: () => 'anthropic' }),
 }));
+// Only the container test below launches a container; every other worker here runs in the VM.
+const { createAgentContainerLifecycle } = vi.hoisted(() => ({ createAgentContainerLifecycle: vi.fn() }));
+vi.mock('../../../services/AgentContainerLauncher', async importOriginal => ({ ...await importOriginal<object>(), createAgentContainerLifecycle }));
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
@@ -65,13 +69,13 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
     runHarness(threadId: string) { this.setState({ metadata: { threadId } } as any); return this._validatedCall({ result: { ok: true }, summary: 'done' }); }
   }
 
-  const launch = async(execute: (state: any, threadId: string, call: number) => Promise<void>) => {
+  const launch = async(execute: (state: any, threadId: string, call: number) => Promise<void>, agent: Record<string, unknown> = {}) => {
     vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ slug: 'codex-sol-worker', enabled: true, status: 'production', run_location: 'vm' } as any);
     // Spawn setup reads model routing before executing the scripted graph; keep this legacy fixture independent of persisted user settings.
     vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(recommendedState());
     let threadId = '';
     let calls = 0;
-    const state: any = { metadata: { wsChannel: 'codex-sol-worker', options: {}, agent: {}, cycleComplete: false }, messages: [] };
+    const state: any = { metadata: { wsChannel: 'codex-sol-worker', options: {}, agent, cycleComplete: false }, messages: [] };
     const graph = { execute: vi.fn(async() => {
       calls++;
       await execute(state, threadId, calls);
@@ -194,5 +198,20 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
     expect(run.state.messages.filter((message: any) => String(message.content).includes('Return contract reminder'))).toHaveLength(1);
     expect(job?.tasks[0].completion?.output).toContain('missing_contract_after_reminder');
     expect(job?.tasks[0].completion?.output).toContain('last assistant explanation');
+  });
+
+  // Story: a worker whose container CLI is broken shows as blocked to its manager, with the CLI's error, instead of looking busy
+  // Asked: 2026-12-30 · Source: Jonathon, agent-container CLI fix brief (acceptance 7)
+  // Catches: the failed self-check recorded as a generic error, the CLI text lost, or the agent running anyway
+  it('records a failed container CLI self-check as blocked and never runs the agent', async() => {
+    const execute = vi.fn(async() => undefined);
+    vi.spyOn(modelRouter, 'resolve').mockResolvedValue([{ provider: 'codex', model: 'fixture-model' }] as any);
+    createAgentContainerLifecycle.mockRejectedValue(new AgentCliSelfCheckError('No current lease for this tool session'));
+    const run = await launch(execute, { runLocation: 'container' });
+    await vi.waitFor(async() => expect((await registry.getJob(run.jobId))?.status).not.toBe('running'), { timeout: 5_000, interval: 10 });
+    const task = (await registry.getJob(run.jobId))!.tasks[0];
+    expect(task.status).toBe('blocked');
+    expect(JSON.stringify(await registry.getJob(run.jobId))).toContain('No current lease for this tool session');
+    expect(execute).not.toHaveBeenCalled();
   });
 });

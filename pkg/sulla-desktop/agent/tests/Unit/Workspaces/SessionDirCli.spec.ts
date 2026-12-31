@@ -148,6 +148,12 @@ describe('agent container CLI self-check', () => {
     await expect(check(reply({ success: false, error: { code: 'scope', message: 'not allowed' } })).run(['-i', 'pod'])).resolves.toBeUndefined();
   });
 
+  // Catches: a CLI that hangs being treated as working, so the agent starts anyway
+  it('fails when the call times out on every attempt', async() => {
+    const exec = vi.fn(async() => { throw Object.assign(new Error('x'), { exitCode: 124, stderr: '' }) });
+    await expect(check(exec).run(['-i', 'pod'])).rejects.toMatchObject({ name: 'AgentCliSelfCheckError', cliError: 'the call timed out' });
+  });
+
   it('recovers when a later attempt works', async() => {
     const exec = vi.fn(reply({ success: true })).mockRejectedValueOnce(Object.assign(new Error('x'), { exitCode: 7, stderr: '' }));
     await expect(check(exec).run(['-i', 'pod'])).resolves.toBeUndefined();
