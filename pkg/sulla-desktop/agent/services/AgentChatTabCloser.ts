@@ -15,6 +15,7 @@
 
 import { AgentForegroundTabLeaseRegistry, type AgentForegroundTabLease } from './AgentForegroundTabLease';
 import { sendAgentCommand } from './AgentTabOpener';
+import { FilesSurfaceService } from '@pkg/main/filesSurface/FilesSurfaceService';
 
 import type { AgentJob } from '../tools/agents/jobRegistry';
 
@@ -41,7 +42,14 @@ export class AgentChatTabCloser {
   /** Close one task's tab (if it has one) and free the job's foreground slot. Returns true when a close was sent. */
   closeTask(job: ClosableAgentJob, taskIndex: number, reason: AgentChatTabCloseReason): boolean {
     this.lease().releaseHolder(job.jobId);
+    const taskCallerId = AgentChatTabCloser.filesSurfaceCallerId(job.jobId, taskIndex);
+    this.lease().releaseHolder(taskCallerId);
     const task = job.tasks[taskIndex];
+    FilesSurfaceService.getInstance().closeCaller(taskCallerId);
+    if (task?.threadId) {
+      this.lease().releaseHolder(task.threadId);
+      FilesSurfaceService.getInstance().closeCaller(task.threadId);
+    }
     if (!task?.threadId) return false;
     if (job.visibility !== 'tab' && task.promotedToTab !== true) return false;
     return this.send({
@@ -56,5 +64,10 @@ export class AgentChatTabCloser {
   closeJob(job: ClosableAgentJob, reason: AgentChatTabCloseReason): number {
     this.lease().releaseHolder(job.jobId);
     return job.tasks.reduce((sent, _task, index) => sent + (this.closeTask(job, index, reason) ? 1 : 0), 0);
+  }
+
+  /** Hidden Files surfaces are scoped per task, including siblings in one job. */
+  static filesSurfaceCallerId(jobId: string, taskIndex: number): string {
+    return `${ jobId }#${ taskIndex }`;
   }
 }

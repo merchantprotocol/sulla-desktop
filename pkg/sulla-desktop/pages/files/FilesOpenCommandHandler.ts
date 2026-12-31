@@ -14,6 +14,8 @@ export interface FilesOpenCommandNavigation {
 
 export interface FilesOpenCommandTab {
   id: string;
+  /** Present when an agent (rather than the human) created the tab. */
+  agentOpener?: { callerId: string };
 }
 
 /** The agent whose files/open call created a tab. Set only on tabs the call creates. */
@@ -84,7 +86,8 @@ export class FilesOpenCommandHandler {
       const navigation: FilesOpenCommandNavigation = kind === 'folder'
         ? { path, collectionId, openRequestId: requestId, openKind: 'folder' }
         : { fileId, path, collectionId, openRequestId: requestId, openKind: 'file' };
-      const existing = this.operations.findFilesTab();
+      const candidate = this.operations.findFilesTab();
+      const existing = candidate && (!candidate.agentOpener || candidate.agentOpener.callerId === openedBy) ? candidate : undefined;
       const tab = existing ?? this.operations.createFilesTab(navigation, agentOpener);
       if (!tab?.id) throw new Error('The File Manager tab could not be created.');
       if (existing) this.operations.updateFilesTab(tab.id, navigation);
