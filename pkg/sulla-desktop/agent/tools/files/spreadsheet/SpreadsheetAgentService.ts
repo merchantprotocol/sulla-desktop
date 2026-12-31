@@ -5,9 +5,17 @@
 
 import { FilesHttpError } from '@pkg/agent/files/containerClient';
 import { SpreadsheetCodecRegistry } from '@pkg/pages/files/spreadsheet/SpreadsheetCodecRegistry';
+import { SheetDatabaseOpenerRegistry } from './database/SheetDatabaseOpenerRegistry';
 import { SpreadsheetA1RangeParser } from './SpreadsheetA1RangeParser';
 
 import type { SpreadsheetCell, SpreadsheetDocument, SpreadsheetEdit } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type {
+  SheetDatabaseActor,
+  SheetDbActivityEntry,
+  SheetDbListOptions,
+  SheetDbOperation,
+  SheetDbResult,
+} from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 export interface SpreadsheetFilesPort {
   agentFilesJson<T = any>(path:string, input:unknown, init?:RequestInit):Promise<T>;
@@ -56,6 +64,28 @@ export interface AgentSpreadsheetWriteResult {
   message?:string;
 }
 
+export interface AgentSheetDatabaseMutationResult {
+  status:'saved' | 'unchanged' | 'conflict' | 'rejected';
+  file_id:string;
+  file_name:string;
+  base_version_id:string;
+  current_version_id?:string | null;
+  version_id?:string;
+  code?:'VERSION_CONFLICT';
+  message?:string;
+  results?:SheetDbResult[];
+  activity:SheetDbActivityEntry[];
+  page?:{ path:string; file_id?:string; version_id?:string };
+}
+
+interface AgentHtmlFileResult {
+  fileId?:unknown;
+  file_id?:unknown;
+  versionId?:unknown;
+  version_id?:unknown;
+  current_version_id?:unknown;
+}
+
 /** Reads and edits real Files spreadsheet bytes through the same codecs and Files CAS upload as the grid. */
 export class SpreadsheetAgentService {
   private readonly maxAgentRangeCells = 10_000;
@@ -64,6 +94,7 @@ export class SpreadsheetAgentService {
     private readonly files:SpreadsheetFilesPort,
     private readonly codecs:SpreadsheetCodecRegistry,
     private readonly ranges:SpreadsheetA1RangeParser,
+    private readonly databaseOpeners = new SheetDatabaseOpenerRegistry(),
   ) {}
 
   async listSheets(fileId:string, input:unknown):Promise<Record<string, unknown>> {
@@ -93,6 +124,168 @@ export class SpreadsheetAgentService {
       range:this.ranges.format(range),
       values,
     };
+  }
+
+  async describeDatabase(fileId:string, input:unknown):Promise<Record<string, unknown>> {
+    const workbook = await this.openCurrent(fileId, input);
+    const database = this.databaseOpeners.open(workbook.document);
+    const schema = database.schema();
+    const sheetNames = new Map(workbook.document.sheets.map(sheet => [sheet.id, sheet.name]));
+    return {
+      file_id:workbook.fileId,
+      file_name:workbook.fileName,
+      base_version_id:workbook.versionId,
+      tables:schema.tables.map(table => ({ ...table, sheet_name:sheetNames.get(table.sheetId) ?? null })),
+      links:schema.links,
+      views:schema.views,
+      pages:schema.pages,
+    };
+  }
+
+  async listDatabaseRows(
+    fileId:string,
+    input:unknown,
+    sheetId:string,
+    options:SheetDbListOptions = {},
+  ):Promise<Record<string, unknown>> {
+    const workbook = await this.openCurrent(fileId, input);
+    const database = this.databaseOpeners.open(workbook.document);
+    if (!database.isTable(sheetId)) throw new Error(`Sheet ${ sheetId } is not a typed database table.`);
+    return {
+      file_id:workbook.fileId,
+      file_name:workbook.fileName,
+      base_version_id:workbook.versionId,
+      sheet_id:sheetId,
+      count:database.countRows(sheetId, options),
+      rows:database.listRows(sheetId, options),
+    };
+  }
+
+  async getDatabaseRow(fileId:string, input:unknown, sheetId:string, rowId:string):Promise<Record<string, unknown>> {
+    const workbook = await this.openCurrent(fileId, input);
+    const database = this.databaseOpeners.open(workbook.document);
+    if (!database.isTable(sheetId)) throw new Error(`Sheet ${ sheetId } is not a typed database table.`);
+    const row = database.getRow(sheetId, rowId);
+    return {
+      file_id:workbook.fileId,
+      file_name:workbook.fileName,
+      base_version_id:workbook.versionId,
+      sheet_id:sheetId,
+      row,
+      back_links:row ? database.backLinks(sheetId, rowId) : [],
+      activity:row ? database.activity(sheetId, rowId) : [],
+    };
+  }
+
+  async applyDatabaseOperations(
+    fileId:string,
+    input:unknown,
+    baseVersionId:string,
+    operations:readonly SheetDbOperation[],
+    actor:SheetDatabaseActor,
+  ):Promise<AgentSheetDatabaseMutationResult> {
+    const metadata = await this.metadata(fileId, input);
+    const fileName = this.fileName(metadata, fileId);
+    const currentVersion = this.versionId(metadata);
+    if (currentVersion !== baseVersionId) return this.databaseConflict(fileId, fileName, baseVersionId, currentVersion);
+
+    const workbook = await this.open(fileId, input, metadata, baseVersionId);
+    const database = this.databaseOpeners.open(workbook.document);
+    const checked = database.check(operations, actor);
+    const invalid = checked.find(result => !result.ok);
+    if (invalid && !invalid.ok) {
+      return {
+        status:'rejected', file_id:fileId, file_name:fileName, base_version_id:baseVersionId,
+        results:checked, activity:[], message:invalid.reason,
+      };
+    }
+
+    const results = database.apply(operations, actor);
+    const rejected = results.find(result => !result.ok);
+    if (rejected && !rejected.ok) {
+      return {
+        status:'rejected', file_id:fileId, file_name:fileName, base_version_id:baseVersionId,
+        results, activity:[], message:rejected.reason,
+      };
+    }
+
+    const activity = this.activityFrom(results);
+    const saved = workbook.document.save();
+    if (!saved.ok) throw new Error(`Spreadsheet codec refused the database change: ${ saved.blocked.map(issue => issue.reason).join('; ') }`);
+    if (saved.unchanged) {
+      return { status:'unchanged', file_id:fileId, file_name:fileName, base_version_id:baseVersionId, version_id:baseVersionId, results, activity };
+    }
+
+    try {
+      const versionId = await this.upload(workbook, input, saved.bytes, baseVersionId, 'Agent edited spreadsheet database');
+      return {
+        status:'saved', file_id:fileId, file_name:fileName, base_version_id:baseVersionId,
+        version_id:versionId, results, activity:activity.map(entry => ({ ...entry, versionId })),
+      };
+    } catch (error) {
+      if (!(error instanceof FilesHttpError) || error.status !== 409) throw error;
+      return this.databaseConflict(fileId, fileName, baseVersionId, error.currentVersionId ?? null, error.message);
+    }
+  }
+
+  async createDatabasePage(
+    fileId:string,
+    input:unknown,
+    baseVersionId:string,
+    pagePath:string,
+    html:string,
+    grantOperation:Extract<SheetDbOperation, { op:'save-page-grant' }>,
+    actor:SheetDatabaseActor,
+    expectedPageVersionId?:string,
+  ):Promise<AgentSheetDatabaseMutationResult> {
+    const metadata = await this.metadata(fileId, input);
+    const fileName = this.fileName(metadata, fileId);
+    const currentVersion = this.versionId(metadata);
+    if (currentVersion !== baseVersionId) return this.databaseConflict(fileId, fileName, baseVersionId, currentVersion);
+
+    const relativePath = this.filesRelativeHtmlPath(pagePath);
+    const effectiveGrantOperation = {
+      op:'save-page-grant' as const,
+      grant:{ ...grantOperation.grant, pagePath:relativePath },
+    };
+    const workbook = await this.open(fileId, input, metadata, baseVersionId);
+    const database = this.databaseOpeners.open(workbook.document);
+    const checked = database.check([effectiveGrantOperation], actor);
+    const invalid = checked.find(result => !result.ok);
+    if (invalid && !invalid.ok) {
+      return { status:'rejected', file_id:fileId, file_name:fileName, base_version_id:baseVersionId, results:checked, activity:[], message:invalid.reason };
+    }
+
+    const written = await this.files.agentFilesJson<AgentHtmlFileResult>('/v1/agent-files', input, {
+      method:'POST',
+      body:JSON.stringify({
+        collectionId:workbook.collectionId,
+        path:relativePath,
+        content:html,
+        mime:'text/html',
+        message:'Create connected spreadsheet database page',
+        ...(expectedPageVersionId ? { expectedVersionId:expectedPageVersionId } : {}),
+      }),
+    });
+    const page = {
+      path:relativePath,
+      ...(typeof written.fileId === 'string' ? { file_id:written.fileId } : typeof written.file_id === 'string' ? { file_id:written.file_id } : {}),
+      ...(typeof written.versionId === 'string' ? { version_id:written.versionId } : typeof written.version_id === 'string' ? { version_id:written.version_id } : typeof written.current_version_id === 'string' ? { version_id:written.current_version_id } : {}),
+    };
+    let result:AgentSheetDatabaseMutationResult;
+    try {
+      result = await this.applyDatabaseOperations(fileId, input, baseVersionId, [effectiveGrantOperation], actor);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return {
+        status:'rejected', file_id:fileId, file_name:fileName, base_version_id:baseVersionId,
+        activity:[], page, message:'The HTML page was written to ' + relativePath + ', but its sheet grant was not saved: ' + reason,
+      };
+    }
+    if (result.status === 'conflict' || result.status === 'rejected') {
+      return { ...result, page, message:`${ result.message ?? 'The page grant was not saved.' } The HTML page was written to ${ relativePath } but is not connected yet.` };
+    }
+    return { ...result, page };
   }
 
   async writeRange(
@@ -182,12 +375,18 @@ export class SpreadsheetAgentService {
     return this.files.agentFilesJson<SpreadsheetFileMetadata>(`/v1/files/${ encodeURIComponent(fileId) }`, input);
   }
 
-  private async upload(workbook:OpenedAgentSpreadsheet, input:unknown, bytes:Uint8Array, baseVersionId:string):Promise<string> {
+  private async upload(
+    workbook:OpenedAgentSpreadsheet,
+    input:unknown,
+    bytes:Uint8Array,
+    baseVersionId:string,
+    message = 'Agent edited spreadsheet range',
+  ):Promise<string> {
     const query = new URLSearchParams({
       collectionId:workbook.collectionId,
       path:workbook.path,
       baseVersionId,
-      message:'Agent edited spreadsheet range',
+      message,
     });
     const response = await this.files.agentFilesRequest(`/v1/files/upload?${ query }`, input, {
       method:'PUT',
@@ -250,6 +449,31 @@ export class SpreadsheetAgentService {
       base_version_id:baseVersionId, current_version_id:currentVersionId,
       message:message ?? 'The spreadsheet changed after the supplied base_version_id. No cells were written.',
     };
+  }
+
+  private databaseConflict(fileId:string, fileName:string, baseVersionId:string, currentVersionId:string | null, message?:string):AgentSheetDatabaseMutationResult {
+    return {
+      status:'conflict', code:'VERSION_CONFLICT', file_id:fileId, file_name:fileName,
+      base_version_id:baseVersionId, current_version_id:currentVersionId, activity:[],
+      message:message ?? 'The spreadsheet changed after the supplied base_version_id. No database changes were saved.',
+    };
+  }
+
+  private activityFrom(results:readonly SheetDbResult[]):SheetDbActivityEntry[] {
+    return results.flatMap(result => result.ok ? result.activity : []);
+  }
+
+  private filesRelativeHtmlPath(path:string):string {
+    const supplied = path.trim().replaceAll('\\', '/');
+    const relative = supplied.startsWith('/mnt/sulla-files/')
+      ? supplied.slice('/mnt/sulla-files/'.length)
+      : supplied.replace(/^\/+/, '');
+    const parts = relative.split('/');
+    if (!relative || parts.some(part => !part || part === '.' || part === '..')) {
+      throw new Error('page_path must identify a file inside Sulla Files.');
+    }
+    if (!/\.html?$/iu.test(relative)) throw new Error('page_path must end in .html or .htm.');
+    return relative;
   }
 
   private versionId(metadata:SpreadsheetFileMetadata):string {
