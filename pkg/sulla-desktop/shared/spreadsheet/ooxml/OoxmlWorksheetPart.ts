@@ -26,6 +26,7 @@ interface OoxmlColumnNode { min: number; max: number; start: number; end: number
 interface OoxmlElement { name: string; start: number; openEnd: number; closeStart: number; end: number; openTag: string; selfClosing: boolean }
 interface MutableCell {
   token: XmlToken;
+  address: CellAddress | null;
   formula: string;
   hasFormula: boolean;
   formulaType?: string;
@@ -58,6 +59,7 @@ export class OoxmlWorksheetPart {
   private sheetDataOpenTag = '';
   private sheetDataClosingName = 'sheetData';
   private dimensionTag = '';
+  private editSafetyReason: string | null = null;
 
   constructor(
     bytes: Uint8Array,
@@ -90,6 +92,7 @@ export class OoxmlWorksheetPart {
     const mergeRangesChanged = mergeRanges !== undefined && !this.sameMergeRanges(mergeRanges, this.mergeRanges);
 
     if (!overrides.size && !freezeChanged && !columnWidthOverrides.size && !mergeRangesChanged) return new Uint8Array(this.originalBytes);
+    if (this.editSafetyReason) throw new Error(this.editSafetyReason);
     const patches: Array<{ start: number; end: number; replacement: string }> = [];
     const insertions = new Map<string, Array<{ address: CellAddress; cell: SpreadsheetCell }>>();
     const finalCells = new Map(this.cells);
@@ -196,6 +199,7 @@ export class OoxmlWorksheetPart {
   }
 
   structuralEditBlockReason(edit:OoxmlStructuralEdit):string | null {
+    if (this.editSafetyReason) return this.editSafetyReason;
     const blockedElements = new Set([
       'mergeCells', 'autoFilter', 'conditionalFormatting', 'dataValidations', 'dataValidation', 'hyperlinks',
       'tableParts', 'drawing', 'legacyDrawing', 'legacyDrawingHF', 'extLst', 'customSheetViews', 'pivotTableParts',
@@ -455,7 +459,7 @@ export class OoxmlWorksheetPart {
         return {
           start:node.start + formulaStart,
           end:node.start + token.start,
-          replacement:StreamingXmlTokenizer.escapeText(this.formulas.toStored(formula)),
+          replacement:StreamingXmlTokenizer.escapeFormulaText(this.formulas.toStored(formula)),
         };
       }
     }
@@ -473,6 +477,8 @@ export class OoxmlWorksheetPart {
     let currentColumn: { token: XmlToken; min: number; max: number; width?: number } | null = null;
     let inCols = false;
     let currentCell: MutableCell | null = null;
+    let previousRowIndex: number | null = 0;
+    let nextCellColumn = 0;
     let token;
 
     while ((token = tokenizer.next())) {
@@ -510,11 +516,23 @@ export class OoxmlWorksheetPart {
       }
       if (token.kind === 'end' && token.localName === 'sheetData') this.sheetDataCloseStart = token.start;
       if (token.kind === 'start' && token.localName === 'row') {
-        const index = Number(token.attributes.r);
+        const explicitIndex = token.attributes.r;
+        const index = explicitIndex === undefined
+          ? (previousRowIndex === null ? Number.NaN : previousRowIndex + 1)
+          : Number(explicitIndex);
 
-        if (Number.isFinite(index) && index > 0) {
+        if (!Number.isSafeInteger(index) || index < 1) {
+          this.markEditUnsafe('This worksheet contains a row whose position cannot be inferred safely; edits are disabled to protect existing cell order.');
+          currentRow = null;
+          previousRowIndex = null;
+        } else {
+          if (previousRowIndex !== null && index <= previousRowIndex) {
+            this.markEditUnsafe('This worksheet has duplicate or out-of-order row positions; edits are disabled to protect existing cell order.');
+          }
           currentRow = { index, start: token.start, closeStart: token.end, end: token.end, openingTag: token.raw, closingName: token.name, selfClosing: token.selfClosing };
           this.rowCount = Math.max(this.rowCount, index);
+          previousRowIndex = index;
+          nextCellColumn = 0;
           if (token.selfClosing) {
             this.rows.set(index, { ...currentRow });
             currentRow = null;
@@ -527,7 +545,24 @@ export class OoxmlWorksheetPart {
         currentRow = null;
       }
       if (token.kind === 'start' && token.localName === 'c' && !currentCell) {
-        currentCell = { token, formula: '', hasFormula: false, value: '', inlineText: '', target: null };
+        const explicitRef = token.attributes.r;
+        const address = explicitRef === undefined
+          ? currentRow ? { row: currentRow.index - 1, col: nextCellColumn } : null
+          : this.address(explicitRef);
+
+        if (!address) {
+          this.markEditUnsafe('This worksheet contains a cell whose position cannot be inferred safely; edits are disabled to protect existing cell order.');
+        } else {
+          if (!currentRow) this.markEditUnsafe('This worksheet contains a cell outside a row; edits are disabled to protect existing cell order.');
+          else if (address.row !== currentRow.index - 1) {
+            this.markEditUnsafe('This worksheet contains a cell reference that disagrees with its row; edits are disabled to protect existing cell order.');
+          }
+          if (address.col < nextCellColumn) {
+            this.markEditUnsafe('This worksheet has duplicate or out-of-order cell positions; edits are disabled to protect existing cell order.');
+          }
+          nextCellColumn = Math.max(nextCellColumn, address.col + 1);
+        }
+        currentCell = { token, address, formula: '', hasFormula: false, value: '', inlineText: '', target: null };
         if (token.selfClosing) {
           this.finishCell(currentCell, token.end, token.name);
           currentCell = null;
@@ -558,23 +593,23 @@ export class OoxmlWorksheetPart {
   }
 
   private finishCell(source: MutableCell, end: number, closingName: string): void {
-    const ref = source.token.attributes.r;
-    const address = ref ? this.address(ref) : null;
+    const address = source.address;
+    const ref = source.token.attributes.r ?? (address ? this.ref(address) : '');
 
     if (!address || !ref) return;
     const type = source.token.attributes.t ?? '';
     let value: CellValue = { kind: 'empty' };
     const scalar = type === 'inlineStr' ? source.inlineText : source.value;
 
-    if (type === 'inlineStr') value = { kind: 'text', text: source.inlineText };
+    if (type === 'inlineStr') value = { kind: 'text', text: StreamingXmlTokenizer.decodeExcelText(source.inlineText) };
     else if (type === 's') value = { kind: 'text', text: this.sharedStrings[Number(source.value)] ?? '' };
-    else if (type === 'str') value = source.value ? { kind: 'text', text: source.value } : { kind: 'empty' };
+    else if (type === 'str') value = source.value ? { kind: 'text', text: StreamingXmlTokenizer.decodeExcelText(source.value) } : { kind: 'empty' };
     else if (type === 'b') value = { kind: 'boolean', value: source.value === '1' };
-    else if (type === 'e') value = { kind: 'error', code: source.value };
+    else if (type === 'e') value = { kind: 'error', code: StreamingXmlTokenizer.decodeExcelText(source.value) };
     else if (scalar !== '') {
       const parsed = Number(scalar);
 
-      value = Number.isFinite(parsed) ? { kind: 'number', value: parsed, raw: scalar } : { kind: 'text', text: scalar };
+      value = Number.isFinite(parsed) ? { kind: 'number', value: parsed, raw: scalar } : { kind: 'text', text: StreamingXmlTokenizer.decodeExcelText(scalar) };
     }
     const cell: SpreadsheetCell = {
       value,
@@ -625,13 +660,13 @@ export class OoxmlWorksheetPart {
       if (cell.value.kind === 'error') type = 'e';
       const formulaName = this.elementName('f');
 
-      contents = `<${ formulaName }>${ StreamingXmlTokenizer.escapeText(this.formulas.toStored(cell.formula)) }</${ formulaName }>${ this.valueXml(cell.value) }`;
+      contents = `<${ formulaName }>${ StreamingXmlTokenizer.escapeFormulaText(this.formulas.toStored(cell.formula)) }</${ formulaName }>${ this.valueXml(cell.value) }`;
     } else if (cell.value.kind === 'text') {
       type = 'inlineStr';
       const inlineName = this.elementName('is');
       const textName = this.elementName('t');
 
-      contents = `<${ inlineName }><${ textName } xml:space="preserve">${ StreamingXmlTokenizer.escapeText(cell.value.text) }</${ textName }></${ inlineName }>`;
+      contents = `<${ inlineName }><${ textName } xml:space="preserve">${ StreamingXmlTokenizer.escapeExcelText(cell.value.text) }</${ textName }></${ inlineName }>`;
     } else {
       if (cell.value.kind === 'boolean') type = 'b';
       if (cell.value.kind === 'error') type = 'e';
@@ -648,11 +683,11 @@ export class OoxmlWorksheetPart {
   private valueXml(value: CellValue): string {
     switch (value.kind) {
     case 'empty': return '';
-    case 'text': return `<${ this.elementName('v') }>${ StreamingXmlTokenizer.escapeText(value.text) }</${ this.elementName('v') }>`;
+    case 'text': return `<${ this.elementName('v') }>${ StreamingXmlTokenizer.escapeExcelText(value.text) }</${ this.elementName('v') }>`;
     case 'number': return `<${ this.elementName('v') }>${ StreamingXmlTokenizer.escapeText(value.raw ?? String(value.value)) }</${ this.elementName('v') }>`;
     case 'date': return `<${ this.elementName('v') }>${ StreamingXmlTokenizer.escapeText(value.raw ?? String(value.serial)) }</${ this.elementName('v') }>`;
     case 'boolean': return `<${ this.elementName('v') }>${ value.value ? '1' : '0' }</${ this.elementName('v') }>`;
-    case 'error': return `<${ this.elementName('v') }>${ StreamingXmlTokenizer.escapeText(value.code) }</${ this.elementName('v') }>`;
+    case 'error': return `<${ this.elementName('v') }>${ StreamingXmlTokenizer.escapeExcelText(value.code) }</${ this.elementName('v') }>`;
     }
   }
 
@@ -664,6 +699,10 @@ export class OoxmlWorksheetPart {
     }
 
     return output;
+  }
+
+  private markEditUnsafe(reason: string): void {
+    this.editSafetyReason ??= reason;
   }
 
   private maximumAddress(cells: ReadonlyMap<string, OoxmlCellNode>): CellAddress | null {

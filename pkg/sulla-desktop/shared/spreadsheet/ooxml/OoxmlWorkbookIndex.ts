@@ -306,7 +306,7 @@ export class OoxmlWorkbookIndex {
     while ((token = tokenizer.next())) {
       if (token.kind === 'start' && token.localName === 'si') current = [];
       else if (token.kind === 'end' && token.localName === 'si') {
-        if (current) strings.push(current.join(''));
+        if (current) strings.push(StreamingXmlTokenizer.decodeExcelText(current.join('')));
         current = null;
       } else if (current && token.kind === 'start' && token.localName === 't') inText = true;
       else if (current && token.kind === 'end' && token.localName === 't') inText = false;
