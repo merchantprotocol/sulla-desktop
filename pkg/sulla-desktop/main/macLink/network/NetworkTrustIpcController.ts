@@ -73,7 +73,7 @@ export class NetworkTrustIpcController {
     if (window.isDestroyed() || window.webContents.isDestroyed()) return;
     const contents = window.webContents;
     if (this.loadingWindows.has(contents)) return;
-    if (!contents.isLoading() && this.isApplicationUrl(window.getURL())) {
+    if (!contents.isLoading() && this.isApplicationUrl(window.webContents.getURL())) {
       const question = this.gate.currentQuestion();
       if (question) this.sendQuestion(window, question);
       return;
@@ -90,7 +90,7 @@ export class NetworkTrustIpcController {
   }
 
   private sendQuestion(window: BrowserWindow, question: NetworkTrustQuestion): void {
-    if (window.isDestroyed() || window.webContents.isDestroyed() || !this.isApplicationUrl(window.getURL())) return;
+    if (window.isDestroyed() || window.webContents.isDestroyed() || !this.isApplicationUrl(window.webContents.getURL())) return;
     if (this.gate.currentQuestion()?.key !== question.key) return;
     window.webContents.send(NetworkTrustChannels.question, { ...question });
   }
