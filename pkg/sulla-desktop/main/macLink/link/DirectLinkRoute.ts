@@ -236,7 +236,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       return;
     }
     const currentPeer = this.directory.get(peerId);
-    if (!currentPeer || currentPeer.epoch !== ready.epoch) {
+    if (!currentPeer || currentPeer.revokedAt || currentPeer.epoch !== ready.epoch) {
       socket.close(1008, 'Peer is not paired');
       return;
     }

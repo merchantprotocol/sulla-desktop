@@ -12,7 +12,8 @@ export class LinkWireFrameValidator {
     const frame = value as Record<string, unknown>;
     if (frame.kind === 'env') {
       const envelope = frame.envelope as Record<string, unknown> | null;
-      return !!envelope && typeof envelope === 'object' && typeof envelope.id === 'string' &&
+      return typeof frame.senderIncarnation === 'string' && frame.senderIncarnation.length > 0 && frame.senderIncarnation.length <= 256 &&
+        !!envelope && typeof envelope === 'object' && typeof envelope.id === 'string' &&
         typeof envelope.channel === 'string' && typeof envelope.type === 'string' &&
         Number.isSafeInteger(envelope.seq) && Number(envelope.seq) > 0 &&
         typeof envelope.epoch === 'string' && envelope.epoch.length > 0 &&
@@ -53,7 +54,8 @@ export class LinkWireFrameValidator {
     }
     if (frame.kind === 'ping' || frame.kind === 'pong') return typeof frame.id === 'string' && typeof frame.sentAt === 'number';
     if (frame.kind === 'resume') {
-      if (!frame.stored || typeof frame.stored !== 'object' || Array.isArray(frame.stored)) return false;
+      if (typeof frame.incarnation !== 'string' || !frame.incarnation || frame.incarnation.length > 256 ||
+          !frame.stored || typeof frame.stored !== 'object' || Array.isArray(frame.stored)) return false;
       const stored = this.validWatermarks(frame.stored);
       const consumed = frame.consumed === undefined || this.validWatermarks(frame.consumed);
       const deadLetters = frame.deadLetters === undefined || this.validDeadLetters(frame.deadLetters);

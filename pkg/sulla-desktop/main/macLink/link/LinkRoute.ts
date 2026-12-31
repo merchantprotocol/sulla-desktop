@@ -11,7 +11,7 @@ import type { PairedPeerRecord } from '../PeerDirectory';
 
 /** JSON frames shared by DirectLinkRoute and CloudLinkRoute implementations. */
 export type LinkWireFrame =
-  | { kind: 'env'; envelope: LinkEnvelope }
+  | { kind: 'env'; senderIncarnation: string; envelope: LinkEnvelope }
   | { kind: 'ack'; channel: LinkChannel; epoch: string; urgent?: boolean; seq: number; id: string }
   | { kind: 'done'; id: string; channel: LinkChannel; epoch: string; urgent?: boolean; seq: number; deadLetter?: string }
   /** Revocation exchange; only the final proof is accepted after the route-independent key handshake. */
@@ -25,12 +25,14 @@ export type LinkWireFrame =
    * Resume reports highest contiguous durably-stored and handler-processed
    * sequence per (epoch, channel, lane). The consumed watermark repairs lost
    * `done` frames; dead-letter sequence/error entries distinguish poison items.
-   * Keys in all three maps are JSON tuples `[epoch, urgent, channel]`; use
+   * Keys in all three maps are JSON tuples `[epoch, senderIncarnation, urgent, channel]`; use
    * `LinkJournal.resumeKey()` when constructing them. `urgent` is false for
    * the normal lane and true for its independent stop/cancel lane.
    */
   | {
     kind: 'resume';
+    /** Durable incarnation of the sender; a mismatch fences stale lane state. */
+    incarnation: string;
     stored: Record<string, number>;
     consumed?: Record<string, number>;
     deadLetters?: Record<string, Array<{ seq: number; error: string }>>;

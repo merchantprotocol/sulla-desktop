@@ -137,7 +137,9 @@ export class CloudRelayLinkRouteAdapter implements LinkRoute {
       timeoutMs: 15_000,
       send: frame => connection.route.send(frame as unknown as Record<string, unknown>),
       ready: (peerId, epoch) => {
-        if (connection.closed || peerId !== connection.peer.deviceId || epoch !== connection.peer.epoch) return this.fail(connection);
+        const paired = this.directory.get(peerId);
+        if (connection.closed || peerId !== connection.peer.deviceId || epoch !== connection.peer.epoch ||
+            !paired || paired.revokedAt || paired.epoch !== epoch) return this.fail(connection);
         connection.authenticated = true;
         connection.attempts = 0;
         if (connection.retryTimer !== undefined) this.clock.clearTimeout(connection.retryTimer);

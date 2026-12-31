@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import fs, { type FileHandle } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import type { LinkChannel, LinkEnvelope, PeerDeviceId } from '../MacLinkContract';
@@ -11,12 +12,14 @@ import type { LinkChannel, LinkEnvelope, PeerDeviceId } from '../MacLinkContract
 export const LINK_EXPIRED_ENVELOPE_TYPE = 'mac-link.expired';
 
 interface OutgoingIdentity { channel: LinkChannel; seq: number; epoch: string; urgent: boolean }
-interface IncomingIdentity { channel: LinkChannel; seq: number; epoch: string; urgent: boolean; expired: boolean }
+interface IncomingIdentity { channel: LinkChannel; seq: number; epoch: string; urgent: boolean; expired: boolean; senderIncarnation: string }
 export interface DeliveredLinkEnvelope { envelope: LinkEnvelope; expired: boolean }
 export interface ConsumedLinkEnvelope { id: string; channel: LinkChannel; seq: number; expired: boolean }
 export interface DeadLetterLinkEnvelope { seq: number; error: string }
 export interface IncomingLinkStatus { channel: LinkChannel; seq: number; epoch: string; urgent: boolean; consumed: boolean; deadLetter?: string }
 type JournalRecord =
+  | { kind: 'journal-incarnation'; id: string }
+  | { kind: 'peer-incarnation'; peerId: PeerDeviceId; incarnation: string }
   | { kind: 'outbox-put'; envelope: LinkEnvelope; expiresAt?: number }
   | { kind: 'outbox-attempt'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
   | { kind: 'outbox-ack'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
@@ -27,10 +30,10 @@ type JournalRecord =
   | { kind: 'outbox-expire'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
   | { kind: 'outbox-expired-id'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
   | { kind: 'outbox-watermark'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number }
-  | { kind: 'inbox-put'; envelope: LinkEnvelope }
-  | { kind: 'inbox-consume'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string }
-  | { kind: 'inbox-dead-letter'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string; error: string }
-  | { kind: 'inbox-seen'; peerId: PeerDeviceId; epoch: string; id: string; channel: LinkChannel; urgent: boolean; seq: number; expired?: boolean }
+  | { kind: 'inbox-put'; envelope: LinkEnvelope; senderIncarnation?: string }
+  | { kind: 'inbox-consume'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string; senderIncarnation?: string }
+  | { kind: 'inbox-dead-letter'; peerId: PeerDeviceId; epoch: string; channel: LinkChannel; urgent: boolean; seq: number; id: string; error: string; senderIncarnation?: string }
+  | { kind: 'inbox-seen'; peerId: PeerDeviceId; epoch: string; id: string; channel: LinkChannel; urgent: boolean; seq: number; expired?: boolean; senderIncarnation?: string }
   | { kind: 'peer-epoch-drop'; peerId: PeerDeviceId; epoch: string }
   | { kind: 'peer-drop'; peerId: PeerDeviceId };
 
@@ -54,6 +57,7 @@ export class LinkJournal {
   private readonly outgoingSeqIds = new Map<string, Map<number, string>>();
   private readonly incomingIds = new Map<string, IncomingIdentity>();
   private readonly incomingSeqIds = new Map<string, Map<number, string>>();
+  private readonly peerIncarnations = new Map<PeerDeviceId, string>();
   private readonly incomingDeadLetterIds = new Set<string>();
   private readonly incomingDeadLetterErrors = new Map<string, string>();
   private readonly outgoingWatermarks = new Map<string, number>();
@@ -66,11 +70,29 @@ export class LinkJournal {
   private compactionScheduled = false;
   private compactionSkippedAt = 0;
   private compactionTask: Promise<void> = Promise.resolve();
+  private incarnation?: string;
 
   constructor(
     private readonly journalPath: string,
     private readonly compactionThresholdBytes = 2 * 1024 * 1024,
   ) {}
+
+  get incarnationId(): string {
+    if (!this.incarnation) throw new Error('Link journal is not initialized');
+    return this.incarnation;
+  }
+
+  peerIncarnation(peerId: PeerDeviceId): string | undefined { return this.peerIncarnations.get(peerId) }
+
+  async observePeerIncarnation(peerId: PeerDeviceId, incarnation: string): Promise<boolean> {
+    if (!incarnation || incarnation.length > 256) return false;
+    return this.serialize(async() => {
+      this.requireInitialized();
+      if (this.peerIncarnations.get(peerId) === incarnation) return false;
+      await this.append({ kind: 'peer-incarnation', peerId, incarnation });
+      return true;
+    });
+  }
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
@@ -88,6 +110,17 @@ export class LinkJournal {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       journalCreated = true;
     }
+    for (const line of contents.split('\n')) {
+      if (!line) continue;
+      try {
+        const record = JSON.parse(line) as JournalRecord;
+        if (record.kind === 'journal-incarnation' && typeof record.id === 'string' && record.id) {
+          this.incarnation = record.id;
+          break;
+        }
+      } catch { /* The main replay below owns corruption handling. */ }
+    }
+    this.incarnation ??= randomUUID();
     const lines = contents.split('\n');
     const lastNonEmptyLine = lines.reduce((last, line, index) => line ? index : last, -1);
     let validBytes = 0;
@@ -119,18 +152,25 @@ export class LinkJournal {
     if (journalCreated) await this.syncDirectory(directoryPath);
     if (parentDirectoryCreated) await this.syncDirectory(path.dirname(directoryPath));
     this.initialized = true;
+    if (!contents.split('\n').some(line => {
+      try { return (JSON.parse(line) as JournalRecord).kind === 'journal-incarnation' } catch { return false }
+    })) await this.append({ kind: 'journal-incarnation', id: this.incarnationId });
   }
 
-  static resumeKey(channel: LinkChannel, epoch: string, urgent = false): string {
-    return JSON.stringify([epoch, urgent, channel]);
+  static resumeKey(channel: LinkChannel, epoch: string, urgent = false, senderIncarnation = ''): string {
+    return JSON.stringify([epoch, senderIncarnation, urgent, channel]);
   }
 
-  static parseResumeKey(value: string): { epoch: string; urgent: boolean; channel: LinkChannel } | undefined {
+  static parseResumeKey(value: string): { epoch: string; senderIncarnation: string; urgent: boolean; channel: LinkChannel } | undefined {
     try {
       const parsed: unknown = JSON.parse(value);
-      if (!Array.isArray(parsed) || parsed.length !== 3 || typeof parsed[0] !== 'string' ||
-          typeof parsed[1] !== 'boolean' || typeof parsed[2] !== 'string') return undefined;
-      return { epoch: parsed[0], urgent: parsed[1], channel: parsed[2] as LinkChannel };
+      if (!Array.isArray(parsed)) return undefined;
+      if (parsed.length === 3 && typeof parsed[0] === 'string' && typeof parsed[1] === 'boolean' && typeof parsed[2] === 'string') {
+        return { epoch: parsed[0], senderIncarnation: '', urgent: parsed[1], channel: parsed[2] as LinkChannel };
+      }
+      if (parsed.length !== 4 || typeof parsed[0] !== 'string' || typeof parsed[1] !== 'string' ||
+          typeof parsed[2] !== 'boolean' || typeof parsed[3] !== 'string') return undefined;
+      return { epoch: parsed[0], senderIncarnation: parsed[1], urgent: parsed[2], channel: parsed[3] as LinkChannel };
     } catch { return undefined }
   }
 
@@ -278,7 +318,7 @@ export class LinkJournal {
       if (!idKey.startsWith(prefix)) continue;
       const identity = this.incomingIds.get(idKey);
       if (!identity) continue;
-      const scope = LinkJournal.resumeKey(identity.channel, identity.epoch, identity.urgent);
+      const scope = LinkJournal.resumeKey(identity.channel, identity.epoch, identity.urgent, identity.senderIncarnation);
       const entries = result[scope] ?? [];
       entries.push({ seq: identity.seq, error: this.incomingDeadLetterErrors.get(idKey) ?? 'Handler failed after retries' });
       result[scope] = entries;
@@ -297,7 +337,7 @@ export class LinkJournal {
   }
 
   storedAck(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean): { seq: number; id: string } | undefined {
-    const key = this.channelKey(peerId, channel, epoch, urgent);
+    const key = this.channelKey(peerId, channel, epoch, urgent, this.peerIncarnations.get(peerId) ?? '');
     const seqIds = this.incomingSeqIds.get(key);
     let seq = this.consumedWatermarks.get(key) ?? 0;
     while (seqIds?.has(seq + 1)) seq += 1;
@@ -319,15 +359,17 @@ export class LinkJournal {
     });
   }
 
-  async storeIncoming(envelope: LinkEnvelope): Promise<InboxStoreResult> {
+  async storeIncoming(envelope: LinkEnvelope, senderIncarnation: string): Promise<InboxStoreResult> {
     return this.serialize(async() => {
       this.requireInitialized();
-      const key = this.channelKey(envelope.from, envelope.channel, envelope.epoch, !!envelope.urgent);
-      const duplicate = this.incomingIds.get(this.idKey(envelope.from, envelope.epoch, envelope.id));
+      const key = this.channelKey(envelope.from, envelope.channel, envelope.epoch, !!envelope.urgent, senderIncarnation);
+      const duplicate = this.incomingIds.get(this.idKey(envelope.from, envelope.epoch, envelope.id, senderIncarnation));
       if (duplicate) {
         if (duplicate.channel !== envelope.channel || duplicate.urgent !== !!envelope.urgent) throw new Error('Envelope id reused with different stream');
         if (duplicate.seq === envelope.seq) return 'duplicate';
-        if (!duplicate.expired || envelope.type === LINK_EXPIRED_ENVELOPE_TYPE || envelope.seq <= duplicate.seq) {
+        const retryAfterExpiry = duplicate.expired && envelope.type !== LINK_EXPIRED_ENVELOPE_TYPE && envelope.seq > duplicate.seq;
+        const lateExpiredTombstone = envelope.type === LINK_EXPIRED_ENVELOPE_TYPE && envelope.seq < duplicate.seq;
+        if (!retryAfterExpiry && !lateExpiredTombstone) {
           throw new Error('Envelope id reused with different sequence');
         }
       }
@@ -340,19 +382,21 @@ export class LinkJournal {
       if (priorIdAtSequence && priorIdAtSequence !== envelope.id) throw new Error('Sequence reused by a different envelope');
       const consumed = this.consumedWatermarks.get(key) ?? 0;
       if (envelope.seq <= consumed) {
-        await this.append({ kind: 'inbox-seen', peerId: envelope.from, id: envelope.id, epoch: envelope.epoch, channel: envelope.channel, urgent: !!envelope.urgent, seq: envelope.seq });
+        await this.append({ kind: 'inbox-seen', peerId: envelope.from, id: envelope.id, epoch: envelope.epoch,
+          channel: envelope.channel, urgent: !!envelope.urgent, seq: envelope.seq, senderIncarnation });
         return 'duplicate';
       }
-      await this.append({ kind: 'inbox-put', envelope });
+      await this.append({ kind: 'inbox-put', envelope, senderIncarnation });
       return 'stored';
     });
   }
 
   incomingStatus(peerId: PeerDeviceId, epoch: string, id: string): IncomingLinkStatus | undefined {
-    const idKey = this.idKey(peerId, epoch, id);
+    const senderIncarnation = this.peerIncarnations.get(peerId) ?? '';
+    const idKey = this.idKey(peerId, epoch, id, senderIncarnation);
     const identity = this.incomingIds.get(idKey);
     if (!identity) return undefined;
-    const key = this.channelKey(peerId, identity.channel, identity.epoch, identity.urgent);
+    const key = this.channelKey(peerId, identity.channel, identity.epoch, identity.urgent, identity.senderIncarnation);
     const deadLetter = this.incomingDeadLetterErrors.get(idKey);
     return {
       ...identity,
@@ -363,7 +407,7 @@ export class LinkJournal {
 
   /** Returns only the next unprocessed sequence for a channel/lane/epoch. */
   nextIncoming(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean): LinkEnvelope | undefined {
-    const key = this.channelKey(peerId, channel, epoch, urgent);
+    const key = this.channelKey(peerId, channel, epoch, urgent, this.peerIncarnations.get(peerId) ?? '');
     return this.inbox.get(key)?.get((this.consumedWatermarks.get(key) ?? 0) + 1);
   }
 
@@ -378,20 +422,21 @@ export class LinkJournal {
 
   async markConsumed(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number, id: string): Promise<boolean> {
     return this.serialize(async() => {
-      const key = this.channelKey(peerId, channel, epoch, urgent);
+      const key = this.channelKey(peerId, channel, epoch, urgent, this.peerIncarnations.get(peerId) ?? '');
       const envelope = this.inbox.get(key)?.get(seq);
       if (!envelope || envelope.id !== id || seq !== (this.consumedWatermarks.get(key) ?? 0) + 1) return false;
-      await this.append({ kind: 'inbox-consume', peerId, epoch, channel, urgent, seq, id });
+      await this.append({ kind: 'inbox-consume', peerId, epoch, channel, urgent, seq, id, senderIncarnation: this.peerIncarnations.get(peerId) ?? '' });
       return true;
     });
   }
 
   async markDeadLetterIncoming(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, seq: number, id: string, error: string): Promise<boolean> {
     return this.serialize(async() => {
-      const key = this.channelKey(peerId, channel, epoch, urgent);
+      const key = this.channelKey(peerId, channel, epoch, urgent, this.peerIncarnations.get(peerId) ?? '');
       const envelope = this.inbox.get(key)?.get(seq);
       if (!envelope || envelope.id !== id || seq !== (this.consumedWatermarks.get(key) ?? 0) + 1) return false;
-      await this.append({ kind: 'inbox-dead-letter', peerId, epoch, channel, urgent, seq, id, error });
+      await this.append({ kind: 'inbox-dead-letter', peerId, epoch, channel, urgent, seq, id, error,
+        senderIncarnation: this.peerIncarnations.get(peerId) ?? '' });
       return true;
     });
   }
@@ -466,6 +511,8 @@ export class LinkJournal {
 
   private async compact(): Promise<void> {
     const snapshot: JournalRecord[] = [];
+    snapshot.push({ kind: 'journal-incarnation', id: this.incarnationId });
+    for (const [peerId, incarnation] of this.peerIncarnations) snapshot.push({ kind: 'peer-incarnation', peerId, incarnation });
     for (const [key, seq] of this.outgoingWatermarks) {
       const scope = this.splitChannelKey(key);
       snapshot.push({ kind: 'outbox-watermark', ...scope, seq });
@@ -508,7 +555,8 @@ export class LinkJournal {
     for (const [peerIdAndId, identity] of this.incomingIds) {
       const { peerId, id } = this.splitIdKey(peerIdAndId);
       const scope = { peerId, epoch: identity.epoch, channel: identity.channel, urgent: identity.urgent };
-      snapshot.push({ kind: 'inbox-seen', ...scope, id, seq: identity.seq, ...(identity.expired ? { expired: true } : {}) });
+      snapshot.push({ kind: 'inbox-seen', ...scope, id, seq: identity.seq, senderIncarnation: identity.senderIncarnation,
+        ...(identity.expired ? { expired: true } : {}) });
       if (this.incomingDeadLetterIds.has(peerIdAndId)) {
         snapshot.push({ kind: 'inbox-dead-letter', ...scope, seq: identity.seq, id, error: this.incomingDeadLetterErrors.get(peerIdAndId) ?? 'Handler failed after retries' });
       }
@@ -518,7 +566,10 @@ export class LinkJournal {
       // Replay consume records need the envelope id; a watermark can be advanced without retaining bodies.
       snapshot.push({ kind: 'inbox-consume', ...scope, seq, id: this.incomingSeqIds.get(key)?.get(seq) ?? '' });
     }
-    for (const entries of this.inbox.values()) for (const envelope of entries.values()) snapshot.push({ kind: 'inbox-put', envelope });
+    for (const entries of this.inbox.values()) {
+      for (const envelope of entries.values()) snapshot.push({ kind: 'inbox-put', envelope,
+        senderIncarnation: this.peerIncarnations.get(envelope.from) ?? '' });
+    }
 
     const snapshotBytes = snapshot.reduce((size, record) => size + Buffer.byteLength(JSON.stringify(record)) + 1, 0);
     if (snapshotBytes >= this.bytesSinceCompaction * 0.8) {
@@ -539,6 +590,16 @@ export class LinkJournal {
   }
 
   private apply(record: JournalRecord): void {
+    if (record.kind === 'journal-incarnation') {
+      this.incarnation = record.id;
+      return;
+    }
+    if (record.kind === 'peer-incarnation') {
+      const previous = this.peerIncarnations.get(record.peerId);
+      if (previous !== record.incarnation) this.dropIncomingPeerState(record.peerId);
+      this.peerIncarnations.set(record.peerId, record.incarnation);
+      return;
+    }
     if (record.kind === 'outbox-put') {
       const envelope = record.envelope;
       const key = this.channelKey(envelope.to, envelope.channel, envelope.epoch, !!envelope.urgent);
@@ -605,27 +666,32 @@ export class LinkJournal {
       return;
     }
     if (record.kind === 'inbox-seen') {
-      this.rememberIncoming(record.peerId, record.id, record.channel, record.epoch, record.urgent, record.seq, record.expired ?? false);
+      const senderIncarnation = record.senderIncarnation ?? this.peerIncarnations.get(record.peerId) ?? '';
+      this.rememberIncoming(record.peerId, record.id, record.channel, record.epoch, record.urgent, record.seq, senderIncarnation, record.expired ?? false);
       return;
     }
     if (record.kind === 'inbox-put') {
       const envelope = record.envelope;
-      const key = this.channelKey(envelope.from, envelope.channel, envelope.epoch, !!envelope.urgent);
+      const senderIncarnation = record.senderIncarnation ?? this.peerIncarnations.get(envelope.from) ?? '';
+      const key = this.channelKey(envelope.from, envelope.channel, envelope.epoch, !!envelope.urgent, senderIncarnation);
       const entries = this.inbox.get(key) ?? new Map<number, LinkEnvelope>();
       entries.set(envelope.seq, envelope);
       this.inbox.set(key, entries);
-      this.rememberIncoming(envelope.from, envelope.id, envelope.channel, envelope.epoch, !!envelope.urgent, envelope.seq, envelope.type === LINK_EXPIRED_ENVELOPE_TYPE);
+      this.rememberIncoming(envelope.from, envelope.id, envelope.channel, envelope.epoch, !!envelope.urgent, envelope.seq,
+        senderIncarnation, envelope.type === LINK_EXPIRED_ENVELOPE_TYPE);
       return;
     }
     if (record.kind === 'inbox-consume') {
-      const key = this.channelKey(record.peerId, record.channel, record.epoch, record.urgent);
+      const senderIncarnation = record.senderIncarnation ?? this.peerIncarnations.get(record.peerId) ?? '';
+      const key = this.channelKey(record.peerId, record.channel, record.epoch, record.urgent, senderIncarnation);
       this.inbox.get(key)?.delete(record.seq);
       this.consumedWatermarks.set(key, Math.max(this.consumedWatermarks.get(key) ?? 0, record.seq));
       return;
     }
     if (record.kind === 'inbox-dead-letter') {
-      const key = this.channelKey(record.peerId, record.channel, record.epoch, record.urgent);
-      const idKey = this.idKey(record.peerId, record.epoch, record.id);
+      const senderIncarnation = record.senderIncarnation ?? this.peerIncarnations.get(record.peerId) ?? '';
+      const key = this.channelKey(record.peerId, record.channel, record.epoch, record.urgent, senderIncarnation);
+      const idKey = this.idKey(record.peerId, record.epoch, record.id, senderIncarnation);
       this.inbox.get(key)?.delete(record.seq);
       this.incomingDeadLetterIds.add(idKey);
       this.incomingDeadLetterErrors.set(idKey, record.error);
@@ -638,6 +704,18 @@ export class LinkJournal {
     }
     const peerPrefix = `${ record.peerId }\u0000`;
     this.dropPeerState(record.peerId, peerPrefix);
+    this.peerIncarnations.delete(record.peerId);
+  }
+
+  private dropIncomingPeerState(peerId: PeerDeviceId): void {
+    const prefix = `${ peerId }\u0000`;
+    for (const key of [...this.inbox.keys()]) if (key.startsWith(prefix)) this.inbox.delete(key);
+    for (const map of [this.consumedWatermarks, this.incomingSeqIds]) {
+      for (const key of [...map.keys()]) if (key.startsWith(prefix)) map.delete(key);
+    }
+    for (const key of [...this.incomingIds.keys()]) if (key.startsWith(prefix)) this.incomingIds.delete(key);
+    for (const key of [...this.incomingDeadLetterIds]) if (key.startsWith(prefix)) this.incomingDeadLetterIds.delete(key);
+    for (const key of [...this.incomingDeadLetterErrors.keys()]) if (key.startsWith(prefix)) this.incomingDeadLetterErrors.delete(key);
   }
 
   private dropPeerEpochState(peerId: PeerDeviceId, epoch: string): void {
@@ -690,9 +768,12 @@ export class LinkJournal {
     for (const key of [...this.incomingDeadLetterErrors.keys()]) if (key.startsWith(peerPrefix)) this.incomingDeadLetterErrors.delete(key);
   }
 
-  private rememberIncoming(peerId: PeerDeviceId, id: string, channel: LinkChannel, epoch: string, urgent: boolean, seq: number, expired = false): void {
-    this.incomingIds.set(this.idKey(peerId, epoch, id), { channel, seq, epoch, urgent, expired });
-    const key = this.channelKey(peerId, channel, epoch, urgent);
+  private rememberIncoming(peerId: PeerDeviceId, id: string, channel: LinkChannel, epoch: string, urgent: boolean, seq: number,
+    senderIncarnation: string, expired = false): void {
+    const idKey = this.idKey(peerId, epoch, id, senderIncarnation);
+    const prior = this.incomingIds.get(idKey);
+    if (!prior || seq >= prior.seq) this.incomingIds.set(idKey, { channel, seq, epoch, urgent, expired, senderIncarnation });
+    const key = this.channelKey(peerId, channel, epoch, urgent, senderIncarnation);
     const sequences = this.incomingSeqIds.get(key) ?? new Map<number, string>();
     sequences.set(seq, id);
     this.incomingSeqIds.set(key, sequences);
@@ -715,20 +796,26 @@ export class LinkJournal {
     } catch { /* Some filesystems do not permit fsync on a directory handle. */ }
   }
 
-  private channelKey(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean): string {
-    return `${ peerId }\u0000${ LinkJournal.resumeKey(channel, epoch, urgent) }`;
+  private channelKey(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, senderIncarnation = this.incarnationId): string {
+    return `${ peerId }\u0000${ LinkJournal.resumeKey(channel, epoch, urgent, senderIncarnation) }`;
   }
-  private idKey(peerId: PeerDeviceId, epoch: string, id: string): string { return `${ peerId }\u0000${ epoch }\u0000${ id }` }
-  private sequenceKey(peerId: PeerDeviceId, epoch: string, id: string, seq: number): string { return `${ peerId }\u0000${ epoch }\u0000${ seq }\u0000${ id }` }
-  private splitChannelKey(key: string): { peerId: PeerDeviceId; channel: LinkChannel; epoch: string; urgent: boolean } {
+  private idKey(peerId: PeerDeviceId, epoch: string, id: string, senderIncarnation = this.incarnationId): string {
+    return `${ peerId }\u0000${ epoch }\u0000${ senderIncarnation }\u0000${ id }`;
+  }
+  private sequenceKey(peerId: PeerDeviceId, epoch: string, id: string, seq: number): string {
+    return `${ peerId }\u0000${ epoch }\u0000${ this.incarnationId }\u0000${ seq }\u0000${ id }`;
+  }
+  private splitChannelKey(key: string): { peerId: PeerDeviceId; channel: LinkChannel; epoch: string; urgent: boolean; senderIncarnation: string } {
     const index = key.indexOf('\u0000');
     const scope = LinkJournal.parseResumeKey(key.slice(index + 1));
     if (!scope) throw new Error('Link journal contains an invalid channel scope');
     return { peerId: key.slice(0, index), ...scope };
   }
-  private splitIdKey(key: string): { peerId: PeerDeviceId; epoch: string; id: string } {
+  private splitIdKey(key: string): { peerId: PeerDeviceId; epoch: string; senderIncarnation: string; id: string } {
     const first = key.indexOf('\u0000');
     const second = key.indexOf('\u0000', first + 1);
-    return { peerId: key.slice(0, first), epoch: key.slice(first + 1, second), id: key.slice(second + 1) };
+    const third = key.indexOf('\u0000', second + 1);
+    return { peerId: key.slice(0, first), epoch: key.slice(first + 1, second),
+      senderIncarnation: key.slice(second + 1, third), id: key.slice(third + 1) };
   }
 }
