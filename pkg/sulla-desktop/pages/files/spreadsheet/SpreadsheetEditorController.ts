@@ -47,7 +47,7 @@ export class SpreadsheetEditorController {
   private unsavedSaveFailure = false;
   private rollbackFailed = false;
   private lastSavedEditCount = 0;
-  private pendingDatabaseOperations:SheetDbOperation[] = [];
+  private pendingDatabaseOperations:Array<{ generation:number; operation:SheetDbOperation }> = [];
   private readonly pendingNonDatabaseSaveGenerations = new Set<number>();
   private databaseReplayAttempts = 0;
   private disposed = false;
@@ -248,8 +248,8 @@ export class SpreadsheetEditorController {
     if (saved.unchanged) return true;
 
     try {
-      this.scheduler.schedule(saved.bytes, 'Edited spreadsheet database');
-      this.pendingDatabaseOperations.push(...operations);
+      const generation = this.scheduler.schedule(saved.bytes, 'Edited spreadsheet database');
+      this.pendingDatabaseOperations.push(...operations.map(operation => ({ generation, operation })));
       this.unsavedSaveFailure = false;
       this.rollbackFailed = false;
       this.lastSavedEditCount += this.document.editCount - beforeEditCount;
@@ -274,7 +274,10 @@ export class SpreadsheetEditorController {
     description:string,
   ):Promise<SpreadsheetFileSaveResult | undefined> {
     const scheduler = this.scheduler;
-    if (!this.pendingDatabaseOperations.length || !scheduler) return { conflict };
+    if (!scheduler) return { conflict };
+    const savedGeneration = scheduler.snapshot.savedGeneration ?? 0;
+    const pendingOperations = this.pendingDatabaseOperations.filter(item => item.generation > savedGeneration);
+    if (!pendingOperations.length) return { conflict };
     if ([...this.pendingNonDatabaseSaveGenerations].some(generation => generation > (scheduler.snapshot.savedGeneration ?? 0))) return { conflict };
     if (this.databaseReplayAttempts >= 3) {
       this.databaseReplayAttempts = 0;
@@ -291,7 +294,7 @@ export class SpreadsheetEditorController {
       if (!opened.ok) throw new Error(opened.refusal.message);
       const database = this.databaseProvider.open(opened.document);
       if (!database) throw new Error('The latest workbook no longer contains a typed database table.');
-      const results = database.apply([...this.pendingDatabaseOperations], this.databaseActor);
+      const results = database.apply(pendingOperations.map(item => item.operation), this.databaseActor);
       const failure = results.find(result => !result.ok);
       if (failure && !failure.ok) {
         this.publish({ error:`The latest workbook could not accept the pending typed edit: ${ failure.reason }` });
@@ -314,7 +317,6 @@ export class SpreadsheetEditorController {
       if (!this.refreshGrid(this.stateValue.activeSheetId)) throw new Error(this.stateValue.error || 'The replayed workbook could not be displayed.');
       const replayed = await scheduler.rebase(file.version, saved.bytes, description || 'Reapplied typed database edit');
       if (replayed && 'version' in replayed) {
-        this.pendingDatabaseOperations = [];
         this.databaseReplayAttempts = 0;
       }
       return replayed;
@@ -569,13 +571,12 @@ export class SpreadsheetEditorController {
   private onSaveSnapshot(save:SpreadsheetSaveSnapshot):void {
     this.liveRefresh.onSaveSnapshot(save);
     const savedGeneration = save.savedGeneration ?? 0;
+    const pendingDatabaseCount = this.pendingDatabaseOperations.length;
+    this.pendingDatabaseOperations = this.pendingDatabaseOperations.filter(item => item.generation > savedGeneration);
     for (const generation of this.pendingNonDatabaseSaveGenerations) {
       if (generation <= savedGeneration) this.pendingNonDatabaseSaveGenerations.delete(generation);
     }
-    if (save.status === 'saved') {
-      this.pendingDatabaseOperations = [];
-      this.databaseReplayAttempts = 0;
-    }
+    if (this.pendingDatabaseOperations.length < pendingDatabaseCount || save.status === 'saved') this.databaseReplayAttempts = 0;
     if (!this.unsavedSaveFailure) {
       this.publish({ save });
       return;
