@@ -9,7 +9,7 @@ import type { PairedDeviceSummary, RemoteAccessConfig, RemoteAccessStatus, Tails
 
 import { QrSvgEncoder } from './QrSvgEncoder';
 import type { RemoteAccessAuth } from './RemoteAccessAuth';
-import type { RemoteAccessServer } from './RemoteAccessServer';
+import type { RemoteAccessMacLinkUpgradeHandler, RemoteAccessServer } from './RemoteAccessServer';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
 import type { TailscaleServeService } from './TailscaleServeService';
@@ -148,26 +148,22 @@ export class RemoteAccessCoordinator {
   }
 
   /**
-   * Starts the paired-Mac HTTP/WS endpoint on LAN interfaces without requiring a Tailscale install or login.
-   * When Tailscale is already ready, Serve is enabled as an additional route; failure does not block LAN pairing.
+   * Starts the restricted LAN pairing/link listener without rebinding or enabling the PWA/Remote Access server.
    */
   async ensureMacLinkListener(): Promise<number> {
     await this.auth.initialize();
     const cfg = this.auth.getConfig();
-    const localPort = await this.server.start(cfg.localPort, '0.0.0.0');
-    await this.auth.updateConfig({ enabled: true, localPort });
-
-    this.lastTailscale = await this.tailscale.inspect(cfg.httpsPort, localPort, false);
-    this.auth.setTailscaleContext(this.lastTailscale.dnsName, this.lastTailscale.tailscaleUserLogin);
-    if (this.lastTailscale.connected && this.lastTailscale.httpsCertsEnabled && !this.lastTailscale.serveConflict) {
-      const served = await this.tailscale.enableServe(cfg.httpsPort, localPort).catch(() => null);
-      if (served) {
-        this.lastTailscale = served;
-        this.auth.setTailscaleContext(served.dnsName, served.tailscaleUserLogin);
-      }
-    }
+    const localPort = await this.server.startMacPairingListener(cfg.localPort);
     this.emitStatus(this.buildStatusSnapshot());
     return localPort;
+  }
+
+  async stopMacLinkListener(): Promise<void> {
+    await this.server.stopMacPairingListener();
+  }
+
+  setMacLinkUpgradeHandler(handler: RemoteAccessMacLinkUpgradeHandler | null): void {
+    this.server.setMacLinkUpgradeHandler(handler);
   }
 
   async disable(): Promise<RemoteAccessStatus> {

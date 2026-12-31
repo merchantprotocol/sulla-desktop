@@ -61,6 +61,8 @@ export class TailnetMacDiscovery {
     if (status.selfDnsName) selfAddresses.add(this.normalizeHost(status.selfDnsName));
     const pairedByAddress = this.indexPairedAddresses(this.directory.list());
     const candidates = peers.filter(peer => peer.online && this.isMac(peer.os)
+      && !!status.selfLogin && !!peer.userLogin && peer.userLogin.trim().toLowerCase() === status.selfLogin.trim().toLowerCase()
+      && peer.isSulla !== false
       && this.normalizeHost(peer.dnsName) !== this.normalizeHost(status.selfDnsName ?? '')
       && !peer.addresses.some(address => selfAddresses.has(this.normalizeHost(address))));
     const results = await Promise.all(candidates.map(async peer => {
@@ -89,7 +91,7 @@ export class TailnetMacDiscovery {
   private async isSullaHealthResponder(dnsName: string): Promise<boolean> {
     const url = `https://${dnsName}:${DEFAULT_REMOTE_HTTPS_PORT}/api/remote/v1/health`;
     try {
-      const response = await this.http.request(url, 'GET', undefined, this.provider.agentFor(url), 2_500);
+      const response = await this.http.request(url, 'GET', undefined, await this.provider.agentFor(url), 2_500);
       if (response.status < 200 || response.status >= 300 || !response.body || typeof response.body !== 'object') return false;
       const body = response.body as Record<string, unknown>;
       return body.ok === true && body.service === 'sulla-remote-web';

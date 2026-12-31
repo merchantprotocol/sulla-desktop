@@ -48,6 +48,7 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
   signPairingRequest(input: {
     deviceId: PeerDeviceId;
     transport: 'tailnet' | 'lan';
+    hostNonce: string;
     nonce: string;
     codeProof: string;
     addresses: string[];
@@ -63,6 +64,7 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
   verifyPairingRequest(input: {
     deviceId: PeerDeviceId;
     transport: 'tailnet' | 'lan';
+    hostNonce: string;
     nonce: string;
     codeProof: string;
     addresses: string[];
@@ -78,6 +80,8 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
 
   signPairingResponse(input: {
     nonce: string;
+    hostNonce: string;
+    transport: 'tailnet' | 'lan';
     localDeviceId: PeerDeviceId;
     peerDeviceId: PeerDeviceId;
     tailnetLogin: string | null;
@@ -90,19 +94,25 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     httpsPort: number;
   }): Promise<string> {
     return this.signer.sign([
-      'pair-response', input.localDeviceId, input.peerDeviceId, input.nonce, input.tailnetLogin?.trim().toLowerCase() ?? '', input.epoch,
+      'pair-response', input.localDeviceId, input.peerDeviceId, input.nonce, input.hostNonce, input.transport,
+      input.tailnetLogin?.trim().toLowerCase() ?? '', input.epoch,
       input.addresses.length, ...input.addresses,
       input.publicKey, input.name, input.platform, input.dnsName.trim().toLowerCase().replace(/\.$/, ''), input.httpsPort,
     ]);
   }
 
-  async verify(input: { deviceId: PeerDeviceId; localDeviceId: PeerDeviceId; nonce: string; signature: string; route: LinkRoute; epoch: string; tailnetLogin: string | null }): Promise<PairedPeerRecord | null> {
+  async verify(input: { deviceId: PeerDeviceId; localDeviceId: PeerDeviceId; nonce: string; signature: string; route: LinkRoute; epoch: string; tailnetLogin: string | null; transport: 'serve' | 'lan'; sourceAddress: string }): Promise<PairedPeerRecord | null> {
     const challengeValid = this.consumeChallenge(input.nonce);
     const peer = this.directory.get(input.deviceId);
     if (!peer || peer.revokedAt !== undefined || !challengeValid) return null;
     if (input.route === 'offline' || !this.sameLogin(peer.epoch, input.epoch)) return null;
-    if (input.route === 'direct' && peer.tailnetLogin !== null
-      && (!input.tailnetLogin?.trim() || !this.sameLogin(peer.tailnetLogin, input.tailnetLogin))) return null;
+    if (input.route === 'direct') {
+      if (input.transport === 'serve') {
+        if (peer.pairingRoute !== 'tailnet' || peer.tailnetLogin === null
+          || !input.tailnetLogin?.trim() || !this.sameLogin(peer.tailnetLogin, input.tailnetLogin)) return null;
+      } else if (peer.pairingRoute !== 'lan' || peer.tailnetLogin !== null
+        || input.tailnetLogin !== null || this.isLoopbackAddress(input.sourceAddress) || this.isTailscaleIp(input.sourceAddress)) return null;
+    }
     if (input.route === 'cloud' && input.tailnetLogin !== null) return null;
     const valid = this.verifySignature(peer.publicKey, ['peer-proof', input.deviceId, input.localDeviceId, input.route, input.epoch, input.nonce], input.signature);
     return valid ? peer : null;
@@ -114,6 +124,8 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     deviceId: PeerDeviceId;
     localDeviceId: PeerDeviceId;
     nonce: string;
+    hostNonce: string;
+    transport: 'tailnet' | 'lan';
     signature: string;
     tailnetLogin: string | null;
     epoch: string;
@@ -125,7 +137,8 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
   }): boolean {
     if (!this.consumeChallenge(input.nonce)) return false;
     return this.verifySignature(input.publicKey, [
-      'pair-response', input.deviceId, input.localDeviceId, input.nonce, input.tailnetLogin?.trim().toLowerCase() ?? '', input.epoch,
+      'pair-response', input.deviceId, input.localDeviceId, input.nonce, input.hostNonce, input.transport,
+      input.tailnetLogin?.trim().toLowerCase() ?? '', input.epoch,
       input.addresses.length, ...input.addresses,
       input.publicKey, input.name, input.platform, input.dnsName.trim().toLowerCase().replace(/\.$/, ''), input.httpsPort,
     ], input.signature);
@@ -178,6 +191,7 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
   private pairingRequestParts(input: {
     deviceId: PeerDeviceId;
     transport: 'tailnet' | 'lan';
+    hostNonce: string;
     nonce: string;
     codeProof: string;
     addresses: string[];
@@ -188,7 +202,7 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
     httpsPort: number;
   }): ReadonlyArray<string | number> {
     return [
-      'pair-request', input.deviceId, 'direct', input.transport, input.nonce, input.codeProof,
+      'pair-request', input.deviceId, 'direct', input.transport, input.hostNonce, input.nonce, input.codeProof,
       input.addresses.length, ...input.addresses,
       input.publicKey, input.name, input.platform, input.dnsName.trim().toLowerCase().replace(/\.$/, ''), input.httpsPort,
     ];
@@ -209,5 +223,17 @@ export class DeviceKeyPeerAuthenticator implements PeerAuthenticator {
   private prune(entries: Map<string, number>): void {
     const current = this.now();
     for (const [key, expiresAt] of entries) if (expiresAt <= current) entries.delete(key);
+  }
+
+  private isLoopbackAddress(address: string): boolean {
+    const normalized = address.trim().toLowerCase().replace(/^::ffff:/, '');
+    return normalized === '::1' || normalized === '127.0.0.1' || normalized.startsWith('127.');
+  }
+
+  private isTailscaleIp(address: string): boolean {
+    const normalized = address.trim().toLowerCase().replace(/^::ffff:/, '');
+    const octets = normalized.split('.').map(Number);
+    return octets.length === 4 && octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255)
+      && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
   }
 }

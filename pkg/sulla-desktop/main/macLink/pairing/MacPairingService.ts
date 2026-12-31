@@ -48,6 +48,7 @@ interface PairRequest {
   httpsPort: number;
   addresses: string[];
   transport: 'tailnet' | 'lan';
+  hostNonce: string;
   nonce: string;
   signature: string;
 }
@@ -60,20 +61,23 @@ interface PairResponse {
   dnsName: string;
   httpsPort: number;
   addresses: string[];
+  transport: 'tailnet' | 'lan';
   tailnetLogin: string | null;
   epoch: string;
   signature: string;
+  responseProof: string;
 }
 
 interface ParsedPeerAddress {
   url: URL;
-  host: string;
   transport: 'tailnet' | 'lan';
   usesTailnetNetwork: boolean;
 }
 
 /** The mutual short-code pairing and revocation application service. */
 export class MacPairingService {
+  private pairingListenerExpiry: ReturnType<typeof setTimeout> | null = null;
+
   constructor(
     private readonly directory: PeerDirectory,
     private readonly authenticator: DeviceKeyPeerAuthenticator,
@@ -90,15 +94,38 @@ export class MacPairingService {
   discover(): Promise<TailnetMacDiscoveryResult> { return this.discovery.discover() }
 
   async startCode(): Promise<{ code: string; expiresAt: number }> {
-    await this.coordinator.ensureMacLinkListener();
-    await this.coordinator.cancelPairing();
+    if (this.pairingListenerExpiry) clearTimeout(this.pairingListenerExpiry);
+    await this.auth.cancelMacPairing();
     const pairing = await this.auth.startMacPairing();
-    return { code: `${pairing.token.slice(0, 4)}-${pairing.token.slice(4)}`, expiresAt: Date.parse(pairing.expiresAt) };
+    try { await this.coordinator.ensureMacLinkListener() }
+    catch (error) {
+      await this.auth.cancelMacPairing();
+      throw error;
+    }
+    const expiresAt = Date.parse(pairing.expiresAt);
+    this.pairingListenerExpiry = setTimeout(() => {
+      this.pairingListenerExpiry = null;
+      void this.coordinator.stopMacLinkListener();
+    }, Math.max(0, expiresAt - Date.now()) + 250);
+    this.pairingListenerExpiry.unref?.();
+    return { code: `${pairing.token.slice(0, 4)}-${pairing.token.slice(4)}`, expiresAt };
   }
 
   async cancelCode(): Promise<void> {
+    if (this.pairingListenerExpiry) clearTimeout(this.pairingListenerExpiry);
+    this.pairingListenerExpiry = null;
     await this.auth.cancelMacPairing();
-    await this.coordinator.cancelPairing();
+    await this.coordinator.stopMacLinkListener();
+  }
+
+  createPairingChallenge(): string | null { return this.auth.issueMacPairingChallenge() }
+
+  async stopPairingListenerIfInactive(): Promise<void> {
+    if (!this.auth.hasActiveMacPairing()) {
+      if (this.pairingListenerExpiry) clearTimeout(this.pairingListenerExpiry);
+      this.pairingListenerExpiry = null;
+      await this.coordinator.stopMacLinkListener();
+    }
   }
 
   async join(address: string, code: string): Promise<PairJoinResult> {
@@ -106,18 +133,24 @@ export class MacPairingService {
     if (!addressHint) return this.failure('error', 'Enter a Mac hostname or IP address, with an optional port.');
     let found: TailnetMacDiscoveryResult = { tailscale: 'not-running', selfAddresses: [], macs: [] };
     if (addressHint.usesTailnetNetwork) {
-      try { found = await this.discovery.discover() }
+      try {
+        const status = await this.tailnet.status();
+        found = {
+          tailscale: status.state,
+          ...(status.selfLogin ? { selfLogin: status.selfLogin } : {}),
+          ...(status.selfDnsName ? { selfDnsName: status.selfDnsName } : {}),
+          selfAddresses: status.selfAddresses,
+          macs: [],
+          ...(status.message ? { message: status.message } : {}),
+        };
+      }
       catch (error) {
         found.message = this.errorText(error, 'Tailscale discovery is unavailable.');
       }
     }
-    const target = found.macs.find(mac => this.sameDns(mac.dnsName, address) || mac.addresses.some(value => this.sameDns(value, address)));
-    const parsedAddress = this.parseAddress(address, target?.dnsName) ?? addressHint;
+    const parsedAddress = addressHint;
     if (parsedAddress.usesTailnetNetwork && found.tailscale !== 'ok') {
       return this.failure(found.tailscale === 'not-installed' ? 'tailscale-missing' : 'unreachable', found.message ?? 'Tailscale is not ready for this tailnet address.');
-    }
-    if (target?.paired || this.directory.list().some(peer => peer.addresses.some(value => this.sameAddress(value, parsedAddress.url.origin)))) {
-      return this.failure('already-paired', 'That Mac is already paired. Revoke it first to pair again.');
     }
     const normalizedCode = this.auth.normalizeMacPairingCode(code);
     if (!normalizedCode) return this.failure('bad-code', 'Enter the eight-character code shown on the other Mac.');
@@ -127,28 +160,39 @@ export class MacPairingService {
     catch (error) { return this.failure('error', this.errorText(error, 'Could not enable the local Mac pairing endpoint.')) }
     const localDeviceId = await this.identity.deviceId();
     const nonce = this.authenticator.createChallenge();
+    const localPublicKey = await this.authenticator.publicKey();
+    const endpoint = new URL('/api/remote/v1/mac-pair/challenge', parsedAddress.url.origin).toString();
+    let challengeResult: { status: number; body: unknown };
+    try { challengeResult = await this.http.request(endpoint, 'GET', undefined, await this.agentForAddress(endpoint), 8_000) }
+    catch (error) { return this.failure('unreachable', this.errorText(error, 'Could not reach the selected Mac for a pairing challenge.')) }
+    const challengeBody = challengeResult.body && typeof challengeResult.body === 'object' ? challengeResult.body as Record<string, unknown> : {};
+    const hostNonce = typeof challengeBody.nonce === 'string' ? challengeBody.nonce : '';
+    if (challengeResult.status < 200 || challengeResult.status >= 300 || challengeBody.ok !== true || !/^[A-Za-z0-9_-]{32,64}$/.test(hostNonce)) {
+      return this.failure('expired', 'The selected Mac is not accepting pairing right now. Start a new code there and retry.');
+    }
     const selfDnsName = found.selfDnsName || `${this.hostName()}.local`;
     const addresses = this.localAddresses(localPort, selfDnsName, this.auth.getConfig().httpsPort, found.selfAddresses);
-    const codeProof = await this.auth.createMacPairingCodeProof(normalizedCode, nonce, localDeviceId);
+    const codeProof = this.auth.createMacPairingCodeProof(normalizedCode, localDeviceId, localPublicKey, nonce, hostNonce);
     if (!codeProof) return this.failure('bad-code', 'Enter the eight-character code shown on the other Mac.');
     const request: PairRequest = {
       codeProof,
       deviceId: localDeviceId,
       name: this.cleanName(this.hostName()),
       platform: this.currentPlatform(),
-      publicKey: await this.authenticator.publicKey(),
+      publicKey: localPublicKey,
       dnsName: selfDnsName,
       httpsPort: this.auth.getConfig().httpsPort,
       addresses,
       transport: parsedAddress.transport,
+      hostNonce,
       nonce,
       signature: '',
     };
     request.signature = await this.authenticator.signPairingRequest(request);
-    const endpoint = new URL('/api/remote/v1/mac-pair', parsedAddress.url.origin).toString();
+    const pairEndpoint = new URL('/api/remote/v1/mac-pair', parsedAddress.url.origin).toString();
 
     let result: { status: number; body: unknown };
-    try { result = await this.http.request(endpoint, 'POST', request, parsedAddress.usesTailnetNetwork ? this.tailnet.agentFor(endpoint) : undefined, 8_000) }
+    try { result = await this.http.request(pairEndpoint, 'POST', request, await this.agentForAddress(pairEndpoint), 8_000) }
     catch (error) { return this.failure('unreachable', this.errorText(error, 'Could not reach the selected Mac.')) }
     if (!result.body || typeof result.body !== 'object') return this.failure('error', 'The selected Mac returned an unreadable pairing response.');
     const body = result.body as Record<string, unknown>;
@@ -160,7 +204,16 @@ export class MacPairingService {
     }
     const peer = this.readPairResponse(body);
     const signature = typeof body.signature === 'string' ? body.signature : '';
-    if (!peer || !signature || peer.deviceId === localDeviceId) return this.failure('error', 'The selected Mac returned invalid identity details.');
+    if (!peer || !signature || peer.deviceId === localDeviceId || peer.transport !== parsedAddress.transport) return this.failure('error', 'The selected Mac returned invalid identity details.');
+    if (!this.auth.verifyMacPairingResponseProof(normalizedCode, peer.responseProof, {
+      joinerDeviceId: localDeviceId,
+      hostDeviceId: peer.deviceId,
+      joinerPublicKey: localPublicKey,
+      hostPublicKey: peer.publicKey,
+      initiatorNonce: nonce,
+      hostNonce,
+      epoch: peer.epoch,
+    })) return this.failure('error', 'The selected Mac could not prove knowledge of the one-time pairing code.');
     if (parsedAddress.transport === 'tailnet' && (!found.selfLogin || !peer.tailnetLogin || !this.authenticator.sameLogin(found.selfLogin, peer.tailnetLogin))) {
       return this.failure('different-login', 'The selected Mac could not confirm this Mac’s Tailscale owner login.');
     }
@@ -169,6 +222,8 @@ export class MacPairingService {
       deviceId: peer.deviceId,
       localDeviceId,
       nonce,
+      hostNonce,
+      transport: peer.transport,
       signature,
       tailnetLogin: peer.tailnetLogin,
       epoch: peer.epoch,
@@ -179,7 +234,7 @@ export class MacPairingService {
       httpsPort: peer.httpsPort,
     })) return this.failure('error', 'The selected Mac could not prove possession of its device key.');
 
-    const record = this.record(peer, peer.tailnetLogin, undefined, [parsedAddress.url.origin, ...peer.addresses]);
+    const record = this.record(peer, peer.tailnetLogin, undefined, [parsedAddress.url.origin, ...peer.addresses], peer.transport);
     try { await this.directory.add(record) }
     catch (error) {
       const message = this.errorText(error, 'Could not save the paired Mac record.');
@@ -193,19 +248,29 @@ export class MacPairingService {
     | { ok: false; reason: 'bad-code' | 'expired' | 'locked' | 'different-login' | 'already-paired' | 'error'; message: string }
   > {
     const auth = this.auth;
-    const ownerLogin = auth.getOwnerTailscaleLogin();
+    const tailnetStatus = await this.tailnet.status();
+    const ownerLogin = tailnetStatus.selfLogin ?? auth.getOwnerTailscaleLogin();
     const callerLogin = auth.getTailscaleLoginHeader(headers);
     const value = this.readPairRequest(request);
     if (!value) return this.incomingFailure('error', 'The pairing request is incomplete or invalid.');
     if (callerLogin && (!ownerLogin || !this.authenticator.sameLogin(ownerLogin, callerLogin))) {
       return this.incomingFailure('different-login', 'This request came through Tailscale, but the login does not match this Mac’s pinned owner.');
     }
-    if (!callerLogin && (value.transport === 'tailnet' || this.isTailscaleServeSource(sourceAddress))) {
+    if (callerLogin && (!this.isLoopbackAddress(sourceAddress) || value.transport !== 'tailnet')) {
+      return this.incomingFailure('different-login', 'Tailscale login headers are trusted only on the loopback Serve route. Use this Mac’s .local or LAN address for manual pairing.');
+    }
+    if (!callerLogin && (value.transport !== 'lan' || this.isLoopbackAddress(sourceAddress))) {
       return this.incomingFailure('different-login', 'Tailscale did not provide the Tailscale-User-Login header. This can happen with tagged nodes; try the Mac’s .local or LAN address instead.');
     }
     if (!this.authenticator.verifyPairingRequest(value)) {
       return this.incomingFailure('error', 'The requesting Mac could not prove possession of its device key.');
     }
+    const activeCode = auth.getActivePairing()?.token;
+    const consumed = await auth.consumeMacPairingCodeProof(value.codeProof, value.nonce, value.hostNonce, value.deviceId, value.publicKey, sourceKey);
+    if (consumed === 'expired') return this.incomingFailure('expired', 'The pairing code or its one-time challenge expired or was already used. Start a new code on this Mac.');
+    if (consumed === 'locked') return this.incomingFailure('locked', 'Too many incorrect codes from this source. Try again after the 15-minute lockout.');
+    if (consumed === 'bad-code') return this.incomingFailure('bad-code', 'The pairing code is incorrect.');
+
     const pairedLogin = callerLogin && ownerLogin ? ownerLogin : null;
     const localDeviceId = await this.identity.deviceId();
     if (value.deviceId === localDeviceId) return this.incomingFailure('error', 'A Mac cannot pair with itself.');
@@ -216,22 +281,18 @@ export class MacPairingService {
         : 'That device ID is pinned to a different key. Revoke it locally before pairing a replacement device.';
       return this.incomingFailure('already-paired', message);
     }
-    const consumed = await auth.consumeMacPairingCodeProof(value.codeProof, value.nonce, value.deviceId, sourceKey);
-    if (consumed === 'expired') return this.incomingFailure('expired', 'The pairing code expired or was already used. Start a new code on this Mac.');
-    if (consumed === 'locked') return this.incomingFailure('locked', 'Too many incorrect codes from this source. Try again after the 15-minute lockout.');
-    if (consumed === 'bad-code') return this.incomingFailure('bad-code', 'The pairing code is incorrect.');
-
     const epoch = crypto.randomUUID();
-    const peer = this.record(value, pairedLogin, epoch, value.addresses);
+    const peer = this.record(value, pairedLogin, epoch, value.addresses, value.transport);
     const ownPublicKey = await this.authenticator.publicKey();
     const name = this.cleanName(this.hostName());
-    const self = await this.tailnet.status();
-    const localPort = auth.getConfig().localPort;
-    const addresses = this.localAddresses(localPort, self.selfDnsName || `${this.hostName()}.local`, auth.getConfig().httpsPort, self.selfAddresses);
-    const dnsName = self.selfDnsName || `${this.hostName()}.local`;
+    const localPort = await this.coordinator.ensureMacLinkListener();
+    const addresses = this.localAddresses(localPort, tailnetStatus.selfDnsName || `${this.hostName()}.local`, auth.getConfig().httpsPort, tailnetStatus.selfAddresses);
+    const dnsName = tailnetStatus.selfDnsName || `${this.hostName()}.local`;
     const httpsPort = auth.getConfig().httpsPort;
     const signature = await this.authenticator.signPairingResponse({
       nonce: value.nonce,
+      hostNonce: value.hostNonce,
+      transport: value.transport,
       localDeviceId,
       peerDeviceId: value.deviceId,
       tailnetLogin: pairedLogin,
@@ -243,6 +304,16 @@ export class MacPairingService {
       dnsName,
       httpsPort,
     });
+    const responseProof = auth.createMacPairingResponseProof(activeCode ?? '', {
+      joinerDeviceId: value.deviceId,
+      hostDeviceId: localDeviceId,
+      joinerPublicKey: value.publicKey,
+      hostPublicKey: ownPublicKey,
+      initiatorNonce: value.nonce,
+      hostNonce: value.hostNonce,
+      epoch: peer.epoch,
+    });
+    if (!responseProof) return this.incomingFailure('error', 'The one-time pairing code expired before the response could be signed.');
     try { await this.directory.add(peer) }
     catch (error) {
       const message = this.errorText(error, 'Could not save the paired Mac record.');
@@ -258,21 +329,26 @@ export class MacPairingService {
         dnsName,
         httpsPort,
         addresses,
+        transport: value.transport,
         tailnetLogin: pairedLogin,
         epoch: peer.epoch,
         signature,
+        responseProof,
       },
     };
   }
 
-  async acceptUnpair(request: unknown, headers: Record<string, string | string[] | undefined>): Promise<boolean> {
+  async acceptUnpair(request: unknown, headers: Record<string, string | string[] | undefined>, sourceAddress = 'unknown'): Promise<boolean> {
     if (!request || typeof request !== 'object') return false;
     const value = request as Record<string, unknown>;
     if (typeof value.deviceId !== 'string') return false;
     const peer = this.directory.get(value.deviceId);
     if (!peer || peer.revokedAt !== undefined) return false;
     const callerLogin = this.auth.getTailscaleLoginHeader(headers);
-    if (peer.tailnetLogin !== null && (!callerLogin || !this.authenticator.sameLogin(callerLogin, peer.tailnetLogin))) return false;
+    if (peer.pairingRoute === 'tailnet') {
+      if (!this.isLoopbackAddress(sourceAddress) || peer.tailnetLogin === null || !callerLogin || !this.authenticator.sameLogin(callerLogin, peer.tailnetLogin)) return false;
+    } else if (peer.pairingRoute !== 'lan' || peer.tailnetLogin !== null || callerLogin
+      || this.isLoopbackAddress(sourceAddress) || this.isTailscaleIp(sourceAddress)) return false;
     if (typeof value.nonce !== 'string' || typeof value.signature !== 'string'
       || typeof value.epoch !== 'string' || typeof value.issuedAt !== 'number') return false;
     const localDeviceId = await this.identity.deviceId();
@@ -324,7 +400,7 @@ export class MacPairingService {
     for (const address of peer.addresses) {
       try {
         const endpoint = new URL('/api/remote/v1/mac-unpair', address).toString();
-        const result = await this.http.request(endpoint, 'POST', body, this.agentForAddress(endpoint), 2_500);
+        const result = await this.http.request(endpoint, 'POST', body, await this.agentForAddress(endpoint), 2_500);
         if (result.status >= 200 && result.status < 300) return;
       } catch { /* try the peer's next known LAN/tailnet address */ }
     }
@@ -344,7 +420,7 @@ export class MacPairingService {
     };
   }
 
-  private record(peer: PairRequest | PairResponse, tailnetLogin: string | null, epoch?: string, addresses?: string[]): PairedPeerRecord {
+  private record(peer: PairRequest | PairResponse, tailnetLogin: string | null, epoch?: string, addresses?: string[], pairingRoute: 'tailnet' | 'lan' = 'lan'): PairedPeerRecord {
     const key = Buffer.from(peer.publicKey, 'base64');
     return {
       deviceId: peer.deviceId,
@@ -353,6 +429,7 @@ export class MacPairingService {
       publicKey: peer.publicKey,
       keyFingerprint: crypto.createHash('sha256').update(key).digest('hex'),
       tailnetLogin: tailnetLogin?.trim().toLowerCase() ?? null,
+      pairingRoute,
       dnsName: peer.dnsName.trim().toLowerCase().replace(/\.$/, ''),
       httpsPort: peer.httpsPort,
       addresses: this.normalizeAddresses(addresses ?? peer.addresses),
@@ -373,6 +450,7 @@ export class MacPairingService {
       || typeof row.nonce !== 'string' || !/^[A-Za-z0-9_-]{32,64}$/.test(row.nonce)
       || !addresses
       || (row.transport !== 'tailnet' && row.transport !== 'lan')
+      || typeof row.hostNonce !== 'string' || !/^[A-Za-z0-9_-]{32,64}$/.test(row.hostNonce)
       || typeof row.signature !== 'string' || !row.signature
       || (row.platform !== 'darwin' && row.platform !== 'win32' && row.platform !== 'linux')) return null;
     return {
@@ -385,6 +463,7 @@ export class MacPairingService {
       httpsPort: Number(row.httpsPort),
       addresses,
       transport: row.transport,
+      hostNonce: row.hostNonce,
       nonce: row.nonce,
       signature: row.signature,
     };
@@ -400,8 +479,11 @@ export class MacPairingService {
       || typeof row.dnsName !== 'string' || !row.dnsName.trim()
       || !Number.isInteger(row.httpsPort) || Number(row.httpsPort) < 1 || Number(row.httpsPort) > 65535
       || (row.tailnetLogin !== null && (typeof row.tailnetLogin !== 'string' || !row.tailnetLogin.trim())) || !addresses
+      || (row.transport !== 'tailnet' && row.transport !== 'lan')
+      || (row.transport === 'tailnet' && (typeof row.tailnetLogin !== 'string' || !row.tailnetLogin.trim()))
+      || (row.transport === 'lan' && row.tailnetLogin !== null)
       || typeof row.epoch !== 'string' || !row.epoch.trim()
-      || typeof row.signature !== 'string') return null;
+      || typeof row.signature !== 'string' || typeof row.responseProof !== 'string') return null;
     return {
       deviceId: row.deviceId,
       name: this.cleanName(row.name),
@@ -410,9 +492,11 @@ export class MacPairingService {
       dnsName: row.dnsName.trim().toLowerCase().replace(/\.$/, ''),
       httpsPort: Number(row.httpsPort),
       addresses,
+      transport: row.transport,
       tailnetLogin: typeof row.tailnetLogin === 'string' ? row.tailnetLogin.trim().toLowerCase() : null,
       epoch: row.epoch,
       signature: row.signature,
+      responseProof: row.responseProof,
     };
   }
 
@@ -421,7 +505,7 @@ export class MacPairingService {
     return 'darwin';
   }
 
-  private parseAddress(value: string, discoveredDnsName?: string): ParsedPeerAddress | null {
+  private parseAddress(value: string): ParsedPeerAddress | null {
     const raw = value.trim();
     if (!raw || raw.length > 255 || /[\\/?#@]/.test(raw)) return null;
 
@@ -457,7 +541,7 @@ export class MacPairingService {
       if (host.length > 253 || host.split('.').some(label => label.length > 63
         || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label))) return null;
     }
-    const tailnetServe = host.endsWith('.ts.net') || (discoveredDnsName ? this.sameDns(host, discoveredDnsName) : false);
+    const tailnetServe = host.endsWith('.ts.net');
     if (portText !== null && !/^\d{1,5}$/.test(portText)) return null;
     const port = portText === null
       ? (tailnetServe ? DEFAULT_REMOTE_HTTPS_PORT : DEFAULT_REMOTE_LOCAL_PORT)
@@ -467,7 +551,7 @@ export class MacPairingService {
     let url: URL;
     try { url = new URL(`${tailnetServe ? 'https' : 'http'}://${urlHost}:${port}`) }
     catch { return null }
-    return { url, host, transport: tailnetServe ? 'tailnet' : 'lan', usesTailnetNetwork: tailnetServe || this.isTailscaleIp(host) };
+    return { url, transport: tailnetServe ? 'tailnet' : 'lan', usesTailnetNetwork: tailnetServe || this.isTailscaleIp(host) };
   }
 
   private localAddresses(localPort: number, selfDnsName: string, httpsPort: number, tailnetAddresses: string[]): string[] {
@@ -508,32 +592,24 @@ export class MacPairingService {
   }
 
   private isTailscaleIp(host: string): boolean {
-    const octets = host.split('.').map(Number);
+    const normalized = host.trim().toLowerCase().replace(/^::ffff:/, '');
+    const octets = normalized.split('.').map(Number);
     return octets.length === 4 && octets.every(value => Number.isInteger(value) && value >= 0 && value <= 255)
       && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
   }
 
-  private isTailscaleServeSource(address: string): boolean {
+  private isLoopbackAddress(address: string): boolean {
     const normalized = address.trim().toLowerCase().replace(/^::ffff:/, '');
-    return normalized === '::1' || normalized.startsWith('127.') || this.isTailscaleIp(normalized);
+    return normalized === '::1' || normalized === '127.0.0.1' || normalized.startsWith('127.');
   }
 
-  private agentForAddress(url: string) {
-    const host = new URL(url).hostname.toLowerCase().replace(/\.$/, '');
-    return host.endsWith('.ts.net') || this.isTailscaleIp(host) ? this.tailnet.agentFor(url) : undefined;
+  private async agentForAddress(url: string): Promise<import('node:http').Agent | undefined> {
+    const target = new URL(url);
+    if (!this.isTailscaleIp(target.hostname) && !target.hostname.endsWith('.ts.net')) return undefined;
+    return this.tailnet.agentFor(url);
   }
 
   private cleanName(name: string): string { return name.replace(/\s+/g, ' ').trim().slice(0, 60) || 'Sulla Desktop' }
-  private sameDns(left: string, right: string): boolean { return this.addressHost(left) === this.addressHost(right) }
-  private sameAddress(left: string, right: string): boolean { return this.addressOrigin(left) === this.addressOrigin(right) }
-  private addressHost(value: string): string {
-    try { return new URL(/^https?:\/\//i.test(value) ? value : `http://${value}`).hostname.trim().toLowerCase().replace(/\.$/, '') }
-    catch { return value.trim().toLowerCase().replace(/\.$/, '') }
-  }
-  private addressOrigin(value: string): string {
-    try { return new URL(/^https?:\/\//i.test(value) ? value : `http://${value}`).origin.toLowerCase() }
-    catch { return value.trim().toLowerCase() }
-  }
   private errorText(error: unknown, fallback: string): string { return error instanceof Error ? error.message : fallback }
   private failure(reason: PairJoinFailureReason, message: string): PairJoinResult {
     return { ok: false, reason, message };

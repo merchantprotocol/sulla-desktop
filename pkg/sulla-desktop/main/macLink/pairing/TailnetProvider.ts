@@ -11,6 +11,7 @@ import type { TailscaleServeService } from '../../remoteWeb/TailscaleServeServic
 export type TailnetState = 'ok' | 'not-installed' | 'not-running' | 'logged-out';
 
 export interface TailnetProviderStatus {
+  mode: 'system' | 'built-in' | 'off';
   state: TailnetState;
   selfLogin?: string;
   selfDnsName?: string;
@@ -33,39 +34,32 @@ export interface TailnetProvider {
   status(): Promise<TailnetProviderStatus>;
   peers(): Promise<TailnetPeer[]>;
   dial(host: string, port: number, options?: { timeoutMs?: number }): Promise<net.Socket>;
-  agentFor(url: string): Agent | undefined;
+  agentFor(url: string): Promise<Agent | undefined>;
 }
 
-interface SullaTailscaleApi {
+export interface SullaTailscaleApi {
   status(): Promise<Record<string, any>>;
   peers(): Promise<Array<Record<string, any>>>;
   dial(host: string, port: number, options?: { timeoutMs?: number }): Promise<net.Socket>;
   agentFor(url: string): Agent;
+  dispatcherFor?(url: string): unknown;
 }
 
-/** Wraps SullaTailscale.instance() when Epic C is present; absent builds fall back to the system CLI provider. */
+/** Adapter for the v1.4 userspace API; Epic C registers SullaTailscale.instance() at startup. */
 export class SullaTailscaleProvider implements TailnetProvider {
-  private constructor(private readonly api: SullaTailscaleApi) {}
-
-  static tryCreate(): SullaTailscaleProvider | null {
-    try {
-      // Keep this runtime-only: Epic C may not be on the branch that compiles Epic A.
-      const requireModule = eval('require') as NodeRequire;
-      const moduleName = ['..', '..', 'tailscale', 'SullaTailscale'].join('/');
-      const module = requireModule(moduleName) as { SullaTailscale?: { instance?: () => SullaTailscaleApi } };
-      const api = module?.SullaTailscale?.instance?.();
-      return api ? new SullaTailscaleProvider(api) : null;
-    } catch { return null }
-  }
+  constructor(private readonly api: SullaTailscaleApi) {}
 
   async status(): Promise<TailnetProviderStatus> {
     try {
       const status = await this.api.status();
-      const state: TailnetState = status.loggedIn && status.backendState === 'Running'
-        ? 'ok'
-        : status.backendState === 'NeedsLogin' ? 'logged-out' : 'not-running';
+      const mode = status.mode === 'system' || status.mode === 'built-in' ? status.mode : 'off';
+      const state: TailnetState = mode === 'off'
+        ? 'not-running'
+        : status.loggedIn && status.backendState === 'Running' ? 'ok'
+          : status.backendState === 'NeedsLogin' ? 'logged-out' : 'not-running';
       const self = status.self && typeof status.self === 'object' ? status.self : {};
       return {
+        mode,
         state,
         ...(typeof status.userLogin === 'string' && status.userLogin.trim() ? { selfLogin: status.userLogin.trim().toLowerCase() } : {}),
         ...(typeof self.dnsName === 'string' && self.dnsName.trim() ? { selfDnsName: self.dnsName.trim().toLowerCase().replace(/\.$/, '') } : {}),
@@ -73,7 +67,7 @@ export class SullaTailscaleProvider implements TailnetProvider {
         ...(state === 'not-running' ? { message: `Tailscale is ${String(status.backendState ?? status.mode ?? 'not running').toLowerCase()}.` } : {}),
       };
     } catch (error) {
-      return { state: 'not-running', selfAddresses: [], message: error instanceof Error ? error.message : 'Tailscale is not running.' };
+      return { mode: 'off', state: 'not-running', selfAddresses: [], message: error instanceof Error ? error.message : 'Tailscale is not running.' };
     }
   }
 
@@ -99,7 +93,69 @@ export class SullaTailscaleProvider implements TailnetProvider {
     return this.api.dial(host, port, options);
   }
 
-  agentFor(url: string): Agent { return this.api.agentFor(url) }
+  async agentFor(url: string): Promise<Agent> { return this.api.agentFor(url) }
+}
+
+/** A mutable registry is the DI seam used by Epic C to register its built-in node at startup. */
+export class TailnetProviderRegistry {
+  private provider: TailnetProvider | null = null;
+
+  register(provider: TailnetProvider): () => void {
+    this.provider = provider;
+    return () => { if (this.provider === provider) this.provider = null };
+  }
+
+  current(): TailnetProvider | null { return this.provider }
+}
+
+export class TailnetUnavailableError extends Error {
+  constructor() {
+    super('Tailnet networking is not enabled on this Mac.');
+    this.name = 'TailnetUnavailableError';
+  }
+}
+
+/** Resolves the active provider per call and never uses plain sockets for a userspace tailnet. */
+export class RegisteredTailnetProvider implements TailnetProvider {
+  constructor(private readonly registry: TailnetProviderRegistry) {}
+
+  async status(): Promise<TailnetProviderStatus> {
+    const provider = this.registry.current();
+    if (!provider) return { mode: 'off', state: 'not-running', selfAddresses: [], message: 'No tailnet provider is registered.' };
+    try { return await provider.status() }
+    catch (error) {
+      return { mode: 'off', state: 'not-running', selfAddresses: [], message: error instanceof Error ? error.message : 'Tailscale status is unavailable.' };
+    }
+  }
+
+  async peers(): Promise<TailnetPeer[]> {
+    const provider = this.registry.current();
+    if (!provider) return [];
+    const status = await provider.status();
+    if (status.state !== 'ok') return [];
+    try { return await provider.peers() } catch { return [] }
+  }
+
+  async dial(host: string, port: number, options: { timeoutMs?: number } = {}): Promise<net.Socket> {
+    const provider = await this.requireProvider();
+    return provider.dial(host, port, options);
+  }
+
+  async agentFor(url: string): Promise<Agent | undefined> {
+    const provider = await this.requireProvider();
+    const status = await provider.status();
+    if (status.mode === 'built-in') return provider.agentFor(url);
+    if (status.mode === 'system') return undefined;
+    throw new TailnetUnavailableError();
+  }
+
+  private async requireProvider(): Promise<TailnetProvider> {
+    const provider = this.registry.current();
+    if (!provider) throw new TailnetUnavailableError();
+    const status = await provider.status();
+    if (status.state !== 'ok') throw new TailnetUnavailableError();
+    return provider;
+  }
 }
 
 /** System CLI fallback; ordinary OS networking carries its sockets and HTTPS requests. */
@@ -111,16 +167,17 @@ export class SystemCliTailnetProvider implements TailnetProvider {
   async status(): Promise<TailnetProviderStatus> {
     const result = await this.tailscale.readStatusJson();
     this.lastStatus = result.status;
-    if (!result.installed) return { state: 'not-installed', selfAddresses: [], message: 'Tailscale is not installed on this Mac.' };
-    if (!result.status) return { state: 'not-running', selfAddresses: [], message: result.error ?? 'Tailscale is not running.' };
+    if (!result.installed) return { mode: 'system', state: 'not-installed', selfAddresses: [], message: 'Tailscale is not installed on this Mac.' };
+    if (!result.status) return { mode: 'system', state: 'not-running', selfAddresses: [], message: result.error ?? 'Tailscale is not running.' };
     const status = result.status;
     const backendState = String(status.BackendState ?? 'Unknown');
-    if (backendState === 'NeedsLogin') return { state: 'logged-out', selfAddresses: [], message: 'Sign in to Tailscale before pairing.' };
-    if (backendState !== 'Running') return { state: 'not-running', selfAddresses: [], message: `Tailscale is ${backendState.toLowerCase()}.` };
+    if (backendState === 'NeedsLogin') return { mode: 'system', state: 'logged-out', selfAddresses: [], message: 'Sign in to Tailscale before pairing.' };
+    if (backendState !== 'Running') return { mode: 'system', state: 'not-running', selfAddresses: [], message: `Tailscale is ${backendState.toLowerCase()}.` };
     const self = status.Self && typeof status.Self === 'object' ? status.Self as Record<string, any> : {};
     const selfLogin = this.userLogin(status, self);
-    if (!selfLogin) return { state: 'logged-out', selfAddresses: [], message: 'Tailscale did not report a signed-in login.' };
+    if (!selfLogin) return { mode: 'system', state: 'logged-out', selfAddresses: [], message: 'Tailscale did not report a signed-in login.' };
     return {
+      mode: 'system',
       state: 'ok',
       selfLogin,
       ...(typeof self.DNSName === 'string' && self.DNSName.trim() ? { selfDnsName: self.DNSName.trim().toLowerCase().replace(/\.$/, '') } : {}),
@@ -160,7 +217,7 @@ export class SystemCliTailnetProvider implements TailnetProvider {
     });
   }
 
-  agentFor(_url: string): undefined { return undefined }
+  async agentFor(_url: string): Promise<undefined> { return undefined }
 
   private userLogin(status: Record<string, any>, self: Record<string, any>): string | undefined {
     const users = status.User;
@@ -173,11 +230,4 @@ export class SystemCliTailnetProvider implements TailnetProvider {
     const profile = users && typeof users === 'object' ? users[String(peer.UserID)] : undefined;
     return typeof profile?.LoginName === 'string' && profile.LoginName.trim() ? profile.LoginName.trim().toLowerCase() : undefined;
   }
-}
-
-/** Prefer Epic C's provider when its runtime module is present; otherwise use system Tailscale CLI. */
-export class TailnetProviderFactory {
-  constructor(private readonly systemCli: TailnetProvider, private readonly loadSulla: () => SullaTailscaleProvider | null = () => SullaTailscaleProvider.tryCreate()) {}
-
-  create(): TailnetProvider { return this.loadSulla() ?? this.systemCli }
 }

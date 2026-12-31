@@ -145,6 +145,7 @@ export class FilePeerDirectory implements PeerDirectory {
       && typeof record.publicKey === 'string' && Buffer.from(record.publicKey, 'base64').length === 32
       && typeof record.keyFingerprint === 'string' && !!record.keyFingerprint
       && (record.tailnetLogin === null || (typeof record.tailnetLogin === 'string' && !!record.tailnetLogin))
+      && (record.pairingRoute === 'lan' ? record.tailnetLogin === null : record.pairingRoute === 'tailnet' && typeof record.tailnetLogin === 'string' && !!record.tailnetLogin)
       && typeof record.dnsName === 'string' && !!record.dnsName
       && Array.isArray(record.addresses) && record.addresses.length > 0 && record.addresses.every(address => this.isAddress(address))
       && typeof record.epoch === 'string' && !!record.epoch
@@ -159,7 +160,13 @@ export class FilePeerDirectory implements PeerDirectory {
     const addresses = row.addresses === undefined && typeof row.dnsName === 'string' && Number.isInteger(row.httpsPort)
       ? [`https://${row.dnsName.trim().toLowerCase().replace(/\.$/, '')}:${row.httpsPort}`]
       : row.addresses;
-    const candidate = { ...row, addresses };
+    const candidate = {
+      ...row,
+      addresses,
+      pairingRoute: row.pairingRoute === 'lan' || row.pairingRoute === 'tailnet'
+        ? row.pairingRoute
+        : (typeof row.tailnetLogin === 'string' && row.tailnetLogin.trim() ? 'tailnet' : 'lan'),
+    };
     return this.isValid(candidate) ? this.clone(candidate) : null;
   }
 

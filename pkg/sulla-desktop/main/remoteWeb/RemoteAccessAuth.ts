@@ -13,6 +13,7 @@ export const DEFAULT_REMOTE_HTTPS_PORT = 8443;
 /** A pairing code is single-use and only valid for this long after it was minted. */
 export const PAIRING_TOKEN_TTL_MS = 10 * 60 * 1000;
 export const MAC_PAIRING_LOCKOUT_MS = 15 * 60 * 1000;
+const MAC_PAIRING_CHALLENGE_TTL_MS = 60_000;
 
 export interface RemoteSessionRecord {
   sessionId:      string;
@@ -84,6 +85,7 @@ export class RemoteAccessAuth {
   private initialized = false;
   private readonly pairedListeners = new Set<(session: PairedDeviceSummary) => void>();
   private readonly macPairingFailures = new Map<string, { count: number; lockedUntil: number; updatedAt: number }>();
+  private readonly macPairingChallenges = new Map<string, number>();
   private ownerTailscaleLogin: string | null = null;
   private allowedDnsName: string | null = null;
 
@@ -144,6 +146,10 @@ export class RemoteAccessAuth {
     return { token: this.state.pairingToken, issuedAt, expiresAt: new Date(expiresMs).toISOString() };
   }
 
+  hasActiveMacPairing(): boolean {
+    return this.state.pairingKind === 'mac-link' && this.getActivePairing() !== null;
+  }
+
   /** Subscribe to successful pairings (used to surface a desktop notification). */
   onDevicePaired(listener: (session: PairedDeviceSummary) => void): () => void {
     this.pairedListeners.add(listener);
@@ -193,6 +199,7 @@ export class RemoteAccessAuth {
 
   /** Mint an eight-character Crockford base32 Mac-to-Mac code using this one-time pairing state. */
   async startMacPairing(): Promise<ActivePairing> {
+    this.macPairingChallenges.clear();
     const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
     this.state.pairingToken = Array.from({ length: 8 }, () => alphabet[crypto.randomInt(alphabet.length)]).join('');
     this.state.pairingIssuedAt = this.now().toISOString();
@@ -204,6 +211,7 @@ export class RemoteAccessAuth {
 
   /** Cancels the currently displayed Mac code without retaining a usable token. */
   async cancelMacPairing(): Promise<void> {
+    this.macPairingChallenges.clear();
     if (this.state.pairingKind !== 'mac-link') return;
     this.clearPairingToken();
     await this.persist();
@@ -217,31 +225,69 @@ export class RemoteAccessAuth {
     return /^[0-9A-HJKMNP-TV-Z]{8}$/.test(code) ? code : null;
   }
 
-  /** Derive a request-bound proof so the short code never crosses the LAN in cleartext. */
-  async createMacPairingCodeProof(code: string, nonce: string, deviceId: string): Promise<string | null> {
-    const normalized = this.normalizeMacPairingCode(code);
-    if (!normalized || !nonce || !deviceId) return null;
-    return this.macPairingCodeProof(normalized, nonce, deviceId);
+  /** Issue a one-use host challenge so request proofs cannot be replayed on the LAN. */
+  issueMacPairingChallenge(): string | null {
+    if (this.state.pairingKind !== 'mac-link' || !this.getActivePairing()) return null;
+    const now = this.now().getTime();
+    for (const [nonce, expiresAt] of this.macPairingChallenges) {
+      if (expiresAt <= now) this.macPairingChallenges.delete(nonce);
+    }
+    while (this.macPairingChallenges.size >= 512) {
+      const oldest = this.macPairingChallenges.keys().next().value;
+      if (oldest === undefined) break;
+      this.macPairingChallenges.delete(oldest);
+    }
+    const nonce = crypto.randomBytes(32).toString('base64url');
+    this.macPairingChallenges.set(nonce, now + MAC_PAIRING_CHALLENGE_TTL_MS);
+    return nonce;
   }
 
-  /** Checks and consumes a Mac code; five misses invalidate the code and source lockout is preserved. */
-  async consumeMacPairingCode(code: string, sourceKey = 'unknown'): Promise<'accepted' | 'bad-code' | 'expired' | 'locked'> {
-    const active = this.getActivePairing();
-    if (this.state.pairingKind !== 'mac-link' || !active) return 'expired';
+  /** Create a request proof; the normalized short code is never sent over the network. */
+  createMacPairingCodeProof(code: string, deviceId: string, publicKey: string, initiatorNonce: string, hostNonce: string): string | null {
     const normalized = this.normalizeMacPairingCode(code);
-    const candidateBytes = Buffer.alloc(8);
-    Buffer.from(normalized ?? '', 'ascii').copy(candidateBytes, 0, 0, 8);
-    const matches = crypto.timingSafeEqual(candidateBytes, Buffer.from(active.token, 'ascii'));
-    return this.consumeMacPairingAttempt(sourceKey, normalized !== null && matches);
+    if (!normalized || !deviceId || !publicKey || !initiatorNonce || !hostNonce) return null;
+    return this.macPairingRequestProof(normalized, deviceId, publicKey, initiatorNonce, hostNonce);
   }
 
-  /** Verify and consume the nonce/device-bound code proof received over a pairing route. */
-  async consumeMacPairingCodeProof(proof: string, nonce: string, deviceId: string, sourceKey = 'unknown'): Promise<'accepted' | 'bad-code' | 'expired' | 'locked'> {
+  /** B's code-keyed HMAC is checked by A before A pins B's device key. */
+  createMacPairingResponseProof(code: string, input: {
+    joinerDeviceId: string;
+    hostDeviceId: string;
+    joinerPublicKey: string;
+    hostPublicKey: string;
+    initiatorNonce: string;
+    hostNonce: string;
+    epoch: string;
+  }): string | null {
+    const normalized = this.normalizeMacPairingCode(code);
+    if (!normalized) return null;
+    return this.macPairingResponseProof(normalized, input);
+  }
+
+  verifyMacPairingResponseProof(code: string, proof: string, input: {
+    joinerDeviceId: string;
+    hostDeviceId: string;
+    joinerPublicKey: string;
+    hostPublicKey: string;
+    initiatorNonce: string;
+    hostNonce: string;
+    epoch: string;
+  }): boolean {
+    const expected = this.createMacPairingResponseProof(code, input);
+    const candidate = /^[A-Za-z0-9_-]{43}$/.test(proof) ? proof : '0'.repeat(43);
+    return !!expected && this.timingSafeEquals(candidate, expected) && /^[A-Za-z0-9_-]{43}$/.test(proof);
+  }
+
+  /** Verify and consume the one-use host nonce plus HMAC proof received over a pairing route. */
+  async consumeMacPairingCodeProof(proof: string, initiatorNonce: string, hostNonce: string, deviceId: string, publicKey: string, sourceKey = 'unknown'): Promise<'accepted' | 'bad-code' | 'expired' | 'locked'> {
+    const challengeExpiresAt = this.macPairingChallenges.get(hostNonce);
+    this.macPairingChallenges.delete(hostNonce);
+    if (typeof challengeExpiresAt !== 'number' || challengeExpiresAt <= this.now().getTime()) return 'expired';
     const active = this.getActivePairing();
     if (this.state.pairingKind !== 'mac-link' || !active) return 'expired';
     const validFormat = /^[A-Za-z0-9_-]{43}$/.test(proof);
     const candidate = validFormat ? proof : '0'.repeat(43);
-    const expected = await this.macPairingCodeProof(active.token, nonce, deviceId);
+    const expected = this.macPairingRequestProof(active.token, deviceId, publicKey, initiatorNonce, hostNonce);
     const matches = this.timingSafeEquals(candidate, expected);
     return this.consumeMacPairingAttempt(sourceKey, validFormat && matches);
   }
@@ -542,14 +588,26 @@ export class RemoteAccessAuth {
     return 'accepted';
   }
 
-  private macPairingCodeProof(code: string, nonce: string, deviceId: string): Promise<string> {
-    const context = ['mac-link-pair-code-v1', nonce, deviceId].join('\n');
-    return new Promise((resolve, reject) => {
-      crypto.pbkdf2(code, context, 120_000, 32, 'sha256', (error, derived) => {
-        if (error) reject(error);
-        else resolve(derived.toString('base64url'));
-      });
-    });
+  private macPairingRequestProof(code: string, deviceId: string, publicKey: string, initiatorNonce: string, hostNonce: string): string {
+    const message = ['mac-pair-req-v1', deviceId, publicKey, initiatorNonce, hostNonce].join('\n');
+    return crypto.createHmac('sha256', code).update(message, 'utf8').digest('base64url');
+  }
+
+  private macPairingResponseProof(code: string, input: {
+    joinerDeviceId: string;
+    hostDeviceId: string;
+    joinerPublicKey: string;
+    hostPublicKey: string;
+    initiatorNonce: string;
+    hostNonce: string;
+    epoch: string;
+  }): string {
+    const message = [
+      'mac-pair-resp-v1', input.joinerDeviceId, input.hostDeviceId,
+      input.joinerPublicKey, input.hostPublicKey, input.initiatorNonce,
+      input.hostNonce, input.epoch,
+    ].join('\n');
+    return crypto.createHmac('sha256', code).update(message, 'utf8').digest('base64url');
   }
 
   private stripPort(host: string): string {

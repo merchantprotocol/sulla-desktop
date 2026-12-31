@@ -20,6 +20,8 @@ export interface PairedPeerRecord {
   keyFingerprint: string;
   /** Tailscale login pinned when pairing used the tailnet path; null for manual LAN pairing. */
   tailnetLogin: string | null;
+  /** Internal route constraint: null tailnetLogin is valid only for a manually paired LAN peer. */
+  pairingRoute: 'tailnet' | 'lan';
   /** Peer's MagicDNS name, e.g. "imac.tail1234.ts.net", used for the direct route. */
   dnsName: string;
   /** Peer's Tailscale Serve HTTPS port (default 8443). */
@@ -56,10 +58,10 @@ export interface PeerAuthenticator {
   /** Sign the peer's nonce with this Mac's device key, purpose MAC_LINK_SIGNATURE_PURPOSE, bound to both device ids, route and epoch. */
   prove(input: { nonce: string; localDeviceId: PeerDeviceId; peerDeviceId: PeerDeviceId; route: LinkRoute; epoch: string }): Promise<string>;
   /**
-   * Accept only a non-revoked paired peer whose signature verifies against its pinned key
-   * On a direct request with a Tailscale-User-Login header, it must exactly equal the pinned login, whatever the
-   * Remote Access config says. Manual LAN direct requests may omit it; the pinned device-key signature remains mandatory.
-   * On the Cloud route tailnetLogin is null and the signature alone decides.
+   * Accept only a non-revoked paired peer whose signature verifies against its pinned key.
+   * Serve direct requests require the exact pinned owner login. LAN direct requests may omit a login
+   * only for a LAN-paired peer from a non-loopback, non-Tailscale source; the key signature is mandatory.
+   * Cloud requests carry no login and still require the pinned device-key signature.
    */
-  verify(input: { deviceId: PeerDeviceId; localDeviceId: PeerDeviceId; nonce: string; signature: string; route: LinkRoute; epoch: string; tailnetLogin: string | null }): Promise<PairedPeerRecord | null>;
+  verify(input: { deviceId: PeerDeviceId; localDeviceId: PeerDeviceId; nonce: string; signature: string; route: LinkRoute; epoch: string; tailnetLogin: string | null; transport: 'serve' | 'lan'; sourceAddress: string }): Promise<PairedPeerRecord | null>;
 }
