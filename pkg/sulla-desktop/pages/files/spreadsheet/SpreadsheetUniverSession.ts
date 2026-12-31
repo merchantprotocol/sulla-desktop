@@ -4,8 +4,10 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { SheetValueChangeType } from '@univerjs/preset-sheets-core';
-import { ICommandService } from '@univerjs/core';
-import { SetRowHiddenMutation, SetRowVisibleMutation } from '@univerjs/sheets';
+import { ICommandService, Direction } from '@univerjs/core';
+import { DeltaColumnWidthCommand, InsertColCommand, InsertRowCommand, RemoveColCommand, RemoveRowCommand, SetColWidthCommand, SetRowHiddenMutation, SetRowVisibleMutation } from '@univerjs/sheets';
+import { SetWorksheetColAutoWidthCommand } from '@univerjs/sheets-ui';
+import type { ICommandInfo } from '@univerjs/core';
 import type { ISheetValueChangedEventParams } from '@univerjs/sheets/lib/types/facade/f-event';
 import { createUniver, LocaleType } from '@univerjs/presets';
 import SheetsCoreEnUS from '@univerjs/preset-sheets-core/locales/en-US'; // typed locally for legacy Node resolution
@@ -17,12 +19,12 @@ import { SpreadsheetDocumentUniverAdapter } from './SpreadsheetDocumentUniverAda
 import {
   SpreadsheetSortFilterController,
   type SpreadsheetFilterValue,
+  type SpreadsheetFilterHistorySnapshot,
   type SpreadsheetSortDirection,
   type SpreadsheetSortFilterSnapshot,
-  type SpreadsheetSortReplay,
 } from './SpreadsheetSortFilterController';
 
-import type { CellRange, SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
 
 type UniverWorkbook = ReturnType<ReturnType<typeof createUniver>['univerAPI']['createWorkbook']>;
@@ -43,8 +45,10 @@ export class SpreadsheetUniverSession {
   private readonly commandService:ICommandService;
   private readonly sortFilter = new SpreadsheetSortFilterController();
   private readonly changeSubscription:{ dispose():void };
+  private readonly commandSubscription:{ dispose():void };
+  private readonly pendingColumnWidthChanges = new Set<number>();
+  private readonly onPointerUp = ():void => { void Promise.resolve().then(() => this.persistPendingColumnWidths()); };
   private restoring = false;
-  private historyIntent:'undo' | 'redo' | undefined;
   private disposed = false;
 
   constructor(
@@ -59,7 +63,7 @@ export class SpreadsheetUniverSession {
     const created = createUniver({
       locale:LocaleType.EN_US,
       locales:{ [LocaleType.EN_US]:SheetsCoreEnUS },
-      presets:[UniverSheetsCorePreset({ container, header:true, toolbar:false, footer:false, formulaBar:true, contextMenu:false })],
+      presets:[UniverSheetsCorePreset({ container, header:true, toolbar:false, footer:false, formulaBar:true, contextMenu:true })],
     });
     this.univer = created.univer;
     this.univerAPI = created.univerAPI;
@@ -69,6 +73,9 @@ export class SpreadsheetUniverSession {
 
     if (firstVisible) this.workbook.setActiveSheet(firstVisible.id);
     this.changeSubscription = this.univerAPI.addEvent(this.univerAPI.Event.SheetValueChanged, (event:ISheetValueChangedEventParams) => this.onSheetValueChanged(event));
+    this.commandSubscription = this.commandService.onCommandExecuted(command => this.onCommandExecuted(command));
+    container.ownerDocument.addEventListener('pointerup', this.onPointerUp, true);
+    container.ownerDocument.addEventListener('pointercancel', this.onPointerUp, true);
   }
 
   activateSheet(sheetId:string):boolean {
@@ -259,8 +266,6 @@ export class SpreadsheetUniverSession {
       this.reportError('Sorting rows that intersect a merged cell is blocked. Unmerge the cells before sorting.');
       return false;
     }
-    const before = this.adapter.rangeData(edit.sheetId, edit.range);
-
     if (!this.applyEdits([edit])) return false;
     const after = this.adapter.rangeData(edit.sheetId, edit.range);
     const rowCount = edit.range.end.row - edit.range.start.row + 1;
@@ -269,7 +274,6 @@ export class SpreadsheetUniverSession {
     try {
       this.restoring = true;
       sheet.getRange(edit.range.start.row, edit.range.start.col, rowCount, columnCount).setValues(after);
-      this.sortFilter.recordSort(edit, before, after);
       if (this.sortFilter.hasActiveFilter(edit.sheetId)) this.applyFilterRows(edit.sheetId);
       return true;
     }
@@ -356,6 +360,32 @@ export class SpreadsheetUniverSession {
     };
   }
 
+  filterHistorySnapshot():SpreadsheetFilterHistorySnapshot {
+    return this.sortFilter.filterHistorySnapshot(this.workbook.getActiveSheet().getSheetId());
+  }
+
+  filterHistorySnapshots():readonly SpreadsheetFilterHistorySnapshot[] {
+    return this.document.sheets.map(sheet => this.sortFilter.filterHistorySnapshot(sheet.id));
+  }
+
+  restoreFilterHistory(snapshot:SpreadsheetFilterHistorySnapshot):boolean {
+    if (this.disposed || !this.workbook.getSheetBySheetId(snapshot.sheetId)) return false;
+
+    this.sortFilter.restoreFilterHistory(snapshot);
+    this.applyFilterRows(snapshot.sheetId, !this.sortFilter.hasActiveFilter(snapshot.sheetId));
+    return true;
+  }
+
+  restoreFilterHistorySnapshots(snapshots:readonly SpreadsheetFilterHistorySnapshot[]):boolean {
+    if (this.disposed) return false;
+    for (const snapshot of snapshots) {
+      if (!this.workbook.getSheetBySheetId(snapshot.sheetId)) continue;
+      this.sortFilter.restoreFilterHistory(snapshot);
+      if (this.sortFilter.hasActiveFilter(snapshot.sheetId)) this.applyFilterRows(snapshot.sheetId);
+    }
+    return true;
+  }
+
   isNumericColumn(column:number):boolean {
     const sheetId = this.workbook.getActiveSheet().getSheetId();
     const summary = this.document.sheets.find(item => item.id === sheetId);
@@ -373,19 +403,109 @@ export class SpreadsheetUniverSession {
     return numeric;
   }
 
-  undo():boolean {
-    return this.runHistoryCommand('undo');
-  }
-
-  redo():boolean {
-    return this.runHistoryCommand('redo');
-  }
-
   dispose():void {
     if (this.disposed) return;
     this.disposed = true;
     this.changeSubscription.dispose();
+    this.commandSubscription.dispose();
+    this.container.ownerDocument.removeEventListener('pointerup', this.onPointerUp, true);
+    this.container.ownerDocument.removeEventListener('pointercancel', this.onPointerUp, true);
     this.univer.dispose();
+  }
+
+  private onCommandExecuted(command:Readonly<ICommandInfo>):void {
+    if (this.disposed || this.restoring) return;
+    const params = command.params as {
+      unitId?:string;
+      subUnitId?:string;
+      direction?:Direction;
+      anchorCol?:number;
+      value?:number;
+      range?:{ startRow?:number; startColumn?:number; endRow?:number; endColumn?:number };
+      ranges?:readonly { startRow?:number; startColumn?:number; endRow?:number; endColumn?:number }[];
+    } | undefined;
+
+    if (command.id === DeltaColumnWidthCommand.id) {
+      if (Number.isInteger(params?.anchorCol) && (params?.anchorCol as number) >= 0) this.pendingColumnWidthChanges.add(params?.anchorCol as number);
+      return;
+    }
+    const sheet = this.workbook.getActiveSheet();
+    const sheetId = params?.subUnitId ?? sheet.getSheetId();
+
+    if (!params || params.unitId && params.unitId !== this.workbook.getId() || sheetId !== sheet.getSheetId()) return;
+    if (command.id === SetColWidthCommand.id || command.id === SetWorksheetColAutoWidthCommand.id) {
+      const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+      const selectedBounds = selected?.getRange();
+      const ranges = params.ranges?.length ? params.ranges : selectedBounds ? [selectedBounds] : [];
+      const columns = new Set<number>();
+
+      for (const range of ranges) {
+        if (!Number.isInteger(range.startColumn) || !Number.isInteger(range.endColumn)) continue;
+        const startColumn = range.startColumn as number;
+        const endColumn = range.endColumn as number;
+
+        for (let column = startColumn; column <= endColumn; column++) columns.add(column);
+      }
+      this.persistColumnWidths(sheetId, [...columns]);
+      return;
+    }
+    if (![InsertRowCommand.id, InsertColCommand.id, RemoveRowCommand.id, RemoveColCommand.id].includes(command.id)) return;
+    const range = params.range;
+
+    if (!range || !this.isValidNativeRange(range)) return;
+    const isRow = command.id === InsertRowCommand.id || command.id === RemoveRowCommand.id;
+    const isInsert = command.id === InsertRowCommand.id || command.id === InsertColCommand.id;
+    const ranges = isInsert ? [range] : (params.ranges?.length ? params.ranges : [range]);
+    const edits = ranges
+      .filter((candidate):candidate is typeof range => this.isValidNativeRange(candidate))
+      .map(candidate => {
+        const start = isRow ? candidate.startRow as number : candidate.startColumn as number;
+        const end = isRow ? candidate.endRow as number : candidate.endColumn as number;
+        const after = isInsert && (isRow ? params.direction === Direction.DOWN : params.direction === Direction.RIGHT);
+
+        return { op:isRow ? (isInsert ? 'insert-rows' : 'delete-rows') : (isInsert ? 'insert-cols' : 'delete-cols'), sheetId, index:after ? end + 1 : start, count:end - start + 1 } as SpreadsheetEdit & { index:number; count:number };
+      })
+      .sort((left, right) => isInsert ? left.index - right.index : right.index - left.index);
+
+    if (!edits.length) return;
+    this.applyEdits(edits);
+    this.refreshGrid(sheetId);
+  }
+
+  private isValidNativeRange(range:{ startRow?:number; startColumn?:number; endRow?:number; endColumn?:number }):boolean {
+    return Number.isInteger(range.startRow) && Number.isInteger(range.startColumn)
+      && Number.isInteger(range.endRow) && Number.isInteger(range.endColumn)
+      && (range.startRow as number) >= 0 && (range.startColumn as number) >= 0
+      && (range.endRow as number) >= (range.startRow as number)
+      && (range.endColumn as number) >= (range.startColumn as number);
+  }
+
+  private persistPendingColumnWidths():void {
+    if (this.disposed || !this.pendingColumnWidthChanges.size) return;
+    const columns = [...this.pendingColumnWidthChanges];
+
+    this.pendingColumnWidthChanges.clear();
+    this.persistColumnWidths(this.workbook.getActiveSheet().getSheetId(), columns);
+  }
+
+  private persistColumnWidths(sheetId:string, columns:readonly number[]):void {
+    const sheet = this.workbook.getSheetBySheetId(sheetId);
+    const summary = this.document.sheets.find(item => item.id === sheetId);
+
+    if (!sheet || !summary) return;
+    const originalWidths = new Map((this.document.getColumnWidths?.(sheetId) ?? []).map(item => [item.col, item.width]));
+    const edits = columns.map(col => ({ col, width:sheet.getColumnWidth(col) }))
+      .filter(item => Number.isInteger(item.col) && item.col >= 0 && Math.abs(item.width - (originalWidths.get(item.col) ?? 100)) >= 0.01)
+      .map(item => this.adapter.columnWidthEdit(sheetId, item.col, item.width));
+
+    if (!edits.length || this.applyEdits(edits) || this.disposed) return;
+    this.restoring = true;
+    try {
+      for (const col of columns) sheet.setColumnWidth(col, originalWidths.get(col) ?? 100);
+    }
+    finally {
+      this.restoring = false;
+    }
   }
 
   private onSheetValueChanged(event:ISheetValueChangedEventParams):void {
@@ -393,30 +513,10 @@ export class SpreadsheetUniverSession {
     const sheetId = event.payload.params.subUnitId;
 
     if (event.payload.params.unitId !== this.workbook.getId()) return;
-    if (this.historyIntent && event.effectedRanges.length === 1) {
-      const range = event.effectedRanges[0];
-      const bounds = range?.getRange();
-
-      if (bounds) {
-        const cellRange:CellRange = {
-          start:{ row:bounds.startRow, col:bounds.startColumn },
-          end:{ row:bounds.endRow, col:bounds.endColumn },
-        };
-        const values = range.getCellDataGrid().map(row => row.map(cell => cell ?? null));
-        const replay = this.sortFilter.sortReplay(this.historyIntent, sheetId, cellRange, values);
-
-        if (this.sortFilter.hasTrackedReplayRange(this.historyIntent, sheetId, cellRange)) {
-          if (replay && this.commitSortReplay(replay, sheetId, event)) return;
-          this.reportError('The sort undo history no longer matches this grid state. Reload the spreadsheet before editing again.');
-          this.restoreValueChange(sheetId, event);
-          return;
-        }
-      }
-    }
-    const edits = this.adapter.editsFrom(event);
+    const sheet = this.workbook.getSheetBySheetId(sheetId);
+    const edits = this.adapter.editsFrom(event, (row, col) => sheet?.getRange(row, col).getCellStyleData()?.n?.pattern);
 
     if (!edits.length) return;
-    if (!this.historyIntent) this.sortFilter.invalidateRedoHistory();
     let restore = false;
 
     try {
@@ -444,35 +544,6 @@ export class SpreadsheetUniverSession {
     }
     finally {
       this.restoring = false;
-    }
-  }
-
-  private commitSortReplay(replay:SpreadsheetSortReplay, sheetId:string, event:ISheetValueChangedEventParams):boolean {
-    if (!this.applyEdits([replay.edit])) {
-      this.restoreValueChange(sheetId, event);
-      return false;
-    }
-
-    this.sortFilter.acceptSortReplay(replay);
-    if (this.sortFilter.hasActiveFilter(sheetId)) this.applyFilterRows(sheetId);
-    return true;
-  }
-
-  private runHistoryCommand(intent:'undo' | 'redo'):boolean {
-    if (this.disposed) return false;
-    this.historyIntent = intent;
-    try {
-      if (intent === 'undo') this.workbook.undo();
-      else this.workbook.redo();
-      this.syncMergedRanges();
-      return true;
-    }
-    catch (error) {
-      this.reportError(this.errorMessage(error));
-      return false;
-    }
-    finally {
-      this.historyIntent = undefined;
     }
   }
 
@@ -508,49 +579,12 @@ export class SpreadsheetUniverSession {
     }
   }
 
-  private syncMergedRanges():void {
-    const edits:SpreadsheetEdit[] = [];
-
-    for (const summary of this.document.sheets) {
-      const sheet = this.workbook.getSheetBySheetId(summary.id);
-
-      if (!sheet) continue;
-      const sheetId = summary.id;
-      const current:readonly CellRange[] = this.document.getMergedRanges?.(sheetId) ?? [];
-      const actual:CellRange[] = (sheet.getMergedRanges() as UniverMergedRangeHandle[]).map((range:UniverMergedRangeHandle):CellRange => {
-        const bounds = range.getRange();
-
-        return {
-          start:{ row:bounds.startRow, col:bounds.startColumn },
-          end:{ row:bounds.endRow, col:bounds.endColumn },
-        };
-      });
-
-      edits.push(
-        ...current.filter((range:CellRange) => !actual.some((candidate:CellRange) => this.sameRange(range, candidate)))
-          .map((range:CellRange) => ({ op:'unmerge' as const, sheetId, range })),
-        ...actual.filter((range:CellRange) => !current.some((candidate:CellRange) => this.sameRange(range, candidate)))
-          .map((range:CellRange) => ({ op:'merge' as const, sheetId, range })),
-      );
-    }
-
-    if (edits.length) this.applyEdits(edits);
-  }
-
   private rangesIntersect(
     left:{ startRow:number; startColumn:number; endRow:number; endColumn:number },
     right:{ start:{ row:number; col:number }; end:{ row:number; col:number } },
   ):boolean {
     return left.startRow <= right.end.row && left.endRow >= right.start.row
       && left.startColumn <= right.end.col && left.endColumn >= right.start.col;
-  }
-
-  private sameRange(
-    left:{ start:{ row:number; col:number }; end:{ row:number; col:number } },
-    right:{ start:{ row:number; col:number }; end:{ row:number; col:number } },
-  ):boolean {
-    return left.start.row === right.start.row && left.start.col === right.start.col
-      && left.end.row === right.end.row && left.end.col === right.end.col;
   }
 
   private filterDisplayValues(sheetId:string):ReadonlyMap<number, readonly string[]> {
