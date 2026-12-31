@@ -73,7 +73,7 @@ export class InMemorySheetDatabase implements SheetDatabase {
   }
 
   schema(): SheetDbSchema {
-    return structuredClone(this.state);
+    return this.copy(this.state);
   }
 
   isTable(sheetId: string): boolean {
@@ -81,7 +81,7 @@ export class InMemorySheetDatabase implements SheetDatabase {
   }
 
   listRows(sheetId: string, options: SheetDbListOptions = {}): SheetDbRow[] {
-    this.listCalls.push({ sheetId, options: structuredClone(options) });
+    this.listCalls.push({ sheetId, options: this.copy(options) });
     const view = this.state.views.find(saved => saved.id === options.viewId);
     const filters = options.filters ?? view?.filters ?? [];
     const matched = sheetId !== JOBS ? [] : this.rows.filter(row => filters.every(filter => {
@@ -95,7 +95,7 @@ export class InMemorySheetDatabase implements SheetDatabase {
     }));
     const start = options.offset ?? 0;
 
-    return structuredClone(matched.slice(start, options.limit === undefined ? undefined : start + options.limit));
+    return this.copy(matched.slice(start, options.limit === undefined ? undefined : start + options.limit));
   }
 
   countRows(sheetId: string, options: SheetDbListOptions = {}): number {
@@ -105,7 +105,7 @@ export class InMemorySheetDatabase implements SheetDatabase {
   getRow(sheetId: string, rowId: string): SheetDbRow | null {
     const row = sheetId === JOBS ? this.rows.find(candidate => candidate.rowId === rowId) : undefined;
 
-    return row ? structuredClone(row) : null;
+    return row ? this.copy(row) : null;
   }
 
   backLinks(): SheetDbBackLink[] {
@@ -123,7 +123,7 @@ export class InMemorySheetDatabase implements SheetDatabase {
   }
 
   apply(operations: readonly SheetDbOperation[], actor: SheetDbActor): SheetDbResult[] {
-    this.applied.push(structuredClone([...operations]));
+    this.applied.push(this.copy([...operations]));
 
     return operations.map(operation => this.applyOne(operation, actor));
   }
@@ -132,9 +132,14 @@ export class InMemorySheetDatabase implements SheetDatabase {
     return [];
   }
 
+  /** JSON copy: Vue wraps props in proxies, which structuredClone cannot clone. */
+  private copy<T>(value: T): T {
+    return JSON.parse(JSON.stringify(value)) as T;
+  }
+
   private applyOne(operation: SheetDbOperation, actor: SheetDbActor): SheetDbResult {
     if (operation.op === 'save-view') {
-      this.state.views = [...this.state.views.filter(view => view.id !== operation.view.id), structuredClone(operation.view)];
+      this.state.views = [...this.state.views.filter(view => view.id !== operation.view.id), this.copy(operation.view)];
 
       return { ok: true, activity: [] };
     }
