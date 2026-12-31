@@ -386,12 +386,13 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
     if (column.type === 'link' && (!target || target.sheetId === sheetId)) return this.refused('Link columns must target another database table in this workbook');
     if (column.type === 'rollup' && !this.validRollup(table, column)) return this.refused('Rollups must refer to a link and an existing target column');
-    const edits: SpreadsheetEdit[] = [];
-    const physical = this.rowIdColumn(table);
+    const physical = this.columnInsertionIndex(table, at);
 
-    if (physical < 0) return this.refused('The hidden row-id column is missing; apply any table edit to repair it first');
-    edits.push({ op: 'insert-cols', sheetId, index: at, count: 1 });
-    edits.push(this.textEdit(sheetId, { row: table.headerRow, col: at }, column.name));
+    if (physical < 0) return this.refused('The target column position is unmapped in the workbook');
+    const edits: SpreadsheetEdit[] = [
+      { op: 'insert-cols', sheetId, index: physical, count: 1 },
+      this.textEdit(sheetId, { row: table.headerRow, col: physical }, column.name),
+    ];
     const error = this.applyEdits(edits);
 
     if (error) return this.refused(error);
@@ -539,20 +540,23 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const paired = column.options.linkPairColumnId;
     const linkedSource = this.schemaValue.tables.flatMap(item => item.columns).find(item => item.type === 'link' && item.options.linkPairColumnId === columnId);
     const edits: SpreadsheetEdit[] = [];
-    const colIndex = this.columnIndex(table, column);
+    const logicalIndex = table.columns.indexOf(column);
+    let colIndex = this.columnIndex(table, column);
 
-    if (colIndex < 0) return this.refused(`Column ${ column.name } is unmapped in the workbook`);
+    if (logicalIndex < 0 || colIndex < 0) return this.refused(`Column ${ column.name } is unmapped in the workbook`);
 
     if (column.type === 'link') {
       const companionRemovalError = this.removeLinkCompanionColumn(table, column);
 
       if (companionRemovalError) return this.refused(companionRemovalError);
+      colIndex = this.columnIndex(table, column);
+      if (colIndex < 0) return this.refused(`Column ${ column.name } is unmapped in the workbook`);
     }
     edits.push({ op: 'delete-cols', sheetId, index: colIndex, count: 1 });
     const error = this.applyEdits(edits);
 
     if (error) return this.refused(error);
-    table.columns.splice(colIndex, 1);
+    table.columns.splice(logicalIndex, 1);
     if (paired) this.removePairedColumn(paired);
     if (linkedSource) {
       this.schemaValue.links = this.schemaValue.links.filter(link => link.columnId !== linkedSource.id);
@@ -1417,7 +1421,6 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       if (actualName) column.name = actualName;
       return fallback;
     }
-    if (fallback === undefined) return table.columns.indexOf(column);
     column.unmapped = true;
     return -1;
   }
@@ -1696,10 +1699,9 @@ export class WorkbookSheetDatabase implements SheetDatabase {
   }
 
   private insertPairedColumn(table: SheetDbTable, column: SheetDbColumn): string | null {
-    const idColumn = this.rowIdColumn(table);
+    const index = this.columnInsertionIndex(table, table.columns.length);
 
-    if (idColumn < 0) return 'The target table is missing its row-id column';
-    const index = table.columns.length;
+    if (index < 0) return 'The target table column order cannot be mapped in the workbook';
     const error = this.applyEdits([
       { op: 'insert-cols', sheetId: table.sheetId, index, count: 1 },
       this.textEdit(table.sheetId, { row: table.headerRow, col: index }, column.name),
@@ -1716,12 +1718,31 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const column = table?.columns.find(item => item.id === columnId);
 
     if (!table || !column) return;
-    const index = table.columns.indexOf(column);
-    const error = this.applyEdits([{ op: 'delete-cols', sheetId: table.sheetId, index, count: 1 }]);
+    const logicalIndex = table.columns.indexOf(column);
+    const physicalIndex = this.columnIndex(table, column);
+
+    if (logicalIndex < 0 || physicalIndex < 0) return;
+    const error = this.applyEdits([{ op: 'delete-cols', sheetId: table.sheetId, index: physicalIndex, count: 1 }]);
 
     if (error) throw new Error(error);
-    table.columns.splice(index, 1);
+    table.columns.splice(logicalIndex, 1);
     this.schemaValue.links = this.schemaValue.links.filter(link => link.columnId !== columnId);
+  }
+
+  private columnInsertionIndex(table: SheetDbTable, logicalIndex: number): number {
+    if (logicalIndex < 0 || logicalIndex > table.columns.length) return -1;
+    const nextColumn = table.columns[logicalIndex];
+
+    if (nextColumn) return this.columnIndex(table, nextColumn);
+    const reserved = [this.rowIdColumn(table), ...table.columns
+      .filter(column => column.type === 'link' && !column.options.linkBacklink)
+      .map(column => this.linkCompanionColumn(table, column))]
+      .filter(index => index >= 0);
+
+    if (reserved.length) return Math.min(...reserved);
+    const existing = table.columns.map(column => this.columnIndex(table, column)).filter(index => index >= 0);
+
+    return existing.length ? Math.max(...existing) + 1 : 0;
   }
 
   private uniqueColumnName(table: SheetDbTable, base: string): string {
