@@ -60,6 +60,21 @@ describe.skipIf(!databaseUrl)('Files API write routes (real app, real Postgres)'
     expect((await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='version-checked-save'", [id])).rows[0].n).toBe(2);
   });
 
+  // risk: data integrity — a byte-identical save must not create a version or audit event.
+  it('returns unchanged for identical editor bytes without adding a version or audit entry', async() => {
+    const id = await fixture.createFile('crud/unchanged-editor.md');
+    const before = await row(id);
+    const content = await read(id);
+    const versionsBefore = (await fixture.pool.query('SELECT count(*)::int AS n FROM file_versions WHERE file_id=$1', [id])).rows[0].n;
+    const auditsBefore = (await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='version-checked-save'", [id])).rows[0].n;
+    const saved = await fixture.request(`/v1/files/${ id }/content`, 'PUT', { body: { baseVersionId: before.current_version_id, content } });
+
+    expect(saved).toMatchObject({ status: 200, body: { status: 'unchanged', fileId: id, versionId: before.current_version_id, content } });
+    expect((await row(id)).current_version_id).toBe(before.current_version_id);
+    expect((await fixture.pool.query('SELECT count(*)::int AS n FROM file_versions WHERE file_id=$1', [id])).rows[0].n).toBe(versionsBefore);
+    expect((await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='version-checked-save'", [id])).rows[0].n).toBe(auditsBefore);
+  });
+
   it('uploads against an expected base and imports with keep-both numbering', async() => {
     // risk: data accuracy — uploads must refuse a moved-on base; imports must never overwrite.
     const upload = (query:string, body:string) => fixture.request(`/v1/files/upload?collectionId=${ fixture.collectionId }&${ query }`, 'PUT', { body: Buffer.from(body), headers: { 'content-type': 'text/plain' } });

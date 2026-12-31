@@ -18,6 +18,7 @@ import { createApp } from '../src/app.js';
 import { LocalFilesManager } from '../src/localManager.js';
 import { Store } from '../src/store.js';
 import type { ShareCloudBroker } from '../src/Services/ShareCloudGateway.js';
+import type { LiveTextSessions } from '../src/liveText.js';
 
 export const databaseUrl = process.env.SULLA_FILES_TEST_DATABASE_URL ?? '';
 
@@ -36,11 +37,17 @@ export class FilesRoutesFixture {
   config:any;
   private root = '';
   private server?:Server;
+  private app?:ReturnType<typeof createApp>;
   private baseUrl = '';
   private shareCloudBroker?:ShareCloudBroker;
 
   /** `userId` is the owner the app starts with; pass 'desktop-user' for the pre-Vault-adoption sentinel. */
   constructor(readonly userId = 'routes-user') {}
+
+  get liveTextSessions():LiveTextSessions {
+    if(!this.app)throw new Error('Files app has not started');
+    return this.app.locals.liveTextSessions as LiveTextSessions;
+  }
 
   async start(shareCloudBroker?:ShareCloudBroker):Promise<void> {
     this.shareCloudBroker = shareCloudBroker;
@@ -76,7 +83,8 @@ export class FilesRoutesFixture {
     const rootCollections = new Map<string, string>([['default', this.collectionId]]);
     const manager = new LocalFilesManager(this.pool, config, undefined, undefined, undefined, undefined, undefined, rootCollections);
     this.store = new Store(config.chunkRoot);
-    this.server = createServer(createApp(this.pool, config, manager, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, this.store, undefined, this.shareCloudBroker));
+    this.app = createApp(this.pool, config, manager, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, this.store, undefined, this.shareCloudBroker);
+    this.server = createServer(this.app);
     await new Promise<void>(done => this.server!.listen(0, '127.0.0.1', done));
     const address = this.server.address(); if (!address || typeof address === 'string') throw new Error('test server did not bind');
     this.baseUrl = `http://127.0.0.1:${ address.port }`;
