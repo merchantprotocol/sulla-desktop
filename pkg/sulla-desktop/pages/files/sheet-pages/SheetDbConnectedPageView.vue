@@ -17,10 +17,8 @@
       <div v-if="selectedGrant && committedRevision > 0">
         <SheetDbPageSharePanel
           :data-source="dataSource"
-          :database="database"
           :grant="selectedGrant"
           :collection-id="collectionId"
-          :page-title="titleFor(selectedGrant)"
           :committed-revision="committedRevision"
           @grant-updated="emit('grant-updated', $event)"
         />

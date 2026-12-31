@@ -29,37 +29,36 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import type { SheetDatabase, SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
+import type { SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { FilesDataSource } from '../../types';
 import { SheetDbPageRefreshScheduler, SheetDbPageShareController } from './SheetDbPageShareController';
 
 const props = defineProps<{
   dataSource:FilesDataSource;
-  database:SheetDatabase;
   grant:SheetDbPageGrant;
   collectionId:string;
-  pageTitle:string;
   /** Bump only after the workbook version containing a sheet change is saved. */
   committedRevision:number;
 }>();
-const emit = defineEmits<{ 'grant-updated':[grant:SheetDbPageGrant] }>();
+defineEmits<{ 'grant-updated':[grant:SheetDbPageGrant] }>();
 
 const busy = ref(false);
 const copied = ref(false);
 const url = ref('');
 const error = ref('');
 const status = ref('');
-const publicEnabled = computed(() => props.grant.publicLink?.enabled === true);
+const localGrant = ref<SheetDbPageGrant>(props.grant);
+const publicEnabled = computed(() => localGrant.value.publicLink?.enabled === true);
 const canPublish = computed(() => Boolean(props.dataSource.publishSheetDbPage));
 const canUnpublish = computed(() => Boolean(props.dataSource.unpublishSheetDbPage));
-const publication = new SheetDbPageShareController(props.database, props.dataSource, props.collectionId, props.pageTitle);
+const publication = new SheetDbPageShareController(props.dataSource, props.collectionId);
 const refreshes = new SheetDbPageRefreshScheduler(async() => {
   if (publicEnabled.value) await publish(true);
 });
 let publishTask:Promise<void> | undefined;
 
 async function loadLink():Promise<void> {
-  const linkId = props.grant.publicLink?.linkId;
+  const linkId = localGrant.value.publicLink?.linkId;
   if (!linkId || !props.dataSource.listPublicLinks) return;
   try { url.value = (await props.dataSource.listPublicLinks()).find(link => link.id === linkId)?.url ?? ''; }
   catch (cause) { error.value = cause instanceof Error ? cause.message : String(cause); }
@@ -73,10 +72,9 @@ async function publish(isRefresh = false):Promise<void> {
   const task = async():Promise<void> => {
     busy.value = true; error.value = ''; status.value = '';
     try {
-      const receipt = await publication.publish(props.grant);
+      const receipt = await publication.publish(localGrant.value);
       url.value = receipt.url;
-      const next:SheetDbPageGrant = { ...props.grant, publicLink:{ enabled:true, linkId:receipt.linkId, publishedFileId:receipt.publishedFileId, publishedPath:receipt.publishedPath } };
-      emit('grant-updated', next);
+      localGrant.value = { ...localGrant.value, publicLink:{ enabled:true, linkId:receipt.linkId, publishedFileId:receipt.publishedFileId, publishedPath:receipt.publishedPath } };
       status.value = isRefresh ? 'Public page refreshed.' : 'Public page is live.';
     }
     catch (cause) { error.value = cause instanceof Error ? cause.message : String(cause); }
@@ -90,9 +88,9 @@ async function unpublish():Promise<void> {
   if (busy.value) return;
   busy.value = true; error.value = ''; status.value = '';
   try {
-    await publication.revoke(props.grant);
+    await publication.revoke(localGrant.value);
     url.value = '';
-    emit('grant-updated', { ...props.grant, publicLink:{ enabled:false } });
+    localGrant.value = { ...localGrant.value, publicLink:{ enabled:false } };
     status.value = 'The link was revoked and the generated copy was deleted.';
   }
   catch (cause) { error.value = cause instanceof Error ? cause.message : String(cause); }
@@ -108,7 +106,10 @@ async function copyUrl():Promise<void> {
 watch(() => props.committedRevision, (revision, previous) => {
   if (revision !== previous && publicEnabled.value) refreshes.schedule();
 });
-watch(() => [props.grant.publicLink?.linkId, props.grant.publicLink?.enabled] as const, () => { void loadLink(); }, { immediate:true });
+watch(() => [props.grant.id, props.grant.publicLink?.linkId, props.grant.publicLink?.enabled] as const, () => {
+  localGrant.value = props.grant;
+  void loadLink();
+}, { immediate:true });
 onBeforeUnmount(() => refreshes.dispose());
 </script>
 

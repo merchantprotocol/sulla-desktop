@@ -9,6 +9,7 @@ import { FilesPreviewTokenRegistry } from '../FilesPreviewTokenRegistry';
 import { isAgentWindowSender } from '@pkg/window/agentWindowTrust';
 import { SheetDbPageSdkSource } from '../../pages/files/sheet-pages/SheetDbPageSdkSource';
 import { SheetDbPageGrantResolver, type ResolvedSheetDbPageGrant } from './SheetDbPageGrantResolver';
+import { SheetDbValueCodec } from '../../shared/spreadsheet/database/SheetDbValueCodec';
 
 import type { IpcMainInvokeEvent, Protocol, WebContents } from 'electron';
 import type { SullaFilesIpcApi, SullaFilesIpcRegistrar } from '../SullaFilesIpcSupport';
@@ -54,6 +55,7 @@ export class SheetDbPageBridgeService {
   private readonly requestWindows = new Map<string, RequestWindow>();
   private readonly watchedSenders = new Set<number>();
   private readonly sdk = new SheetDbPageSdkSource();
+  private readonly valueCodec = new SheetDbValueCodec();
 
   constructor(
     private readonly api:SullaFilesIpcApi,
@@ -178,7 +180,7 @@ export class SheetDbPageBridgeService {
   private row(resolved:ResolvedSheetDbPageGrant, input:Record<string, unknown>):SheetDbRow | null {
     const rowId = typeof input.rowId === 'string' ? input.rowId.trim() : '';
     if (!rowId || rowId.length > 200) throw new Error('rowId is invalid.');
-    return this.rows(resolved, {}).find(row => row.rowId === rowId) ?? null;
+    return this.grantedRow(resolved, rowId);
   }
 
   private async subscribe(session:PageBridgeSession, resolved:ResolvedSheetDbPageGrant):Promise<{subscriptionId:string;rows:SheetDbRow[]}> {
@@ -221,7 +223,7 @@ export class SheetDbPageBridgeService {
     const results = resolved.database.apply([operation], actor);
     const result = results[0];
     if (!result?.ok || !result.rowId) throw new Error(!result?.ok ? result.reason : 'Files could not create the row.');
-    if (!this.rows(resolved, {}).some(row => row.rowId === result.rowId)) throw new Error('The new row does not match this page grant’s filters.');
+    if (!this.grantedRow(resolved, result.rowId)) throw new Error('The new row does not match this page grant’s filters.');
     const versionId = await this.save(resolved, actor);
     await this.refreshWorkbook(resolved.workbookFileId);
     return { rowId:result.rowId, versionId };
@@ -231,7 +233,7 @@ export class SheetDbPageBridgeService {
     const grant = resolved.grant;
     if (grant.access !== 'read-write') throw new Error('This page cannot update rows.');
     const rowId = typeof input.rowId === 'string' ? input.rowId.trim() : '';
-    if (!rowId || !this.rows(resolved, {}).some(row => row.rowId === rowId)) throw new Error('The row is not available within this page grant.');
+    if (!rowId || !this.grantedRow(resolved, rowId)) throw new Error('The row is not available within this page grant.');
     const values = this.grantedValues(input.values, grant);
     const actor = this.actor(grant);
     const results = resolved.database.apply([{ op:'update-row', sheetId:grant.sheetId, rowId, values }], actor);
@@ -284,6 +286,29 @@ export class SheetDbPageBridgeService {
       }
     }
     return { columnIds, filters };
+  }
+
+  /** Checks one row against the exact grant filters without the list/subscribe window cap. */
+  private grantedRow(resolved:ResolvedSheetDbPageGrant, rowId:string):SheetDbRow | null {
+    const row = resolved.database.getRow(resolved.grant.sheetId, rowId);
+    if (!row) return null;
+    const table = resolved.database.schema().tables.find(candidate => candidate.sheetId === resolved.grant.sheetId);
+    if (!table) return null;
+    const visible = (resolved.grant.filters ?? []).every(filter => {
+      const column = table.columns.find(candidate => candidate.id === filter.columnId);
+      // Missing cells read as empty, matching listRows so "is empty" grants see the same rows.
+      const value = row.values[filter.columnId] ?? { type:'empty' as const };
+      return Boolean(column && this.valueCodec.matches(column, value, filter.op, filter.value));
+    });
+    if (!visible) return null;
+    const projected:SheetDbRow = {
+      ...row,
+      values:Object.fromEntries(resolved.grant.columnIds
+        .filter(columnId => Object.hasOwn(row.values, columnId))
+        .map(columnId => [columnId, row.values[columnId]])),
+    };
+    this.enforceRequestSize(projected);
+    return projected;
   }
 
   private filter(value:unknown):SheetDbFilter {
