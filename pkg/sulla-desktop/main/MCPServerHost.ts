@@ -423,6 +423,13 @@ export class MCPServerHost {
             return;
           }
           const lease = await pool.lease('claude-code', undefined, 'container-shell-claude');
+          // The request may have started while the job was live and completed
+          // after its lifecycle unregistered the pool. Do not return a stale
+          // capability to a session that no longer owns this lease.
+          if (agentContainerRuntimeRegistry.providerBridgePool(binding) !== pool) {
+            res.status(410).json({ error: 'agent_container_lifecycle_ended' });
+            return;
+          }
           const environment = lease.config.environment;
           const oauthCapability = environment.CLAUDE_CODE_OAUTH_TOKEN;
           const apiKeyCapability = environment.ANTHROPIC_API_KEY;
