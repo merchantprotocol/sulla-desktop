@@ -114,8 +114,12 @@ func (r *cloudRelay) run(ctx context.Context) {
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	attempt := 0
 	for ctx.Err() == nil {
+		startedAt := time.Now()
 		if err := r.streamOnce(ctx); err != nil && ctx.Err() == nil && r.logf != nil {
 			r.logf("sulla-netshim: Cloud relay disconnected: %v", err)
+		}
+		if time.Since(startedAt) >= 30*time.Second {
+			attempt = 0
 		}
 		if ctx.Err() != nil {
 			return
@@ -285,7 +289,10 @@ func (r *cloudRelay) decodeBatch(frame []byte) error {
 		payload := append([]byte(nil), frame[position:position+length]...)
 		position += length
 		if err := r.bridge.forwardInbound(peer, r.bridge.localNodeKey(), payload); err != nil {
-			return err
+			if r.logf != nil {
+				r.logf("sulla-netshim: drop unapproved relay packet: %v", err)
+			}
+			continue
 		}
 	}
 	if position != len(frame) {

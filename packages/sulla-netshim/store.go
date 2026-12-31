@@ -21,6 +21,7 @@ import (
 type persistedState struct {
 	ControlPort      int    `json:"ctrlPort"`
 	MachinePrivate   string `json:"machinePrivate"`
+	AccountID        string `json:"accountId,omitempty"`
 	DeviceID         string `json:"deviceId,omitempty"`
 	PinnedMachineKey string `json:"pinnedMachineKey,omitempty"`
 	PinnedNodeKey    string `json:"pinnedNodeKey,omitempty"`
@@ -202,23 +203,31 @@ func (r *stateRepository) setApprovalState(state string) error {
 }
 
 func (r *stateRepository) bindDeviceID(deviceID string) (bool, error) {
+	return r.bindIdentity("", deviceID)
+}
+
+func (r *stateRepository) bindIdentity(accountID, deviceID string) (bool, error) {
 	if deviceID == "" {
 		return false, errors.New("Cloud device ID is required")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	oldAccountID := r.data.AccountID
 	oldDeviceID := r.data.DeviceID
 	oldApprovalState := r.data.ApprovalState
-	resetApproval := (oldDeviceID != "" && oldDeviceID != deviceID) || (oldDeviceID == "" && oldApprovalState != "" && oldApprovalState != ApprovalWaiting)
-	if oldDeviceID == deviceID && !resetApproval {
+	accountChanged := (oldAccountID != "" && oldAccountID != accountID) || (oldAccountID == "" && accountID != "" && oldDeviceID == deviceID && oldApprovalState != "" && oldApprovalState != ApprovalWaiting)
+	resetApproval := accountChanged || (oldDeviceID != "" && oldDeviceID != deviceID) || (oldDeviceID == "" && oldApprovalState != "" && oldApprovalState != ApprovalWaiting)
+	if oldDeviceID == deviceID && oldAccountID == accountID && !resetApproval {
 		return false, nil
 	}
 	r.data.DeviceID = deviceID
+	r.data.AccountID = accountID
 	if resetApproval {
 		r.data.ApprovalState = ApprovalWaiting
 	}
 	if err := r.saveLocked(); err != nil {
 		r.data.DeviceID = oldDeviceID
+		r.data.AccountID = oldAccountID
 		r.data.ApprovalState = oldApprovalState
 		return false, err
 	}

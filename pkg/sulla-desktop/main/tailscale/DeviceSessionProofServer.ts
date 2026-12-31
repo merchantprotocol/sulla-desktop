@@ -104,7 +104,7 @@ export class DeviceSessionProofServer {
     let request: ProofRequest;
     try { request = JSON.parse(input) as ProofRequest } catch { throw new Error('invalid proof request JSON') }
     if (typeof request.method !== 'string' || !/^[A-Z]{3,10}$/.test(request.method)) throw new Error('invalid proof request method');
-    if (typeof request.path !== 'string' || !request.path.startsWith('/') || /[\r\n]/.test(request.path)) throw new Error('invalid proof request path');
+    if (typeof request.path !== 'string' || !request.path.startsWith('/net/v1/') || /[\r\n]/.test(request.path)) throw new Error('invalid proof request path');
     if (typeof request.bodyBase64 !== 'string' || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(request.bodyBase64)) throw new Error('invalid proof request body');
     const body = Buffer.from(request.bodyBase64, 'base64');
     if (body.toString('base64') !== request.bodyBase64) throw new Error('invalid proof request body encoding');

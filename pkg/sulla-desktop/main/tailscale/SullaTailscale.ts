@@ -111,6 +111,9 @@ export class SullaTailscale {
   private accessTokenExpiresAtMs = 0;
   private runtimeError: string | null = null;
   private currentNetdState: SullaNetdState | null = null;
+  private lastSyncedRevision: number | null = null;
+  private lastSyncedEventSeq: number | null = null;
+  private lastDevicesSyncAtMs = 0;
 
   constructor(deps: SullaTailscaleDeps = {}) {
     this.executor = deps.executor ?? new NodeCommandExecutor();
@@ -281,6 +284,9 @@ export class SullaTailscale {
         const raw = target ? await target.client.status().catch(() => ({} as TailscaleStatusResponse)) : {};
         const peers = this.peerDirectory.peers(raw);
         accountDevices = source.map(device => this.mapDevice(device, peers));
+        this.lastSyncedRevision = this.currentNetdState?.revision ?? null;
+        this.lastSyncedEventSeq = this.currentNetdState?.eventSeq ?? null;
+        this.lastDevicesSyncAtMs = Date.now();
       }
     } catch (error) {
       this.runtimeError = this.safeError(error);
@@ -407,8 +413,19 @@ export class SullaTailscale {
 
   private async ensureNodeUp(target: BackendTarget): Promise<void> {
     const status = await target.client.status();
-    if (status.BackendState === 'Running' || status.BackendState === 'NeedsMachineAuth') return;
     const controlURL = target.netdState?.controlUrl;
+    if (status.BackendState === 'Running' || status.BackendState === 'NeedsMachineAuth') {
+      const dnsName = typeof status.Self?.DNSName === 'string'
+        ? status.Self.DNSName.trim().toLowerCase().replace(/\.$/, '')
+        : '';
+      const prefs = await target.client.prefs().catch(() => ({}));
+      const wrongControlUrl = Boolean(controlURL && prefs.ControlURL && prefs.ControlURL !== controlURL);
+      const wrongDomain = Boolean(dnsName && !dnsName.endsWith('.n.sulladesktop.com'));
+      if (!wrongControlUrl && !wrongDomain) return;
+      await target.client.logout().catch(() => undefined);
+      if (controlURL) await target.client.up(await this.hostName.get(), controlURL, { forceReauth: true });
+      return;
+    }
     if (!controlURL) return;
     await target.client.up(await this.hostName.get(), controlURL);
   }
@@ -428,6 +445,11 @@ export class SullaTailscale {
       this.currentNetdState = null;
       this.runtimeError = null;
       if (this.netd.isRunning || wasSignedIn) await this.stopNetd();
+      if (this.daemon.isRunning && wasSignedIn) {
+        this.activeRoute = null;
+        this.activeCli = null;
+        await this.daemon.stop().catch(() => undefined);
+      }
       return null;
     }
 
@@ -518,6 +540,9 @@ export class SullaTailscale {
         this.accessTokenExpiresAtMs = 0;
         this.cloudDeviceId = '';
         this.currentNetdState = null;
+        this.lastSyncedRevision = null;
+        this.lastSyncedEventSeq = null;
+        this.lastDevicesSyncAtMs = 0;
       }
     }
   }
@@ -697,7 +722,13 @@ export class SullaTailscale {
       const status = await this.status();
       if (status.loggedIn) await this.peers();
       else this.publishPeers([]);
-      await this.devices();
+      const revision = this.currentNetdState?.revision ?? null;
+      const eventSeq = this.currentNetdState?.eventSeq ?? null;
+      const needsDeviceSync = this.devicesSnapshot === null
+        || revision !== this.lastSyncedRevision
+        || eventSeq !== this.lastSyncedEventSeq
+        || Date.now() - this.lastDevicesSyncAtMs >= 120_000;
+      if (needsDeviceSync) await this.devices();
       this.publishStatus({ ...status, pendingCount: this.accountPendingCount() });
     } finally { this.monitorRunning = false }
   }
