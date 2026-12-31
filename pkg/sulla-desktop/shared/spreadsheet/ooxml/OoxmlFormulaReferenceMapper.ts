@@ -21,7 +21,9 @@ export class OoxmlFormulaReferenceMapper {
     firstRow:number,
     lastRow:number,
     mappedRows:ReadonlyMap<number, number>,
+    sheetNames:readonly string[] = [],
   ):OoxmlFormulaReferenceResult {
+    const workbookSheetNames = sheetNames.length ? sheetNames : [formulaSheetName, targetSheetName];
     const output:string[] = [];
     let cursor = 0;
     let rangeSheetName:string | null = null;
@@ -60,17 +62,19 @@ export class OoxmlFormulaReferenceMapper {
           cursor = qualifier.end;
           continue;
         }
-        const isTarget = !external && qualifier.name.toLocaleLowerCase('en-US') === targetSheetName.toLocaleLowerCase('en-US');
+        const qualifierSheetName = this.resolveSheetName(qualifier.name, workbookSheetNames);
+        const isTarget = !external && qualifierSheetName !== null
+          && this.sheetNamesMatch(qualifierSheetName, targetSheetName, workbookSheetNames);
         const next = this.readRangeEndpoint(formula, reference.end);
 
         if (isTarget && next) {
-          const secondSheet = next.qualifier?.name ?? qualifier.name;
+          const secondSheet = next.qualifier ? this.resolveSheetName(next.qualifier.name, workbookSheetNames) : qualifierSheetName;
 
           if (next.qualifier?.name.includes(':')) return { formula, blocked:'A formula uses a 3-D sheet reference that cannot be sorted safely.' };
-          if (secondSheet.toLocaleLowerCase('en-US') !== targetSheetName.toLocaleLowerCase('en-US')) {
+          if (secondSheet === null || !this.sheetNamesMatch(secondSheet, targetSheetName, workbookSheetNames)) {
             return { formula, blocked:'A cross-sheet formula range intersects the rows being sorted and cannot be kept correct.' };
           }
-          if (secondSheet.toLocaleLowerCase('en-US') === targetSheetName.toLocaleLowerCase('en-US') && !next.external) {
+          if (this.sheetNamesMatch(secondSheet, targetSheetName, workbookSheetNames) && !next.external) {
             const rows = this.sortedRangeRows(reference.row, next.reference.row, firstRow, lastRow, mappedRows);
 
             if (!rows) return { formula, blocked:'A formula range would become non-contiguous after sorting and cannot be kept correct.' };
@@ -85,7 +89,7 @@ export class OoxmlFormulaReferenceMapper {
         }
         output.push(formula.slice(cursor, qualifier.end));
         output.push(isTarget ? this.referenceWithRow(formula, qualifier.end, reference, this.mapRow(reference.row, firstRow, lastRow, mappedRows)) : formula.slice(qualifier.end, reference.end));
-        rangeSheetName = formula[reference.end] === ':' ? qualifier.name : null;
+        rangeSheetName = formula[reference.end] === ':' ? qualifierSheetName ?? qualifier.name : null;
         cursor = reference.end;
         continue;
       }
@@ -99,17 +103,17 @@ export class OoxmlFormulaReferenceMapper {
         continue;
       }
       const referenceSheet = rangeSheetName ?? formulaSheetName;
-      const isTarget = referenceSheet.toLocaleLowerCase('en-US') === targetSheetName.toLocaleLowerCase('en-US');
+      const isTarget = this.sheetNamesMatch(referenceSheet, targetSheetName, workbookSheetNames);
       const next = this.readRangeEndpoint(formula, reference.end);
 
       if (isTarget && next) {
-        const secondSheet = next.qualifier?.name ?? referenceSheet;
+        const secondSheet = next.qualifier ? this.resolveSheetName(next.qualifier.name, workbookSheetNames) : referenceSheet;
 
         if (next.qualifier?.name.includes(':')) return { formula, blocked:'A formula uses a 3-D sheet reference that cannot be sorted safely.' };
-        if (secondSheet.toLocaleLowerCase('en-US') !== targetSheetName.toLocaleLowerCase('en-US')) {
+        if (secondSheet === null || !this.sheetNamesMatch(secondSheet, targetSheetName, workbookSheetNames)) {
           return { formula, blocked:'A cross-sheet formula range intersects the rows being sorted and cannot be kept correct.' };
         }
-        if (secondSheet.toLocaleLowerCase('en-US') === targetSheetName.toLocaleLowerCase('en-US') && !next.external) {
+        if (this.sheetNamesMatch(secondSheet, targetSheetName, workbookSheetNames) && !next.external) {
           const rows = this.sortedRangeRows(reference.row, next.reference.row, firstRow, lastRow, mappedRows);
 
           if (!rows) return { formula, blocked:'A formula range would become non-contiguous after sorting and cannot be kept correct.' };
@@ -134,9 +138,10 @@ export class OoxmlFormulaReferenceMapper {
     formulaSheetName:string,
     targetSheetName:string,
     edit:OoxmlStructuralEdit,
+    sheetNames:readonly string[] = [],
   ):OoxmlFormulaReferenceResult {
-    const foldedTarget = targetSheetName.toLocaleLowerCase('en-US');
-    const affectsCurrentSheet = formulaSheetName.toLocaleLowerCase('en-US') === foldedTarget;
+    const workbookSheetNames = sheetNames.length ? sheetNames : [formulaSheetName, targetSheetName];
+    const affectsCurrentSheet = this.sheetNamesMatch(formulaSheetName, targetSheetName, workbookSheetNames);
 
     if (this.hasWholeAxisReference(formula) && (affectsCurrentSheet || this.hasSheetQualifier(formula, targetSheetName))) {
       return { formula, blocked:'A formula uses whole-row or whole-column references that cannot be shifted safely.' };
@@ -181,9 +186,11 @@ export class OoxmlFormulaReferenceMapper {
         }
         const original = formula.slice(cursor, reference.end);
 
-        if (external || qualifier.name.toLocaleLowerCase('en-US') !== foldedTarget) {
+        const qualifierSheetName = this.resolveSheetName(qualifier.name, workbookSheetNames);
+
+        if (external || qualifierSheetName === null || !this.sheetNamesMatch(qualifierSheetName, targetSheetName, workbookSheetNames)) {
           output += original;
-          rangeSheetName = formula[reference.end] === ':' ? qualifier.name : null;
+          rangeSheetName = formula[reference.end] === ':' ? qualifierSheetName ?? qualifier.name : null;
           cursor = reference.end;
           continue;
         }
@@ -194,7 +201,7 @@ export class OoxmlFormulaReferenceMapper {
           return { formula, blocked:'Deleting this cell would invalidate a formula range endpoint, so the structural edit was refused.' };
         }
         output += `${ formula.slice(cursor, qualifier.end) }${ shifted.reference }`;
-        rangeSheetName = this.nextNonWhitespaceCharacter(formula, reference.end) === ':' ? qualifier.name : null;
+        rangeSheetName = this.nextNonWhitespaceCharacter(formula, reference.end) === ':' ? qualifierSheetName : null;
         cursor = reference.end;
         continue;
       }
@@ -209,7 +216,7 @@ export class OoxmlFormulaReferenceMapper {
       }
       const original = formula.slice(cursor, reference.end);
       const referenceSheetName = rangeSheetName ?? formulaSheetName;
-      const affectsTargetSheet = referenceSheetName.toLocaleLowerCase('en-US') === foldedTarget;
+      const affectsTargetSheet = this.sheetNamesMatch(referenceSheetName, targetSheetName, workbookSheetNames);
 
       if (!affectsTargetSheet) {
         output += original;
@@ -365,13 +372,13 @@ export class OoxmlFormulaReferenceMapper {
   }
 
   private unquotedQualifier(formula:string, start:number):{ name:string; end:number } | null {
-    if (!/[A-Za-z_]/.test(formula[start] ?? '')) return null;
-    let end = start;
+    const match = /^[\p{L}_][\p{L}\p{N}_.]*/u.exec(formula.slice(start));
 
-    while (end < formula.length && /[A-Za-z0-9_.]/.test(formula[end])) end++;
+    if (!match) return null;
+    const end = start + match[0].length;
     if (formula[end] !== '!') return null;
 
-    return { name:formula.slice(start, end), end:end + 1 };
+    return { name:match[0], end:end + 1 };
   }
 
   private stringEnd(formula:string, start:number):number {
@@ -413,7 +420,22 @@ export class OoxmlFormulaReferenceMapper {
     const escaped = sheetName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const quoted = escaped.replace(/'/g, "''");
 
-    return new RegExp(`(?:'${ quoted }'|${ escaped })!`, 'i').test(formula);
+    return new RegExp(`(?:'${ quoted }'|${ escaped })!`, 'iu').test(formula);
+  }
+
+  private resolveSheetName(name:string, sheetNames:readonly string[]):string | null {
+    if (!sheetNames.length) return name;
+    const folded = name.toLocaleLowerCase('en-US');
+
+    return sheetNames.find((sheetName:string) => sheetName.toLocaleLowerCase('en-US') === folded) ?? null;
+  }
+
+  private sheetNamesMatch(left:string, right:string, sheetNames:readonly string[]):boolean {
+    const resolvedLeft = this.resolveSheetName(left, sheetNames);
+    const resolvedRight = this.resolveSheetName(right, sheetNames);
+
+    return resolvedLeft !== null && resolvedRight !== null
+      && resolvedLeft.toLocaleLowerCase('en-US') === resolvedRight.toLocaleLowerCase('en-US');
   }
 
   private columnIndex(name:string):number {

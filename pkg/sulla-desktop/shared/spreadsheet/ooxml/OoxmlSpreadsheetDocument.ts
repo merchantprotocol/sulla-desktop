@@ -18,6 +18,8 @@ import { OoxmlWorkbookIndex, type OoxmlSheetInfo } from './OoxmlWorkbookIndex';
 import { OoxmlFormulaReferenceMapper, type OoxmlStructuralEdit } from './OoxmlFormulaReferenceMapper';
 import { OoxmlWorksheetPart } from './OoxmlWorksheetPart';
 import { OoxmlZipWriter } from './OoxmlZipWriter';
+import { StreamingXmlTokenizer } from './StreamingXmlTokenizer';
+import { XmlTextCodec } from './XmlTextCodec';
 
 export interface OoxmlSheetState {
   info: OoxmlSheetInfo;
@@ -49,6 +51,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
   private readonly saver: OoxmlSpreadsheetPackageSaver;
   private readonly dependencies = new OoxmlFormulaDependency();
   private readonly sortFormulaReferences = new OoxmlFormulaReferenceMapper();
+  private readonly xmlTextCodec = new XmlTextCodec();
   private state: OoxmlDocumentState;
   private editLog: SpreadsheetEdit[] = [];
 
@@ -511,6 +514,13 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       || rowTotal * columnCount > 250_000 || edit.order.length !== rowTotal) {
       return this.block(edit, 'Sort must cover complete data rows below the header and stay within the safe 250,000-cell limit.', target.info.name);
     }
+    const structuralBlockReason = target.part.structuralEditBlockReason({ op:'insert-rows', index:startRow, count:1 });
+    const hasCellAnchoredStructure = structuralBlockReason !== null
+      && /contains (?:conditionalFormatting|dataValidations|dataValidation|hyperlinks|legacyDrawing)/u.test(structuralBlockReason);
+
+    if (hasCellAnchoredStructure || this.hasCellAnchoredFeatureRelationship(target.info.partName)) {
+      return this.block(edit, "Sorting this sheet would move notes, links or validation rules out of place, so it's blocked.", target.info.name);
+    }
     if (target.part.hasUnsupportedMergeData) {
       return this.block(edit, 'This worksheet contains merged ranges that cannot be sorted safely.', target.info.name);
     }
@@ -529,6 +539,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     }
 
     const formulaRewrites = new Map<string, string>();
+    const sheetNames = state.sheets.map((candidate:OoxmlSheetState) => candidate.info.name);
 
     for (const sheet of state.sheets) {
       for (const item of this.sortableCells(state, sheet)) {
@@ -547,6 +558,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
           startRow,
           endRow,
           newRowForOld,
+          sheetNames,
         );
 
         if (rewritten.blocked) return this.block(edit, rewritten.blocked, sheet.info.name);
@@ -609,6 +621,23 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     target.overrides = nextOverrides;
 
     return { changed:true };
+  }
+
+  private hasCellAnchoredFeatureRelationship(sheetPartName:string):boolean {
+    const relationshipPart = this.index.relationshipTarget(sheetPartName);
+
+    if (!this.zip.hasPart(relationshipPart)) return false;
+    const tokenizer = new StreamingXmlTokenizer(this.xmlTextCodec.decode(this.zip.readPart(relationshipPart)));
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind !== 'start' || token.localName !== 'Relationship') continue;
+      const type = (token.attributes.Type ?? '').toLocaleLowerCase('en-US');
+
+      if (type.endsWith('/hyperlink') || type.endsWith('/comments') || type.includes('/threadedcomment')) return true;
+    }
+
+    return false;
   }
 
   private sortableCells(state:OoxmlDocumentState, sheet:OoxmlSheetState):Array<{ address:CellAddress; cell:SpreadsheetCell }> {

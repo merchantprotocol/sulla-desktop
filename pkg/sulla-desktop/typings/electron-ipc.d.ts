@@ -1631,7 +1631,7 @@ export interface IpcRendererEvents {
     level: 'ok' | 'warn' | 'bad' | 'unknown'; summary: string;
   }[]) => void;
   'files-ui:changed': (change:{ collectionId:string; seq:string; paths:string[] }) => void;
-  'sulla-files:spreadsheet-changed': (change:{ watchId:string; fileId:string; currentVersion:string | null }) => void;
+  'sulla-files:spreadsheet-changed': (change:{ watchId:string; fileId:string; currentVersion:string | null; path:string; collectionId:string }) => void;
   'files-ui:upload-progress': (progress: { current: number; total: number; name: string; percent: number; done: boolean }) => void;
   'files-ui:native-runtime-changed': (status: import('@pkg/utils/sullaFilesNativeSource').SullaFilesNativeRuntimeStatus) => void;
   // #region Files App Bridge push events (main → renderer)
