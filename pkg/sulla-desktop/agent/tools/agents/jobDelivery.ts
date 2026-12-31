@@ -17,6 +17,7 @@ import { OrphanedChildRerouter } from '../../services/OrphanedChildRerouter';
 import { contractResultOutput, contractReturnStatus, normalizeContract } from './contract';
 import { AgentResultCardBuilder, subconsciousResultModel } from '../../services/agentResults/AgentResultCardBuilder';
 import { CompletionKey } from '../../app/Services/CompletionKey';
+import type { RemoteParentCompletionRouter } from '../../app/Services/remoteJobs/RemoteParentCompletionRouter';
 
 import type { AgentResultCardData } from '../../../shared/agentResults/AgentResultCard';
 
@@ -180,10 +181,15 @@ export async function emitProactiveCompletion(
 export class JobCompletionDelivery {
   private readonly orphanedChildResults: OrphanedChildResultService;
   private readonly orphanedChildRerouter: OrphanedChildRerouter;
+  private remoteParentRouter?: RemoteParentCompletionRouter;
 
   constructor(jobs: OrphanedChildJobStore, private readonly cards = new AgentResultCardBuilder(subconsciousResultModel)) {
     this.orphanedChildResults = new OrphanedChildResultService(jobs);
     this.orphanedChildRerouter = new OrphanedChildRerouter();
+  }
+
+  registerRemoteParentRouter(router: RemoteParentCompletionRouter): void {
+    this.remoteParentRouter = router;
   }
 
   private terminalNotice(job: AgentJob, taskIndex: number, failureReason?: string): AgentTerminalNotice | undefined {
@@ -228,6 +234,10 @@ export class JobCompletionDelivery {
     // Intentional stops are audit state, not completions. Never notify or wake
     // the parent; the repository marks them consumed before runtime abort.
     if (terminal?.status === 'stopped' && terminal.stoppedBy) return true;
+    // A remote parent is not a local graph/WS destination. One router owns both
+    // normal settlement and recovery identity; persisted link sends complete it.
+    const remoteDelivery = await this.remoteParentRouter?.deliver(job, deliveryResults, taskIndex, jobFailureReason);
+    if (remoteDelivery !== undefined) return remoteDelivery;
     const orphan = await this.orphanedChildResults.capture(job, deliveryResults, taskIndex);
     if (orphan) {
       if (orphan.duplicate || !orphan.route) return true;
@@ -260,6 +270,9 @@ export class JobCompletionDelivery {
   async deliverAccepted(job: AgentJob, taskIndex: number): Promise<boolean> {
     const task = job.tasks[taskIndex];
     if (!task || task.returnedAt === undefined) return false;
+
+    const remoteDelivery = await this.remoteParentRouter?.deliverAccepted(job, taskIndex);
+    if (remoteDelivery !== undefined) return remoteDelivery;
 
     const result = task.acceptedResult ?? returnedJobResult(task, task.label || task.agentId, task.threadId ?? '');
     return wakeParentGraph(job.parentChannel || 'sulla-desktop', job.parentThreadId, job.jobId, [result], undefined, taskIndex, undefined, {

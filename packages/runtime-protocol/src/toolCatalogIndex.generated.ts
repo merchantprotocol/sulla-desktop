@@ -16,6 +16,7 @@ export const TOOL_CATALOG_INDEX: readonly ToolCatalogIndexEntry[] = Object.freez
   { category: 'agents', name: 'close_agent_conversation', registryKey: 'close_agent_conversation', folder: 'agents' },
   { category: 'agents', name: 'link_result', registryKey: 'link_result', folder: 'agents' },
   { category: 'agents', name: 'list_agents', registryKey: 'list_agents', folder: 'agents' },
+  { category: 'agents', name: 'list_paired_macs', registryKey: 'list_paired_macs', folder: 'agents' },
   { category: 'agents', name: 'promote_to_tab', registryKey: 'promote_to_tab', folder: 'agents' },
   { category: 'agents', name: 'read_agent_conversation', registryKey: 'read_agent_conversation', folder: 'agents' },
   { category: 'agents', name: 'read_transcript', registryKey: 'read_transcript', folder: 'agents' },

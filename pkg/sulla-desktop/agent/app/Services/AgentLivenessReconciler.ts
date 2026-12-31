@@ -11,6 +11,7 @@ import { LiveTaskStatusProjector } from './LiveTaskStatusProjector';
 import { StrandedTaskPolicy } from './StrandedTaskPolicy';
 import { StrandedTaskResultBuilder } from './StrandedTaskResultBuilder';
 import { ReturnedTaskSettlement } from '../../services/ReturnedTaskSettlement';
+import { RemoteMirrorLivenessProbe } from './remoteJobs/RemoteMirrorLivenessProbe';
 /** Settles a task that called return_result but whose runner is gone (ReturnedTaskSettlement). */
 export interface ReturnedTaskSettler { settle(jobId: string, taskIndex: number): Promise<boolean>; }
 export interface AgentLivenessProbe {
@@ -55,7 +56,8 @@ export class AgentLivenessReconciler {
     private readonly strandedPolicy: StrandedTaskPolicy = new StrandedTaskPolicy(),
     private readonly activeRecoveries: ActiveContainerRecoveryRegistry = ActiveContainerRecoveryRegistry.shared,
     private readonly strandedResults: StrandedTaskResultBuilder = new StrandedTaskResultBuilder(),
-    private readonly logger: AgentLivenessLogger = console) {
+    private readonly logger: AgentLivenessLogger = console,
+    private readonly remoteMirrors: RemoteMirrorLivenessProbe = new RemoteMirrorLivenessProbe()) {
     this.config = { ...DEFAULT_CONFIG, ...config };
     this.policy = policy;
     if (this.config.lostAfterMs <= this.config.quietAfterMs) throw new Error('lostAfterMs must be greater than quietAfterMs');
@@ -75,6 +77,7 @@ export class AgentLivenessReconciler {
     let lost = 0;
     const jobs = await this.states.jobsBeforeReady();
     for (const job of jobs) for (const [taskIndex, task] of job.tasks.entries()) {
+      if (this.remoteMirrors.isMirror(task)) continue;
       const taskKey = `${ job.jobId }#${ taskIndex }`;
       const isTab = job.visibility === 'tab' || task.visibility === 'tab' || task.promotedToTab === true;
       // A returned hidden task is terminal even when its stale durable state is

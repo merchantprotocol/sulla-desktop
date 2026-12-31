@@ -213,6 +213,7 @@ import { up as up_0226, down as down_0226 } from './0226_agent_job_task_sync_ind
 import { ConversationBackendThreadLookupIndex } from './0227_conversation_backend_thread_lookup_index';
 import { AgentTranscriptCliPromptSnapshotIndex } from './0228_agent_transcript_cli_prompt_snapshot_index';
 import { RestartResumePendingChatTurnsMigration } from './0229_restart_resume_pending_chat_turns';
+import { RemoteJobLinksAndInboxMigration } from './0230_remote_job_links_and_inbox';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -421,4 +422,5 @@ export const migrationsRegistry = [
   { name: '0227_conversation_backend_thread_lookup_index', up: ConversationBackendThreadLookupIndex.up, down: ConversationBackendThreadLookupIndex.down, transactional: false },
   { name: '0228_agent_transcript_cli_prompt_snapshot_index', up: AgentTranscriptCliPromptSnapshotIndex.up, down: AgentTranscriptCliPromptSnapshotIndex.down, transactional: false },
   { name: '0229_restart_resume_pending_chat_turns', up: RestartResumePendingChatTurnsMigration.up, down: RestartResumePendingChatTurnsMigration.down },
+  { name: '0230_remote_job_links_and_inbox', up: RemoteJobLinksAndInboxMigration.up, down: RemoteJobLinksAndInboxMigration.down },
 ] as const;

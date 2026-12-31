@@ -309,10 +309,11 @@ export class AgentStateService {
 
   async claimInterruptedJobs(maxResumes = 2, eligible: (job: AgentJob) => Promise<boolean> = () => Promise.resolve(true)): Promise<{ resumable: AgentJob[]; exhausted: AgentJob[] }> {
     const result: { resumable: AgentJob[]; exhausted: AgentJob[] } = { resumable: [], exhausted: [] };
-    const candidates = (await this.store.jobsForList(1, false)).filter(job => job.status === 'running' && job.visibility !== 'tab')
+    const recoverable = async(job: AgentJob): Promise<boolean> => !job.tasks.some(task => task.remote !== undefined || task.runLocation === 'remote') && await eligible(job);
+    const candidates = (await this.store.jobsForList(1, false)).filter(job => job.status === 'running' && job.visibility !== 'tab' && !job.tasks.some(task => task.remote !== undefined || task.runLocation === 'remote'))
       .sort((left, right) => left.createdAt - right.createdAt || left.jobId.localeCompare(right.jobId));
     for (const candidate of candidates) {
-      const claimed = await this.claimInterruptedJob(candidate.jobId, maxResumes, eligible);
+      const claimed = await this.claimInterruptedJob(candidate.jobId, maxResumes, recoverable);
       result.resumable.push(...claimed.resumable);
       result.exhausted.push(...claimed.exhausted);
     }
@@ -323,7 +324,8 @@ export class AgentStateService {
   async claimInterruptedJob(jobId: string, maxResumes = 2, eligible: (job: AgentJob) => Promise<boolean> = () => Promise.resolve(true)): Promise<{ resumable: AgentJob[]; exhausted: AgentJob[] }> {
     const result: { resumable: AgentJob[]; exhausted: AgentJob[] } = { resumable: [], exhausted: [] };
     const candidate = await this.store.job(jobId);
-    if (candidate?.status !== 'running' || candidate.visibility === 'tab' || !await eligible(candidate)) return result;
+    if (candidate?.status !== 'running' || candidate.visibility === 'tab'
+      || candidate.tasks.some(task => task.remote !== undefined || task.runLocation === 'remote') || !await eligible(candidate)) return result;
     let settled = false;
     let exhausted = false;
     const changed = await this.mutateJob(jobId, current => {
