@@ -1,0 +1,314 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { OoxmlZipWriter } from './OoxmlZipWriter';
+import { StreamingXmlTokenizer } from './StreamingXmlTokenizer';
+import { XmlTextCodec } from './XmlTextCodec';
+
+export interface OoxmlSheetInfo {
+  id: string;
+  name: string;
+  sheetId: string;
+  relationshipId: string;
+  partName: string;
+  hidden: boolean;
+  readOnly: boolean;
+  originalTag: string;
+  isNew: boolean;
+}
+
+export interface OoxmlWorkbookParts {
+  workbookName: string;
+  relationshipsName: string;
+  contentTypesName: string;
+  workbookXml: string;
+  relationshipsXml: string;
+  contentTypesXml: string;
+  workbookBytes: Uint8Array;
+  relationshipsBytes: Uint8Array;
+  contentTypesBytes: Uint8Array;
+  sharedStrings: string[];
+}
+
+/** Resolves workbook sheet metadata and OOXML relationships without a DOM. */
+export class OoxmlWorkbookIndex {
+  readonly parts: OoxmlWorkbookParts;
+  readonly initialSheets: OoxmlSheetInfo[];
+  readonly preservedFeatures: Array<{ kind: string; sheet: string | null; detail: string }>;
+  readonly relationshipIds: readonly string[];
+  private readonly textCodec = new XmlTextCodec();
+
+  constructor(private readonly zip: OoxmlZipWriter) {
+    const workbookName = 'xl/workbook.xml';
+    const relationshipsName = 'xl/_rels/workbook.xml.rels';
+    const contentTypesName = '[Content_Types].xml';
+
+    if (!zip.hasPart(workbookName) || !zip.hasPart(relationshipsName) || !zip.hasPart(contentTypesName)) throw new Error('The ZIP package is missing required OOXML workbook parts');
+    const workbookBytes = zip.readPart(workbookName);
+    const relationshipsBytes = zip.readPart(relationshipsName);
+    const contentTypesBytes = zip.readPart(contentTypesName);
+    const workbookXml = this.textCodec.decode(workbookBytes);
+    const relationshipsXml = this.textCodec.decode(relationshipsBytes);
+    const contentTypesXml = this.textCodec.decode(contentTypesBytes);
+    const relationships = this.relationships(relationshipsXml);
+    this.relationshipIds = [...relationships.keys()];
+    const sheets = this.sheets(workbookXml, relationships);
+    const sharedRelationship = [...relationships.values()].find(item => item.type.endsWith('/sharedStrings'));
+    const sharedName = sharedRelationship ? this.resolvePart(workbookName, sharedRelationship.target) : null;
+
+    this.parts = {
+      workbookName, relationshipsName, contentTypesName, workbookXml, relationshipsXml, contentTypesXml,
+      workbookBytes, relationshipsBytes, contentTypesBytes,
+      sharedStrings: sharedName && zip.hasPart(sharedName) ? this.readSharedStrings(zip.readPart(sharedName)) : [],
+    };
+    this.initialSheets = sheets.map(sheet => ({ ...sheet, readOnly: sheet.readOnly || this.hasPivotRelationship(sheet.partName) }));
+    this.preservedFeatures = this.findPreservedFeatures(workbookXml, sheets);
+  }
+
+  encodeXml(xml: string, original: Uint8Array): Uint8Array {
+    return this.textCodec.encode(xml, original);
+  }
+
+  writeWorkbook(sheets: readonly OoxmlSheetInfo[]): Uint8Array {
+    const container = this.container(this.parts.workbookXml, 'sheets');
+
+    if (!container) throw new Error('Workbook is missing its sheets element');
+    const tags = sheets.map(sheet => {
+      if (sheet.isNew) return `<sheet name="${ StreamingXmlTokenizer.escapeAttribute(sheet.name) }" sheetId="${ StreamingXmlTokenizer.escapeAttribute(sheet.sheetId) }" r:id="${ StreamingXmlTokenizer.escapeAttribute(sheet.relationshipId) }"/>`;
+
+      return this.setAttribute(sheet.originalTag, 'name', sheet.name);
+    });
+    const xml = `${ this.parts.workbookXml.slice(0, container.openEnd) }${ tags.join('') }${ this.parts.workbookXml.slice(container.closeStart) }`;
+
+    return this.encodeXml(xml, this.parts.workbookBytes);
+  }
+
+  writeRelationships(sheets: readonly OoxmlSheetInfo[]): Uint8Array {
+    const oldIds = new Set(this.initialSheets.map(sheet => sheet.relationshipId));
+    const retainedIds = new Set(sheets.map(sheet => sheet.relationshipId));
+    const removedIds = new Set([...oldIds].filter(id => !retainedIds.has(id)));
+    const additions = sheets.filter(sheet => sheet.isNew).map(sheet =>
+      `<Relationship Id="${ StreamingXmlTokenizer.escapeAttribute(sheet.relationshipId) }" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${ StreamingXmlTokenizer.escapeAttribute(sheet.partName.slice('xl/'.length)) }"/>`).join('');
+    const patches: Array<{ start: number; end: number; replacement: string }> = [];
+    const tokenizer = new StreamingXmlTokenizer(this.parts.relationshipsXml);
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && token.localName === 'Relationship' && removedIds.has(token.attributes.Id ?? '')) patches.push({ start: token.start, end: token.end, replacement: '' });
+    }
+    const xml = this.applyPatches(this.parts.relationshipsXml, patches);
+    const container = this.container(xml, 'Relationships');
+
+    if (additions && container) {
+      const withAdditions = `${ xml.slice(0, container.closeStart) }${ additions }${ xml.slice(container.closeStart) }`;
+
+      return this.encodeXml(withAdditions, this.parts.relationshipsBytes);
+    }
+
+    return this.encodeXml(xml, this.parts.relationshipsBytes);
+  }
+
+  writeContentTypes(sheets: readonly OoxmlSheetInfo[]): Uint8Array {
+    const oldParts = new Set(this.initialSheets.map(sheet => `/${ sheet.partName }`));
+    const retainedParts = new Set(sheets.map(sheet => `/${ sheet.partName }`));
+    const removedParts = new Set([...oldParts].filter(part => !retainedParts.has(part)));
+    const additions = sheets.filter(sheet => sheet.isNew).map(sheet =>
+      `<Override PartName="/${ StreamingXmlTokenizer.escapeAttribute(sheet.partName) }" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('');
+    const patches: Array<{ start: number; end: number; replacement: string }> = [];
+    const tokenizer = new StreamingXmlTokenizer(this.parts.contentTypesXml);
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && token.localName === 'Override' && removedParts.has(token.attributes.PartName ?? '')) patches.push({ start: token.start, end: token.end, replacement: '' });
+    }
+    const xml = this.applyPatches(this.parts.contentTypesXml, patches);
+    const container = this.container(xml, 'Types');
+
+    if (additions && container) {
+      const withAdditions = `${ xml.slice(0, container.closeStart) }${ additions }${ xml.slice(container.closeStart) }`;
+
+      return this.encodeXml(withAdditions, this.parts.contentTypesBytes);
+    }
+
+    return this.encodeXml(xml, this.parts.contentTypesBytes);
+  }
+
+  relationshipTarget(partName: string): string {
+    const path = partName.split('/');
+    const base = path.pop() ?? '';
+
+    return `${ path.join('/') }/_rels/${ base }.rels`;
+  }
+
+  resolvePart(basePart: string, target: string): string {
+    const path = target.startsWith('/') ? [] : basePart.split('/').slice(0, -1);
+    const pieces = (target.startsWith('/') ? target.slice(1) : target).split('/');
+
+    for (const piece of pieces) {
+      if (!piece || piece === '.') continue;
+      if (piece === '..') path.pop();
+      else path.push(piece);
+    }
+
+    return path.join('/');
+  }
+
+  hasPackageReferenceToSheet(name: string): boolean {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`(?:'${ escaped.replace(/'/g, "''") }'|${ escaped })!`, 'i');
+    const parts = this.zip.partNames.filter(part => /\.(?:xml|rels)$/i.test(part));
+
+    for (const part of parts) {
+      try {
+        if (pattern.test(this.textCodec.decode(this.zip.readPart(part)))) return true;
+      } catch {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private relationships(xml: string): Map<string, { target: string; type: string }> {
+    const output = new Map<string, { target: string; type: string }>();
+    const tokenizer = new StreamingXmlTokenizer(xml);
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind !== 'start' || token.localName !== 'Relationship') continue;
+      const id = token.attributes.Id;
+      const target = token.attributes.Target;
+      const type = token.attributes.Type;
+
+      if (id && target && type) output.set(id, { target, type });
+    }
+
+    return output;
+  }
+
+  private sheets(xml: string, relationships: Map<string, { target: string; type: string }>): OoxmlSheetInfo[] {
+    const output: OoxmlSheetInfo[] = [];
+    const tokenizer = new StreamingXmlTokenizer(xml);
+    let inSheets = false;
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && token.localName === 'sheets') inSheets = true;
+      if (token.kind === 'end' && token.localName === 'sheets') inSheets = false;
+      if (!inSheets || token.kind !== 'start' || token.localName !== 'sheet') continue;
+      const name = token.attributes.name;
+      const sheetId = token.attributes.sheetId;
+      const relationshipId = Object.entries(token.attributes).find(([key]) => key === 'r:id' || key.endsWith(':id'))?.[1];
+      const relation = relationshipId ? relationships.get(relationshipId) : undefined;
+
+      if (!name || !sheetId || !relationshipId || !relation) throw new Error('Workbook sheet has a missing relationship');
+      if (!relation.type.endsWith('/worksheet') && !relation.type.endsWith('/chartsheet')) throw new Error(`Unsupported workbook sheet relation for ${ name }`);
+      const partName = this.resolvePart('xl/workbook.xml', relation.target);
+
+      if (!this.zip.hasPart(partName)) throw new Error(`Workbook sheet part is missing: ${ partName }`);
+      output.push({
+        id: sheetId, name, sheetId, relationshipId, partName,
+        hidden: token.attributes.state === 'hidden' || token.attributes.state === 'veryHidden',
+        readOnly: relation.type.endsWith('/chartsheet'), originalTag: token.raw, isNew: false,
+      });
+    }
+
+    if (!output.length) throw new Error('OOXML workbook contains no sheets');
+
+    return output;
+  }
+
+  private readSharedStrings(bytes: Uint8Array): string[] {
+    const xml = this.textCodec.decode(bytes);
+    const tokenizer = new StreamingXmlTokenizer(xml);
+    const strings: string[] = [];
+    let current: string[] | null = null;
+    let inText = false;
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && token.localName === 'si') current = [];
+      else if (token.kind === 'end' && token.localName === 'si') {
+        if (current) strings.push(current.join(''));
+        current = null;
+      } else if (current && token.kind === 'start' && token.localName === 't') inText = true;
+      else if (current && token.kind === 'end' && token.localName === 't') inText = false;
+      else if (current && inText && token.kind === 'text') current.push(StreamingXmlTokenizer.decodeEntities(token.raw));
+    }
+
+    return strings;
+  }
+
+  private hasPivotRelationship(sheetPart: string): boolean {
+    const relationshipPart = this.relationshipTarget(sheetPart);
+
+    if (!this.zip.hasPart(relationshipPart)) return false;
+    const xml = this.textCodec.decode(this.zip.readPart(relationshipPart));
+    const tokenizer = new StreamingXmlTokenizer(xml);
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && token.localName === 'Relationship' && token.attributes.Type?.includes('/pivotTable')) return true;
+    }
+
+    return false;
+  }
+
+  private findPreservedFeatures(workbookXml: string, sheets: readonly OoxmlSheetInfo[]): Array<{ kind: string; sheet: string | null; detail: string }> {
+    const found: Array<{ kind: string; sheet: string | null; detail: string }> = [];
+    const known: Array<[RegExp, string]> = [
+      [/^xl\/vbaProject\.bin$/i, 'macros'], [/^xl\/pivotTables\//i, 'pivot'], [/^xl\/charts\//i, 'chart'],
+      [/^xl\/drawings\//i, 'drawing'], [/^xl\/tables\//i, 'table'], [/^xl\/slicers\//i, 'slicer'],
+      [/^xl\/externalLinks\//i, 'external-link'], [/^xl\/customXml\//i, 'custom-xml'],
+      [/^xl\/threadedComments\//i, 'threaded-comment'], [/^xl\/comments(?:\/|[^/]+\.xml$)/i, 'comment'],
+      [/^xl\/vbaProjectSignature\.bin$/i, 'signature'],
+    ];
+
+    for (const partName of this.zip.partNames) {
+      for (const [pattern, kind] of known) if (pattern.test(partName)) found.push({ kind, sheet: null, detail: partName });
+    }
+    if (/<(?:\w+:)?definedName\b/i.test(workbookXml)) found.push({ kind: 'defined-name', sheet: null, detail: 'xl/workbook.xml' });
+    for (const sheet of sheets) {
+      const xml = this.textCodec.decode(this.zip.readPart(sheet.partName));
+
+      for (const [element, kind] of [['conditionalFormatting', 'conditional-format'], ['dataValidation', 'data-validation']] as const) {
+        if (new RegExp(`<(?:(?:\\w+):)?${ element }\\b`, 'i').test(xml)) found.push({ kind, sheet: sheet.name, detail: sheet.partName });
+      }
+    }
+
+    return found;
+  }
+
+  private container(xml: string, localName: string): { openEnd: number; closeStart: number } | null {
+    const tokenizer = new StreamingXmlTokenizer(xml);
+    let opened: number | null = null;
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && token.localName === localName && !token.selfClosing) opened = token.end;
+      else if (token.kind === 'end' && token.localName === localName && opened !== null) return { openEnd: opened, closeStart: token.start };
+    }
+
+    return null;
+  }
+
+  private setAttribute(tag: string, name: string, value: string): string {
+    const escaped = StreamingXmlTokenizer.escapeAttribute(value);
+    const pattern = new RegExp(`(\\s${ name }\\s*=\\s*)([\"'])(.*?)\\2`);
+
+    if (pattern.test(tag)) return tag.replace(pattern, `$1"${ escaped }"`);
+    const close = /\s*\/?>$/.exec(tag)?.[0] ?? '>';
+
+    return `${ tag.slice(0, -close.length) } ${ name }="${ escaped }"${ close }`;
+  }
+
+  private applyPatches(xml: string, patches: Array<{ start: number; end: number; replacement: string }>): string {
+    let output = xml;
+
+    for (const patch of patches.sort((left, right) => right.start - left.start)) output = `${ output.slice(0, patch.start) }${ patch.replacement }${ output.slice(patch.end) }`;
+
+    return output;
+  }
+}

@@ -83,7 +83,7 @@ export type SpreadsheetEdit =
   | { op: 'insert-rows' | 'delete-rows'; sheetId: string; index: number; count: number }
   | { op: 'insert-cols' | 'delete-cols'; sheetId: string; index: number; count: number }
   | { op: 'sort-rows'; sheetId: string; range: CellRange; /** New order of the range's rows, as old row indexes. */ order: number[] }
-  | { op: 'add-sheet'; name: string; index: number }
+  | { op: 'add-sheet'; name: string; index: number; /** Caller-selected stable OOXML sheetId when adding a sheet. */ sheetId?: string }
   | { op: 'delete-sheet'; sheetId: string }
   | { op: 'rename-sheet'; sheetId: string; name: string }
   | { op: 'move-sheet'; sheetId: string; index: number }
@@ -141,12 +141,16 @@ export interface SpreadsheetDocument extends SpreadsheetWorkbookView {
   apply(edits: readonly SpreadsheetEdit[]): SpreadsheetBlockedEdit[];
   /** Produce file bytes. No edits applied => the original bytes, unchanged: true. */
   save(): SpreadsheetSaveResult;
+  /** Rebuild this document from its original bytes and the first editCount entries in its log. */
+  revertTo?(editCount: number): void;
 }
 
 /** One codec per format family (CSV, OOXML). */
 export interface SpreadsheetCodec {
   readonly formats: readonly SpreadsheetFormat[];
   open(bytes: Uint8Array, fileName: string): SpreadsheetOpenResult;
+  /** Rebase unsaved edits onto a newer source file; unsupported by codecs that omit it. */
+  reopen?(newBytes: Uint8Array, edits: readonly SpreadsheetEdit[]): { document: SpreadsheetDocument; blocked: SpreadsheetBlockedEdit[] };
   /** New empty file (B1). xlsm is never created new. */
   create(format: Exclude<SpreadsheetFormat, 'xlsm'>): Uint8Array;
 }
