@@ -14,7 +14,8 @@ import { OoxmlFormulaDependency } from './OoxmlFormulaDependency';
 import { OoxmlChartPackage } from './OoxmlChartPackage';
 import { OoxmlSpreadsheetPackageSaver } from './OoxmlSpreadsheetPackageSaver';
 import { OoxmlStylesPart } from './OoxmlStylesPart';
-import { OoxmlWorkbookIndex, type OoxmlSheetInfo } from './OoxmlWorkbookIndex';
+import { OoxmlWorkbookIndex, type OoxmlDefinedName, type OoxmlSheetInfo } from './OoxmlWorkbookIndex';
+import type { OoxmlTableDefinition } from './OoxmlTablePart';
 import { OoxmlFormulaReferenceMapper, type OoxmlStructuralEdit } from './OoxmlFormulaReferenceMapper';
 import { OoxmlWorksheetPart } from './OoxmlWorksheetPart';
 import { OoxmlZipWriter } from './OoxmlZipWriter';
@@ -39,6 +40,11 @@ export interface OoxmlDocumentState {
   charts: SpreadsheetChart[];
   addedCharts: SpreadsheetChart[];
   fullCalcOnLoadRequired: boolean;
+}
+
+export interface OoxmlFormulaWorkbookMetadata {
+  definedNames:readonly OoxmlDefinedName[];
+  tables:readonly OoxmlTableDefinition[];
 }
 
 /** Workbook facade backed by immutable source bytes and a replayable ordered edit log. */
@@ -114,6 +120,10 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
   get charts(): readonly SpreadsheetChart[] {
     return this.state.charts.map(chart => this.copyChart(chart));
+  }
+
+  getFormulaWorkbookMetadata():OoxmlFormulaWorkbookMetadata {
+    return { definedNames:this.index.definedNames, tables:this.index.tables };
   }
 
   get edits(): readonly SpreadsheetEdit[] {
@@ -273,7 +283,9 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
         && current.formulaSharedIndex === undefined) return this.block(edit, 'Only a formula cell can receive an evaluated result');
       if (current.formulaRepresentation) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
       if (this.sameValue(current.value, edit.value) && Boolean(current.unevaluated) === (edit.unevaluated ?? false)) return { changed: false };
-      if (!this.dependencies.isDownstreamOfEdit(state, sheet, edit.address, prior)) return this.block(edit, 'Formula result is not downstream of an edit in this session');
+      if (!this.dependencies.isDownstreamOfEdit(state, sheet, edit.address, prior, this.index.definedNames, this.index.tables)) {
+        return this.block(edit, 'Formula result is not downstream of an edit in this session');
+      }
       sheet.overrides.set(sheet.part.cellKey(edit.address), {
         ...current,
         value:this.copyValue(edit.value),
