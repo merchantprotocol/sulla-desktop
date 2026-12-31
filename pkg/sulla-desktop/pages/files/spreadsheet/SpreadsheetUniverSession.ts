@@ -18,6 +18,12 @@ import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetCh
 
 type UniverWorkbook = ReturnType<ReturnType<typeof createUniver>['univerAPI']['createWorkbook']>;
 
+export interface SpreadsheetGridViewportSnapshot {
+  activeSheetId:string;
+  selection?:{ startRow:number; startColumn:number; endRow:number; endColumn:number };
+  scrollPositions:readonly { childPath:readonly number[]; top:number; left:number }[];
+}
+
 /** Owns one Univer grid and projects cell edits into the byte-preserving document. */
 export class SpreadsheetUniverSession {
   private readonly univer:ReturnType<typeof createUniver>['univer'];
@@ -29,7 +35,7 @@ export class SpreadsheetUniverSession {
   private disposed = false;
 
   constructor(
-    container:HTMLElement,
+    private readonly container:HTMLElement,
     document:SpreadsheetDocument,
     fileName:string,
     private readonly applyEdits:(edits:readonly SpreadsheetEdit[]) => boolean,
@@ -58,6 +64,51 @@ export class SpreadsheetUniverSession {
     if (!sheet) return false;
     this.workbook.setActiveSheet(sheet);
     return true;
+  }
+
+  hasUncommittedEdit():boolean {
+    const active = this.container.ownerDocument.activeElement;
+
+    return Boolean(active && this.container.contains(active) && active.matches('input, textarea, [contenteditable="true"]'));
+  }
+
+  captureViewport():SpreadsheetGridViewportSnapshot {
+    const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+    const bounds = selected?.getRange();
+
+    return {
+      activeSheetId:this.workbook.getActiveSheet().getSheetId(),
+      ...(bounds ? { selection:{
+        startRow:bounds.startRow,
+        startColumn:bounds.startColumn,
+        endRow:bounds.endRow,
+        endColumn:bounds.endColumn,
+      } } : {}),
+      scrollPositions:this.captureScrollPositions(),
+    };
+  }
+
+  restoreViewport(snapshot:SpreadsheetGridViewportSnapshot, fallbackSheetId:string):void {
+    if (this.disposed) return;
+    const activeSheetId = this.activateSheet(snapshot.activeSheetId) ? snapshot.activeSheetId : fallbackSheetId;
+
+    if (activeSheetId !== snapshot.activeSheetId) this.activateSheet(activeSheetId);
+    if (snapshot.selection) {
+      try {
+        const selection = this.workbook.getActiveSheet().getRange(
+          snapshot.selection.startRow,
+          snapshot.selection.startColumn,
+          Math.max(1, snapshot.selection.endRow - snapshot.selection.startRow + 1),
+          Math.max(1, snapshot.selection.endColumn - snapshot.selection.startColumn + 1),
+        ) as unknown as { activate?:() => void };
+
+        selection.activate?.();
+      }
+      catch {
+        // The selected cell can disappear when the remote edit removes a row or column.
+      }
+    }
+    this.restoreScrollPositions(snapshot.scrollPositions);
   }
 
   applyStyle(style:SpreadsheetStylePatch):boolean {
@@ -208,6 +259,45 @@ export class SpreadsheetUniverSession {
 
   private errorMessage(error:unknown):string {
     return error instanceof Error ? error.message : String(error);
+  }
+
+  private captureScrollPositions():SpreadsheetGridViewportSnapshot['scrollPositions'] {
+    const positions: { childPath:number[]; top:number; left:number }[] = [];
+    const elements = [this.container, ...Array.from(this.container.querySelectorAll<HTMLElement>('*'))];
+
+    for (const element of elements) {
+      if (!element.scrollTop && !element.scrollLeft) continue;
+      const childPath:number[] = [];
+      let current:HTMLElement = element;
+
+      while (current !== this.container) {
+        const parent = current.parentElement;
+        if (!parent) break;
+        childPath.unshift(Array.prototype.indexOf.call(parent.children, current) as number);
+        current = parent;
+      }
+      if (current === this.container) positions.push({ childPath, top:element.scrollTop, left:element.scrollLeft });
+    }
+    return positions;
+  }
+
+  private restoreScrollPositions(positions:SpreadsheetGridViewportSnapshot['scrollPositions']):void {
+    for (const position of positions) {
+      let target = this.container;
+      let valid = true;
+
+      for (const childIndex of position.childPath) {
+        const child = target.children.item(childIndex);
+        if (!(child instanceof HTMLElement)) {
+          valid = false;
+          break;
+        }
+        target = child;
+      }
+      if (!valid) continue;
+      target.scrollTop = position.top;
+      target.scrollLeft = position.left;
+    }
   }
 
   private changeStructure(operation:'insert-rows' | 'delete-rows' | 'insert-cols' | 'delete-cols'):boolean {
