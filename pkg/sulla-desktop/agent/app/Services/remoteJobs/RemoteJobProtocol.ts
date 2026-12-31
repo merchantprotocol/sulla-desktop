@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { createHash } from 'node:crypto';
+
 export type RemoteJobMessageType =
   | 'job.spawn' | 'job.accepted' | 'job.rejected' | 'job.state' | 'job.checkin'
   | 'job.message' | 'job.stop' | 'job.stopped' | 'job.result' | 'job.tick' | 'job.sync';
@@ -27,6 +29,7 @@ export type RemoteJobBody = RemoteJobSpawnBody | RemoteJobAcceptedBody | RemoteJ
 /** Versioned, closed-set validator for the jobs-channel wire protocol. */
 export class RemoteJobProtocol {
   static readonly VERSION = 1 as const;
+  private static readonly RESULT_ID_NAMESPACE = '6ba7b8109dad11d180b400c04fd430c8';
   static readonly MESSAGE_TYPES: readonly RemoteJobMessageType[] = [
     'job.spawn', 'job.accepted', 'job.rejected', 'job.state', 'job.checkin', 'job.message',
     'job.stop', 'job.stopped', 'job.result', 'job.tick', 'job.sync',
@@ -63,7 +66,7 @@ export class RemoteJobProtocol {
       case 'job.stopped': return string('stopId') && (string('remoteJobId') || string('requestId')) && (body.taskIndex === undefined || index('taskIndex'))
         && string('receivedAt') && string('stoppedAt') && typeof body.partial === 'boolean' ? body as unknown as RemoteJobStoppedBody : undefined;
       case 'job.result': return string('remoteJobId') && index('taskIndex') && string('status') && typeof body.summary === 'string' && string('returnedAt')
-        && (body.part === undefined || (RemoteJobProtocol.isRecord(body.part) && indexValue(body.part.index) && indexValue(body.part.count) && Number(body.part.count) > 0 && Number(body.part.index) < Number(body.part.count)))
+        && (body.part === undefined || (RemoteJobProtocol.isRecord(body.part) && RemoteJobProtocol.indexValue(body.part.index) && RemoteJobProtocol.indexValue(body.part.count) && Number(body.part.count) > 0 && Number(body.part.index) < Number(body.part.count)))
         ? body as unknown as RemoteJobResultBody : undefined;
       case 'job.tick': return string('remoteJobId') && index('taskIndex') && string('lastActivityAt') ? body as unknown as RemoteJobTickBody : undefined;
       case 'job.sync': return string('requestId') && string('remoteJobId') && string('parentDeviceId') && string('parentJobId') && index('parentTaskIndex')
@@ -73,6 +76,20 @@ export class RemoteJobProtocol {
   }
 
   static validate(type: string, value: unknown): value is RemoteJobBody { return RemoteJobProtocol.parse(type, value) !== undefined; }
+
+  /** Stable UUIDv5-style link id, distinct for each part of a chunked result. */
+  static resultEnvelopeId(body: RemoteJobResultBody): string {
+    const name = JSON.stringify([body.remoteJobId, body.taskIndex, 'result', body.part?.index ?? null]);
+    const bytes = createHash('sha1')
+      .update(Buffer.from(RemoteJobProtocol.RESULT_ID_NAMESPACE, 'hex'))
+      .update(name, 'utf8')
+      .digest()
+      .subarray(0, 16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = bytes.toString('hex');
+    return `${ hex.slice(0, 8) }-${ hex.slice(8, 12) }-${ hex.slice(12, 16) }-${ hex.slice(16, 20) }-${ hex.slice(20, 32) }`;
+  }
 
   private static isRecord(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value); }
   private static hasStrings(value: Record<string, unknown>, keys: string[]): boolean { return keys.every(key => typeof value[key] === 'string' && (value[key] as string).length > 0); }

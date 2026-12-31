@@ -15,8 +15,9 @@ export class RemoteJobInboxProcessor {
   private started = false;
   private urgentDrain?: Promise<void>;
   private normalDrain?: Promise<void>;
-  private urgentRerun = false;
-  private normalRerun = false;
+  private urgentDirty = false;
+  private normalDirty = false;
+  private readonly launchingPeers = new Set<string>();
 
   constructor(
     private readonly inbox: Pick<RemoteJobInboxRepository, 'nextPerPeer' | 'findResultParts' | 'markProcessed' | 'markProcessedMany' | 'markFailed' | 'markFailedMany'> = new RemoteJobInboxRepository(),
@@ -30,48 +31,40 @@ export class RemoteJobInboxProcessor {
   }
 
   start(): void { this.started = true; this.wake(); }
-  stop(): void { this.started = false; this.urgentRerun = false; this.normalRerun = false; }
+  stop(): void { this.started = false; }
 
   /** Fire-and-forget by design: link handlers only persist inbox rows and never run launches. */
   wake(): void {
     if (!this.started) return;
-    if (this.urgentDrain) this.urgentRerun = true;
-    else this.startUrgentDrain();
-    if (this.normalDrain) this.normalRerun = true;
-    else this.startNormalDrain();
+    this.urgentDirty = true;
+    this.normalDirty = true;
+    this.ensureDrain(true);
+    this.ensureDrain(false);
   }
 
-  private startUrgentDrain(): void {
-    const drain = this.drain(true);
-    this.urgentDrain = drain.finally(() => {
-      this.urgentDrain = undefined;
-      if (this.started && this.urgentRerun) {
-        this.urgentRerun = false;
-        this.startUrgentDrain();
-      }
-    });
-  }
-
-  private startNormalDrain(): void {
-    const urgent = this.urgentDrain;
-    const drain = (async() => {
-      if (urgent) await urgent;
-      while (this.urgentDrain) await this.urgentDrain;
-      if (this.started) await this.drain(false);
-    })();
-    this.normalDrain = drain.finally(() => {
+  private ensureDrain(urgent: boolean): void {
+    if (urgent) {
+      if (this.urgentDrain) return;
+      this.urgentDrain = this.drain(true).finally(() => {
+        this.urgentDrain = undefined;
+        if (this.started && this.urgentDirty) this.ensureDrain(true);
+      });
+      return;
+    }
+    if (this.normalDrain) return;
+    this.normalDrain = this.drain(false).finally(() => {
       this.normalDrain = undefined;
-      if (this.started && this.normalRerun) {
-        this.normalRerun = false;
-        this.startNormalDrain();
-      }
+      if (this.started && this.normalDirty) this.ensureDrain(false);
     });
   }
 
   private async drain(urgent: boolean): Promise<void> {
     const blockedPeers = new Set<string>();
     while (this.started) {
-      const rows = await this.inbox.nextPerPeer(urgent, [...blockedPeers]);
+      if (urgent) this.urgentDirty = false;
+      else this.normalDirty = false;
+      const excludedPeers = urgent ? [...blockedPeers] : [...blockedPeers, ...this.launchingPeers];
+      const rows = await this.inbox.nextPerPeer(urgent, excludedPeers);
       if (!rows.length) return;
       let succeeded = false;
       for (const row of rows) {
@@ -89,6 +82,12 @@ export class RemoteJobInboxProcessor {
             if (!body) throw new Error(`Incomplete remote-job result payload for ${ partial.remoteJobId }#${ partial.taskIndex }.`);
             record = { ...row, body };
           }
+          if (row.type === 'job.spawn') {
+            this.launchingPeers.add(row.peerDeviceId);
+            void this.dispatchSpawn(handler, record, relatedIds).catch(() => this.launchingPeers.delete(row.peerDeviceId));
+            succeeded = true;
+            continue;
+          }
           await handler(record);
           await this.inbox.markProcessedMany(relatedIds);
           succeeded = true;
@@ -100,5 +99,20 @@ export class RemoteJobInboxProcessor {
       }
       if (!succeeded) return;
     }
+  }
+
+  private async dispatchSpawn(handler: RemoteJobInboxHandler, record: RemoteJobInboxRecord, envelopeIds: readonly string[]): Promise<void> {
+    let processed = false;
+    try {
+      await handler(record);
+      await this.inbox.markProcessedMany(envelopeIds);
+      processed = true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await this.inbox.markFailedMany(envelopeIds, message);
+    } finally {
+      this.launchingPeers.delete(record.peerDeviceId);
+    }
+    if (processed) this.wake();
   }
 }

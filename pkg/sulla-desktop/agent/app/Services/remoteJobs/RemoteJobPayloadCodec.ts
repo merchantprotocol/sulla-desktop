@@ -5,8 +5,9 @@
 
 import { RemoteJobProtocol, type RemoteJobBody, type RemoteJobMessageType, type RemoteJobResultBody } from './RemoteJobProtocol';
 
-export interface EncodedRemoteJobPayload { type: RemoteJobMessageType; body: RemoteJobBody }
-interface ChunkOutput { __remoteJobPayloadChunk: true; encoding: 'base64-json'; field: 'output' | 'result'; data: string }
+/** `id` is a stable link-envelope id for result messages; forward it as `MacLink.send`'s id option. */
+export interface EncodedRemoteJobPayload { type: RemoteJobMessageType; body: RemoteJobBody; id?: string }
+interface ChunkOutput { __remoteJobPayloadChunk: true; encoding: 'utf8-json'; field: 'output' | 'result'; data: string }
 
 /** Allowlist wire encoder and bounded result chunk codec; no caller object is sent verbatim. */
 export class RemoteJobPayloadCodec {
@@ -16,22 +17,25 @@ export class RemoteJobPayloadCodec {
     const parsed = RemoteJobProtocol.parse(type, input);
     if (!parsed) throw new TypeError(`Invalid ${ type } remote-job payload.`);
     const body = this.allowlisted(type, parsed);
-    if (this.byteLength(body) <= RemoteJobPayloadCodec.MAX_PART_BYTES) return [{ type, body }];
+    if (this.byteLength(body) <= RemoteJobPayloadCodec.MAX_PART_BYTES) {
+      return [type === 'job.result'
+        ? { type, body, id: RemoteJobProtocol.resultEnvelopeId(body as RemoteJobResultBody) }
+        : { type, body }];
+    }
     if (type !== 'job.result') throw new RangeError(`${ type } payload exceeds the remote-job message limit.`);
     const result = body as RemoteJobResultBody;
     const field = result.output !== undefined ? 'output' : 'result';
-    const raw = Buffer.from(JSON.stringify(result[field] ?? null), 'utf8').toString('base64');
-    const chunkSize = Math.floor(RemoteJobPayloadCodec.MAX_PART_BYTES * 0.72 / 4) * 4;
-    const chunks = raw.match(new RegExp(`[\\s\\S]{1,${ chunkSize }}`, 'g')) ?? [''];
-    return chunks.map((data, index) => ({
-      type,
-      body: {
+    const raw = JSON.stringify(result[field] ?? null) ?? 'null';
+    const chunks = this.chunkText(raw, Math.floor(RemoteJobPayloadCodec.MAX_PART_BYTES * 0.72));
+    return chunks.map((data, index) => {
+      const chunkBody: RemoteJobResultBody = {
         ...result,
         result: undefined,
-        output: { __remoteJobPayloadChunk: true, encoding: 'base64-json', field, data } as ChunkOutput,
+        output: { __remoteJobPayloadChunk: true, encoding: 'utf8-json', field, data } as ChunkOutput,
         part: { index, count: chunks.length },
-      },
-    }));
+      };
+      return { type, body: chunkBody, id: RemoteJobProtocol.resultEnvelopeId(chunkBody) };
+    });
   }
 
   /** Returns undefined until all parts arrive; validates common metadata before joining. */
@@ -44,7 +48,7 @@ export class RemoteJobPayloadCodec {
     if (ordered.some((part, index) => !('part' in part) || part.part?.index !== index || part.part.count !== parts.length || !this.isChunked(part))) return undefined;
     const chunks = ordered.map(part => ((part as RemoteJobResultBody).output as ChunkOutput).data);
     try {
-      const output: unknown = JSON.parse(Buffer.from(chunks.join(''), 'base64').toString('utf8'));
+      const output: unknown = JSON.parse(chunks.join(''));
       const marker = (first as RemoteJobResultBody).output as ChunkOutput;
       const restored: RemoteJobResultBody = { ...(first as RemoteJobResultBody), [marker.field]: output };
       if (marker.field === 'result') delete restored.output;
@@ -75,10 +79,28 @@ export class RemoteJobPayloadCodec {
   }
 
   private byteLength(value: unknown): number { return Buffer.byteLength(JSON.stringify(value), 'utf8'); }
+  private chunkText(value: string, maxBytes: number): string[] {
+    const chunks: string[] = [];
+    let current = '';
+    let currentBytes = 0;
+    for (const character of value) {
+      const characterBytes = Buffer.byteLength(character, 'utf8');
+      if (currentBytes + characterBytes > maxBytes && current) {
+        chunks.push(current);
+        current = '';
+        currentBytes = 0;
+      }
+      current += character;
+      currentBytes += characterBytes;
+    }
+    if (current || chunks.length === 0) chunks.push(current);
+    return chunks;
+  }
+
   private isChunked(body: RemoteJobBody): boolean {
     if (!('output' in body) || !body.output || typeof body.output !== 'object') return false;
     const value = body.output as Partial<ChunkOutput>;
-    return value.__remoteJobPayloadChunk === true && value.encoding === 'base64-json'
+    return value.__remoteJobPayloadChunk === true && value.encoding === 'utf8-json'
       && (value.field === 'output' || value.field === 'result') && typeof value.data === 'string';
   }
 }

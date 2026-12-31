@@ -21,12 +21,12 @@ export class RemoteJobInboxRepository {
       VALUES ($1,$2,$3,$4,$5::jsonb,to_timestamp($6 / 1000.0))
       ON CONFLICT (envelope_id) DO NOTHING RETURNING envelope_id
     `, [input.envelopeId, input.peerDeviceId, input.sequence, input.type, JSON.stringify(input.body), input.receivedAt]);
-    return inserted.rows.length > 0;
+    return inserted.length > 0;
   }
 
   /** The first unprocessed envelope from each peer, so one bad peer cannot block others. */
   async nextPerPeer(urgent: boolean, excludedPeers: readonly string[] = []): Promise<RemoteJobInboxRecord[]> {
-    const result = await this.client.query<InboxRow>(`
+    const rows = await this.client.query<InboxRow>(`
       SELECT envelope_id, peer_device_id, sequence_no, type, body, received_at, attempts
       FROM (
         SELECT inbox.*, row_number() OVER (PARTITION BY peer_device_id ORDER BY sequence_no, received_at, envelope_id) AS peer_order
@@ -37,7 +37,7 @@ export class RemoteJobInboxRepository {
       WHERE peer_order = 1
       ORDER BY peer_device_id
     `, [urgent, [...excludedPeers]]);
-    return result.rows.map(row => this.toRecord(row));
+    return rows.map(row => this.toRecord(row));
   }
 
   async markProcessed(envelopeId: string): Promise<void> {
@@ -45,14 +45,14 @@ export class RemoteJobInboxRepository {
   }
 
   async findResultParts(peerDeviceId: string, remoteJobId: string, taskIndex: number): Promise<RemoteJobInboxRecord[]> {
-    const result = await this.client.query<InboxRow>(`
+    const rows = await this.client.query<InboxRow>(`
       SELECT envelope_id, peer_device_id, sequence_no, type, body, received_at, attempts
       FROM remote_job_inbox
       WHERE peer_device_id = $1 AND type = 'job.result' AND processed_at IS NULL
         AND body->>'remoteJobId' = $2 AND (body->>'taskIndex')::integer = $3
       ORDER BY (body->'part'->>'index')::integer, sequence_no
     `, [peerDeviceId, remoteJobId, taskIndex]);
-    return result.rows.map(row => this.toRecord(row));
+    return rows.map(row => this.toRecord(row));
   }
 
   async markProcessedMany(envelopeIds: readonly string[]): Promise<void> {
