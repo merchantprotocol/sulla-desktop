@@ -50,8 +50,8 @@ async function accept(peer: MacLinkPendingPeer): Promise<void> {
     const result = await client.acceptPending(peer.deviceId);
     if (!result.ok) {
       errorText.value = result.reason === 'key-mismatch'
-        ? 'This Mac presented a different key. Accept is disabled until you verify the device identity.'
-        : 'This request is no longer pending. Refresh the Mac list.';
+        ? 'This device presented a different key. Accept is disabled until you verify the device identity.'
+        : 'This request is no longer pending. Refresh the device list.';
       return;
     }
     removePending(peer.deviceId);
@@ -68,7 +68,7 @@ async function reject(peer: MacLinkPendingPeer): Promise<void> {
   try {
     const result = await client.rejectPending(peer.deviceId);
     if (!result.ok) {
-      errorText.value = 'This request is no longer pending. Refresh the Mac list.';
+      errorText.value = 'This request is no longer pending. Refresh the device list.';
       return;
     }
     removePending(peer.deviceId);
@@ -99,15 +99,15 @@ onBeforeUnmount(() => unsubscribers.splice(0).forEach(unsubscribe => unsubscribe
     <div class="mac-access-main">
       <span class="mac-access-icon" aria-hidden="true">⌘</span>
       <div class="mac-access-copy">
-        <strong id="mac-access-title">{{ activePending.displayName }} wants to use this Mac</strong>
-        <span id="mac-access-description">Accepting lets this Mac chat with and run sub-agents here. This Mac will not be able to use theirs.</span>
+        <strong id="mac-access-title">{{ activePending.displayName }} wants to use this device</strong>
+        <span id="mac-access-description">Accepting lets this device chat with and run sub-agents here. This device will not be able to use theirs.</span>
       </div>
     </div>
     <div class="mac-access-fingerprints">
       <div><small>Requester's fingerprint</small><code>{{ activePending.keyFingerprint }}</code></div>
-      <div><small>This Mac's fingerprint</small><code>{{ ownFingerprint || 'Unavailable' }}</code></div>
+      <div><small>This device's fingerprint</small><code>{{ ownFingerprint || 'Unavailable' }}</code></div>
     </div>
-    <p v-if="!ownFingerprint" class="mac-access-error" role="alert">This Mac's fingerprint could not be read, so accepting is disabled.</p>
+    <p v-if="!ownFingerprint" class="mac-access-error" role="alert">This device's fingerprint could not be read, so accepting is disabled.</p>
     <p v-if="errorText" class="mac-access-error" role="alert">{{ errorText }}</p>
     <div class="mac-access-actions">
       <button type="button" :disabled="busyDeviceId === activePending.deviceId" @click="reject(activePending)">Reject</button>
@@ -116,8 +116,8 @@ onBeforeUnmount(() => unsubscribers.splice(0).forEach(unsubscribe => unsubscribe
   </section>
 
   <section v-if="mismatches.length" class="mac-access-mismatch" role="alert">
-    <strong>Mac key mismatch — request refused</strong>
-    <p v-for="mismatch in mismatches" :key="mismatch.deviceId">{{ mismatch.displayName }} presented {{ mismatch.presentedFingerprint }}<template v-if="mismatch.expectedFingerprint">; expected {{ mismatch.expectedFingerprint }}</template>. Do not accept this Mac.</p>
+    <strong>Device key mismatch — request refused</strong>
+    <p v-for="mismatch in mismatches" :key="mismatch.deviceId">{{ mismatch.displayName }} presented {{ mismatch.presentedFingerprint }}<template v-if="mismatch.expectedFingerprint">; expected {{ mismatch.expectedFingerprint }}</template>. Do not accept this device.</p>
   </section>
 </template>
 

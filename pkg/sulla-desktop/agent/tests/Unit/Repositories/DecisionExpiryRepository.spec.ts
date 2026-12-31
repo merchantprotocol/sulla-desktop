@@ -85,4 +85,100 @@ describe('DecisionExpiryRepository orphaned worker questions', () => {
       expect(rows[0]).toMatchObject({ status: 'pending', record: { status: 'pending' } });
     }
   });
+
+  it('keeps synthetic top-level chat askers alive in scoped reads and the global sweep', async() => {
+    // risk: consent — a root-chat question or human-action task must not be discarded because its synthetic chat id has no agent_job_tasks row.
+    const now = Date.now();
+    const records = [
+      makeQuestion('scoped-chat-question', 'root-chat-scope', 'sulla-desktop', {
+        requestedBy: { agentId: 'sulla-desktop', jobId: 'chat-root-chat-scope', taskIndex: 0 },
+        payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', askerJobId: 'chat-root-chat-scope', askerTaskIndex: '0' },
+      }),
+      makeQuestion('scoped-chat-task', 'root-chat-scope', 'sulla-desktop', {
+        requestedBy: { agentId: 'sulla-desktop', jobId: 'chat-root-chat-scope', taskIndex: 0 },
+        questions: [{ question: 'Sign in on Mac', task: true, command: 'open settings', options: [{ label: 'Done' }] }],
+        payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', task: true, askerJobId: 'chat-root-chat-scope', askerTaskIndex: '0' },
+      }),
+      makeQuestion('sweep-chat-question', 'root-chat-sweep', 'heartbeat', {
+        requestedBy: { agentId: 'heartbeat', jobId: 'chat-root-chat-sweep', taskIndex: 0 },
+        payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', askerJobId: 'chat-root-chat-sweep', askerTaskIndex: '0' },
+      }),
+      makeQuestion('sweep-chat-task', 'root-chat-sweep', 'heartbeat', {
+        requestedBy: { agentId: 'heartbeat', jobId: 'chat-root-chat-sweep', taskIndex: 0 },
+        questions: [{ question: 'Confirm the local change', task: true, options: [{ label: 'Done' }] }],
+        payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', task: true, askerTaskIndex: '0' },
+      }),
+    ];
+    for (const record of records) await insert(record);
+
+    await expect(repository.expireOpenDecisions('current-session', now, { conversationId: 'root-chat-scope' })).resolves.toEqual([]);
+    await expect(repository.expireOpenDecisions('current-session', now)).resolves.toEqual([]);
+    for (const record of records) {
+      const { rows } = await database.query<{ status: string; record: DecisionRecord }>(
+        'SELECT status,record FROM human_decisions WHERE id=$1', [record.id]);
+      expect(rows[0]).toMatchObject({ status: 'pending', record: { status: 'pending' } });
+    }
+  });
+
+  it('still expires ended and missing delegated askers, and leaves a live delegated task alone', async() => {
+    // risk: liveness — real delegated questions must stop accepting answers when their exact task ends or disappears.
+    const now = Date.now();
+    const ended = makeQuestion('delegated-ended', 'worker-ended-thread', 'codex-sol-worker', {
+      payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', askerJobId: 'agent-job-ended', askerTaskIndex: '2' },
+    });
+    const missing = makeQuestion('delegated-missing', 'worker-missing-thread', 'test-implementer', {
+      requestedBy: { agentId: 'worker', jobId: 'agent-job-missing', taskIndex: 1 },
+      payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', askerJobId: 'agent-job-missing', askerTaskIndex: '1' },
+    });
+    const live = makeQuestion('delegated-live', 'worker-live-thread', 'codex-sol-worker', {
+      payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', askerJobId: 'agent-job-live', askerTaskIndex: '0' },
+    });
+    await database.query('INSERT INTO agent_jobs(job_id,created_at) VALUES($1,$2),($3,$2)', [
+      'agent-job-ended', new Date(now).toISOString(), 'agent-job-live',
+    ]);
+    await database.query('INSERT INTO agent_job_tasks(job_id,task_index,task_status,thread_id) VALUES($1,$2,$3,$4),($5,$6,$7,$8)', [
+      'agent-job-ended', 2, 'completed', 'worker-ended-thread', 'agent-job-live', 0, 'parked', 'worker-live-thread',
+    ]);
+    for (const record of [ended, missing, live]) await insert(record);
+
+    const expired = await repository.expireOpenDecisions('current-session', now);
+    expect(expired.map(record => record.id).sort()).toEqual(['delegated-ended', 'delegated-missing']);
+    expect(expired).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'delegated-ended', expiredReason: 'asker_ended' }),
+      expect.objectContaining({ id: 'delegated-missing', expiredReason: 'asker_ended' }),
+    ]));
+    await expect(repository.expireOpenDecisions('current-session', now, { conversationId: 'worker-live-thread' })).resolves.toEqual([]);
+  });
+
+  it('keeps the 24-hour question policy and publish-approval deadline policy unchanged', async() => {
+    // risk: stale state and consent — old questions age out, while an old Files approval remains governed by its explicit deadline.
+    const now = Date.now();
+    const staleAt = now - 24 * 60 * 60 * 1000 - 1;
+    const staleQuestion = makeQuestion('stale-question', 'thread-stale-question', 'sulla-desktop', {
+      createdAt: staleAt,
+      expiresAt: now + 60_000,
+      payload: { answerRoute: 'inbox', askedVia: 'ask_user_question' },
+    });
+    const staleTask = makeQuestion('stale-task', 'thread-stale-task', 'sulla-desktop', {
+      createdAt: staleAt,
+      expiresAt: now + 60_000,
+      questions: [{ question: 'Complete the task', task: true, options: [{ label: 'Done' }] }],
+      payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', task: true },
+    });
+    const oldPublishApproval = {
+      id: 'old-publish-approval', conversationId: 'thread-old-publish', channel: 'sulla-desktop', kind: 'approval', status: 'pending',
+      title: 'Publish?', createdAt: now - 7 * DecisionExpiryRepository.STALE_QUESTION_MS, expiresAt: now + 60_000,
+      payload: { filesPublishRequestId: 'publish-request-old', askerJobId: 'chat-thread-old-publish', askerTaskIndex: '0' },
+    } as DecisionRecord;
+    for (const record of [staleQuestion, staleTask, oldPublishApproval]) await insert(record);
+
+    const expired = await repository.expireOpenDecisions('current-session', now);
+    expect(expired.map(record => [record.id, record.expiredReason]).sort(([left], [right]) => String(left).localeCompare(String(right)))).toEqual([
+      ['stale-question', 'stale_question'],
+      ['stale-task', 'stale_question'],
+    ]);
+    const { rows } = await database.query<{ status: string; record: DecisionRecord }>(
+      'SELECT status,record FROM human_decisions WHERE id=$1', [oldPublishApproval.id]);
+    expect(rows[0]).toMatchObject({ status: 'pending', record: { status: 'pending' } });
+  });
 });

@@ -52,17 +52,17 @@ export class RemoteSpawnDispatcher {
   async dispatch(task: RemoteSpawnInput, parent: RemoteSpawnParent): Promise<RemoteSpawnDispatchResult> {
     if (!task.targetDevice) throw new Error('targetDevice is required for remote dispatch.');
     const parentThreadId = parent.parentThreadId?.trim();
-    if (!parentThreadId) throw new Error('Cannot launch a remote task without a parent threadId; paired-Mac jobs need a thread for state and results.');
+    if (!parentThreadId) throw new Error('Cannot launch a remote task without a parent threadId; paired-device jobs need a thread for state and results.');
     await this.dependencies.startRemoteJobs();
     const resolution = this.dependencies.devices.resolve(task.targetDevice);
     if (!resolution.ok) throw new Error(resolution.error);
-    if (resolution.device.self) throw new Error('The current Mac is a local target; use the normal hidden spawn path.');
+    if (resolution.device.self) throw new Error('The current device is a local target; use the normal hidden spawn path.');
     const requestId = this.createId();
     const device = resolution.device;
     const link = this.link();
     const pairedPeer = link.peer(device.deviceId);
-    if (!pairedPeer) throw new Error(`Device "${ device.name }" is no longer paired. Use agents/list_paired_macs to refresh the paired Macs.`);
-    if (!pairedPeer.grants.thisMacCanUse) throw new Error(`This Mac has not been granted permission to use ${ device.name } for remote jobs.`);
+    if (!pairedPeer) throw new Error(`Device "${ device.name }" is no longer paired. Use agents/list_paired_devices to refresh the paired devices.`);
+    if (!pairedPeer.grants.thisMacCanUse) throw new Error(`This device has not been granted permission to use ${ device.name } for remote jobs.`);
     const agentId = task.agentId?.trim() || parent.parentAgentId || parent.parentChannel;
     const taskRecord: AgentJobTask = {
       agentId,
@@ -102,7 +102,7 @@ export class RemoteSpawnDispatcher {
       return { job: durableJob, device, requestId };
     } catch (error) {
       const message = (error as { code?: string; message?: string })?.code === 'secret_detected'
-        ? 'Remote spawn was blocked because Mac Link detected sensitive data; no raw retry was attempted.'
+        ? 'Remote spawn was blocked because the device link detected sensitive data; no raw retry was attempted.'
         : `Could not send remote spawn request: ${(error as Error).message}`;
       await this.failMirror(durableJob, message);
       return { job: await this.dependencies.jobs.getJob(job.jobId) ?? durableJob, device, requestId, error: message };

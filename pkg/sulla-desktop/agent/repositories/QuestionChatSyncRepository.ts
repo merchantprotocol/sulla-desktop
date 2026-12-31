@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { DecisionRecord, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
+import { DecisionAskerJobId } from '../../shared/DecisionAskerJobId';
 import type { DecisionQueryClient } from './DecisionAnswerRepository';
 
 export interface SettleQuestionInChatParams {
@@ -47,8 +48,10 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
       FROM jsonb_array_elements(COALESCE(record->'questions', '[]'::jsonb)) q
       WHERE COALESCE(q->>'task', 'false') = 'true'
     )
-    AND NULLIF(COALESCE(record#>>'{payload,askerJobId}', ''), '') IS NULL
-    AND NULLIF(COALESCE(record#>>'{requestedBy,jobId}', ''), '') IS NULL
+    AND (NULLIF(COALESCE(record#>>'{payload,askerJobId}', ''), '') IS NULL
+      OR record#>>'{payload,askerJobId}' LIKE '${ DecisionAskerJobId.TOP_LEVEL_CHAT_JOB_ID_PREFIX }%')
+    AND (NULLIF(COALESCE(record#>>'{requestedBy,jobId}', ''), '') IS NULL
+      OR record#>>'{requestedBy,jobId}' LIKE '${ DecisionAskerJobId.TOP_LEVEL_CHAT_JOB_ID_PREFIX }%')
     AND NOT EXISTS (
       SELECT 1
       FROM jsonb_array_elements(COALESCE(record#>'{route,chain}', '[]'::jsonb)) entry

@@ -76,10 +76,10 @@ export class PendingPeerRequests {
       return { request: this.clone(updated), created: false };
     }
     if (this.requests.filter(item => item.direction === 'incoming' && item.state === 'pending').length >= 64) {
-      throw new Error('Too many pending Mac access requests. Reject or wait for one to expire.');
+      throw new Error('Too many pending device access requests. Reject or wait for one to expire.');
     }
     if (this.requests.length >= PendingPeerRequests.MAX_RECORDS) {
-      throw new Error('Mac access request storage is full. Wait for old requests to expire before retrying.');
+      throw new Error('Device access request storage is full. Wait for old requests to expire before retrying.');
     }
     this.requests.push(this.clone(request));
     this.persist();
@@ -90,10 +90,10 @@ export class PendingPeerRequests {
     this.prune();
     const next = this.requests.filter(item => !(item.direction === 'outgoing' && item.deviceId === request.deviceId));
     if (next.filter(item => item.direction === 'outgoing' && item.state === 'pending').length >= PendingPeerRequests.MAX_OUTGOING) {
-      throw new Error('Too many outgoing Mac access requests are already awaiting acceptance.');
+      throw new Error('Too many outgoing device access requests are already awaiting acceptance.');
     }
     if (next.length >= PendingPeerRequests.MAX_RECORDS) {
-      throw new Error('Mac access request storage is full. Wait for old requests to expire before retrying.');
+      throw new Error('Device access request storage is full. Wait for old requests to expire before retrying.');
     }
     this.requests = next;
     this.requests.push(this.clone(request));
@@ -137,9 +137,9 @@ export class PendingPeerRequests {
     if (!contents) return [];
     let parsed: Partial<PendingPeerRequestsDocument>;
     try { parsed = JSON.parse(contents) as Partial<PendingPeerRequestsDocument> }
-    catch { throw new Error('Pending Mac access requests are unreadable; key acceptance is disabled to avoid losing rejection tombstones.'); }
+    catch { throw new Error('Pending device access requests are unreadable; key acceptance is disabled to avoid losing rejection tombstones.'); }
     if (parsed.version !== 1 || !Array.isArray(parsed.requests) || parsed.requests.length > 256 || !parsed.requests.every(request => this.isValid(request))) {
-      throw new Error('Pending Mac access requests have an unsupported format; key acceptance is disabled to avoid losing rejection tombstones.');
+      throw new Error('Pending device access requests have an unsupported format; key acceptance is disabled to avoid losing rejection tombstones.');
     }
     return parsed.requests.map(request => this.clone(request));
   }

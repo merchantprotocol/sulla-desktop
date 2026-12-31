@@ -22,7 +22,7 @@ type RemoteStopCascadeStore = { cascadeJobs(jobId: string): Promise<AgentJob[]> 
 
 /** Authorizes executor stops at the parent-device link before invoking the existing local stop/wrap-up services. */
 export class RemoteJobStopHandler {
-  static readonly GRANT_WITHDRAWN_REASON = 'The executor Mac withdrew its grant allowing this Mac to use it.';
+  static readonly GRANT_WITHDRAWN_REASON = 'The executor device withdrew its grant allowing this device to use it.';
   private readonly ids = new RemoteJobEnvelopeId();
   private readonly parents = new RemoteParentThreadId();
 
@@ -119,7 +119,7 @@ export class RemoteJobStopHandler {
       v: 1,
       requestId: parsed.requestId,
       code: 'not_granted',
-      message: `This Mac hasn't allowed ${ name } to use it. Allow it in Settings on this Mac.`,
+      message: `This device hasn't allowed ${ name } to use it. Allow it in Settings on this device.`,
     };
     await this.sender.sendTerminalNotice(record.peerDeviceId, 'job.rejected', body, {
       id: this.ids.create(`${ record.peerDeviceId }:${ body.requestId }:rejected:not_granted`),

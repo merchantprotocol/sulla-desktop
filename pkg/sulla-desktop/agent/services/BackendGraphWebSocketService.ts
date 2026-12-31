@@ -79,6 +79,7 @@ import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingMode
 import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxEntryDeliveryOutcome, type AgentInboxRepository, type AgentInboxTarget, type AgentInboxWakeContext, type RemoteA2aStopEnvelope } from './AgentInbox';
 import type { A2aInboundEnvelope, AgentDmScope, RemoteA2aSkipNotice } from '../../shared/conversationServerA2a';
 import { RemoteA2aOriginValidator } from '../../shared/RemoteA2aOriginValidator';
+import { DecisionAskerJobId } from '../../shared/DecisionAskerJobId';
 import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentInboxRepository';
 import { DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
 import { PeerInboxMessageHandler } from './PeerInboxMessageHandler';
@@ -2218,9 +2219,13 @@ export class BackendGraphWebSocketService {
     const decision = await decisionService.find(decisionId);
     if (!decision || decision.kind !== 'question' || decision.channel !== channel || decision.conversationId !== threadId
       || decision.answeredBy?.kind !== 'human' || decision.answerDelivery !== 'queued') return false;
-    const expectedJobId = typeof decision.payload?.askerJobId === 'string' ? decision.payload.askerJobId : undefined;
-    const expectedTaskIndex = Number(decision.payload?.askerTaskIndex);
+    const storedJobId = (typeof decision.payload?.askerJobId === 'string' ? decision.payload.askerJobId : undefined)
+      || (typeof decision.requestedBy?.jobId === 'string' ? decision.requestedBy.jobId : undefined);
+    const topLevelChatAsker = DecisionAskerJobId.isTopLevelChatJobId(storedJobId);
+    const expectedJobId = topLevelChatAsker ? undefined : storedJobId;
+    const expectedTaskIndex = Number(decision.payload?.askerTaskIndex ?? decision.requestedBy?.taskIndex);
     const job = await agentJobProvider.jobs.findByTaskThread(threadId);
+    if (topLevelChatAsker) return !job;
     if (!job) return !expectedJobId;
     if (expectedJobId && job.jobId !== expectedJobId) return false;
     const taskIndex = job.tasks.findIndex(task => task.threadId === threadId);
@@ -2910,13 +2915,13 @@ export class BackendGraphWebSocketService {
     const { createAgentContainerLifecycle } = await import('./AgentContainerLauncher');
     const lifecycle = await createAgentContainerLifecycle({
       kind: delegatedJobId ? 'delegated' : 'chat',
-      jobId: delegatedJobId ? String(delegatedJobId) : `chat-${ threadId }`,
+      jobId: delegatedJobId ? String(delegatedJobId) : DecisionAskerJobId.forTopLevelChat(threadId),
       taskIndex: delegatedJobId ? delegatedTaskIndex! : 0,
       provider,
       model, state, providerCliSnapshot, workspacePath,
       recoverExistingWorkspace,
       evictDuplicateOnResume,
-      legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
+      legacyConversationJobId: delegatedJobId ? DecisionAskerJobId.forTopLevelChat(threadId) : undefined,
       persistenceKey,
       ...(workspace ? { workspace } : {}),
       ...(pinnedWorkspaceMode ? { pinnedWorkspaceMode } : {}),
@@ -2932,7 +2937,7 @@ export class BackendGraphWebSocketService {
         reason:            reuseFailureReason,
         detail:            reuseFailureDetail,
         threadId,
-        jobId:             delegatedJobId ? String(delegatedJobId) : `chat-${ threadId }`,
+        jobId:             delegatedJobId ? String(delegatedJobId) : DecisionAskerJobId.forTopLevelChat(threadId),
         previousContainer: previousLifecycle.containerName,
         container:         lifecycle.containerName,
         runRotated:        Boolean(lifecycle.capabilityRun && lifecycle.capabilityRun !== previousLifecycle.capabilityRun),
@@ -2969,7 +2974,7 @@ export class BackendGraphWebSocketService {
       this.lifecycleReconnectLogger.logReconnect({
         reason,
         threadId,
-        jobId:             delegatedJobId ? String(delegatedJobId) : `chat-${ threadId }`,
+        jobId:             delegatedJobId ? String(delegatedJobId) : DecisionAskerJobId.forTopLevelChat(threadId),
         previousContainer: lost.containerName,
         container:         rebuilt.containerName,
         runRotated:        Boolean(rebuilt.capabilityRun && rebuilt.capabilityRun !== lost.capabilityRun),

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { DecisionAskerJobId } from '../../shared/DecisionAskerJobId';
 
 export type DecisionExpiryScope = { ids: readonly string[] } | { conversationId: string };
 
@@ -31,7 +32,8 @@ export class DecisionExpiryRepository {
    *
    * Besides deadline and session expiry, an open item (inbox questions included) expires as
    * `expiredReason: 'asker_ended'` once its asking task has ended. The asker is the stored
-   * payload.askerJobId/askerTaskIndex or requestedBy.{jobId,taskIndex}; rows without either fall
+   * payload.askerJobId/askerTaskIndex or requestedBy.{jobId,taskIndex}; synthetic `chat-*` ids
+   * identify top-level chat lifecycles and are not delegated tasks. Rows without an asker id fall
    * back to the newest task whose thread is the item's conversation. Legacy inbox questions with
    * no surviving task row expire only when a durable worker signal remains: a spawn-agent thread,
    * a persisted parent-agent task in the route, or a known worker channel. Top-level questions and
@@ -79,7 +81,8 @@ export class DecisionExpiryRepository {
         FROM open_agent_rows
       ), asker_ended AS MATERIALIZED (
         SELECT asker.id FROM askers asker
-        WHERE CASE WHEN asker.asker_job_id IS NOT NULL THEN NOT EXISTS (
+        WHERE CASE WHEN asker.asker_job_id LIKE '${ DecisionAskerJobId.TOP_LEVEL_CHAT_JOB_ID_PREFIX }%' THEN FALSE
+          WHEN asker.asker_job_id IS NOT NULL THEN NOT EXISTS (
             SELECT 1 FROM agent_job_tasks task
             WHERE task.job_id = asker.asker_job_id
               AND (asker.asker_task_index IS NULL OR task.task_index = asker.asker_task_index)

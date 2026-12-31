@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
+import { DecisionAskerJobId } from '../../shared/DecisionAskerJobId';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
 import { DecisionAnswererLabel } from './DecisionAnswererLabel';
 import { DecisionAnswerDelivery } from './DecisionAnswerDelivery';
@@ -56,11 +57,13 @@ export class LateDecisionAnswerHandler {
     const actor = record.answeredBy ?? { kind: 'human' as const };
     const answerText = answers.map(answer => `${ answer.question }: ${ answer.selected.join(', ') }`).join('; ');
     const envelope = `[Decision answered by ${ this.answererLabels.label(actor) ?? 'agent' }]\n${ record.title }\n${ answerText }`;
-    const asker = await this.decisions.taskForThread?.(record.conversationId);
-    const jobId = record.payload?.askerJobId ?? asker?.jobId;
-    const taskIndex = Number(record.payload?.askerTaskIndex ?? asker?.taskIndex);
-    const hasStoredTaskTarget = !!record.payload && typeof record.payload === 'object' &&
-      ('askerJobId' in record.payload || 'askerTaskIndex' in record.payload);
+    const storedJobId = record.payload?.askerJobId || record.requestedBy?.jobId;
+    const topLevelChatAsker = DecisionAskerJobId.isTopLevelChatJobId(storedJobId);
+    const asker = topLevelChatAsker ? undefined : await this.decisions.taskForThread?.(record.conversationId);
+    const jobId = topLevelChatAsker ? undefined : storedJobId || asker?.jobId;
+    const taskIndex = Number(record.payload?.askerTaskIndex ?? record.requestedBy?.taskIndex ?? asker?.taskIndex);
+    const hasStoredTaskIndex = (record.payload && 'askerTaskIndex' in record.payload) || record.requestedBy?.taskIndex !== undefined;
+    const hasStoredTaskTarget = !topLevelChatAsker && (DecisionAskerJobId.isDelegatedJobId(storedJobId) || hasStoredTaskIndex);
     // The task mailbox is the durable receiver for a delegated asker. Do not
     // make that route conditional on a chat header or hidden placeholder.
     if (asker || hasStoredTaskTarget) {

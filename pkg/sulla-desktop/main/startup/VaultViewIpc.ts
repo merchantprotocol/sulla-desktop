@@ -11,6 +11,7 @@ import { VaultStatusMonitor } from './VaultStatusMonitor';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 import { VaultOpenSignal } from '@pkg/window/VaultOpenSignal';
+import { VaultIntegrationViewSignal } from './VaultIntegrationViewSignal';
 
 const console = Logging.sulla;
 
@@ -79,10 +80,13 @@ class VaultViewOpenAttempt {
 export class VaultViewIpc implements MainProcessIpcStep {
   readonly name = 'vault-view';
   private readonly inFlightOpens = new Map<string, VaultViewOpenAttempt>();
+  private integrationViewSignal: VaultIntegrationViewSignal | null = null;
 
   async register(ctx: MainProcessIpcContext): Promise<void> {
     const { ipc, window, vaultViewManager } = ctx;
     const policy = new VaultIpcInputPolicy(window);
+    const { getIntegrationService } = await import('@pkg/agent/services/IntegrationService');
+    this.integrationViewSignal = new VaultIntegrationViewSignal(getIntegrationService());
 
     // ── Vault: key management IPC handlers (main-process only — safeStorage) ──
     const { getVaultKeyService } = await import('@pkg/agent/services/VaultKeyService');
@@ -99,6 +103,7 @@ export class VaultViewIpc implements MainProcessIpcStep {
       refreshMasterCache:     () => vaultKey.refreshMasterCache(),
       publish:                unlocked => { if (!unlocked) vaultViewManager.destroy(); return ctx.vaultState.publish(unlocked) },
       hasActiveVaultView:     () => vaultViewManager.hasActiveOwner(),
+      onViewLost:             () => { void this.integrationViewSignal?.hiddenAll() },
     });
 
     ctx.vaultStatus = vaultStatus;
@@ -170,7 +175,15 @@ export class VaultViewIpc implements MainProcessIpcStep {
       attempt.promise = this.openView(ctx, policy, vaultStatus, event, bounds, hint, parentWindow, ownerId, attempt);
       this.inFlightOpens.set(requestKey, attempt);
       try {
-        return await attempt.promise;
+        const result = await attempt.promise;
+        if (result.state === 'opened') {
+          const integrationId = this.safeMetadata(hint?.integrationId);
+          const accountId = this.safeMetadata(hint?.accountId);
+          if (integrationId) {
+            await this.integrationViewSignal?.opened(requestKey, integrationId, accountId);
+          }
+        }
+        return result;
       } catch (error) {
         this.logOpenExit('vault open failed', startedAt);
         throw error;
@@ -208,6 +221,7 @@ export class VaultViewIpc implements MainProcessIpcStep {
         this.logOpenExit('vault view hidden while opening', pending.startedAt);
       }
       vaultViewManager.hide(ownerId, senderWindow);
+      await this.integrationViewSignal?.hidden(requestKey);
       vaultStatus.viewHidden();
     });
   }

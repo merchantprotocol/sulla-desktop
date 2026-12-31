@@ -52,6 +52,18 @@ describe('durable late answers', () => {
     expect(f.decisions.queueLateAnswer.mock.invocationCallOrder[0]).toBeLessThan(f.send.mock.invocationCallOrder[0]);
     expect(f.decisions.markQuestionAnswerDelivered).not.toHaveBeenCalled();
   });
+  it('routes a synthetic top-level chat asker through the chat answer path, not a delegated task mailbox', async() => {
+    // risk: user communication — a chat-* id is not a real agent task and must not divert a valid answer into a nonexistent job mailbox.
+    const root = { ...record, payload: { askerJobId: 'chat-thread-1', askerTaskIndex: '0' },
+      requestedBy: { agentId: 'sulla-desktop', jobId: 'chat-thread-1', taskIndex: 0 } };
+    const f = fixture();
+
+    await expect(f.handler.handle(root, response)).resolves.toMatchObject({ settled: true, late: true });
+
+    expect(f.decisions.queueLateAnswer).toHaveBeenCalledOnce();
+    expect(f.decisions.recordJobAnswer).not.toHaveBeenCalled();
+    expect(f.send).toHaveBeenCalledOnce();
+  });
   it('does not emit another wake when the same durable answer is retried', async() => {
     // risk: duplicate input — retries must return the saved answer without waking the original thread twice.
     const f = fixture();

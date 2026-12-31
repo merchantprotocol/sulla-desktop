@@ -144,6 +144,14 @@ class QuestionChatSyncFixture {
     );
   }
 
+  async addHumanDecisionAnswer(decisionId: string, threadId: string, attempt: string): Promise<void> {
+    await this.database!.query(
+      `INSERT INTO agent_inbox_messages (message_id, receiver_channel, receiver_thread_id, sender, kind, body, ids)
+       VALUES ($1, 'sulla-desktop', $2, 'you', 'human', 'Answer: Done', $3::jsonb)`,
+      [`decision-answer:${ decisionId }`, threadId, JSON.stringify({ answerAttempt: attempt, decisionDelivery: 'queued' })],
+    );
+  }
+
   async addConversation(id: string, threadId: string, opts: { deleted?: boolean } = {}): Promise<void> {
     await this.database!.query(
       'INSERT INTO conversation_history (id, thread_id, deleted_at) VALUES ($1, $2, $3)',
@@ -257,6 +265,8 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
     // risk: data accuracy & duplicate delivery — resolving a chat-answered card must sync UI state without re-triggering inbox delivery.
     await fx.addConversation('conv-header-1', 'thread-1');
     const card = makeQuestion({
+      requestedBy: { agentId: 'sulla-desktop', jobId: 'chat-thread-1', taskIndex: 0 },
+      payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', askerJobId: 'chat-thread-1', askerTaskIndex: '0' },
       route: {
         authority:   'any',
         chain:       [{ threadId: 'thread-1', channel: 'sulla-desktop', agentId: 'human', kind: 'human' }],
@@ -323,6 +333,30 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
 
     expect(outcome.settled).toBe(true);
     expect((await fx.readDecision(card.id))?.answers).toEqual([{ question: 'Which option?', selected: ['Option B'] }]);
+  });
+
+  it('claims top-level chat answer mail while keeping a missing delegated asker blocked', async() => {
+    // risk: user communication — a top-level chat's synthetic job id must not strand its saved answer, while a missing real task must stay fenced.
+    const root = makeQuestion({
+      id: 'root-answer-mail', conversationId: 'root-thread',
+      requestedBy: { agentId: 'sulla-desktop', jobId: 'chat-root-thread', taskIndex: 0 },
+      payload: { answerRoute: 'inbox', askerTaskIndex: '0' },
+    });
+    const missingWorker = makeQuestion({
+      id: 'missing-worker-answer-mail', conversationId: 'worker-thread',
+      payload: { answerRoute: 'inbox', askerJobId: 'agent-job-missing', askerTaskIndex: '0' },
+    });
+    await fx.insertDecision(root);
+    await fx.insertDecision(missingWorker);
+    await fx.addHumanDecisionAnswer(root.id, root.conversationId, 'attempt-root');
+    await fx.addHumanDecisionAnswer(missingWorker.id, missingWorker.conversationId, 'attempt-worker');
+
+    await expect(fx.pendingDecisions.startAnswers([
+      { id: `decision-answer:${ root.id }`, attempt: 'attempt-root' },
+    ], root.conversationId)).resolves.toEqual([`decision-answer:${ root.id }`]);
+    await expect(fx.pendingDecisions.startAnswers([
+      { id: `decision-answer:${ missingWorker.id }`, attempt: 'attempt-worker' },
+    ], missingWorker.conversationId)).resolves.toEqual([]);
   });
 
   it('refuses resolution before a real human reply arrives or when only earlier messages exist', async() => {
@@ -405,8 +439,12 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
       { label: 'approval', record: makeQuestion({ id: 'c-approval', kind: 'approval', createdAt: baseTime, questions: undefined }) },
       { label: 'publish-req', record: makeQuestion({ id: 'c-pub-req', createdAt: baseTime, payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', filesPublishRequestId: 'pub-1' } }) },
       { label: 'publish-batch', record: makeQuestion({ id: 'c-pub-batch', createdAt: baseTime, payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', publishBatch: { authorityId: 'a', items: [] } as any } }) },
-      { label: 'question-task', record: makeQuestion({ id: 'c-q-task', createdAt: baseTime, questions: [{ question: 'Run command', task: true, command: 'echo hi', options: [{ label: 'Done' }] }] }) },
-      { label: 'payload-task', record: makeQuestion({ id: 'c-p-task', createdAt: baseTime, payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', task: true } }) },
+      { label: 'question-task', record: makeQuestion({ id: 'c-q-task', createdAt: baseTime,
+        requestedBy: { agentId: 'sulla-desktop', jobId: 'chat-thread-1', taskIndex: 0 },
+        payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', askerJobId: 'chat-thread-1', askerTaskIndex: '0' },
+        questions: [{ question: 'Run command', task: true, command: 'echo hi', options: [{ label: 'Done' }] }] }) },
+      { label: 'payload-task', record: makeQuestion({ id: 'c-p-task', createdAt: baseTime,
+        payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', task: true, askerJobId: 'chat-thread-1', askerTaskIndex: '0' } }) },
       {
         label:  'workflow-human-input',
         record: makeQuestion({

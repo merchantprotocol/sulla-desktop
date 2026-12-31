@@ -370,7 +370,7 @@ export class RemoteChatSession {
       if (messageId || direct) this.unsent.failed(asMessageId(pending.id));
       if (direct) {
         this.acceptedDraft(text);
-        this.note.value = 'Not sent. Your message is saved; retry it when the Mac is back online.';
+        this.note.value = 'Not sent. Your message is saved; retry it when the device is back online.';
       } else this.note.value = messageId ? 'Device unavailable. Your message wasn\'t sent.' : 'Device unavailable. Your draft stays here.';
       return;
     }
@@ -624,7 +624,7 @@ export class RemoteChatSession {
       const lastSeenAt = typeof entry.lastSeenAt === 'number' && Number.isFinite(entry.lastSeenAt) ? entry.lastSeenAt : 0;
       const rttMs = typeof entry.rttMs === 'number' && Number.isFinite(entry.rttMs) ? entry.rttMs : undefined;
       this.macLinkDeviceIds.add(id);
-      const peer: RemoteDevice = { id, name: typeof entry.name === 'string' && entry.name.trim() ? entry.name : 'Mac', models,
+      const peer: RemoteDevice = { id, name: typeof entry.name === 'string' && entry.name.trim() ? entry.name : 'Device', models,
         route: route ?? (online ? 'direct' : 'offline'), online, lastSeenAt, ...(rttMs !== undefined ? { rttMs } : {}),
         source: 'mac-link', ...(threads.length ? { threads } : {}) };
       return [peer];

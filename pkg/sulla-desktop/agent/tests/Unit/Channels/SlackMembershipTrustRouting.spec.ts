@@ -556,6 +556,59 @@ describe('Slack settings IPC and data sources', () => {
     expect(JSON.stringify(registrar.status())).not.toContain('secret-value');
   });
 
+  it('uses the secret-free Vault item revision when signing_secret cannot be read in container mode', async() => {
+    // risk: a changed container-vault credential must bypass the five-minute cache without reading or logging plaintext
+    let revision = 4;
+    const integrations = {
+      getAccounts: async() => [{ account_id: 'a1', connected: true, credentialRequired: true }],
+      getIntegrationValue: async() => { throw new Error('unsupported_secret_egress'); },
+      getIntegrationAccountRevision: async() => revision,
+    };
+    const cloud = { registerWorkspace: vi.fn(async() => ({ ok: true as const, signingSecretStored: true, claimStatus: 'verified' as const })) };
+    const registrar = new SlackWorkspaceRegistrar(cloud as any, new SlackWorkspaceAccountRegistry(), integrations as any,
+      { issue: async() => ({} as any) }, { authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }),
+        botsInfo: async() => ({ bot: { app_id: 'A1' } }) } as any, { warn: vi.fn(), info: vi.fn() });
+
+    await registrar.registerConnectedWorkspaces();
+    await registrar.registerConnectedWorkspaces();
+    expect(cloud.registerWorkspace).toHaveBeenCalledTimes(1);
+    revision = 5;
+    await registrar.registerConnectedWorkspaces();
+    expect(cloud.registerWorkspace).toHaveBeenCalledTimes(2);
+  });
+
+  it('forces an account recheck after a save even when its non-secret change marker is unchanged', async() => {
+    // risk: an explicit save signal cannot get trapped behind a cached status when Vault metadata is stale
+    const cloud = { registerWorkspace: vi.fn(async() => ({ ok: true as const, signingSecretStored: true, claimStatus: 'verified' as const })) };
+    const registrar = new SlackWorkspaceRegistrar(cloud as any, new SlackWorkspaceAccountRegistry(), {
+      getAccounts: async() => [{ account_id: 'a1', connected: true, credentialRequired: true }],
+      getIntegrationValue: async() => { throw new Error('unsupported_secret_egress'); },
+      getIntegrationAccountRevision: async() => 1,
+    } as any, { issue: async() => ({} as any) }, { authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }),
+      botsInfo: async() => ({ bot: { app_id: 'A1' } }) } as any, { warn: vi.fn(), info: vi.fn() });
+
+    await registrar.registerConnectedWorkspaces();
+    await registrar.registerConnectedWorkspaces(undefined, new Set(['a1']));
+    expect(cloud.registerWorkspace).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps credential sentinels out of registration logs', async() => {
+    // risk: signing secrets and bot tokens must never be copied into app logs on a failed Cloud request
+    const sentinel = 'TEST_SIGNING_SECRET_SENTINEL';
+    const logger = { warn: vi.fn(), info: vi.fn() };
+    const registrar = new SlackWorkspaceRegistrar({ registerWorkspace: async() => { throw new Error(sentinel); } } as any,
+      new SlackWorkspaceAccountRegistry(), { getAccounts: async() => [{ account_id: 'a1', connected: true, credentialRequired: true }] } as any,
+      { issue: async() => ({} as any) }, { authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }),
+        botsInfo: async() => ({ bot: { app_id: 'A1' } }) } as any, logger);
+
+    await registrar.registerConnectedWorkspaces();
+    const logged = JSON.stringify([logger.warn.mock.calls, logger.info.mock.calls]);
+    expect(logged).not.toContain(sentinel);
+    expect(logged).toContain('registration_failed');
+    expect(logged).toContain('accountId');
+    expect(logged).toContain('errorName');
+  });
+
   // Story: Slack workspace registration backs off after a failure but retries at once when the signing secret is fixed
   // Asked: Slack software factory epic · Source: PR #4824 brief from the Coding Manager
   // Catches: a failing workspace hammering Cloud, or a corrected secret waiting out the backoff

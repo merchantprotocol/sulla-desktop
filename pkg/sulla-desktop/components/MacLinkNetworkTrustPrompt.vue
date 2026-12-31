@@ -50,7 +50,7 @@ onBeforeUnmount(() => unsubscribe?.());
       <span class="mac-network-question-icon" aria-hidden="true">⌁</span>
       <div class="mac-network-question-copy">
         <strong id="mac-network-question-title">New network: {{ networkLabel }}. Trust this network?</strong>
-        <span id="mac-network-question-description">On trusted networks, your Macs can find each other and link directly. Until you answer, this Mac stays hidden and nothing listens on the LAN.</span>
+        <span id="mac-network-question-description">On trusted networks, your devices can find each other and link directly. Until you answer, this device stays hidden and nothing listens on the LAN.</span>
       </div>
     </div>
     <p v-if="errorText" class="mac-network-question-error" role="alert">{{ errorText }}</p>

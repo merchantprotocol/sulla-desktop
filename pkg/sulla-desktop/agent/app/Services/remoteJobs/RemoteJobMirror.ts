@@ -160,7 +160,7 @@ export class RemoteJobMirror {
     this.linkUnsubscribe?.();
     this.activeLink = link;
     this.linkUnsubscribe = link.on(event => {
-      void this.onLinkEvent(event).catch(error => console.warn('[RemoteJobMirror] Mac Link event handling failed:', (error as Error).message));
+      void this.onLinkEvent(event).catch(error => console.warn('[RemoteJobMirror] device link event handling failed:', (error as Error).message));
     });
     return true;
   }
@@ -464,7 +464,7 @@ export class RemoteJobMirror {
   private async onLinkEvent(event: MacLinkEvent): Promise<void> {
     if (event.type === 'dead-letter' && event.channel === 'jobs' && event.error === 'not_granted') {
       const link = await this.deps.links.findByRequest(event.deviceId, event.id);
-      if (link?.role === 'mirror') await this.failMirror(link, 'not_granted: the remote Mac did not allow this jobs request.');
+      if (link?.role === 'mirror') await this.failMirror(link, 'not_granted: the remote device did not allow this jobs request.');
       return;
     }
     if (event.type === 'peer-added' || event.type === 'peer-updated') {
@@ -499,7 +499,7 @@ export class RemoteJobMirror {
 
   private requireOutboundGrant(peerDeviceId: string): void {
     if (!this.peerGrant.allowsOutboundJobs(peerDeviceId)) {
-      throw new Error(`This Mac has not been granted permission to use paired device ${ peerDeviceId } for remote jobs.`);
+      throw new Error(`This device has not been granted permission to use paired device ${ peerDeviceId } for remote jobs.`);
     }
   }
 

@@ -298,9 +298,14 @@ describe.skipIf(!CAN_RUN)('AgentContainerRecoveryBackup runs its real guest scri
     fixture.seedWorkInProgress();
     const backup = fixture.backup();
     const result = await backup.create(stoppedContainer());
+    const foreignPath = path.join(fixture.backupRoot, 'foreign-backup');
+    fs.mkdirSync(foreignPath, { recursive: true });
+    fs.writeFileSync(path.join(foreignPath, 'keep.txt'), 'not a Sulla recovery manifest');
 
     await expect(backup.discard(fixture.dataVolume)).rejects.toThrow(/outside the recovery backup root/);
     await expect(backup.discard(`${ fixture.backupRoot }/../data`)).rejects.toThrow();
+    await expect(backup.discard(foreignPath)).rejects.toThrow(/could not be deleted/);
+    expect(fs.existsSync(foreignPath)).toBe(true);
     expect(fs.existsSync(result.path)).toBe(true);
     await backup.discard(result.path);
     expect(fs.existsSync(result.path)).toBe(false);
