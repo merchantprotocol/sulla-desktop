@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { FileDetailPreviewRouter } from '../FileDetailPreviewRouter';
-import { documentEditorTypeIdForPath } from '../editor/editorTypes';
+import { FilesEditorRouteRegistry } from '../FilesEditorRouteRegistry';
 
 import { FilesBrowserCreation } from './FilesBrowserCreation';
 import { FilesBrowserDialogs } from './FilesBrowserDialogs';
@@ -69,6 +69,7 @@ export class FilesBrowserController {
   readonly search:FilesBrowserSearch;
   readonly folderLoader:FilesBrowserFolderLoader;
   readonly openDecision:FilesBrowserOpenDecision;
+  readonly editorRoutes = new FilesEditorRouteRegistry();
   readonly navigation:FilesBrowserNavigation;
   readonly dragSnapshots:FilesDragSnapshots;
   readonly dragDrop:FilesBrowserDragDrop;
@@ -103,7 +104,7 @@ export class FilesBrowserController {
     this.liveUpdates = new FilesBrowserLiveUpdates(this);
     this.search = new FilesBrowserSearch(this);
     this.folderLoader = new FilesBrowserFolderLoader(this);
-    this.openDecision = new FilesBrowserOpenDecision(new FileDetailPreviewRouter(), documentEditorTypeIdForPath);
+    this.openDecision = new FilesBrowserOpenDecision(new FileDetailPreviewRouter(), path => this.editorRoutes.editorTypeForPath(path));
     this.navigation = new FilesBrowserNavigation(this);
     this.dragSnapshots = new FilesDragSnapshots(this);
     this.dragDrop = new FilesBrowserDragDrop(this);

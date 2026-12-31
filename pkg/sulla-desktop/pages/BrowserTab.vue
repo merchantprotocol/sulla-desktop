@@ -336,7 +336,7 @@
 
     <template v-else-if="tabMode === 'paper'">
       <div class="flex-1 min-h-0 overflow-hidden">
-        <DocumentPage
+        <FilesEditorPage
           v-if="getTab(props.tabId)?.documentFile"
           :tab-id="props.tabId"
           :document-file="getTab(props.tabId)!.documentFile!"
@@ -453,7 +453,7 @@ const AgentCalendar = lazyScreen(() => import('./AgentCalendar.vue'), 'AgentCale
 const AgentIntegrationDetail = lazyScreen(() => import('./AgentIntegrationDetail.vue'), 'AgentIntegrationDetail');
 const AgentIntegrations = lazyScreen(() => import('./AgentIntegrations.vue'), 'AgentIntegrations');
 const FilesPage = lazyScreen(() => import('./FilesPage.vue'), 'FilesPage');
-const DocumentPage = lazyScreen(() => import('./DocumentPage.vue'), 'DocumentPage');
+const FilesEditorPage = lazyScreen(() => import('./files/FilesEditorPage.vue'), 'FilesEditorPage');
 const HistoryTab = lazyScreen(() => import('./HistoryTab.vue'), 'HistoryTab');
 const LabsPage = lazyScreen(() => import('./LabsPage.vue'), 'LabsPage');
 const CaptureStudioTab = lazyScreen(() => import('./capture-studio/CaptureStudioTab.vue'), 'CaptureStudioTab');

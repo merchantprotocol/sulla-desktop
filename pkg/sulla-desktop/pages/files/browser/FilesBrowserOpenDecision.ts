@@ -4,7 +4,6 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { FileDetailPreviewRouter } from '../FileDetailPreviewRouter';
-import type { DocumentEditorTypeId } from '../editor/editorTypes';
 import type { DisplayEntry } from './FilesBrowserTypes';
 
 export type FilesBrowserOpenKind = 'folder' | 'editor' | 'media-preview' | 'detail-preview';
@@ -13,7 +12,7 @@ export type FilesBrowserOpenKind = 'folder' | 'editor' | 'media-preview' | 'deta
 export class FilesBrowserOpenDecision {
   constructor(
     private readonly previewRouter:FileDetailPreviewRouter,
-    private readonly editorTypeForPath:(path:string) => DocumentEditorTypeId | undefined,
+    private readonly editorTypeForPath:(path:string) => string | undefined,
   ) {}
 
   resolve(entry:Pick<DisplayEntry, 'folder' | 'path' | 'mime'>):FilesBrowserOpenKind {

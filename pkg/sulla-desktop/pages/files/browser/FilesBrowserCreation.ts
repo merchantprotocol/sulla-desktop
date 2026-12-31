@@ -5,7 +5,7 @@
 
 import { nextTick, ref } from 'vue';
 
-import { supportsDocumentEditor } from '../editor/editorTypes';
+import { FilesEditorRouteRegistry } from '../FilesEditorRouteRegistry';
 import { FilesDropTargets } from './FilesDropTargets';
 import { FilesNameRules } from './FilesNameRules';
 
@@ -18,7 +18,7 @@ export class FilesBrowserCreation {
     { label: 'Sulla Document', name: 'Untitled.sulla' },
     { label: 'Markdown file', name: 'Untitled.md' },
     { label: 'Text file', name: 'Untitled.txt' },
-    { label: 'Spreadsheet (CSV)', name: 'Untitled.csv' },
+    { label: 'Spreadsheet', name: 'Untitled spreadsheet' },
     { label: 'Other file…', name: 'untitled' },
   ];
 
@@ -26,6 +26,7 @@ export class FilesBrowserCreation {
   readonly namePrompt = ref<FilesNamePrompt | null>(null);
   readonly nameDialog = ref<HTMLDialogElement | null>(null);
   readonly nameInput = ref<HTMLInputElement | null>(null);
+  readonly editorRoutes = new FilesEditorRouteRegistry();
   readonly newMenu = ref<FilesMenuPoint | null>(null);
   readonly newMenuButton = ref<HTMLButtonElement | null>(null);
   readonly newActionMenu = ref<HTMLElement | null>(null);
@@ -67,14 +68,39 @@ export class FilesBrowserCreation {
 
     if (this.browser.location.readOnlyArea.value) return;
     if (state.busy.value || state.loading.value || state.section.value !== 'files' || !state.props.dataSource.createFile) return;
+    if (suggested === 'Untitled spreadsheet') { await this.newSpreadsheet(folder); return }
     const name = await this.askName('New file', `Inside ${ folder || 'My Files' }`, 'Create', suggested); if (!name) return;
 
     if (!FilesNameRules.isSingleSegment(name)) { state.operationError.value = FilesNameRules.FILE_INVALID; return }
     const path = FilesDropTargets.joinPath(folder, name);
     const created = await this.browser.refresher.runMutation(() => state.props.dataSource.createFile!(path));
     // Like Google Drive: a new document opens straight into the editor.
-    const file = created && supportsDocumentEditor(path) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
+    const file = created && this.editorRoutes.supports(path) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
 
+    if (file) state.emit('open-editor', file, state.snapshot.value?.collection.id);
+  };
+
+  readonly newSpreadsheet = async(folder = this.browser.state.currentPath.value):Promise<void> => {
+    const state = this.browser.state;
+    const source = state.props.dataSource;
+    if (this.browser.location.readOnlyArea.value || state.busy.value || state.loading.value || state.section.value !== 'files' || !source.createFile) return;
+
+    let settle:(value:string | null) => void = () => undefined;
+    const answer = new Promise<string | null>(resolve => { settle = resolve });
+    const prompt = { title:'New spreadsheet', label:'Name', confirm:'Create', value:'Untitled spreadsheet', allowEmpty:false, spreadsheet:true, format:'xlsx' as 'csv' | 'xlsx', resolve:settle };
+    this.namePrompt.value?.resolve(null);
+    this.namePrompt.value = prompt;
+    await nextTick();
+    this.nameDialog.value?.showModal();
+    const input = this.nameInput.value;
+    if (input) { input.focus(); input.setSelectionRange(0, input.value.length) }
+
+    const name = await answer;
+    if (!name) return;
+    if (!FilesNameRules.isSingleSegment(name)) { state.operationError.value = FilesNameRules.FILE_INVALID; return }
+    const path = FilesDropTargets.joinPath(folder, `${name}.${prompt.format}`);
+    const created = await this.browser.refresher.runMutation(() => source.createFile!(path));
+    const file = created && this.editorRoutes.supports(path) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
     if (file) state.emit('open-editor', file, state.snapshot.value?.collection.id);
   };
 
