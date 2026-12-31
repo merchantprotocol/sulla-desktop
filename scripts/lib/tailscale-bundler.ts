@@ -16,6 +16,8 @@ interface TailscaleVersionPin {
   version: string;
   commit: string;
   goVersion: string;
+  goModuleSum: string;
+  goModSum: string;
 }
 
 interface GoModuleDownload {
@@ -23,6 +25,7 @@ interface GoModuleDownload {
   Version: string;
   Sum: string;
   GoModSum: string;
+  Origin?: { Hash?: string };
 }
 
 interface TailscaleChecksumManifest {
@@ -32,7 +35,7 @@ interface TailscaleChecksumManifest {
   goVersion?: string;
   target?: { os?: string, arch?: string };
   source?: { module?: string, version?: string, commit?: string, goModuleSum?: string, goModSum?: string };
-  binaries?: Record<string, { sha256?: string, sizeBytes?: number }>;
+  preSignBinaries?: Record<string, { sha256?: string, sizeBytes?: number }>;
   license?: { path?: string, sha256?: string };
 }
 
@@ -89,21 +92,44 @@ export class TailscaleBinaryBundler {
 
     await fs.promises.mkdir(resourceRoot, { recursive: true });
     const stage = await fs.promises.mkdtemp(path.join(resourceRoot, '.tailscale-build-'));
+    let moduleDirectory: string | undefined;
 
     try {
+      moduleDirectory = await fs.promises.mkdtemp(path.join(resourceRoot, '.tailscale-module-'));
+      await fs.promises.writeFile(path.join(moduleDirectory, 'go.mod'), [
+        'module sulladesktop/tailscale-build',
+        '',
+        `go ${ pin.goVersion }`,
+        '',
+        `require tailscale.com ${ pin.version }`,
+        '',
+      ].join('\n'));
       const env: NodeJS.ProcessEnv = {
         ...process.env,
         CGO_ENABLED: '0',
         GOARCH: targetArch,
         GOOS: 'darwin',
         GOWORK: 'off',
-        GOBIN: stage,
+        GOPROXY: 'https://proxy.golang.org',
         GOSUMDB: 'sum.golang.org',
         GOTOOLCHAIN: 'local',
+        GOENV: 'off',
       };
+      for (const variable of ['GOFLAGS', 'GONOSUMDB', 'GONOSUMCHECK', 'GOPRIVATE', 'GOINSECURE', 'GONOPROXY']) {
+        delete env[variable];
+      }
+
+      const goVersion = (await this.runner.run(
+        ['env', 'GOVERSION'],
+        { cwd: moduleDirectory, env, capture: true },
+      )).trim();
+      if (goVersion !== `go${ pin.goVersion }`) {
+        throw new Error(`Go toolchain mismatch: expected go${ pin.goVersion }, got ${ goVersion || 'no version' }.`);
+      }
+
       const moduleDownload = await this.runner.run(
         ['mod', 'download', '-json', `tailscale.com@${ pin.version }`],
-        { cwd: this.root, env, capture: true },
+        { cwd: moduleDirectory, env, capture: true },
       );
       let source: GoModuleDownload;
 
@@ -112,8 +138,20 @@ export class TailscaleBinaryBundler {
       } catch (error) {
         throw new Error(`go mod download did not return valid JSON for Tailscale ${ pin.version }: ${ (error as Error).message }`);
       }
-      if (source.Path !== 'tailscale.com' || source.Version !== pin.version || !source.Sum?.startsWith('h1:') || !source.GoModSum?.startsWith('h1:')) {
-        throw new Error(`Go checksum database did not verify the pinned Tailscale module ${ pin.version }.`);
+      if (source.Path !== 'tailscale.com' || source.Version !== pin.version ||
+        source.Sum !== pin.goModuleSum || source.GoModSum !== pin.goModSum || source.Origin?.Hash !== pin.commit) {
+        throw new Error(`Go checksum or origin metadata does not match the pinned Tailscale source ${ pin.version }.`);
+      }
+
+      const goSum = (await fs.promises.readFile(path.join(moduleDirectory, 'go.sum'), 'utf8'))
+        .split(/\r?\n/)
+        .map(line => line.trim().replace(/\s+/g, ' '));
+      const expectedSums = [
+        `tailscale.com ${ pin.version } ${ pin.goModuleSum }`,
+        `tailscale.com ${ pin.version }/go.mod ${ pin.goModSum }`,
+      ];
+      if (!expectedSums.every(sum => goSum.includes(sum))) {
+        throw new Error(`go.sum does not contain the exact pinned Tailscale module sums for ${ pin.version }.`);
       }
 
       const shortVersion = pin.version.slice(1);
@@ -122,13 +160,13 @@ export class TailscaleBinaryBundler {
 
       for (const command of ['tailscale', 'tailscaled']) {
         await this.runner.run(
-          ['install', '-trimpath', `-ldflags=${ ldflags }`, `tailscale.com/cmd/${ command }@${ pin.version }`],
-          { cwd: this.root, env, capture: false },
+          ['build', '-trimpath', `-ldflags=${ ldflags }`, '-o', path.join(stage, command), `tailscale.com/cmd/${ command }`],
+          { cwd: moduleDirectory, env, capture: false },
         );
       }
 
       const sourceLicense = await fs.promises.readFile(this.licensePath);
-      const binaries = {
+      const preSignBinaries = {
         tailscale: await this.binaryEntry(path.join(stage, 'tailscale')),
         tailscaled: await this.binaryEntry(path.join(stage, 'tailscaled')),
       };
@@ -146,7 +184,7 @@ export class TailscaleBinaryBundler {
           goModuleSum: source.Sum,
           goModSum: source.GoModSum,
         },
-        binaries,
+        preSignBinaries,
         license: { path: 'LICENSE', sha256: licenseSha256 },
       };
 
@@ -157,7 +195,7 @@ export class TailscaleBinaryBundler {
         'Source: https://github.com/tailscale/tailscale',
         `Upstream commit: ${ pin.commit }`,
         'License: BSD 3-Clause; see LICENSE (also tracked as LICENSES/Tailscale-BSD-3-Clause.txt).',
-        'CHECKSUMS.json records the Go checksum-database module sums and SHA-256 digests of the pre-sign binaries and license.',
+        'CHECKSUMS.json records the Go checksum-database module sums, preSignBinaries SHA-256 digests before code signing, and the license digest.',
         '',
       ].join('\n'));
 
@@ -165,10 +203,13 @@ export class TailscaleBinaryBundler {
       if (stageProblems.length) throw new Error(`Staged Tailscale assets are invalid: ${ stageProblems.join('; ') }`);
       await this.replaceDirectory(stage, destination);
 
-      const total = binaries.tailscale.sizeBytes + binaries.tailscaled.sizeBytes;
+      const total = preSignBinaries.tailscale.sizeBytes + preSignBinaries.tailscaled.sizeBytes;
       console.log(`Built Tailscale ${ pin.version } darwin/${ targetArch }: ${ total } bytes across tailscale and tailscaled (pre-sign).`);
     } finally {
-      await fs.promises.rm(stage, { recursive: true, force: true });
+      await Promise.all([
+        fs.promises.rm(stage, { recursive: true, force: true }),
+        moduleDirectory ? fs.promises.rm(moduleDirectory, { recursive: true, force: true }) : Promise.resolve(),
+      ]);
     }
   }
 
@@ -188,13 +229,13 @@ export class TailscaleBinaryBundler {
     if (manifest.schema !== 1 || manifest.version !== pin.version || manifest.commit !== pin.commit || manifest.goVersion !== pin.goVersion ||
       manifest.target?.os !== 'darwin' || manifest.target?.arch !== targetArch ||
       manifest.source?.module !== 'tailscale.com' || manifest.source?.version !== pin.version || manifest.source?.commit !== pin.commit ||
-      !manifest.source?.goModuleSum?.startsWith('h1:') || !manifest.source?.goModSum?.startsWith('h1:')) {
+      manifest.source?.goModuleSum !== pin.goModuleSum || manifest.source?.goModSum !== pin.goModSum) {
       problems.push(`tailscale/CHECKSUMS.json does not match the pinned ${ pin.version } darwin/${ targetArch } build`);
     }
 
     for (const file of ['tailscale', 'tailscaled']) {
       const target = path.join(directory, file);
-      const expected = manifest.binaries?.[file];
+      const expected = manifest.preSignBinaries?.[file];
 
       if (!fs.existsSync(target)) {
         problems.push(`tailscale/${ file } is missing`);
@@ -229,8 +270,10 @@ export class TailscaleBinaryBundler {
   private readPin(): TailscaleVersionPin {
     const pin = JSON.parse(fs.readFileSync(this.pinPath, 'utf8')) as TailscaleVersionPin;
 
-    if (!/^v\d+\.\d+\.\d+$/.test(pin.version) || !/^[0-9a-f]{40}$/.test(pin.commit) || !/^\d+\.\d+\.\d+$/.test(pin.goVersion)) {
-      throw new Error(`${ this.pinPath } must pin a Tailscale release tag, full commit SHA, and exact Go toolchain version.`);
+    if (!/^v\d+\.\d+\.\d+$/.test(pin.version) || !/^[0-9a-f]{40}$/.test(pin.commit) ||
+      !/^\d+\.\d+\.\d+$/.test(pin.goVersion) ||
+      !/^h1:[A-Za-z0-9+/]{43}=$/.test(pin.goModuleSum) || !/^h1:[A-Za-z0-9+/]{43}=$/.test(pin.goModSum)) {
+      throw new Error(`${ this.pinPath } must pin a Tailscale release tag, full commit SHA, exact Go toolchain version, and Go module sums.`);
     }
 
     return pin;
