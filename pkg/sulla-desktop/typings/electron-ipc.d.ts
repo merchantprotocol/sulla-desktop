@@ -328,6 +328,10 @@ export interface IpcMainInvokeEvents {
   'tailscale:login': () => { authUrl: string | null };
   'tailscale:logout': () => void;
   'tailscale:set-enabled': (enabled: boolean) => import('@pkg/shared/tailscale').TailnetStatus;
+  'tailscale:devices': () => import('@pkg/shared/tailscale').SullaNetDevice[];
+  'tailscale:approve-device': (deviceId: string) => void;
+  'tailscale:deny-device': (deviceId: string) => void;
+  'tailscale:revoke-device': (deviceId: string) => void;
   'remote-web:status': (options?: { probe?: boolean }) => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   'remote-web:enable': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   'remote-web:disable': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
@@ -888,7 +892,7 @@ export interface IpcMainInvokeEvents {
   'sulla-files:spreadsheet-watch-stop': (input: { watchId:string }) => { stopped:boolean };
   'sulla-files:save-content':    (input: { fileId: string; baseVersionId: string; content: string }) => import('@pkg/sulla-desktop/pages/files/types').FilesSaveSuccess | { conflict: import('@pkg/sulla-desktop/pages/files/types').FilesSaveConflict };
   'sulla-files:history':         (input: { fileId: string }) => any[];
-  'sulla-files:restore-version': (input: { fileId: string; versionId: string; expectedVersionId: string }) => { ok: boolean; versionId: string };
+  'sulla-files:restore-version': (input: { fileId: string; versionId: string; expectedVersionId?: string }) => { ok: boolean; versionId: string };
   'sulla-files:lifecycle': (input: { fileId: string; settings: import('@pkg/sulla-desktop/pages/files/types').FilesVersioningSettings }) => void;
   'sulla-files:checkout': (input: { fileId: string; force?: boolean }) => void;
   'sulla-files:checkin': (input: { fileId: string; versionId: string; kind: 'major' | 'minor'; comment: string; publish: boolean }) => void;
@@ -1590,6 +1594,8 @@ export interface IpcMainInvokeEvents {
  */
 export interface IpcRendererEvents {
   'tailscale:status-changed': (status: import('@pkg/shared/tailscale').TailnetStatus) => void;
+  'tailscale:devices-changed': (devices: import('@pkg/shared/tailscale').SullaNetDevice[]) => void;
+  'tailscale:approval-requested': (device: import('@pkg/shared/tailscale').SullaNetDevice) => void;
   'remote-web:status-changed': (status: import('@pkg/shared/remoteAccess').RemoteAccessStatus) => void;
   /** Any chat's heartbeat changed; Live Agents re-reads heartbeats-admin:list. */
   'heartbeats-admin:changed': () => void;

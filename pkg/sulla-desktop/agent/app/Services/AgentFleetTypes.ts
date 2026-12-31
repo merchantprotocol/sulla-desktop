@@ -37,6 +37,12 @@ export interface FleetTaskView {
   completionDeliveredAt: string | null;
   lastActivityAt: string;
   threadId: string | null;
+  /** Present only for a task mirrored on a paired Mac. */
+  device?: { id: string; name: string };
+  linkState?: 'direct' | 'cloud' | 'down';
+  remoteJobId?: string | null;
+  stopReceipt?: { durationMs: number; partial: boolean } | null;
+  stopPending?: boolean;
   branch?: string | null;
   /** Durable wait reason, only while parked (e.g. `Waiting for Claude quota reset at 3:00 PM [quota-wait provider=claude]`); account refs removed. */
   waitReason?: string;

@@ -15,6 +15,7 @@ import type { FilesLiveJoin } from '../../../pkg/sulla-desktop/pages/files/liveT
 import type { FilesDataSource } from '../../../pkg/sulla-desktop/pages/files/types';
 
 import { editTextDocument, type TextDocument } from '../src/automergeText.js';
+import type { LiveEvent } from '../src/liveText.js';
 import { databaseUrl, FilesRoutesFixture } from './FilesAppFixture.js';
 
 vi.mock('@aws-sdk/client-s3', () => ({ S3Client:class {}, PutObjectCommand:class {}, GetObjectCommand:class {}, HeadObjectCommand:class {}, DeleteObjectCommand:class {}, ListObjectsV2Command:class {} }));
@@ -128,18 +129,76 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
     expect(content.body).toBe('edited live');
   });
 
+  // risk: data integrity — a byte-identical save must not create a version or audit event.
+  it('returns unchanged for identical editor bytes without adding a version or audit entry', async() => {
+    const id = await fixture.createFile('live/unchanged-editor.md');
+    const before = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [id])).rows[0];
+    const content = (await fixture.request(`/v1/fuse/files/${ id }/content`)).body as string;
+    const versionsBefore = (await fixture.pool.query('SELECT count(*)::int AS n FROM file_versions WHERE file_id=$1', [id])).rows[0].n;
+    const auditsBefore = (await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='version-checked-save'", [id])).rows[0].n;
+    const saved = await fixture.request(`/v1/files/${ id }/content`, 'PUT', { body: { baseVersionId: before.current_version_id, content } });
+
+    expect(saved).toMatchObject({ status: 200, body: { status: 'unchanged', fileId: id, versionId: before.current_version_id, content } });
+    expect((await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [id])).rows[0].current_version_id).toBe(before.current_version_id);
+    expect((await fixture.pool.query('SELECT count(*)::int AS n FROM file_versions WHERE file_id=$1', [id])).rows[0].n).toBe(versionsBefore);
+    expect((await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='version-checked-save'", [id])).rows[0].n).toBe(auditsBefore);
+  });
+
+  // risk: data integrity — agent, FUSE, and restore writers must publish their identity and exact head transition to an open editor.
+  it('emits writer identity and before/after heads for agent, FUSE, and restore writes while the document is open', async() => {
+    const path = 'live/writer-events.md';
+    const fileId = await fixture.createFile(path);
+    const originalVersion = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [fileId])).rows[0].current_version_id as string;
+    const opened = await fixture.request(`/v1/files/${ fileId }/live`, 'POST', { body: {} });
+    const events:LiveEvent[] = [];
+    const unsubscribe = fixture.liveTextSessions.subscribe(fileId, opened.body.peerId, event => events.push(event));
+    const remoteEvents = ():Array<Extract<LiveEvent,{type:'remote-edit'}>> => events.filter((event):event is Extract<LiveEvent,{type:'remote-edit'}> => event.type === 'remote-edit');
+    const expectLatestWriter = (name:string, kind:string) => {
+      const event = remoteEvents().at(-1);
+      expect(event).toMatchObject({ type: 'remote-edit', writer: { name, kind } });
+      expect(event?.headsBefore.length).toBeGreaterThan(0);
+      expect(event?.headsAfter.length).toBeGreaterThan(0);
+      expect(event?.headsAfter).not.toEqual(event?.headsBefore);
+    };
+
+    const agent = await fixture.request('/v1/agent-files', 'POST', {
+      token: fixture.token({ job_id: 'job-writer-events' }),
+      body: { collectionId: fixture.collectionId, path, fileId, expectedVersionId: originalVersion, content: 'agent replacement' },
+    });
+    expect(agent.status).toBe(201);
+    expectLatestWriter('Sulla', 'agent');
+
+    const afterAgent = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [fileId])).rows[0].current_version_id as string;
+    const filesystem = await fixture.request(`/v1/fuse/files/${ fileId }/content`, 'PUT', {
+      body: Buffer.from('filesystem replacement'),
+      headers: { 'content-type': 'text/plain', 'if-match': `"${ afterAgent }"`, 'x-sulla-source-hash': createHash('sha256').update('agent replacement').digest('hex') },
+    });
+    expect(filesystem.status).toBe(200);
+    expectLatestWriter('Sulla', 'filesystem');
+
+    const afterFilesystem = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [fileId])).rows[0].current_version_id as string;
+    const restored = await fixture.request(`/v1/files/${ fileId }/restore`, 'POST', { body: { versionId: originalVersion, expectedVersionId: afterFilesystem } });
+    expect(restored.status).toBe(200);
+    // Same-owner restore syncs the session without raising a remote-change banner.
+    expect(remoteEvents()).toHaveLength(2);
+
+    unsubscribe();
+    expect((await fixture.request(`/v1/files/${ fileId }/live/${ opened.body.peerId }`, 'DELETE')).status).toBe(204);
+  });
+
   it('refuses a stale live flush after replacement, then saves new web and live edits without old state', async() => {
     // risk: a CRDT session from a prior backing document must not resurrect replaced bytes.
     const fileId = await fixture.createFile('live/external.md');
-    const text = 'body of live/external.md';
     const url = `/v1/files/${ fileId }`;
     const contentUrl = `/v1/fuse/files/${ fileId }/content`;
     const opened = await fixture.request(`${ url }/live`, 'POST', { body: {} });
     const peer = opened.body.peerId;
     const client = await sync(fileId, peer, Automerge.init<TextDocument>(), Automerge.initSyncState());
-    const replacement = await fixture.request(contentUrl, 'PUT', { body: Buffer.from('external'),
-      headers: { 'content-type':'text/plain', 'if-match': `"${ opened.body.versionId }"`,
-        'x-sulla-source-hash': createHash('sha256').update(text).digest('hex') },
+    const source = await fixture.request(`/v1/fuse/files?collectionId=${ fixture.collectionId }&path=live/external-source.md`, 'POST', { body: Buffer.from('external'), headers: { 'content-type': 'text/plain' } });
+    expect(source.status).toBe(201);
+    const replacement = await fixture.request(`/v1/fuse/files/${ fileId }/replace`, 'POST', {
+      body: { sourceFileId: source.body.id },
+      headers: { 'if-match': `"${ opened.body.versionId }"` },
     });
     expect(replacement.status).toBe(200);
     await sync(fileId, peer, editTextDocument(client.doc, 'obsolete edits'), client.state);
@@ -181,10 +240,13 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
       expect(client.ytext.toString()).toBe(offlineText);
       const payload=replace?'replacement':`${ original } + online`;
       const write=replace
-        ? await fixture.request(contentUrl,'PUT',{body:Buffer.from(payload),headers:{
-          'content-type':'text/plain','if-match':`"${ originalJoin.versionId }"`,
-          'x-sulla-source-hash':createHash('sha256').update(original).digest('hex'),
-        }})
+        ? await (async()=>{
+          const source=await fixture.request(`/v1/fuse/files?collectionId=${ fixture.collectionId }&path=live/reconnect-source.md`,'POST',{body:Buffer.from(payload),headers:{'content-type':'text/plain'}});
+          expect(source.status).toBe(201);
+          return fixture.request(`/v1/fuse/files/${ fileId }/replace`,'POST',{
+            body:{sourceFileId:source.body.id},headers:{'if-match':`"${ originalJoin.versionId }"`},
+          });
+        })()
         : await fixture.request(`/v1/files/${ fileId }/content`,'PUT',{
           body:{baseVersionId:originalJoin.versionId,content:payload},
         });
@@ -233,6 +295,28 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
     expect(status).toBe(409);
     expect((await fixture.request(url,'DELETE')).status).toBe(204);
     expect((await fixture.request(`/v1/fuse/files/${ fileId }/content`)).body).toBe('body of live/independent.md');
+  });
+
+  it('adopts concurrent FUSE content edits into an open live session with a Sulla writer notice', async() => {
+    const fileId=await fixture.createFile('live/fuse-adopt.md');
+    const url=`/v1/files/${ fileId }`,contentUrl=`/v1/fuse/files/${ fileId }/content`;
+    const opened=await fixture.request(`${ url }/live`,'POST',{body:{}});
+    expect(opened.status).toBe(200);
+    const peer=opened.body.peerId;
+    const synced=await sync(fileId,peer,Automerge.init<TextDocument>(),Automerge.initSyncState());
+    const original=synced.doc.text;
+    const write=await fixture.request(contentUrl,'PUT',{
+      body:Buffer.from('updated by sulla via fuse'),
+      headers:{'content-type':'text/plain','if-match':`"${ opened.body.versionId }"`,'x-sulla-source-hash':createHash('sha256').update(original).digest('hex')},
+    });
+    expect(write.status).toBe(200);
+    const second=await fixture.request(`${ url }/live`,'POST',{body:{}});
+    expect(second.status).toBe(200);
+    expect(second.body.lineage).toBe(opened.body.lineage);
+    const next=await sync(fileId,second.body.peerId,Automerge.init<TextDocument>(),Automerge.initSyncState());
+    expect(next.doc.text).toBe('updated by sulla via fuse');
+    expect((await fixture.request(`${ url }/live/${ second.body.peerId }`,'DELETE')).status).toBe(204);
+    expect((await fixture.request(`${ url }/live/${ peer }`,'DELETE')).status).toBe(204);
   });
 
   it('spools service audit events behind the local token', async() => {

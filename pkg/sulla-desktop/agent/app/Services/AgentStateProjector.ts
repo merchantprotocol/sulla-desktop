@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { AgentTaskActivityProjector } from './AgentTaskActivityProjector';
+import type { AgentJobRemoteLinkReader } from '../Repositories/AgentJobRemoteLinkReader';
 import { resultTracking } from '../../../shared/agentResults/AgentResultCard';
 import { savedWorkerModelStatus } from '../../languagemodels/workerModelBindings';
 import { AgentModelStatusRegistry } from '../../services/AgentModelStatusRegistry';
@@ -46,7 +47,8 @@ export class AgentStateProjector {
     private readonly observedSince: number = 0,
     private readonly launchCapabilities?: AgentLaunchCapabilityReader,
     /** Provider-internal sub-agents (Claude Code Agent/Task, Antigravity invoke_subagent); read-only rows. */
-    private readonly nativeSubagents?: { list(): NativeSubagentEntry[] }) { this.config = { ...DEFAULT_CONFIG, ...config }; }
+    private readonly nativeSubagents?: { list(): NativeSubagentEntry[] },
+    private readonly remoteLinks?: AgentJobRemoteLinkReader) { this.config = { ...DEFAULT_CONFIG, ...config }; }
 
   snapshot(): Promise<AgentStateSnapshot> {
     if (this.inFlight) return this.inFlight;
@@ -65,6 +67,11 @@ export class AgentStateProjector {
     // Bounded read that never waits on container inventory; includes ancestors so root threads resolve.
     const jobs = await this.states.jobsForProjection(this.config.terminalTtlMs * 5);
     const jobIds = [...new Set(jobs.map(job => job.jobId))];
+    // The optional projection enrichment must never make local agent state unavailable
+    // while a database rollout is bringing up the remote-link table.
+    const remoteLinks = this.remoteLinks
+      ? await this.remoteLinks.forJobs(jobIds).catch(() => new Map())
+      : new Map();
     const agentIds = [...new Set(jobs.flatMap(job => job.tasks.map(task => task.agentId).filter(Boolean)))];
     const [latestByJob, answeredByJob] = await Promise.all([
       this.telemetry.latestForJobs ? this.telemetry.latestForJobs(jobIds) : undefined,
@@ -110,6 +117,7 @@ export class AgentStateProjector {
       const stoppedBy = task.stoppedBy ?? job.stoppedBy;
       const stopReason = task.stopReason ?? job.stopReason;
       const waitingOnChildren = task.threadId ? waitingByThread.get(task.threadId) ?? 0 : 0;
+      const remoteLink = remoteLinks.get(`${ job.jobId }:${ taskIndex }`);
       rows.push({ key: `${ job.jobId }:${ taskIndex }`, jobId: job.jobId, taskIndex,
         parentJobId: job.parentJobId ?? null, parentTaskIndex: job.parentTaskIndex ?? null,
         rootThreadId: lineage.rootThreadId, parentThreadId: job.parentThreadId ?? null, threadId: task.threadId ?? null,
@@ -131,7 +139,14 @@ export class AgentStateProjector {
         lastCheckinAt: this.iso(checkin?.createdAt), lastCheckinSummary: checkin?.summary ?? null,
         toolInFlight: this.toolView(state, this.activity.toolInFlight(job.jobId, taskIndex)),
         runtimeAlive,
-        canMessage: live, canStop: live, canOpen: Boolean(task.threadId) });
+        canMessage: live, canStop: live, canOpen: Boolean(task.threadId),
+        ...(remoteLink ? {
+          device: remoteLink.device,
+          linkState: remoteLink.linkState,
+          ...(remoteLink.routeRttMs !== undefined ? { routeRttMs: remoteLink.routeRttMs } : {}),
+          ...(remoteLink.stopReceipt ? { stopReceipt: remoteLink.stopReceipt } : {}),
+          ...(remoteLink.stopPending ? { stopPending: true } : {}),
+        } : {}) });
     }
     rows.push(...this.nativeSubagentRows(rows, now));
     return {

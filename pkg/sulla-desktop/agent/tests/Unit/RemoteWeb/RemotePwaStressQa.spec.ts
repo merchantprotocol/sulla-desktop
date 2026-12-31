@@ -53,7 +53,7 @@ async function startQaServer(opts: HarnessOptions) {
   const auth = new RemoteAccessAuth(new MemoryStorage());
   await auth.initialize();
   await auth.updateConfig({ requireTailscaleLogin: false });
-  auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+  auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'seth@example.com');
 
   const dispatchedCommands: RemoteTabCommand[] = [];
   let tabs!: RemoteTabRegistry;

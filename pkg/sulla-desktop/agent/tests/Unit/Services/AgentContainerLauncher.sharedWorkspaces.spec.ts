@@ -19,7 +19,9 @@ import { GUEST_AGENT_WORKSPACES_ROOT, GUEST_PROVIDER_FILES_ROOT, GUEST_RUNTIME_R
 import { SharedWorkspaceLayout } from '../../../services/workspaces/SharedWorkspaceLayout';
 import { SharedWorkspaceSession } from '../../../services/workspaces/SharedWorkspaceSession';
 import { SharedWorkspaceSessionBusyError } from '../../../services/workspaces/SharedWorkspaceErrors';
+import { StalledWorkBlockerReporter } from '../../../services/StalledWorkBlockerReporter';
 import { providerCliSnapshotForSelection } from '@pkg/shared/providerCliSelection';
+import { getProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { runCommand } from '../../../tools/util/CommandRunner';
 
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
@@ -65,7 +67,7 @@ vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await
 }));
 vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: async() => ({ release: async() => {} }) }));
 vi.mock('../../../services/ContainerProviderFileTransport', async original => ({ ...await original<object>(),
-  ContainerProviderFileTransport: { create: edges.createProviderFiles },
+  ContainerProviderFileTransport: { create: edges.createProviderFiles, reopen: edges.createProviderFiles },
 }));
 vi.mock('@pkg/main/vmStorageRetention/ProviderCliCacheRuntime', () => ({ providerCliCacheRuntime: { liveSnapshots: { hold: edges.cliHold }, fence: { admit: async() => ({ release: () => {} }) } } }));
 vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), usesContainerVaultAuthority: () => false }));
@@ -104,6 +106,8 @@ function fakeGuest() {
   vi.stubEnv('SULLA_AGENT_IMAGE', 'fixture:v1');
   vi.stubGlobal('fetch', () => Promise.resolve(Response.json({})));
   let createArgs: string[] = [];
+  // Set by retain(): the created container, stopped, as a later resume finds it.
+  let retained: { env: string[]; running: boolean } | undefined;
   const respond = (args: string[]): string => {
     if (args.slice(0, 3).join(' ') === 'docker image inspect') {
       return JSON.stringify([{ Id: 'sha256:' + '1'.repeat(64), Config: { Labels: { 'com.sulla.agent.transport-version': '2' } } }]);
@@ -111,6 +115,18 @@ function fakeGuest() {
     if (args.includes('sulla-provider-workspace-marker')) return '__SULLA_PROVIDER_LAYOUT_MISSING__';
     if (args.includes('sulla-guest-id') || args.join(' ').includes('id -u')) return '1000\n1000';
     if (args[0] === 'docker' && args[1] === 'create') { createArgs = args; return 'a'.repeat(64) }
+    if (retained && args[0] === 'docker' && args[1] === 'ps') return JSON.stringify({ ID: 'a'.repeat(64), Names: nameOf(createArgs) });
+    if (retained && args[0] === 'docker' && args[1] === 'start') retained.running = true;
+    if (retained && args[0] === 'docker' && args[1] === 'inspect') {
+      return JSON.stringify([{
+        ...inspectCreated(createArgs), Name: `/${ nameOf(createArgs) }`,
+        State:  { Running: retained.running, Status: retained.running ? 'running' : 'exited' },
+        Config: {
+          Labels: Object.fromEntries(labelsOf(createArgs).map(label => [label.slice(0, label.indexOf('=')), label.slice(label.indexOf('=') + 1)])),
+          Env: retained.env, WorkingDir: createArgs[createArgs.indexOf('--workdir') + 1],
+        },
+      }]);
+    }
     if (args[0] === 'docker' && args[1] === 'inspect') return JSON.stringify([inspectCreated(createArgs)]);
     return '';
   };
@@ -129,7 +145,8 @@ function fakeGuest() {
     return p;
   });
   const guestArgs = () => calls.map(argv => argv.slice(2));
-  return { calls, guestArgs, created: () => guestArgs().find(a => a[0] === 'docker' && a[1] === 'create') };
+  const retain = (env: string[]) => { retained = { env, running: false }; calls.length = 0 };
+  return { calls, guestArgs, retain, created: () => guestArgs().find(a => a[0] === 'docker' && a[1] === 'create') };
 }
 
 function labelsOf(args: string[]) { return args.flatMap((a, i) => args[i - 1] === '--label' ? [a] : []) }
@@ -206,6 +223,7 @@ describe('sandboxed launches are unchanged by shared workspaces', () => {
         expect(lifecycle.containerName).toBe(nameOf(create));
         expect(labelsOf(create)).toContain('com.sulla.workload=agent');
         expect(volumesOf(create).some(v => v.endsWith(':/run/secrets/sulla-agent:ro'))).toBe(true);
+        expect(create.some(a => a.startsWith('SULLA_AGENT_SESSION_DIR='))).toBe(false);
         expect(lifecycle.workspaceMode).toBe('sandboxed');
         expect(lifecycle.sharedWorkspace).toBeUndefined();
         expect(shared.port.join).not.toHaveBeenCalled();
@@ -255,6 +273,7 @@ describe('shared workspace join', () => {
         expect(exec[4]).toBe(shared.worktree.path);
         expect(exec).toContain('--env');
         expect(exec.some(a => a.startsWith('HOME='))).toBe(true);
+        expect(exec.some(a => a.startsWith('SULLA_AGENT_SESSION_DIR=/run/secrets/sulla-ws/sulla-wss-job1-0.'))).toBe(true);
         expect(exec[exec.indexOf('/bin/bash') - 1]).toBe('sulla-ws-acme--widgets');
       } finally {
         await lifecycle.close('delegated-job-finished');
@@ -357,6 +376,43 @@ describe('resume rules', () => {
         expect(lifecycle.workspaceMode).toBe('sandboxed');
         expect(shared.port.join).toHaveBeenCalledTimes(1);
         expect(nameOf(guest.created()!)).toMatch(/^sulla-agent-/);
+      } finally { await lifecycle.close() }
+    });
+  });
+});
+
+describe('resuming a single-agent container created before the session folder fix', () => {
+  // Story: an older container's sulla calls work again after an update, without losing its workspace
+  // Asked: 2026-12-30 · Source: Jonathon ("add fix for single agent containers")
+  // Catches: the saved folder setting reaching the old CLI through a tool command or the provider process; newer containers being changed
+  it.each([
+    ['with the old saved setting: drops it', ['SULLA_AGENT_SESSION_DIR=/run/secrets/sulla-agent'], ['env', '-u', 'SULLA_AGENT_SESSION_DIR']],
+    ['without it: runs exactly as before', [], []],
+    ['with another saved value: left alone, so the CLI still refuses it', ['SULLA_AGENT_SESSION_DIR=/run/secrets/other'], []],
+  ])('%s', async(_name, env, prefix) => {
+    const guest = fakeGuest();
+    await withHost(async() => {
+      const first = await createAgentContainerLifecycle(run(), deps().dependencies);
+      await first.close('delegated-task-parked');
+      guest.retain(env);
+      const lifecycle = await createAgentContainerLifecycle(run({ recoverExistingWorkspace: true }), deps().dependencies);
+      try {
+        expect(guest.created()).toBeUndefined();
+        expect(lifecycle.containerName).toBe(first.containerName);
+        await lifecycle.execute(() => runCommand('echo', ['hi']));
+        const tool = guest.guestArgs().find(a => a[1] === 'exec' && a.includes('/bin/bash'))!;
+        expect(tool.slice(0, tool.indexOf('/bin/bash'))).toEqual(['docker', 'exec', '-i', lifecycle.containerName, ...prefix]);
+
+        lifecycle.execute(() => {
+          const transport = getProviderExecutionTransport() as any;
+          transport.options.ownsBridge = () => true;
+          transport.spawn({
+            providerCommand: { executable: 'codex', args: [] },
+            context: { runtime: 'container', provider: 'claude-code', workspaceRoot: transport.options.workspacePath, auth: { kind: 'broker', opaqueConfigRef: 'r' } },
+          });
+        });
+        const provider = guest.guestArgs().find(a => a.includes('sulla-provider'))!;
+        expect(provider.slice(provider.indexOf(lifecycle.containerName) + 1, provider.indexOf('/bin/sh'))).toEqual(prefix);
       } finally { await lifecycle.close() }
     });
   });
@@ -476,6 +532,44 @@ describe('a failed shared launch never strands its claim', () => {
       expect(shared.port.join).not.toHaveBeenCalled();
       expect(shared.port.leave).not.toHaveBeenCalled();
       expect(guest.guestArgs().some(a => a[0] === 'docker' && a.some(x => /^sulla-ws-/.test(x)))).toBe(false);
+    });
+  });
+});
+
+describe('startup CLI self-check wiring', () => {
+  // Story: An agent starts working immediately; a slow or broken workspace tool check only adds a visible blocker
+  // Asked: 2026-12-30 · Source: card 6d505b7b, PR #4910
+  // Catches: the launcher awaiting the check, or a failed check aborting or closing the agent
+  it('launches and runs commands while the check is still hanging, then only raises a blocker when it fails', async() => {
+    const guest = fakeGuest();
+    const { dependencies, prep } = deps({ sharedWorkspaces: fakeSharedPort().port });
+    let fail!: (error: Error) => void;
+    let pending = false;
+    const passthrough = prep.guestExec;
+    prep.guestExec = (args: string[]) => {
+      if (!args.includes('files/collections')) return passthrough(args);
+      pending = true;
+      return new Promise((_resolve, reject) => { fail = error => { pending = false; reject(error) } });
+    };
+    const raise = vi.spyOn(StalledWorkBlockerReporter.prototype, 'raise').mockResolvedValue(true);
+    await withHost(async() => {
+      const lifecycle = await createAgentContainerLifecycle(run(), dependencies);
+      try {
+        await vi.waitFor(() => expect(pending).toBe(true));
+        await lifecycle.execute(() => runCommand('echo', ['first turn']));
+        expect(pending).toBe(true);
+        expect(raise).not.toHaveBeenCalled();
+
+        fail(Object.assign(new Error('refused'), { exitCode: 77, stderr: 'no lease' }));
+        await vi.waitFor(() => expect(raise).toHaveBeenCalled());
+        expect(raise).toHaveBeenCalledExactlyOnceWith('thread', 'Workspace tools are broken: container CLI self-check failed', 'no lease');
+
+        await lifecycle.execute(() => runCommand('echo', ['still alive']));
+        expect(guest.guestArgs().some(a => a[0] === 'docker' && (a[1] === 'stop' || a[1] === 'rm'))).toBe(false);
+      } finally {
+        await lifecycle.close('delegated-job-finished');
+        raise.mockRestore();
+      }
     });
   });
 });

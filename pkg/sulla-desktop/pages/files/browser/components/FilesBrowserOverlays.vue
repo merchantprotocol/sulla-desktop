@@ -15,7 +15,7 @@
         <video v-else-if="quickLookUrl && quickLookEntry.mime.startsWith('video/')" :src="quickLookUrl" controls autoplay />
         <audio v-else-if="quickLookUrl && quickLookEntry.mime.startsWith('audio/')" :src="quickLookUrl" controls autoplay />
         <iframe v-else-if="quickLookUrl && quickLookEntry.mime === 'application/pdf'" :src="quickLookUrl" :title="quickLookEntry.name" sandbox="" />
-        <div v-else class="quick-look-fallback"><span class="fi" :class="quickLookEntry.kindClass" v-html="quickLookEntry.icon" /><p v-if="quickLookError" role="alert">Preview could not load: {{ quickLookError }}</p><p v-else>Preview isn’t available for this item.</p></div>
+        <div v-else class="quick-look-fallback"><span class="fi" :class="quickLookEntry.kindClass" v-html="quickLookEntry.icon" /><p v-if="quickLookError" role="alert">Preview could not load: {{ quickLookError }}</p><p v-else-if="documentEditorTypeIdForPath(quickLookEntry.path)==='code'">Open this file in the code editor to view or edit it.</p><p v-else>Preview isn’t available for this item.</p></div>
         <footer><b>{{ quickLookEntry.name }}</b><span>{{ formatBytes(quickLookEntry.size) }} · {{ formatDate(quickLookEntry.updatedAt, true) }}</span></footer>
         <button v-if="supportsDocumentEditor(quickLookEntry.path) || SpreadsheetFileType.formatForPath(quickLookEntry.path)" class="btn sm quick-look-open" type="button" @click="openQuickLookSelection">Open</button>
       </div>
@@ -103,7 +103,7 @@
 import { computed } from 'vue';
 
 import ShareSheet from '../../ShareSheet.vue';
-import { supportsDocumentEditor } from '../../editor/editorTypes';
+import { documentEditorTypeIdForPath, supportsDocumentEditor } from '../../editor/editorTypes';
 import { SpreadsheetFileType } from '../../SpreadsheetFileType';
 import { injectFilesBrowser } from '../useFilesBrowser';
 

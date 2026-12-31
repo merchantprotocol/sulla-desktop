@@ -60,7 +60,7 @@ describe('Heartbeat A4 live-acceptance regressions', () => {
 
     const pickedOnly = resolver({ configs: { heartbeat: config(pin) }, resolveWorkerRoute });
     const result = await pickedOnly.resolve('heartbeat', { kind: 'model', choice: picked });
-    expect(result).toMatchObject({ modelChoice: picked, modelChoiceSource: 'heartbeat_default' });
+    expect(result).toMatchObject({ modelChoice: picked, modelChoiceSource: 'settings' });
     expect(result.deferred).toBeFalsy();
     expect(resolveWorkerRoute).not.toHaveBeenCalled();
   });
