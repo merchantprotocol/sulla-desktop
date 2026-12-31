@@ -163,6 +163,7 @@ export class SullaTailscale {
       this.startMonitor();
       await this.refreshAndPublish();
     } catch (error) {
+      await this.notifyBeforeDaemonStop();
       await this.stopNetd().catch(() => undefined);
       await this.daemon.stop().catch(() => undefined);
       this.activeRoute = null;
@@ -231,6 +232,7 @@ export class SullaTailscale {
       this.startMonitor();
       return await this.status();
     } catch (error) {
+      await this.notifyBeforeDaemonStop();
       await this.stopNetd().catch(() => undefined);
       await this.daemon.stop().catch(() => undefined);
       if (error instanceof TailscaleError) throw error;
@@ -465,6 +467,7 @@ export class SullaTailscale {
       this.runtimeError = null;
       if (this.netd.isRunning || wasSignedIn) await this.stopNetd();
       if (this.daemon.isRunning && wasSignedIn) {
+        await this.notifyBeforeDaemonStop();
         this.activeRoute = null;
         this.activeCli = null;
         await this.daemon.stop().catch(() => undefined);

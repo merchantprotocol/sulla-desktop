@@ -203,4 +203,19 @@ export default {
     background: var(--status-bar-bg, var(--body-bg));
   }
 }
+
+.mac-link-global-prompts {
+  position: fixed;
+  right: 20px;
+  bottom: 54px;
+  z-index: 10000;
+  display: grid;
+  gap: 12px;
+  width: min(390px, calc(100vw - 40px));
+  pointer-events: none;
+}
+
+.mac-link-global-prompts > * {
+  pointer-events: auto;
+}
 </style>
