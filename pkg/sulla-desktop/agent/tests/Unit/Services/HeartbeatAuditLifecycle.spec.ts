@@ -10,6 +10,9 @@ const { auditRecord, graphExecute, graphHook } = vi.hoisted(() => ({
 vi.mock('../../../database/models/HeartbeatRunAuditModel', () => ({ HeartbeatRunAuditModel: { record: auditRecord } }));
 vi.mock('../../../../main/SleepPreventionService', () => ({ startCaffeinate: vi.fn(), stopCaffeinate: vi.fn(), scheduleWake: vi.fn() }));
 vi.mock('../../../database/models/SullaSettingsModel', () => ({ SullaSettingsModel: { get: vi.fn(async(_key: string, fallback: unknown) => fallback), set: vi.fn() } }));
+vi.mock('../../../services/BackendGraphWebSocketService', () => ({
+  getBackendGraphWebSocketService: () => ({ executeOwnerApiGraph: async(_state: any, _channel: string, _thread: string, run: () => Promise<unknown>) => run() }),
+}));
 vi.mock('../../../services/GraphRegistry', () => ({ GraphRegistry: { getOrCreateOverlordGraph: vi.fn(async() => { graphHook.run?.(); return { graph: { execute: graphExecute }, state: { metadata: {}, messages: [] } }; }) } }));
 vi.mock('../../../tools/util/CommandRunner', () => ({ runCommand: vi.fn(async() => ({ stdout: '', stderr: '', exitCode: 1 })) }));
 

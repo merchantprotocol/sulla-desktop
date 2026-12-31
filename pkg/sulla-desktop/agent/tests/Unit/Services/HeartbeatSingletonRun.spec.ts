@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const h = vi.hoisted(() => ({
   settings: {} as Record<string, unknown>,
   execute: vi.fn(),
+  executeOwnerApiGraph: vi.fn(async (_state: any, _channel: string, _thread: string, run: () => Promise<unknown>, ..._rest: unknown[]) => run()),
   remove: vi.fn(async (_key: string) => undefined),
 }));
 
@@ -17,6 +18,9 @@ vi.mock('../../../database/models/SullaSettingsModel', () => ({
   SullaSettingsModel: { get: async (key: string, fallback: unknown) => (key in h.settings ? h.settings[key] : fallback), set: vi.fn(), delete: h.remove },
 }));
 vi.mock('@pkg/main/chromeApi', () => ({ getChromeApi: () => ({ notifications: { create: vi.fn() } }) }));
+vi.mock('../../../services/BackendGraphWebSocketService', () => ({
+  getBackendGraphWebSocketService: () => ({ executeOwnerApiGraph: h.executeOwnerApiGraph }),
+}));
 vi.mock('../../../services/GraphRegistry', () => ({
   GraphRegistry: {
     getOrCreateOverlordGraph: async () => ({ graph: { execute: h.execute }, state: { messages: [], metadata: {} } }),
@@ -194,6 +198,11 @@ describe('Heartbeat schedule without a budget pacer', () => {
     service.lastTriggerMs = Date.now() - 16 * 60_000;
     await service.checkAndMaybeTrigger();
     expect(h.execute).toHaveBeenCalledTimes(1);
+    // Story: Heartbeat runs like any chat agent, through the normal agent container lifecycle
+    // Asked: 2026-12-30 · Source: heartbeat-pacer-removal brief, criterion 8
+    // Catches: the wake calling the graph directly, with no agent workspace or provider transport
+    expect(h.executeOwnerApiGraph).toHaveBeenCalledTimes(1);
+    expect(h.executeOwnerApiGraph.mock.calls[0].slice(1, 3)).toEqual(['heartbeat', 'heartbeat']);
     service.destroy();
   });
 });
