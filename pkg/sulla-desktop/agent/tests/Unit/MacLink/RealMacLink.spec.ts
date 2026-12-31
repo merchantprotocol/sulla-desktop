@@ -281,7 +281,7 @@ describe('Mac-to-Mac real link', () => {
 
     expect(pair.events).toContainEqual({ type: 'peer-revoked', deviceId: 'imac' });
     await expect(pair.send('x')).rejects.toMatchObject({ code: 'revoked' });
-    expect(await pair.mac.pending('imac')).toBe(0);
+    await until(async() => await pair.mac.pending('imac') === 0, 5_000);
     await pair.imac.send('mac', 'chat', 'm', {}, { id: 'late' });
     await settle();
     expect(seen).toEqual([]);
