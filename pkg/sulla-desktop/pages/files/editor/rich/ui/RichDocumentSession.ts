@@ -135,16 +135,17 @@ export class RichDocumentSession {
   mount(host:HTMLElement):void{
     const loaded=this.engine.load(this.source);
     this.schema=loaded.doc.type.schema;
-    const state=EditorState.create({
+    const state=this.engine.ensureTrailingEditableLines(EditorState.create({
       doc:loaded.doc,
       selection:Selection.findFrom(loaded.doc.resolve(0),1,true)??undefined,
       plugins:[
         this.engine.dirtyTrackingPlugin(),
         new ActiveTableTracker(()=>!this.readOnly).plugin(),
+        this.engine.trailingEditableLinePlugin(),
         keymap(this.createKeymap()),
         keymap(baseKeymap),
       ],
-    });
+    }));
     this.view=new EditorView(host,{
       state,
       nodeViews:this.createNodeViews(),
@@ -307,7 +308,7 @@ export class RichDocumentSession {
   private dispatch(transaction:Transaction):void{
     const view=this.view;
     if(!view||this.destroyed)return;
-    const nextState=view.state.apply(transaction);
+    const nextState=view.state.applyTransaction(transaction).state;
     view.updateState(nextState);
     if(transaction.docChanged&&!this.applyingRemote){
       if(view.composing){this.pendingCompositionEdit=true;this.emitUiState();return}
@@ -376,6 +377,8 @@ export class RichDocumentSession {
       'Mod-z':()=>{this.collaboration.undoManager.undo();return true},
       'Shift-Mod-z':()=>{this.collaboration.undoManager.redo();return true},
       'Mod-y':()=>{this.collaboration.undoManager.redo();return true},
+      Enter:()=>this.moveOutOfTrailingTable(),
+      ArrowDown:()=>this.moveOutOfTrailingTable(),
       Tab:()=>this.moveTableCell(1),
       'Shift-Tab':()=>this.moveTableCell(-1),
     };
@@ -572,6 +575,32 @@ export class RichDocumentSession {
     const innerOffset=next.node.firstChild?.isTextblock?2:1;
     const selectionPosition=Math.min(next.position+innerOffset,state.doc.content.size);
     view.dispatch(state.tr.setSelection(TextSelection.near(state.doc.resolve(selectionPosition))).scrollIntoView());
+    view.focus();
+    return true;
+  }
+
+  private moveOutOfTrailingTable():boolean{
+    const view=this.view;
+    if(!view)return false;
+    const state=view.state,selection=state.selection;
+    let tableDepth=-1,cellDepth=-1;
+    for(let depth=selection.$from.depth;depth>0;depth--){
+      const name=selection.$from.node(depth).type.name.toLowerCase();
+      if(this.isTableCellName(name))cellDepth=depth;
+      if(name==='table'){tableDepth=depth;break}
+    }
+    if(tableDepth<0||cellDepth<0||selection.$from.parentOffset<selection.$from.parent.content.size)return false;
+    const table=selection.$from.node(tableDepth),tablePosition=selection.$from.before(tableDepth);
+    const currentCellPosition=selection.$from.before(cellDepth);
+    let lastCellPosition=-1;
+    table.descendants((node,position)=>{
+      if(this.isTableCellName(node.type.name.toLowerCase()))lastCellPosition=tablePosition+1+position;
+    });
+    if(currentCellPosition!==lastCellPosition)return false;
+    const paragraphPosition=tablePosition+table.nodeSize;
+    const paragraph=state.doc.nodeAt(paragraphPosition);
+    if(paragraph?.type.name!=='paragraph'||paragraph.attrs.trailingPlaceholder!==true)return false;
+    view.dispatch(state.tr.setSelection(TextSelection.near(state.doc.resolve(paragraphPosition+1),1)).scrollIntoView());
     view.focus();
     return true;
   }
