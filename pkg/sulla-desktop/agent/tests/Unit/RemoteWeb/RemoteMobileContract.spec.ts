@@ -123,7 +123,7 @@ async function start(broker: RemoteDecisionBroker = { listPending: async() => []
     return events.filter(event => event.type === 'chat.done' || event.type === 'chat.error');
   };
 
-  return { request, pair, listen, terminal, channel };
+  return { request, pair, listen, terminal, channel, events };
 }
 
 describe('mobile run completion', () => {
@@ -220,5 +220,66 @@ describe('mobile API', () => {
     expect(anonymous.status).toBe(401);
     expect(paired.json.deviceId).toBe('device-1');
     expect(JSON.stringify(paired.json)).not.toContain('synthetic-secret');
+  });
+
+  // Story: A phone retry after a server failure actually runs the action again
+  // Asked: 2026-12-30 · Source: Epic D asks (PR #4855), Idempotency-Key; final review fix list
+  // Catches: a thrown or 5xx outcome being cached and replayed for 24 hours
+  it('does not cache a thrown or 5xx outcome under the idempotency key', async() => {
+    let attempts = 0;
+    const t = await start({
+      listPending: async() => [],
+      resolve:     async() => {
+        if (++attempts === 1) throw new Error('synthetic outage');
+        return { accepted: true };
+      },
+    });
+
+    await t.pair();
+    const resolve = () => t.request('POST', '/api/remote/v1/decisions/saved-1/resolve', { action: 'approved', conversationId: 'thread_1' }, { 'Idempotency-Key': 'thrown-1' });
+
+    expect((await resolve()).status).toBe(500);
+    expect((await resolve()).status).toBe(200);
+
+    const send = t.channel.send.bind(t.channel);
+
+    t.channel.send = () => { throw new Error('synthetic outage') };
+    const stop = () => t.request('POST', '/api/remote/v1/threads/thread_1/stop', {}, { 'Idempotency-Key': 'stop-1' });
+
+    expect((await stop()).status).toBe(500);
+    t.channel.send = send;
+    expect((await stop()).status).toBe(200);
+  });
+
+  // Story: The phone keeps the user's message and shows the failure as its own entry
+  // Asked: 2026-12-30 · Source: Epic D asks (PR #4855); final review fix list
+  // Catches: the error entry reusing the user message id and replacing the message on the phone
+  it('gives a failed run an error entry id distinct from the user message', async() => {
+    const t = await start();
+
+    await t.pair();
+    const sent = await t.request('POST', '/api/remote/v1/threads/thread_4/messages', { content: 'synthetic question' });
+    t.channel.inbound('transfer_data', { content: 'graph_execution_complete', stopReason: 'error', thread_id: 'thread_4' });
+    const history = await t.request('GET', '/api/remote/v1/threads/thread_4/messages');
+    const ids = history.json.messages.map((message: { id: string }) => message.id);
+
+    expect(ids).toContain(sent.json.runId);
+    expect(ids).toContain(`rlive_error_${ sent.json.runId }`);
+  });
+
+  // Story: Deferring from the phone keeps the decision open instead of showing it as resolved
+  // Asked: 2026-12-30 · Source: Epic D asks (PR #4855); final review fix list
+  // Catches: a deferral broadcast as decision.resolved, removing the card from the phone
+  it('broadcasts decision.deferred, not decision.resolved, for a deferral', async() => {
+    const t = await start();
+
+    await t.pair();
+    await t.listen();
+    await t.request('POST', '/api/remote/v1/decisions/saved-1/resolve', { action: 'deferred', conversationId: 'thread_1' });
+    await t.terminal();
+    const types = t.events.map(event => event.type);
+
+    expect(types).toContain('decision.deferred');
+    expect(types).not.toContain('decision.resolved');
   });
 });
