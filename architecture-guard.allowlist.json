@@ -1470,12 +1470,6 @@
       },
       "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing raw SQL outside a repository; move into app/Repositories"
     },
-    "pkg/sulla-desktop/main/cloud/remoteChat/ipc.ts": {
-      "rules": {
-        "procedural-module": 1
-      },
-      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing procedural module; convert to a Service/Repository class"
-    },
     "pkg/sulla-desktop/main/cloud/runtimeProjection/workflows.ts": {
       "rules": {
         "raw-sql": 2,
