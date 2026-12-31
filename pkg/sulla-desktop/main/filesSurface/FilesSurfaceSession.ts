@@ -309,7 +309,8 @@ export class FilesSurfaceSession {
     }, { format: 'png' });
     this.assertLive();
     const image = Buffer.from(capture.base64, 'base64');
-    return this.screenshotStore.savePng(image);
+    const ref = await this.screenshotStore.savePng(image);
+    return { ...ref };
   }
 
   dispose(): void {
