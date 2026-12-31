@@ -70,13 +70,12 @@
     <section v-if="state.remoteUpdate" class="spreadsheet-remote-update" role="status">
       <div class="spreadsheet-remote-update-copy">
         <b>Sulla updated this file</b>
-        <span v-if="state.remoteUpdate.hasLocalEdits && state.remoteUpdate.localEditsKept"> Your edits are still in this tab; saving remains blocked until you reload the current Files version.</span>
-        <span v-else-if="state.remoteUpdate.hasLocalEdits"> while you had it open. Your unsaved edits are still here.</span>
+        <span v-if="state.remoteUpdate.hasLocalEdits"> while you had it open. Your unsaved edits are still here.</span>
         <span v-else-if="state.remoteUpdate.refreshed"> while you had it open. The grid now shows the latest workbook.</span>
         <span v-else> while you had it open. The latest version could not be loaded; the current grid is unchanged.</span>
       </div>
       <div class="spreadsheet-remote-update-actions">
-        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" :disabled="state.remoteUpdate.localEditsKept" @click="controller.keepMine()">{{ state.remoteUpdate.localEditsKept ? 'Kept mine' : 'Keep mine' }}</button>
+        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" @click="keepMine">Keep mine</button>
         <button v-if="state.remoteUpdate.hasLocalEdits" type="button" class="primary" @click="reloadRemote">Use Sulla’s version</button>
         <button v-else-if="!state.remoteUpdate.refreshed" type="button" class="primary" @click="reloadRemote">Retry refresh</button>
         <button v-else type="button" @click="controller.dismissRemoteUpdate()">Dismiss</button>
@@ -254,6 +253,11 @@ function moveActiveSheet(direction:-1 | 1):void {
 
 function saveNow():void {
   void controller.saveNow();
+}
+
+function keepMine():void {
+  if (!window.confirm('Save your version over Sulla’s update? Sulla’s version stays in this file’s history.')) return;
+  void controller.keepMine();
 }
 
 function reloadRemote():void {

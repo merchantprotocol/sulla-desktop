@@ -243,8 +243,40 @@ export class SpreadsheetEditorController {
     if (await this.saveNow()) this.dispose();
   }
 
-  keepMine():void {
-    this.liveRefresh.keepMine();
+  /** Keep mine: explicitly save this tab's workbook as the newest Files version over the remote one. */
+  async keepMine():Promise<void> {
+    const remoteVersionId = this.stateValue.remoteUpdate?.versionId;
+
+    if (!remoteVersionId || !this.document || !this.scheduler || this.disposed || this.reloadInProgress) return;
+    try {
+      await this.scheduler.flush();
+      const local = this.document.save();
+
+      if (!local.ok) throw new Error('Your edits could not be packaged for saving.');
+      // A save on the stale base surfaces the conflict; the rebase then writes these bytes on the newer version.
+      if (this.scheduler.snapshot.status !== 'conflict') {
+        this.scheduler.schedule(local.bytes, 'Kept local spreadsheet edits');
+        await this.scheduler.flush();
+      }
+      const result = this.scheduler.snapshot.status === 'conflict'
+        ? await this.scheduler.rebase(
+          this.scheduler.snapshot.conflict?.currentVersion ?? remoteVersionId,
+          local.bytes,
+          'Kept local spreadsheet edits over Sulla update',
+        )
+        : undefined;
+
+      if (result && 'conflict' in result || this.scheduler.snapshot.status !== 'saved') {
+        this.liveRefresh.keepMine();
+        return;
+      }
+      this.liveRefresh.keptMineSaved();
+      this.publish({ notice:'Your version was saved. Sulla’s version is still in this file’s history.' });
+    }
+    catch (error) {
+      this.liveRefresh.keepMine();
+      this.publish({ error:this.errorMessage(error) });
+    }
   }
 
   async reloadRemote():Promise<void> {

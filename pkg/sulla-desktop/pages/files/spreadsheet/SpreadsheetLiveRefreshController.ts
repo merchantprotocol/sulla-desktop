@@ -83,8 +83,13 @@ export class SpreadsheetLiveRefreshController {
   keepMine():void {
     const update = this.currentUpdate;
     if (!update?.hasLocalEdits) return;
-    this.setRemoteUpdate({ ...update, localEditsKept:true });
-    this.host.setNotice('Your edits remain in this tab. Saving is still blocked because Files has a newer version.');
+    this.setRemoteUpdate({ ...update, localEditsKept:false });
+    this.host.setNotice('Your edits remain in this tab, but they could not be saved over the newer Files version. Try Keep mine again or use Sulla’s version.');
+  }
+
+  /** The host saved the local workbook over the remote version; nothing is left to resolve. */
+  keptMineSaved():void {
+    this.setRemoteUpdate(null);
   }
 
   async reloadRemote():Promise<void> {
