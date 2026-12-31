@@ -244,8 +244,8 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       const current = this.readCellFromState(state, sheet, edit.address);
 
       if (!current.formula) return this.block(edit, 'Only a formula cell can receive an evaluated result');
-      if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
       if (this.sameValue(current.value, edit.value)) return { changed: false };
+      if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
       if (!this.dependencies.isDownstreamOfEdit(state, sheet, edit.address, prior)) return this.block(edit, 'Formula result is not downstream of an edit in this session');
       sheet.overrides.set(sheet.part.cellKey(edit.address), { ...current, value: this.copyValue(edit.value) });
 
