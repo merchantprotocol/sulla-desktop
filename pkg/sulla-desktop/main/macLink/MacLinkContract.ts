@@ -10,6 +10,7 @@
  * Change only by a versioned addition agreed by both epic managers.
  * v1.1 (2026-12-30, additive): urgent lane, requireOnline, epoch, ephemeral
  * stream offsets, dead-letter event, 'offline' error, signed handshake purpose tag.
+ * v1.2 (2026-12-31, additive): terminal notice option for outbound reply channels.
  *
  * Runs in the Electron main process. One MacLink per app; obtain it from
  * MacLinkRegistry.instance().
@@ -60,6 +61,8 @@ export interface LinkEnvelope<TBody = unknown> {
   epoch: string;
   /** v1.1: true for the urgent lane (stop/cancel); urgent envelopes have their own seq and never wait behind normal ones. */
   urgent?: boolean;
+  /** Outbound authorization marker for a durable terminal notice on a reply channel. */
+  notice?: 'terminal';
   from: PeerDeviceId;
   to: PeerDeviceId;
   /** Sender clock, ms epoch. Informational; ordering uses seq. */
@@ -80,6 +83,8 @@ export interface LinkSendOptions {
   ttlMs?: number;
   /** v1.1: durable and exactly-once, but on a separate per-(peer, channel) urgent sequence. Use for stop/cancel. */
   urgent?: boolean;
+  /** Allow a terminal notice to leave on a reply channel after its grant was withdrawn. */
+  notice?: 'terminal';
   /** v1.1: throw MacLinkError('offline') instead of queueing when the peer's route is offline (chat uses this, AC6). */
   requireOnline?: boolean;
 }

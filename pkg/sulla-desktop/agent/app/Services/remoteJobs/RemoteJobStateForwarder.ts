@@ -50,21 +50,30 @@ export class RemoteJobStateForwarder {
       const stateReason = grantWithdrawn ? next.stopReason ?? task.stopReason : taskStateReason;
       const stateId = this.ids.create(`${ next.jobId }:${ taskIndex }:state:${ task.status }:${ next.status }:${ at }`);
       try {
-        await this.sender.sendReply(link.peerDeviceId, 'job.state', {
-          v: 1,
-          remoteJobId: next.jobId,
-          taskIndex,
-          status: grantWithdrawn ? 'lost' : task.status,
-          lifecycleStatus: grantWithdrawn ? 'lost' : next.status,
-          ...(task.wakeAt !== undefined ? { wakeAt: new Date(task.wakeAt).toISOString() } : {}),
-          ...(task.waitReason ? { waitReason: task.waitReason } : {}),
-          ...(stateReason ? { stateReason } : {}),
-          at,
-        }, { id: stateId });
+        if (grantWithdrawn) {
+          await this.sender.sendTerminalNotice(link.peerDeviceId, 'job.rejected', {
+            v: 1,
+            requestId: link.requestId,
+            code: 'not_granted',
+            message: (stateReason || 'This Mac withdrew its grant for the remote job.').slice(0, 400),
+          }, { id: stateId });
+        } else {
+          await this.sender.sendReply(link.peerDeviceId, 'job.state', {
+            v: 1,
+            remoteJobId: next.jobId,
+            taskIndex,
+            status: task.status,
+            lifecycleStatus: next.status,
+            ...(task.wakeAt !== undefined ? { wakeAt: new Date(task.wakeAt).toISOString() } : {}),
+            ...(task.waitReason ? { waitReason: task.waitReason } : {}),
+            ...(stateReason ? { stateReason } : {}),
+            at,
+          }, { id: stateId });
+        }
       } catch (error) {
-        console.warn(`[RemoteJobStateForwarder] job.state send failed for ${ next.jobId }#${ taskIndex }:`, error);
+        console.warn(`[RemoteJobStateForwarder] terminal/state send failed for ${ next.jobId }#${ taskIndex }:`, error);
       }
-      if (task.status === 'stopped' && oldTask?.status !== 'stopped') {
+      if (!grantWithdrawn && task.status === 'stopped' && oldTask?.status !== 'stopped') {
         await this.sendStopReceipt(next, taskIndex, stoppedBy, link);
       }
     }
@@ -78,6 +87,20 @@ export class RemoteJobStateForwarder {
       !['completed', 'blocked', 'error', 'stopped', 'lost'].includes(task.status)) return;
     const atMs = task.finishedAt ?? job.finishedAt ?? task.lastActivityAt ?? job.createdAt;
     const at = new Date(atMs).toISOString();
+    const stoppedBy = task.stoppedBy ?? job.stoppedBy;
+    const component = stoppedBy && typeof stoppedBy === 'object' && 'system' in stoppedBy ? stoppedBy.system : '';
+    if (component === 'peer-grant-revoked') {
+      const stateReason = (task as AgentJob['tasks'][number] & { stateReason?: string }).stateReason;
+      await this.sender.sendTerminalNotice(link.peerDeviceId, 'job.rejected', {
+        v: 1,
+        requestId: link.requestId,
+        code: 'not_granted',
+        message: (stateReason || job.stopReason || 'This Mac withdrew its grant for the remote job.').slice(0, 400),
+      }, {
+        id: this.ids.create(`${ job.jobId }:${ taskIndex }:sync-grant-revoked:${ at }`),
+      });
+      return;
+    }
     const body = {
       v: 1 as const,
       remoteJobId: job.jobId,
@@ -92,13 +115,12 @@ export class RemoteJobStateForwarder {
     await this.sender.sendReply(link.peerDeviceId, 'job.state', body, {
       id: this.ids.create(`${ job.jobId }:${ taskIndex }:sync-state:${ task.status }:${ job.status }:${ at }`),
     });
-    if (task.status === 'stopped') await this.sendStopReceipt(job, taskIndex, task.stoppedBy ?? job.stoppedBy, link);
+    if (task.status === 'stopped') await this.sendStopReceipt(job, taskIndex, stoppedBy, link);
   }
 
   private async sendStopReceipt(job: AgentJob, taskIndex: number, stoppedBy: AgentJob['stoppedBy'] | AgentJob['tasks'][number]['stoppedBy'], link: AgentJobRemoteLink): Promise<void> {
     const component = stoppedBy && typeof stoppedBy === 'object' && 'system' in stoppedBy ? stoppedBy.system : '';
-    // Revocation closes the link before local stop completes, so no authorized receipt can be sent.
-    // The parent mirror's peer-revoked handler marks the task lost and delivers its terminal wake instead.
+    // Full peer revocation closes the link; grant withdrawal is reported as a not_granted rejection in forward().
     if (component === 'peer-revoked' || component === 'peer-grant-revoked') return;
     if (component.startsWith('remote-job-stop:')) return;
     const wrapUp = component.startsWith('remote-wrap-up:');
@@ -106,7 +128,7 @@ export class RemoteJobStateForwarder {
     const receivedAt = this.now();
     const requestStopId = wrapUp ? component.split(':').slice(2).join(':') : undefined;
     const stopId = requestStopId || this.ids.create(`local-stop:${ job.jobId }:${ taskIndex }:${ stoppedAt }`);
-    await this.sender.sendReply(link.peerDeviceId, 'job.stopped', {
+    await this.sender.sendTerminalNotice(link.peerDeviceId, 'job.stopped', {
       v: 1,
       stopId,
       requestId: link.requestId,

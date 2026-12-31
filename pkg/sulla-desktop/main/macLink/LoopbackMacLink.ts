@@ -73,7 +73,8 @@ export class LoopbackMacLink implements MacLink {
     const seq = (this.seqs.get(key) ?? 0) + 1;
     this.seqs.set(key, seq);
     const envelope: LinkEnvelope<TBody> = {
-      id: options.id ?? randomUUID(), channel, type, seq, epoch: this.epoch, ...(urgent ? { urgent: true } : {}), from: this.deviceId, to, sentAt: Date.now(), body,
+      id: options.id ?? randomUUID(), channel, type, seq, epoch: this.epoch, ...(urgent ? { urgent: true } : {}),
+      ...(options.notice === 'terminal' ? { notice: 'terminal' as const } : {}), from: this.deviceId, to, sentAt: Date.now(), body,
     };
     remote.link.accept(envelope, this);
     return { id: envelope.id, seq, persisted: true };

@@ -459,6 +459,11 @@ export class RemoteJobMirror {
   }
 
   private async onLinkEvent(event: MacLinkEvent): Promise<void> {
+    if (event.type === 'dead-letter' && event.channel === 'jobs' && event.error === 'not_granted') {
+      const link = await this.deps.links.findByRequest(event.deviceId, event.id);
+      if (link?.role === 'mirror') await this.failMirror(link, 'not_granted: the remote Mac did not allow this jobs request.');
+      return;
+    }
     if (event.type === 'peer-added' || event.type === 'peer-updated') {
       await this.deps.links.setLinkState(event.peer.deviceId, event.peer.online && event.peer.route !== 'offline' ? event.peer.route : 'down');
       for (const link of await this.deps.links.listForPeer(event.peer.deviceId)) {
