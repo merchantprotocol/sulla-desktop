@@ -31,7 +31,12 @@ export class ReportProgressParentNotifier {
     const parentThreadId = receipt.target.parentThreadId;
     if (!parentThreadId) return 'checkin_only';
     if (this.remoteParents.isRemote(parentThreadId)) {
-      return await this.remoteCheckins.forward(receipt) ? 'sent' : 'failed';
+      try { return await this.remoteCheckins.forwardSafely(receipt) ? 'sent' : 'failed' }
+      catch (error) {
+        const code = typeof error === 'object' && error && 'code' in error && typeof error.code === 'string' ? error.code : 'forward_failed';
+        console.warn(`[ReportProgressParentNotifier] remote check-in forward failed (${ code }).`);
+        return 'failed';
+      }
     }
     if (!receipt.blockersChanged || receipt.checkin.blockers.length === 0) return 'not_needed';
     try {

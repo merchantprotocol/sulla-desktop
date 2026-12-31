@@ -26,12 +26,17 @@ export class RemoteJobPayloadCodec {
     const result = body as RemoteJobResultBody;
     const field = result.output !== undefined ? 'output' : 'result';
     const raw = JSON.stringify(result[field] ?? null) ?? 'null';
+    const hashBody: RemoteJobResultBody = { ...result };
+    if (field === 'output') delete hashBody.result;
+    else delete hashBody.output;
+    const resultHash = RemoteJobProtocol.resultBodyHash(hashBody);
     const chunks = this.chunkText(raw, Math.floor(RemoteJobPayloadCodec.MAX_PART_BYTES * 0.72));
     return chunks.map((data, index) => {
       const chunkBody: RemoteJobResultBody = {
         ...result,
         result: undefined,
         output: { __remoteJobPayloadChunk: true, encoding: 'utf8-json', field, data } as ChunkOutput,
+        resultHash,
         part: { index, count: chunks.length },
       };
       return { type, body: chunkBody, id: RemoteJobProtocol.resultEnvelopeId(chunkBody) };
@@ -45,7 +50,9 @@ export class RemoteJobPayloadCodec {
     const first = parts[0];
     if (first.v !== 1 || !('part' in first) || !first.part || first.part.count !== parts.length) return undefined;
     const ordered = [...parts].sort((left, right) => ('part' in left ? left.part?.index ?? -1 : -1) - ('part' in right ? right.part?.index ?? -1 : -1));
-    if (ordered.some((part, index) => !('part' in part) || part.part?.index !== index || part.part.count !== parts.length || !this.isChunked(part))) return undefined;
+    const expectedHash = (first as RemoteJobResultBody).resultHash;
+    if (!expectedHash || ordered.some((part, index) => !('part' in part) || part.part?.index !== index || part.part.count !== parts.length
+      || (part as RemoteJobResultBody).resultHash !== expectedHash || !this.isChunked(part))) return undefined;
     const chunks = ordered.map(part => ((part as RemoteJobResultBody).output as ChunkOutput).data);
     try {
       const output: unknown = JSON.parse(chunks.join(''));
@@ -54,6 +61,8 @@ export class RemoteJobPayloadCodec {
       if (marker.field === 'result') delete restored.output;
       else delete restored.result;
       delete restored.part;
+      delete restored.resultHash;
+      if (RemoteJobProtocol.resultBodyHash(restored) !== expectedHash) return undefined;
       return restored;
     } catch { return undefined; }
   }
@@ -72,8 +81,7 @@ export class RemoteJobPayloadCodec {
       case 'job.message': { const value = body as Extract<RemoteJobBody, { messageId: string }>; return { v: 1, parentDeviceId: value.parentDeviceId, requestId: value.requestId, ...(value.remoteJobId ? { remoteJobId: value.remoteJobId } : {}), ...(value.taskIndex !== undefined ? { taskIndex: value.taskIndex } : {}), messageId: value.messageId, text: value.text, fromLabel: value.fromLabel }; }
       case 'job.stop': { const value = body as Extract<RemoteJobBody, { stopId: string; mode: 'now' | 'wrap_up' }>; return { v: 1, stopId: value.stopId, ...(value.remoteJobId ? { remoteJobId: value.remoteJobId } : {}), ...(value.requestId ? { requestId: value.requestId } : {}), ...(value.parentDeviceId ? { parentDeviceId: value.parentDeviceId } : {}), ...(value.taskIndex !== undefined ? { taskIndex: value.taskIndex } : {}), mode: value.mode, ...(value.graceMs !== undefined ? { graceMs: value.graceMs } : {}), reason: value.reason, sentAt: value.sentAt }; }
       case 'job.stopped': { const value = body as Extract<RemoteJobBody, { receivedAt: string }>; return { v: 1, stopId: value.stopId, ...(value.remoteJobId ? { remoteJobId: value.remoteJobId } : {}), requestId: value.requestId, ...(value.taskIndex !== undefined ? { taskIndex: value.taskIndex } : {}), receivedAt: value.receivedAt, stoppedAt: value.stoppedAt, partial: value.partial }; }
-      case 'job.result': { const value = body as RemoteJobResultBody; return { v: 1, remoteJobId: value.remoteJobId, taskIndex: value.taskIndex, status: value.status, summary: value.summary, ...(value.result !== undefined ? { result: value.result } : {}), ...(value.output !== undefined ? { output: value.output } : {}), returnedAt: value.returnedAt, ...(value.part ? { part: { index: value.part.index, count: value.part.count } } : {}) }; }
-      case 'job.tick': { const value = body as Extract<RemoteJobBody, { lastActivityAt: string }>; return { v: 1, remoteJobId: value.remoteJobId, taskIndex: value.taskIndex, lastActivityAt: value.lastActivityAt }; }
+      case 'job.result': { const value = body as RemoteJobResultBody; return { v: 1, remoteJobId: value.remoteJobId, taskIndex: value.taskIndex, status: value.status, summary: value.summary, ...(value.result !== undefined ? { result: value.result } : {}), ...(value.output !== undefined ? { output: value.output } : {}), returnedAt: value.returnedAt, ...(value.resultHash ? { resultHash: value.resultHash } : {}), ...(value.part ? { part: { index: value.part.index, count: value.part.count } } : {}) }; }
       case 'job.sync': { const value = body as Extract<RemoteJobBody, { parentDeviceId: string }>; return { v: 1, requestId: value.requestId, remoteJobId: value.remoteJobId, parentDeviceId: value.parentDeviceId, parentJobId: value.parentJobId, parentTaskIndex: value.parentTaskIndex, ...(value.known !== undefined ? { known: value.known } : {}) }; }
     }
   }

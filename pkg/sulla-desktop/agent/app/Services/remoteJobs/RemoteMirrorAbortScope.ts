@@ -12,14 +12,14 @@ import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
 
 /** Cancellation bridge for a runner-less mirror; persisted intent precedes urgent wire delivery. */
 export class RemoteMirrorAbortScope extends JobAbortScope {
-  private readonly stopIds = new Map<number | undefined, string>();
+  private readonly stopRequests = new Map<number | undefined, { stopId: string; operation?: Promise<string> }>();
   private readonly suppressedStopTasks = new Set<number>();
 
   constructor(
     private readonly localJobId: string,
     private readonly localTaskIndex: number,
     private readonly links: Pick<AgentJobRemoteLinkStore, 'findByLocalTask' | 'recordStopSent'>,
-    private readonly link: MacLink = MacLinkRegistry.instance(),
+    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance(),
     private readonly codec: RemoteJobPayloadCodec = new RemoteJobPayloadCodec(),
     private readonly now: () => number = Date.now,
     private readonly createId: () => string = randomUUID,
@@ -41,14 +41,14 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
       v: 1,
       stopId: linkRow.stopId,
       requestId: linkRow.requestId,
-      parentDeviceId: this.link.localDeviceId(),
+      parentDeviceId: this.link().localDeviceId(),
       ...(linkRow.remoteJobId ? { remoteJobId: linkRow.remoteJobId } : {}),
       ...(linkRow.remoteTaskIndex !== null ? { taskIndex: linkRow.remoteTaskIndex } : {}),
       mode: 'now',
       reason: 'parent requested stop',
       sentAt: linkRow.stopSentAt,
     })[0];
-    await this.link.send(linkRow.peerDeviceId, 'jobs', payload.type, payload.body, { id: linkRow.stopId, urgent: true });
+    await this.link().send(linkRow.peerDeviceId, 'jobs', payload.type, payload.body, { id: linkRow.stopId, urgent: true });
     return true;
   }
 
@@ -58,10 +58,19 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
   }
 
   async requestStop(taskIndex?: number, mode: 'now' | 'wrap_up' = 'now', reason = 'parent requested stop'): Promise<string> {
-    const existing = this.stopIds.get(taskIndex);
-    if (existing) return existing;
-    const stopId = this.createId();
-    this.stopIds.set(taskIndex, stopId);
+    const pending = this.stopRequests.get(taskIndex) ?? { stopId: this.createId() };
+    this.stopRequests.set(taskIndex, pending);
+    if (pending.operation) return pending.operation;
+    const operation = this.persistAndSendStop(pending.stopId, taskIndex, mode, reason);
+    pending.operation = operation;
+    try { return await operation }
+    catch (error) {
+      pending.operation = undefined;
+      throw error;
+    }
+  }
+
+  private async persistAndSendStop(stopId: string, taskIndex: number | undefined, mode: 'now' | 'wrap_up', reason: string): Promise<string> {
     const sentAt = new Date(this.now()).toISOString();
     const linkRow = await this.links.findByLocalTask(this.localJobId, this.localTaskIndex);
     if (!linkRow) throw new Error(`Remote link for ${this.localJobId}#${this.localTaskIndex} was not found.`);
@@ -70,14 +79,18 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
       v: 1,
       stopId,
       requestId: linkRow.requestId,
-      parentDeviceId: this.link.localDeviceId(),
+      parentDeviceId: this.link().localDeviceId(),
       ...(linkRow.remoteJobId ? { remoteJobId: linkRow.remoteJobId } : {}),
       ...(linkRow.remoteTaskIndex !== null ? { taskIndex: linkRow.remoteTaskIndex } : {}),
       mode,
       reason,
       sentAt,
     })[0];
-    await this.link.send(linkRow.peerDeviceId, 'jobs', payload.type, payload.body, { id: stopId, urgent: true });
+    await this.link().send(linkRow.peerDeviceId, 'jobs', payload.type, payload.body, { id: stopId, urgent: true });
     return stopId;
+  }
+
+  private link(): MacLink {
+    return typeof this.linkSource === 'function' ? this.linkSource() : this.linkSource;
   }
 }

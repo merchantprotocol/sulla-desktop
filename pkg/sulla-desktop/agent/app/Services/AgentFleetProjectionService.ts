@@ -165,7 +165,7 @@ export class AgentFleetProjectionService {
     const roots = [...new Set(selected.map(job => index.lineage(job).rootThreadId).filter((value): value is string => !!value))];
     const [titles, remoteLinkRows] = await Promise.all([
       this.titles.titlesForThreadIds(roots),
-      this.remoteLinks?.listForJobs(selected.map(job => job.jobId)) ?? Promise.resolve([]),
+      this.remoteLinks ? this.remoteLinks.listForJobs(selected.map(job => job.jobId)).catch(() => []) : Promise.resolve([]),
     ]);
     const remoteLinks = new Map(remoteLinkRows.map(link => [`${ link.localJobId }#${ link.localTaskIndex }`, link]));
     const view: FleetReadContext = { index, waits: new DescendantWaitCounter(index), titles, detailed, stranded, openTasksOnly, reviews, remoteLinks };

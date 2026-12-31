@@ -38,7 +38,7 @@ import type { JobStopService } from '../JobStopService';
 import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
 
 export interface RemoteJobMirrorDependencies {
-  link: MacLink;
+  link: MacLink | (() => MacLink);
   inbox: RemoteJobInbox;
   processor: RemoteJobInboxProcessor;
   links: Pick<AgentJobRemoteLinkStore,
@@ -65,6 +65,8 @@ export class RemoteJobMirror {
   private readonly authorization: RemoteJobPeerAuthorization;
   private started = false;
   private readonly unsubs: Array<() => void> = [];
+  private activeLink?: MacLink;
+  private linkUnsubscribe?: () => void;
   private readonly pendingMessageThreads = new Map<string, string>();
 
   constructor(private readonly deps: RemoteJobMirrorDependencies) {
@@ -80,16 +82,17 @@ export class RemoteJobMirror {
     if (!this.started) {
       this.started = true;
       this.registerHandlers();
-      this.unsubs.push(this.deps.link.on(event => {
-        void this.onLinkEvent(event).catch(error => console.warn('[RemoteJobMirror] Mac Link event handling failed:', (error as Error).message));
-      }));
-      this.deps.inbox.start(this.deps.processor);
     }
+    this.bindLink();
+    this.deps.inbox.start(this.deps.processor);
     await this.rehydrate();
   }
 
   stop(): void {
     for (const unsubscribe of this.unsubs.splice(0)) unsubscribe();
+    this.linkUnsubscribe?.();
+    this.linkUnsubscribe = undefined;
+    this.activeLink = undefined;
     this.deps.inbox.stop();
     this.deps.processor.stop();
     this.started = false;
@@ -103,7 +106,7 @@ export class RemoteJobMirror {
     try {
       const body = this.codec.encode('job.message', {
         v: 1,
-        parentDeviceId: this.deps.link.localDeviceId(),
+        parentDeviceId: this.link().localDeviceId(),
         requestId: link.requestId,
         ...(link.remoteJobId ? { remoteJobId: link.remoteJobId } : {}),
         ...(link.remoteTaskIndex !== null ? { taskIndex: link.remoteTaskIndex } : {}),
@@ -111,7 +114,7 @@ export class RemoteJobMirror {
         text: message.message,
         fromLabel,
       })[0];
-      await this.deps.link.send(link.peerDeviceId, 'jobs', body.type, body.body, { id: message.id });
+      await this.link().send(link.peerDeviceId, 'jobs', body.type, body.body, { id: message.id });
     } catch (error) {
       this.pendingMessageThreads.delete(message.id);
       throw error;
@@ -131,8 +134,27 @@ export class RemoteJobMirror {
     register('job.checkin', row => this.checkin(row));
     register('job.result', row => this.result(row));
     register('job.stopped', row => this.stopped(row));
-    register('job.tick', row => this.tick(row));
     register('job.sync', row => this.sync(row));
+    this.unsubs.push(this.deps.processor.registerDeadLetterHandler('job.result', record => this.deadLetterResult(record)));
+  }
+
+  private async deadLetterResult(record: RemoteJobInboxRecord): Promise<void> {
+    if (!await this.authorizeRecord(record)) return;
+    const body = RemoteJobProtocol.parse('job.result', record.body);
+    if (!body || !('remoteJobId' in body)) return;
+    const link = await this.deps.links.findByRemoteJob(record.peerDeviceId, body.remoteJobId);
+    if (!link || link.role !== 'mirror' || (link.remoteTaskIndex !== null && link.remoteTaskIndex !== body.taskIndex)) return;
+    await this.failMirror(link, 'Remote job result could not be processed after five attempts; the payload was withheld.');
+  }
+
+  private bindLink(): void {
+    const link = this.link();
+    if (this.activeLink === link) return;
+    this.linkUnsubscribe?.();
+    this.activeLink = link;
+    this.linkUnsubscribe = link.on(event => {
+      void this.onLinkEvent(event).catch(error => console.warn('[RemoteJobMirror] Mac Link event handling failed:', (error as Error).message));
+    });
   }
 
   private async rehydrate(): Promise<void> {
@@ -151,7 +173,7 @@ export class RemoteJobMirror {
   }
 
   private async rehydrateLink(link: AgentJobRemoteLink): Promise<void> {
-    const peer = this.deps.link.peer(link.peerDeviceId);
+    const peer = this.link().peer(link.peerDeviceId);
     if (!peer || !link.peerKeyFingerprint || link.peerKeyFingerprint !== peer.keyFingerprint || link.peerPairedAt !== peer.pairedAt) {
       await this.markLost(link, 'device pairing changed or was revoked');
       return;
@@ -162,7 +184,7 @@ export class RemoteJobMirror {
     if (!job || !task) return;
     // A durable stop may have committed just before shutdown, after the task
     // was locally settled; it still needs an abort scope to replay that stop.
-    const scope = new RemoteMirrorAbortScope(job.jobId, link.localTaskIndex, this.deps.links, this.deps.link, this.codec, this.now, this.createId);
+    const scope = new RemoteMirrorAbortScope(job.jobId, link.localTaskIndex, this.deps.links, () => this.link(), this.codec, this.now, this.createId);
     const active = ['queued', 'running', 'parked'].includes(task.status) && ['running', 'parked'].includes(job.status);
     const stopPending = Boolean(link.stopId && link.stopSentAt && !link.stopReceipt);
     if (active || stopPending) this.deps.runtime.abortScopes.set(job.jobId, scope);
@@ -180,28 +202,13 @@ export class RemoteJobMirror {
 
   private async sendSpawn(job: AgentJob, link: AgentJobRemoteLink): Promise<void> {
     const task = job.tasks[link.localTaskIndex];
-    const body = this.codec.encode('job.spawn', {
-      v: 1,
-      requestId: link.requestId,
-      parent: {
-        deviceId: this.deps.link.localDeviceId(),
-        jobId: link.localJobId,
-        taskIndex: link.localTaskIndex,
-        threadId: link.parentThreadId || job.parentThreadId || 'remote-parent',
-        depth: Math.max(0, (task.depth ?? 1) - 1),
-      },
-      task: {
-        taskIndex: 0,
-        agentId: task.agentId,
-        label: task.label,
-        prompt: task.prompt,
-        ...(task.contract ? { contract: task.contract } : {}),
-        ...(task.model ? { model: task.model } : {}),
-        ...(task.provider ? { provider: task.provider } : {}),
-        ...(task.remote?.runLocation ? { runLocation: task.remote.runLocation } : {}),
-      },
-    })[0];
-    await this.deps.link.send(link.peerDeviceId, 'jobs', body.type, body.body, { id: link.requestId });
+    const spawnBody = (task.remote as typeof task.remote & { spawnBody?: import('./RemoteJobProtocol').RemoteJobSpawnBody } | undefined)?.spawnBody;
+    if (!spawnBody) {
+      await this.failMirror(link, 'Remote spawn replay payload is missing; refusing to reconstruct a changed request.');
+      return;
+    }
+    const body = this.codec.encode('job.spawn', spawnBody)[0];
+    await this.link().send(link.peerDeviceId, 'jobs', body.type, body.body, { id: link.requestId });
   }
 
   private async sendSync(link: AgentJobRemoteLink): Promise<void> {
@@ -210,11 +217,11 @@ export class RemoteJobMirror {
       v: 1,
       requestId: link.requestId,
       remoteJobId: link.remoteJobId,
-      parentDeviceId: this.deps.link.localDeviceId(),
+      parentDeviceId: this.link().localDeviceId(),
       parentJobId: link.localJobId,
       parentTaskIndex: link.localTaskIndex,
     })[0];
-    await this.deps.link.send(link.peerDeviceId, 'jobs', body.type, body.body, { id: this.createId() });
+    await this.link().send(link.peerDeviceId, 'jobs', body.type, body.body, { id: this.createId() });
   }
 
   private async accepted(record: RemoteJobInboxRecord): Promise<void> {
@@ -246,16 +253,19 @@ export class RemoteJobMirror {
     const body = this.body<RemoteJobStateBody>(record);
     const link = await this.deps.links.findByRemoteJob(record.peerDeviceId, body.remoteJobId);
     if (!link || link.role !== 'mirror' || (link.remoteTaskIndex !== null && link.remoteTaskIndex !== body.taskIndex)) return;
-    const status = this.taskStatus(body.lifecycleStatus) ?? this.taskStatus(body.status);
-    if (!status) return;
-    if (status === 'stopped') {
+    const status = this.taskStatus(body.status);
+    if (status === 'stopped' || body.lifecycleStatus === 'stopped') {
       await this.applyRemoteStop(link, 'remote executor reported stopped');
       return;
     }
-    if (status === 'lost') {
+    if (status === 'lost' || body.lifecycleStatus === 'lost') {
       await this.markLost(link, body.stateReason || 'remote executor reported lost');
       return;
     }
+    // Job terminal rollups are not task results; only job.result may settle a
+    // mirror as completed or failed. Task-level blocked/queued/running states
+    // remain useful while the executor job itself is still running.
+    if (!status || status === 'completed' || status === 'error') return;
     const patch: Partial<AgentJobTask> = {
       status,
       lifecycleStatus: body.lifecycleStatus,
@@ -356,17 +366,9 @@ export class RemoteJobMirror {
     this.deps.states.notifyPresentationChange();
   }
 
-  private async tick(record: RemoteJobInboxRecord): Promise<void> {
-    const parsed = this.body<{ remoteJobId: string; taskIndex: number; lastActivityAt: string }>(record);
-    const link = await this.deps.links.findByRemoteJob(record.peerDeviceId, parsed.remoteJobId);
-    const at = Date.parse(parsed.lastActivityAt);
-    if (!link || link.role !== 'mirror' || (link.remoteTaskIndex !== null && link.remoteTaskIndex !== parsed.taskIndex) || !Number.isFinite(at)) return;
-    await this.deps.jobs.updateJobTask(link.localJobId, link.localTaskIndex, { lastActivityAt: at });
-  }
-
   private async sync(record: RemoteJobInboxRecord): Promise<void> {
     const body = this.body<RemoteJobSyncBody>(record);
-    if (body.known !== false || body.parentDeviceId !== this.deps.link.localDeviceId()) return;
+    if (body.known !== false || body.parentDeviceId !== this.link().localDeviceId()) return;
     const link = await this.deps.links.findByRequest(record.peerDeviceId, body.requestId);
     if (!link || link.role !== 'mirror' || link.localJobId !== body.parentJobId || link.localTaskIndex !== body.parentTaskIndex) return;
     await this.markLost(link, 'remote job missing after executor restart');
@@ -492,5 +494,9 @@ export class RemoteJobMirror {
     if (typeof value === 'string') return value;
     if (value === undefined) return '';
     try { return JSON.stringify(value) } catch { return String(value) }
+  }
+
+  private link(): MacLink {
+    return typeof this.deps.link === 'function' ? this.deps.link() : this.deps.link;
   }
 }

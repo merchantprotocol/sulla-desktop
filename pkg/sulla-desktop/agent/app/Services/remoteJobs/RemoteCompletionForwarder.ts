@@ -23,7 +23,6 @@ export class RemoteCompletionForwarder {
     private readonly sender: RemoteJobEnvelopeSender,
     private readonly marker: RemoteCompletionMarker,
     private readonly ids: RemoteJobEnvelopeId = new RemoteJobEnvelopeId(),
-    private readonly now: () => number = Date.now,
   ) {}
 
   async forward(job: AgentJob, taskIndex: number, result: AgentJobResult | undefined, failureReason?: string): Promise<boolean | undefined> {
@@ -43,7 +42,7 @@ export class RemoteCompletionForwarder {
           ? task.completion.result
           : task.result;
     const status = result?.status ?? task.acceptedResult?.status ?? task.completion?.status ?? (failureReason ? 'error' : task.status);
-    const returnedAt = task.returnedAt ?? task.finishedAt ?? this.now();
+    const returnedAt = task.returnedAt ?? task.finishedAt ?? job.finishedAt ?? job.createdAt;
     const body = {
       v: 1 as const,
       remoteJobId: job.jobId,

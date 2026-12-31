@@ -13,6 +13,7 @@ import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
 export class RemoteJobInbox {
   private static readonly ACK_BUDGET_MS = 180;
   private unsubscribe?: () => void;
+  private activeLink?: MacLink;
 
   constructor(
     private readonly repository: Pick<RemoteJobInboxRepository, 'insert'> = new RemoteJobInboxRepository(),
@@ -22,19 +23,24 @@ export class RemoteJobInbox {
   ) {}
 
   start(processor: RemoteJobInboxProcessor): void {
-    if (this.unsubscribe) return;
-    this.unsubscribe = this.link().handle('jobs', async(envelope: LinkEnvelope) => {
-      const binding = this.authorization.capture(envelope);
-      if (!binding) throw new Error('Jobs-channel envelope no longer belongs to a currently paired Mac.');
-      await this.persistBeforeAck(envelope, binding);
-      processor.wake();
-    });
+    const link = this.link();
+    if (this.activeLink !== link) {
+      this.unsubscribe?.();
+      this.activeLink = link;
+      this.unsubscribe = link.handle('jobs', async(envelope: LinkEnvelope) => {
+        const binding = this.authorization.capture(envelope);
+        if (!binding) throw new Error('Jobs-channel envelope no longer belongs to a currently paired Mac.');
+        await this.persistBeforeAck(envelope, binding);
+        processor.wake();
+      });
+    }
     processor.start();
   }
 
   stop(): void {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
+    this.activeLink = undefined;
   }
 
   private link(): MacLink {

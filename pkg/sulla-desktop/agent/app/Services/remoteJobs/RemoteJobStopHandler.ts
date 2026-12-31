@@ -17,6 +17,7 @@ import type { RemoteJobPeerBinding } from './RemoteJobPeerAuthorization';
 
 type RemoteStopJobStore = Pick<AgentJobService, 'getJob' | 'stopJobTask' | 'stopJobCascade'>;
 type RemoteStopLinkStore = Pick<AgentJobRemoteLinkRepository, 'findByRequest' | 'listForPeer'>;
+type RemoteStopCascadeStore = { cascadeJobs(jobId: string): Promise<AgentJob[]> };
 
 /** Authorizes executor stops at the parent-device link before invoking the existing local stop/wrap-up services. */
 export class RemoteJobStopHandler {
@@ -30,6 +31,7 @@ export class RemoteJobStopHandler {
     private readonly sender: RemoteJobEnvelopeSender,
     private readonly now: () => number = Date.now,
     private readonly isPairBindingCurrent: (binding: RemoteJobPeerBinding) => boolean = () => false,
+    private readonly cascades?: RemoteStopCascadeStore,
   ) {}
 
   async handle(record: RemoteJobInboxRecord): Promise<void> {
@@ -58,7 +60,9 @@ export class RemoteJobStopHandler {
       const receipts = await this.wrapUp.request(link.localJobId, [taskIndex], stopPrincipal, body.reason,
         (body.graceMs ?? 120_000) / 1_000, `Please wrap up this task soon. Stop reason: ${ body.reason }`);
       if (receipts.some(receipt => receipt.delivery === 'not-queued')) {
-        await this.stopNow(record.peerDeviceId, link, { ...body, mode: 'now', taskIndex });
+        await this.stopNow(record.peerDeviceId, link, { ...body, mode: 'now' });
+      } else {
+        this.scheduleDescendantCascade(link.localJobId, record.peerDeviceId, body.stopId, body.reason, body.graceMs ?? 120_000);
       }
       return;
     }
@@ -100,18 +104,20 @@ export class RemoteJobStopHandler {
   private async stopNow(peerDeviceId: string, link: AgentJobRemoteLink, body: RemoteJobStopBody): Promise<void> {
     const receivedAt = this.now();
     const principal = new RemoteJobPrincipal(peerDeviceId).stop(body.stopId);
-    const taskIndex = body.taskIndex === undefined ? undefined : link.localTaskIndex;
-    if (taskIndex === undefined) await this.jobs.stopJobCascade(link.localJobId, principal, body.reason);
-    else await this.jobs.stopJobTask(link.localJobId, taskIndex, principal, body.reason);
+    // An executor job is always a one-task job. A remote stop is a job stop,
+    // even when the wire receipt includes that task's index; descendants must
+    // not outlive their remotely-owned parent.
+    await this.jobs.stopJobCascade(link.localJobId, principal, body.reason);
     const job = await this.jobs.getJob(link.localJobId);
     if (!job) return;
+    const taskIndex = link.localTaskIndex;
     const stoppedAt = this.stoppedAt(job, taskIndex);
     const stopped: RemoteJobStoppedBody = {
       v: 1,
       stopId: body.stopId,
       requestId: body.requestId,
       remoteJobId: job.jobId,
-      ...(taskIndex !== undefined ? { taskIndex } : {}),
+      taskIndex,
       receivedAt: new Date(receivedAt).toISOString(),
       stoppedAt: new Date(stoppedAt).toISOString(),
       partial: this.hasPartialResult(job, taskIndex),
@@ -120,6 +126,30 @@ export class RemoteJobStopHandler {
       id: this.ids.create(`${ peerDeviceId }:${ body.stopId }:stopped:${ taskIndex ?? 'job' }`),
       urgent: true,
     });
+  }
+
+  private scheduleDescendantCascade(jobId: string, peerDeviceId: string, stopId: string, reason: string, graceMs: number): void {
+    if (!this.cascades) return;
+    const timer = setTimeout(() => {
+      void this.stopDescendants(jobId, peerDeviceId, stopId, reason).catch(error => {
+        console.warn(`[RemoteJobStopHandler] wrap-up descendant stop failed for ${ jobId }:`, (error as Error).message);
+      });
+    }, Math.max(0, graceMs));
+    (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
+  }
+
+  private async stopDescendants(jobId: string, peerDeviceId: string, stopId: string, reason: string): Promise<void> {
+    const descendants = await this.cascades?.cascadeJobs(jobId) ?? [];
+    const principal = new RemoteJobPrincipal(peerDeviceId).stop(stopId, true);
+    // A descendant can have already settled while one of its own children is
+    // still live, so visit every discovered job instead of relying on the
+    // root's status to keep the entire tree eligible for a cascade.
+    for (const descendant of descendants) {
+      if (descendant.jobId === jobId) continue;
+      await this.jobs.stopJobCascade(descendant.jobId, principal, reason).catch(error => {
+        console.warn(`[RemoteJobStopHandler] wrap-up descendant stop failed for ${ descendant.jobId }:`, (error as Error).message);
+      });
+    }
   }
 
   private stoppedAt(job: AgentJob, taskIndex?: number): number {
