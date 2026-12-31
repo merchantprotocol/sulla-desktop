@@ -1,43 +1,50 @@
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Specs for one hidden real-Files editor surface (QA path epic, PR #5030): agents drive the
+// Specs for one hidden real-Files editor surface (QA path epic, PRs #5030 + #5040): agents drive the
 // real document/spreadsheet editor with real CDP input, a private clipboard, and screenshots.
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The system clipboard must never be touched by a surface; spy on every Electron clipboard entry point.
 const systemClipboard = vi.hoisted(() => ({
   readText: vi.fn(), writeText: vi.fn(), readHTML: vi.fn(), writeHTML: vi.fn(), write: vi.fn(), read: vi.fn(), clear: vi.fn(),
 }));
-vi.mock('electron', () => ({ clipboard: systemClipboard, default: { clipboard: systemClipboard } }));
+vi.mock('electron', () => ({ clipboard: systemClipboard, nativeImage: {}, default: { clipboard: systemClipboard } }));
 
 import { AgentViewportPolicy } from '@pkg/main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmulation';
 import { FilesSurfaceSession } from '@pkg/main/filesSurface/FilesSurfaceSession';
 
 type Command = { method: string; params: any };
+type Listener = (...args: any[]) => void;
 
-/** Stand-in for the hidden renderer: records CDP traffic and answers page scripts. */
-class FakeSurfaceContents {
+class Emitter {
+  readonly listeners = new Map<string, Listener[]>();
+  on(event: string, listener: Listener) { this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]); return this; }
+  once(event: string, listener: Listener) { return this.on(event, listener); }
+  removeListener() { return this; }
+  emit(event: string) { for (const listener of this.listeners.get(event) ?? []) listener(); }
+}
+
+/** Stand-in for the hidden renderer: records CDP traffic and emulates the page-side surface state. */
+class FakeSurfaceContents extends Emitter {
   readonly commands: Command[] = [];
   readonly scripts: string[] = [];
-  readonly listeners = new Map<string, Array<(...args: any[]) => void>>();
+  readonly page = { clipboard: {} as Record<string, string>, confirmDefault: false };
   destroyed = false;
   attached = false;
   emulated: any[] = [];
+  /** Answers for "does the focused element accept text?"; the last value repeats. */
+  editableFocus: boolean[] = [true];
   /** Page-script answers, matched by a substring of the script. */
   answers: Array<{ match: string; value: unknown }> = [{ match: 'MutationObserver', value: { state: 'ready' } }];
 
-  readonly debugger = {
+  readonly debugger = Object.assign(new Emitter(), {
     isAttached: () => this.attached,
     attach: vi.fn(() => { this.attached = true; }),
     detach: vi.fn(() => { this.attached = false; }),
     sendCommand: vi.fn(async(method: string, params: any = {}) => { this.commands.push({ method, params }); return {}; }),
-  };
+  });
 
   isDestroyed() { return this.destroyed; }
   isCrashed() { return false; }
@@ -47,15 +54,22 @@ class FakeSurfaceContents {
   getOSProcessId() { return 42; }
   enableDeviceEmulation(params: any) { this.emulated.push(params); }
   disableDeviceEmulation() { this.emulated.push('cleared'); }
-  on(event: string, listener: (...args: any[]) => void) { this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]); return this; }
-  once(event: string, listener: (...args: any[]) => void) { return this.on(event, listener); }
-  removeListener() { return this; }
-  emit(event: string) { for (const listener of this.listeners.get(event) ?? []) listener(); }
   async executeJavaScript(script: string) {
     this.scripts.push(script);
+    const write = /state\.clipboard = (\{.*\});/u.exec(script);
+    if (write) { this.page.clipboard = JSON.parse(write[1]); return undefined; }
+    if (script.trim() === 'window.__sullaFilesSurfaceState?.clipboard ?? {}') return { ...this.page.clipboard };
+    if (script.includes('return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement')) {
+      return this.editableFocus.length > 1 ? this.editableFocus.shift() : this.editableFocus[0];
+    }
+    const confirm = /confirmDefault = (true|false)/u.exec(script);
+    if (confirm) { this.page.confirmDefault = confirm[1] === 'true'; return undefined; }
     return this.answers.find(answer => script.includes(answer.match))?.value;
   }
-  keyEvents() { return this.commands.filter(c => c.method === 'Input.dispatchKeyEvent').map(c => c.params); }
+  /** Key events without the macOS-only editing `commands` hint, so specs are platform independent. */
+  keyEvents() {
+    return this.commands.filter(c => c.method === 'Input.dispatchKeyEvent').map(({ params: { commands: _commands, ...rest } }) => rest);
+  }
 }
 
 class FakeScreenshots {
@@ -70,21 +84,26 @@ class FakeScreenshots {
 function build(viewport = { width: 1440, height: 900 }) {
   const contents = new FakeSurfaceContents();
   const owner = { isDestroyed: vi.fn(() => false), focus: vi.fn(), show: vi.fn() };
-  const tabManager = { setBounds: vi.fn() };
+  const tabManager = { setAgentFilesSurfaceBounds: vi.fn(), documentFileForAgentFilesSurface: vi.fn(() => undefined) };
   const screenshots = new FakeScreenshots();
-  const disposed = vi.fn();
-  const session = new FilesSurfaceSession(
-    'surface-1', 'job-a', 'file-1', 'Projects/qa/plan.md', 'collection-1',
-    owner as any, contents as any, tabManager as any, new AgentViewportPolicy(), new ParkedViewportEmulation(),
-    screenshots as any, viewport, disposed,
-  );
-  return { session, contents, owner, tabManager, screenshots, disposed };
+  const screenshotStore = { savePng: vi.fn(async(png: Buffer) => ({ path: '/home/u/sulla/artifacts/screenshots/ss_1.png', bytes: png.length })) };
+  const shim = { install: vi.fn(async() => undefined) };
+  const terminated = vi.fn();
+  const session = new FilesSurfaceSession({
+    id: 'surface-1', callerId: 'job-a#0', documentFile: { fileId: 'file-1', path: 'Projects/qa/plan.md', collectionId: 'collection-1' },
+    owner: owner as any, contents: contents as any, tabManager: tabManager as any,
+    viewports: new AgentViewportPolicy(), emulation: new ParkedViewportEmulation(),
+    screenshots: screenshots as any, screenshotStore: screenshotStore as any, shim: shim as any,
+    viewport, confirmDefault: false, onTerminated: terminated,
+  });
+  return { session, contents, owner, tabManager, screenshots, screenshotStore, shim, terminated };
 }
 
 async function ready(viewport?: { width: number; height: number }) {
   const harness = build(viewport);
   await harness.session.initialize();
   harness.contents.commands.length = 0;
+  harness.contents.scripts.length = 0;
   return harness;
 }
 
@@ -100,9 +119,38 @@ describe('FilesSurfaceSession startup', () => {
 
     expect(contents.debugger.attach).toHaveBeenCalledWith('1.3');
     expect(contents.commands).toContainEqual({ method: 'Emulation.setFocusEmulationEnabled', params: { enabled: true } });
-    expect(tabManager.setBounds).toHaveBeenLastCalledWith(owner, 'surface-1', { x: -1540, y: 0, width: 1440, height: 900 });
+    expect(tabManager.setAgentFilesSurfaceBounds).toHaveBeenLastCalledWith(owner, 'surface-1', { x: -1540, y: 0, width: 1440, height: 900 });
     expect(owner.focus).not.toHaveBeenCalled();
     expect(owner.show).not.toHaveBeenCalled();
+    expect(session.fileId).toBe('file-1');
+  });
+
+  // Story: S1/S3 the dialog/clipboard safety shim is in place before the agent can drive the editor
+  // Asked: 2026-12-31 · Source: Opus epic review must-fix (#5040); PO brief "QA path"
+  // Catches: the editor reported ready (and accepting input) before alert/confirm/navigator.clipboard are blocked
+  it('installs the safety shim before waiting for the editor, and reinstalls it after every reload', async() => {
+    const { session, contents, shim } = build();
+    const order: string[] = [];
+    shim.install.mockImplementation(async() => { order.push('shim'); });
+    const answer = contents.answers[0];
+    contents.answers = [{ match: 'MutationObserver', get value() { order.push('editor-ready'); return answer.value; } } as any];
+
+    await session.initialize();
+    expect(order).toEqual(['shim', 'editor-ready']);
+
+    contents.emit('did-finish-load');
+    await vi.waitFor(() => expect(shim.install).toHaveBeenCalledTimes(2));
+  });
+
+  // Story: S1 a detached debugger is re-attached so input keeps reaching the hidden surface
+  // Asked: 2026-12-31 · Source: Opus epic review must-fix (#5040)
+  // Catches: DevTools/another tool detaching the debugger and every later click/type silently going nowhere
+  it('re-attaches the debugger and the shim when the debugger detaches', async() => {
+    const { contents, shim } = await ready();
+    contents.attached = false;
+    contents.debugger.emit('detach');
+    await vi.waitFor(() => expect(contents.debugger.attach).toHaveBeenCalledTimes(2));
+    expect(shim.install).toHaveBeenCalledTimes(2);
   });
 
   // Story: S1 the agent learns when the real editor could not load the file
@@ -112,7 +160,6 @@ describe('FilesSurfaceSession startup', () => {
     const { session, contents } = build();
     contents.answers = [{ match: 'MutationObserver', value: { state: 'error', message: 'File is locked' } }];
     await expect(session.initialize()).rejects.toThrow('The real Files editor failed to load: File is locked');
-    expect(contents.debugger.attach).not.toHaveBeenCalled();
   });
 
   // Story: S1 a surface whose renderer never becomes ready fails instead of hanging the agent
@@ -122,7 +169,6 @@ describe('FilesSurfaceSession startup', () => {
     const { session, contents } = build();
     contents.answers = [{ match: 'MutationObserver', value: { state: 'timeout' } }];
     await expect(session.initialize()).rejects.toThrow(/Timed out waiting for the real Files/);
-    expect(contents.debugger.attach).not.toHaveBeenCalled();
   });
 });
 
@@ -142,6 +188,18 @@ describe('FilesSurfaceSession keyboard input', () => {
       'keyDown:Enter', 'keyUp:Enter',
       'text:three',
     ]);
+  });
+
+  // Story: S2 typing into a spreadsheet grid starts cell editing with a real key, then inserts the rest
+  // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
+  // Catches: insertText sent to a non-editable grid cell (dropped), or every character sent twice
+  it('sends the first character as a real key when nothing editable is focused, then inserts the rest once editing starts', async() => {
+    const { session, contents } = await ready();
+    contents.editableFocus = [false, true, true];
+    await session.type('42\nok');
+
+    const sequence = contents.commands.map(c => c.method === 'Input.insertText' ? `text:${ c.params.text }` : `${ c.params.type }:${ c.params.key }`);
+    expect(sequence).toEqual(['keyDown:4', 'keyUp:4', 'text:2', 'keyDown:Enter', 'keyUp:Enter', 'text:ok']);
   });
 
   // Story: S2 bad typing input is refused instead of silently dropped
@@ -170,32 +228,54 @@ describe('FilesSurfaceSession keyboard input', () => {
     ]);
   });
 
-  // Story: S2 Cmd/Ctrl/Alt combos reach the editor as shortcuts, not typed letters
+  // Story: S2 editor shortcuts reach the editor with the right CDP modifier mask (alt=1 ctrl=2 meta=4 shift=8)
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
-  // Catches: wrong modifier bits (alt=1 ctrl=2 meta=4 shift=8), or a char event typing "b" into the document on Cmd+B
+  // Catches: wrong modifier bits, or a modified shortcut typing its letter into the document (text on the key event)
   it.each([
-    [{ alt: true }, 1],
-    [{ ctrl: true }, 2],
-    [{ meta: true }, 4],
-    [{ shift: true }, 8],
-    [{ meta: true, shift: true }, 12],
-    [{ alt: true, ctrl: true, meta: true, shift: true }, 15],
-  ])('press with modifiers %j uses CDP mask %i', async(modifiers, mask) => {
+    ['b', { ctrl: true }, 2],
+    ['b', { meta: true }, 4],
+    ['z', { meta: true, shift: true }, 12],
+    ['ArrowLeft', { alt: true }, 1],
+    ['ArrowRight', { alt: true, ctrl: true }, 3],
+    ['Backspace', { alt: true, shift: true }, 9],
+  ])('press %s with %j sends a rawKeyDown/keyUp pair with CDP mask %i and no text', async(key, modifiers, mask) => {
     const { session, contents } = await ready();
-    const result = await session.press('b', modifiers);
+    expect(await session.press(key, modifiers)).toEqual({ pressed: key, modifiers });
 
-    expect(result).toEqual({ pressed: 'b', modifiers });
     const events = contents.keyEvents();
-    expect(events.every(event => event.modifiers === mask)).toBe(true);
-    const typesCharacter = !modifiers.alt && !modifiers.ctrl && !modifiers.meta;
-    expect(events.map(event => event.type)).toEqual(typesCharacter ? ['keyDown', 'char', 'keyUp'] : ['keyDown', 'keyUp']);
-    expect(events[0]).toMatchObject({ code: 'KeyB', key: modifiers.shift ? 'B' : 'b' });
+    expect(events.map(event => [event.type, event.modifiers])).toEqual([['rawKeyDown', mask], ['keyUp', mask]]);
+    expect(events.some(event => 'text' in event)).toBe(false);
+  });
+
+  // Story: S2 Shift+letter types the capital letter
+  // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
+  // Catches: Shift+b typing a lowercase b, or missing the shift bit
+  it('press b with shift types "B" with mask 8', async() => {
+    const { session, contents } = await ready();
+    await session.press('b', { shift: true });
+    expect(contents.keyEvents()).toEqual([
+      { type: 'keyDown', key: 'B', code: 'KeyB', modifiers: 8, windowsVirtualKeyCode: 66, nativeVirtualKeyCode: 66, text: 'B', unmodifiedText: 'B' },
+      { type: 'keyUp', key: 'B', code: 'KeyB', modifiers: 8, windowsVirtualKeyCode: 66, nativeVirtualKeyCode: 66 },
+    ]);
+  });
+
+  // Story: S1/S5 the hidden surface cannot trigger app-level shortcuts that affect the human
+  // Asked: 2026-12-31 · Source: Opus epic review must-fix (#5040): modifier shortcuts are allowlisted
+  // Catches: an agent reloading/closing/quitting/printing via Cmd+R/W/Q/P, or Cmd+Ctrl and Alt+letter combos slipping through
+  it.each([
+    ['r', { meta: true }], ['r', { ctrl: true }], ['w', { meta: true }], ['q', { meta: true }], ['p', { ctrl: true }],
+    ['Tab', { meta: true }], ['b', { meta: true, ctrl: true }], ['b', { alt: true }], ['v', { meta: true, alt: true }],
+  ])('refuses shortcut %s with %j and sends nothing', async(key, modifiers) => {
+    const { session, contents } = await ready();
+    await expect(session.press(key, modifiers)).rejects.toThrow(/Refused shortcut/);
+    expect(contents.commands).toEqual([]);
+    expect(contents.scripts.some(script => script.includes('ClipboardEvent'))).toBe(false);
   });
 
   // Story: S2 Enter and special keys work; a plain letter types one character
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
-  // Catches: Enter emitting a char event (double newline), Space missing its text, digits missing their code
-  it('Enter sends no char event, Space and digits type their text, Esc aliases Escape', async() => {
+  // Catches: Enter carrying text (double newline), Space missing its text, digits missing their code
+  it('Enter carries no text, Space and digits type their text, Esc aliases Escape', async() => {
     const { session, contents } = await ready();
     await session.press('Enter');
     await session.press('space');
@@ -204,8 +284,8 @@ describe('FilesSurfaceSession keyboard input', () => {
 
     expect(contents.keyEvents().map(e => `${ e.type }:${ e.key }:${ e.code }:${ e.windowsVirtualKeyCode }${ e.text !== undefined ? `:${ e.text }` : '' }`)).toEqual([
       'keyDown:Enter:Enter:13', 'keyUp:Enter:Enter:13',
-      'keyDown: :Space:32', 'char: :Space:32: ', 'keyUp: :Space:32',
-      'keyDown:7:Digit7:55', 'char:7:Digit7:55:7', 'keyUp:7:Digit7:55',
+      'keyDown: :Space:32: ', 'keyUp: :Space:32',
+      'keyDown:7:Digit7:55:7', 'keyUp:7:Digit7:55',
       'keyDown:Escape:Escape:27', 'keyUp:Escape:Escape:27',
     ]);
   });
@@ -228,15 +308,27 @@ describe('FilesSurfaceSession pointer input', () => {
     const { session, contents } = await ready();
     contents.answers.push({ match: 'querySelector(', value: { x: 120, y: 40 } });
 
-    expect(await session.click('.toolbar [aria-label="Bold"]')).toEqual({ x: 120, y: 40, selector: '.toolbar [aria-label="Bold"]' });
+    expect(await session.click('.toolbar [aria-label="Bold"]')).toEqual({ x: 120, y: 40, selector: '.toolbar [aria-label="Bold"]', clickCount: 1 });
     expect(contents.scripts.at(-1)).toContain(JSON.stringify('.toolbar [aria-label="Bold"]'));
-    expect(contents.commands.map(c => [c.params.type, c.params.button ?? null])).toEqual([
-      ['mouseMoved', null], ['mousePressed', 'left'], ['mouseReleased', 'left'],
+    expect(contents.commands.map(c => [c.params.type, c.params.button ?? null, c.params.clickCount ?? null])).toEqual([
+      ['mouseMoved', null, null], ['mousePressed', 'left', 1], ['mouseReleased', 'left', 1],
     ]);
 
     contents.commands.length = 0;
     await session.hover(undefined, 10, 20);
     expect(contents.commands).toEqual([{ method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 10, y: 20 } }]);
+  });
+
+  // Story: S2 double-click selects a word / enters a spreadsheet cell
+  // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
+  // Catches: clickCount ignored, or out-of-range counts accepted
+  it('double-click sends clickCount 2 and refuses other counts', async() => {
+    const { session, contents } = await ready();
+    await session.click(undefined, 5, 5, 2);
+    expect(contents.commands.filter(c => c.params.type !== 'mouseMoved').map(c => c.params.clickCount)).toEqual([2, 2]);
+    contents.commands.length = 0;
+    await expect(session.click(undefined, 5, 5, 3)).rejects.toThrow(/clickCount must be 1 or 2/);
+    expect(contents.commands).toEqual([]);
   });
 
   // Story: S2 bad click targets fail loudly instead of clicking somewhere random
@@ -265,7 +357,8 @@ describe('FilesSurfaceSession private clipboard', () => {
     contents.answers.push({ match: "new ClipboardEvent('paste'", value: { defaultPrevented: true, target: 'div', types: ['text/plain', 'text/html'] } });
 
     expect(await session.press('c', { meta: true })).toMatchObject({ copied: true, data: { 'text/plain': 'Hello' } });
-    expect(session.clipboardGet()).toEqual({ 'text/plain': 'Hello', 'text/html': '<b>Hello</b>' });
+    expect(await session.clipboardGet()).toEqual({ 'text/plain': 'Hello', 'text/html': '<b>Hello</b>' });
+    expect(contents.page.clipboard).toEqual({ 'text/plain': 'Hello', 'text/html': '<b>Hello</b>' });
     expect(await session.press('V', { ctrl: true })).toMatchObject({ pasted: true, types: ['text/plain', 'text/html'] });
 
     const pasteScript = contents.scripts.find(script => script.includes("ClipboardEvent('paste'"))!;
@@ -274,73 +367,90 @@ describe('FilesSurfaceSession private clipboard', () => {
     for (const spy of Object.values(systemClipboard)) expect(spy).not.toHaveBeenCalled();
   });
 
+  // Story: S3 a paste the editor ignored is reported as not handled
+  // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
+  // Catches: the agent told "pasted" when no handler consumed the event
+  it('reports pasted:false when the editor did not handle the paste event', async() => {
+    const { session, contents } = await ready();
+    contents.answers.push({ match: "new ClipboardEvent('paste'", value: { defaultPrevented: false, target: 'body', types: [] } });
+    expect(await session.paste()).toMatchObject({ pasted: false, handled: false });
+  });
+
   // Story: S3 cut replaces the private clipboard (not merging old data)
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
-  // Catches: stale MIME types from an earlier copy pasted along with the cut text
+  // Catches: stale MIME types from an earlier copy pasted along with the cut text, or non-string data kept
   it('Cmd+X replaces the previous private clipboard contents and dispatches a cut event', async() => {
     const { session, contents } = await ready();
-    session.clipboardSet({ 'text/plain': 'old', 'text/html': '<i>old</i>' });
+    await session.clipboardSet({ 'text/plain': 'old', 'text/html': '<i>old</i>' });
     contents.answers.push({ match: 'new ClipboardEvent("cut"', value: { data: { 'text/plain': 'moved', ignored: 5 }, defaultPrevented: true, target: 'div' } });
 
     expect(await session.press('x', { meta: true })).toMatchObject({ cut: true });
-    expect(session.clipboardGet()).toEqual({ 'text/plain': 'moved' });
+    expect(await session.clipboardGet()).toEqual({ 'text/plain': 'moved' });
     expect(contents.keyEvents()).toEqual([]);
   });
 
-  // Story: S3 Alt-modified C/X/V are ordinary key presses, not clipboard shortcuts
-  // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
-  // Catches: Cmd+Alt+V (paste-as-plain etc.) hijacked as a private paste
-  it('Cmd+Alt+V is sent as a real key with mask 5, not routed to the private clipboard', async() => {
+  // Story: S3 text the page writes through the shimmed navigator.clipboard stays in the surface and is readable
+  // Asked: 2026-12-31 · Source: Opus epic review must-fix (#5040): surface shim owns navigator.clipboard
+  // Catches: clipboard_get returning a stale main-process copy after the editor wrote via navigator.clipboard
+  it('clipboard_get reflects what the page wrote to its private clipboard, without the system clipboard', async() => {
     const { session, contents } = await ready();
-    await session.press('v', { meta: true, alt: true });
-    expect(contents.keyEvents().map(e => [e.type, e.modifiers])).toEqual([['keyDown', 5], ['keyUp', 5]]);
-    expect(contents.scripts.some(script => script.includes('ClipboardEvent'))).toBe(false);
+    contents.page.clipboard = { 'text/plain': 'written by the editor' };
+    expect(await session.clipboardGet()).toEqual({ 'text/plain': 'written by the editor' });
+    for (const spy of Object.values(systemClipboard)) expect(spy).not.toHaveBeenCalled();
   });
 
   // Story: S3 agents can seed and read the private clipboard; bad data is refused
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
-  // Catches: arrays/non-string values accepted, empty MIME types accepted, or a failed set leaving stale data
-  it('clipboard_set replaces contents and refuses malformed data', () => {
-    const harness = build();
-    const { session } = harness;
-    expect(session.clipboardSet({ 'text/plain': 'a' })).toEqual({ types: ['text/plain'] });
-    expect(session.clipboardSet({ 'text/html': '<p>b</p>' })).toEqual({ types: ['text/html'] });
-    expect(session.clipboardGet()).toEqual({ 'text/html': '<p>b</p>' });
-    expect(() => session.clipboardSet(['x'] as any)).toThrow(/MIME types/);
-    expect(() => session.clipboardSet({ ' ': 'x' })).toThrow(/non-empty MIME/);
-    expect(() => session.clipboardSet({ 'text/plain': 5 as any })).toThrow(/string values/);
+  // Catches: arrays/non-string values accepted, empty MIME types accepted
+  it('clipboard_set replaces contents, syncs them into the page, and refuses malformed data', async() => {
+    const { session, contents } = await ready();
+    expect(await session.clipboardSet({ 'text/plain': 'a' })).toEqual({ types: ['text/plain'] });
+    expect(await session.clipboardSet({ 'text/html': '<p>b</p>' })).toEqual({ types: ['text/html'] });
+    expect(contents.page.clipboard).toEqual({ 'text/html': '<p>b</p>' });
+    await expect(session.clipboardSet(['x'] as any)).rejects.toThrow(/MIME types/);
+    await expect(session.clipboardSet({ ' ': 'x' })).rejects.toThrow(/non-empty MIME/);
+    await expect(session.clipboardSet({ 'text/plain': 5 as any })).rejects.toThrow(/string values/);
     expect(systemClipboard.writeText).not.toHaveBeenCalled();
   });
 
   // Story: S3/S5 two surfaces never share a clipboard
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
   // Catches: a module-level clipboard leaking one agent's copied text into another agent's surface
-  it('keeps each surface clipboard private', () => {
-    const first = build().session;
-    const second = build().session;
-    first.clipboardSet({ 'text/plain': 'secret from A' });
-    expect(second.clipboardGet()).toEqual({});
+  it('keeps each surface clipboard private', async() => {
+    const first = await ready();
+    const second = await ready();
+    await first.session.clipboardSet({ 'text/plain': 'secret from A' });
+    expect(await second.session.clipboardGet()).toEqual({});
+  });
+});
+
+describe('FilesSurfaceSession dialogs', () => {
+  // Story: S1 page dialogs never block or appear to the human; the agent chooses confirm's answer
+  // Asked: 2026-12-31 · Source: Opus epic review must-fix (#5040): surface shim blocks dialogs
+  // Catches: a non-boolean confirm default accepted, or the setting not reaching the page
+  it('set_confirm_default updates the page shim and refuses non-booleans', async() => {
+    const { session, contents } = await ready();
+    expect(await session.setConfirmDefault(true)).toEqual({ confirm_default: true });
+    expect(contents.page.confirmDefault).toBe(true);
+    await expect(session.setConfirmDefault('yes' as any)).rejects.toThrow(/confirm_default must be a boolean/);
+    expect(contents.page.confirmDefault).toBe(true);
   });
 });
 
 describe('FilesSurfaceSession viewport and screenshots', () => {
-  let dir: string;
-  beforeEach(() => { dir = mkdtempSync(path.join(tmpdir(), 'files-surface-spec-')); });
-  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
-
   // Story: S4 screenshots at 1440 and 390 width
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
-  // Catches: a 390 mobile screenshot captured at the old desktop width, or the surface moved on-screen to resize
-  it.each([[1440, 900], [390, 844]])('captures a %i-wide screenshot to the requested path at that viewport, still parked off-screen', async(width, height) => {
-    const { session, contents, tabManager, owner } = await ready();
+  // Catches: a 390 mobile screenshot captured at the old desktop width, the surface moved on-screen, or bytes not saved
+  it.each([[1440, 900], [390, 844]])('captures a %i-wide screenshot into the screenshot store at that viewport, still parked off-screen', async(width, height) => {
+    const { session, contents, tabManager, owner, screenshotStore } = await ready();
     session.setViewport({ width, height });
-    const target = path.join(dir, `shot-${ width }.png`);
-    const shot = await session.screenshot(target);
+    const shot = await session.screenshot();
 
-    expect(shot).toEqual({ path: target, width, height, bytes: 9 });
-    expect(readFileSync(target, 'utf8')).toBe('png-bytes');
+    expect(screenshotStore.savePng).toHaveBeenCalledTimes(1);
+    expect(screenshotStore.savePng.mock.calls[0][0].toString()).toBe('png-bytes');
+    expect(shot).toEqual({ path: '/home/u/sulla/artifacts/screenshots/ss_1.png', bytes: 9 });
     expect(session.currentViewport).toEqual({ width, height });
-    expect(tabManager.setBounds).toHaveBeenLastCalledWith(owner, 'surface-1', { x: -(width + 100), y: 0, width, height });
+    expect(tabManager.setAgentFilesSurfaceBounds).toHaveBeenLastCalledWith(owner, 'surface-1', { x: -(width + 100), y: 0, width, height });
     expect(contents.emulated.at(-1)).toMatchObject({ viewSize: { width, height }, screenSize: { width, height } });
   });
 
@@ -369,26 +479,32 @@ describe('FilesSurfaceSession dispose', () => {
   // Catches: input sent to a closed/destroyed renderer, debugger left attached, clipboard data surviving close
   it('dispose detaches the debugger it attached, clears clipboard and emulation, and refuses further input', async() => {
     const { session, contents } = await ready();
-    session.clipboardSet({ 'text/plain': 'x' });
+    await session.clipboardSet({ 'text/plain': 'x' });
     session.dispose();
 
     expect(contents.debugger.detach).toHaveBeenCalledTimes(1);
     expect(contents.emulated.at(-1)).toBe('cleared');
     await expect(session.type('hi')).rejects.toThrow('Files surface is closed');
-    expect(() => session.clipboardGet()).toThrow('Files surface is closed');
+    await expect(session.clipboardGet()).rejects.toThrow('Files surface is closed');
     session.dispose();
     expect(contents.debugger.detach).toHaveBeenCalledTimes(1);
   });
 
-  // Story: S5 a renderer destroyed underneath the agent releases its record
+  // Story: S5 a renderer destroyed or crashed underneath the agent releases its record
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
   // Catches: a crashed/destroyed renderer staying listed as a live surface
-  it('calls onDisposed when the renderer is destroyed and refuses further input', async() => {
-    const { session, contents, disposed } = await ready();
+  it('calls onTerminated when the renderer is destroyed and refuses further input', async() => {
+    const { session, contents, terminated } = await ready();
     contents.destroyed = true;
     contents.emit('destroyed');
-    expect(disposed).toHaveBeenCalledTimes(1);
+    expect(terminated).toHaveBeenCalledTimes(1);
     await expect(session.press('a')).rejects.toThrow('Files surface is closed');
+  });
+
+  it('calls onTerminated when the renderer process is gone', async() => {
+    const { contents, terminated } = await ready();
+    contents.emit('render-process-gone');
+    expect(terminated).toHaveBeenCalledTimes(1);
   });
 
   // Story: S5 a surface must not detach a debugger someone else attached
