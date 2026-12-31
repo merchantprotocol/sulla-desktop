@@ -7,9 +7,11 @@ import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
-import path from 'node:path';
+
+import { TailscaledRuntimeFiles } from './TailscaledRuntimeFiles';
 
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import type { TailscaledProcessRecord } from './TailscaledRuntimeFiles';
 
 export interface CommandResult {
   stdout: string;
@@ -72,20 +74,22 @@ export interface BuiltInTailscaledDeps {
   removePath?: (candidate: string) => Promise<void>;
   allocatePort?: () => Promise<number>;
   delay?: (milliseconds: number) => Promise<void>;
+  processCommand?: (pid: number) => Promise<string | null>;
+  signalProcess?: (pid: number, signal: NodeJS.Signals) => void;
 }
 
 /** Owns one user-mode tailscaled process, its Unix socket, and its private loopback proxy ports. */
 export class BuiltInTailscaled {
   readonly stateDirectory: string;
-  readonly socketPath: string;
+  readonly logsDirectory: string;
 
+  private readonly files: TailscaledRuntimeFiles;
   private readonly spawn: (binary: string, args: string[], options: SpawnOptions) => ChildProcess;
   private readonly pathExists: (candidate: string) => Promise<boolean>;
-  private readonly makeDirectory: (candidate: string) => Promise<void>;
-  private readonly setDirectoryMode: (candidate: string, mode: number) => Promise<void>;
-  private readonly removePath: (candidate: string) => Promise<void>;
   private readonly allocatePort: () => Promise<number>;
   private readonly delay: (milliseconds: number) => Promise<void>;
+  private readonly processCommand: (pid: number) => Promise<string | null>;
+  private readonly signalProcess: (pid: number, signal: NodeJS.Signals) => void;
   private child: ChildProcess | null = null;
   private restartTimer: NodeJS.Timeout | null = null;
   private desiredRunning = false;
@@ -98,28 +102,38 @@ export class BuiltInTailscaled {
     userDataPath: string,
     deps: BuiltInTailscaledDeps = {},
   ) {
-    this.stateDirectory = path.join(userDataPath, 'tailscale');
-    this.socketPath = path.join(this.stateDirectory, 'tailscaled.sock');
+    this.files = new TailscaledRuntimeFiles(userDataPath, {
+      makeDirectory: deps.makeDirectory,
+      setDirectoryMode: deps.setDirectoryMode,
+      removePath: deps.removePath,
+    });
+    this.stateDirectory = this.files.stateDirectory;
+    this.logsDirectory = this.files.logsDirectory;
     this.spawn = deps.spawn ?? ((binary, args, options) => nodeSpawn(binary, args, options));
     this.pathExists = deps.pathExists ?? (async(candidate) => {
       try { await fs.access(candidate); return true } catch { return false }
     });
-    this.makeDirectory = deps.makeDirectory ?? (async(candidate) => { await fs.mkdir(candidate, { recursive: true, mode: 0o700 }) });
-    this.setDirectoryMode = deps.setDirectoryMode ?? (async(candidate, mode) => { await fs.chmod(candidate, mode) });
-    this.removePath = deps.removePath ?? (async(candidate) => { await fs.rm(candidate, { force: true, recursive: true }) });
     this.allocatePort = deps.allocatePort ?? (() => new LoopbackPortAllocator().allocate());
     this.delay = deps.delay ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)));
+    this.processCommand = deps.processCommand ?? (pid => this.readProcessCommand(pid));
+    this.signalProcess = deps.signalProcess ?? ((pid, signal) => process.kill(pid, signal));
+  }
+
+  get socketPath(): string {
+    return this.files.socketPath;
   }
 
   get isRunning(): boolean {
     return this.child !== null && this.child.exitCode === null && this.child.signalCode === null;
   }
 
+  /** Unauthenticated loopback endpoint; any local process can use this SOCKS5 proxy. */
   get socks5Port(): number {
     if (this.socks5PortValue === null) throw new Error('Built-in Tailscale SOCKS5 proxy is not running');
     return this.socks5PortValue;
   }
 
+  /** Unauthenticated loopback endpoint; any local process can use this HTTP proxy. */
   get httpProxyPort(): number {
     if (this.httpProxyPortValue === null) throw new Error('Built-in Tailscale HTTP proxy is not running');
     return this.httpProxyPortValue;
@@ -133,9 +147,11 @@ export class BuiltInTailscaled {
     this.desiredRunning = true;
     try {
       if (!(await this.pathExists(this.binaryPath))) throw new Error('Bundled tailscaled executable is missing');
-      await this.makeDirectory(this.stateDirectory);
-      await this.setDirectoryMode(this.stateDirectory, 0o700);
-      await this.removePath(this.socketPath);
+      await this.files.ensureDirectories();
+      const previousRecord = await this.files.readProcessRecord();
+      await this.reapProcess(previousRecord);
+      await this.files.prepareSocketPath(previousRecord);
+      if (Buffer.byteLength(this.socketPath) >= 104) throw new Error('Tailscale LocalAPI socket path exceeds the macOS limit');
       this.socks5PortValue = await this.allocatePort();
       this.httpProxyPortValue = await this.allocatePort();
       const args = [
@@ -145,8 +161,9 @@ export class BuiltInTailscaled {
         '--port=0',
         `--socks5-server=127.0.0.1:${ this.socks5PortValue }`,
         `--outbound-http-proxy-listen=127.0.0.1:${ this.httpProxyPortValue }`,
+        '--no-logs-no-support',
       ];
-      const child = this.spawn(this.binaryPath, args, { stdio: 'ignore', windowsHide: true });
+      const child = this.spawn(this.binaryPath, args, { stdio: 'ignore', windowsHide: true, env: this.childEnvironment() });
       this.child = child;
       let spawnError: Error | null = null;
       child.on('error', error => {
@@ -158,6 +175,8 @@ export class BuiltInTailscaled {
         if (this.child === child) this.child = null;
         if (this.desiredRunning) this.scheduleRestart();
       });
+      if (!child.pid) throw new Error('tailscaled did not return a process id');
+      await this.files.writeProcessRecord(child.pid);
       await this.waitForSocket(child, () => spawnError);
     } catch (error) {
       await this.stop().catch(() => undefined);
@@ -180,15 +199,32 @@ export class BuiltInTailscaled {
       }
     }
     if (this.child === child) this.child = null;
+    const record = await this.files.readProcessRecord();
+    await this.reapProcess(record);
+    await this.files.clearProcessRecord(record?.pid);
+    if (record && !this.files.ownsSocketPath(record.socketPath)) await this.files.removeRecordedSocket(record.socketPath);
     this.socks5PortValue = null;
     this.httpProxyPortValue = null;
-    await this.removePath(this.socketPath);
+    await this.files.releaseSocketPath();
   }
 
   /** Permanently removes only Sulla's private built-in Tailscale state directory. */
   async clearState(): Promise<void> {
     await this.stop();
-    await this.removePath(this.stateDirectory);
+    await this.files.clearState();
+  }
+
+  /** Removes Tailscale support logs without clearing the user's signed-in node state. */
+  async clearLogs(): Promise<void> {
+    await this.files.clearLogs();
+  }
+
+  /** Reaps a bundled daemon left behind by a crash, force-quit, or update handoff. */
+  async reapOrphan(): Promise<void> {
+    const record = await this.files.readProcessRecord();
+    await this.reapProcess(record);
+    await this.files.clearProcessRecord(record?.pid);
+    if (record && !this.files.ownsSocketPath(record.socketPath)) await this.files.removeRecordedSocket(record.socketPath);
   }
 
   /** Allows an explicit user re-enable or backend change to start a fresh supervision window. */
@@ -224,12 +260,72 @@ export class BuiltInTailscaled {
       this.desiredRunning = false;
       return;
     }
+    const delayMs = Math.min(750 * (2 ** this.restartCount), 3_000);
     this.restartCount++;
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
       void this.start().catch(() => { /* bounded restart budget prevents a crash loop */ });
-    }, 750);
+    }, delayMs);
     this.restartTimer.unref?.();
+  }
+
+  private async reapProcess(record: TailscaledProcessRecord | null): Promise<void> {
+    if (!record) return;
+    const command = await this.processCommand(record.pid);
+    if (!command || !this.isBundledProcessCommand(command)) return;
+
+    this.sendSignalIfAlive(record.pid, 'SIGTERM');
+    if (await this.waitForProcessExit(record.pid, 2_500)) return;
+    this.sendSignalIfAlive(record.pid, 'SIGKILL');
+    if (!await this.waitForProcessExit(record.pid, 1_000)) {
+      throw new Error('The previous bundled tailscaled process did not stop');
+    }
+  }
+
+  private isBundledProcessCommand(command: string): boolean {
+    const value = command.trim();
+    return value === this.binaryPath
+      || value.startsWith(`${ this.binaryPath } `)
+      || value === `"${ this.binaryPath }"`
+      || value.startsWith(`"${ this.binaryPath }" `);
+  }
+
+  private sendSignalIfAlive(pid: number, signal: NodeJS.Signals): void {
+    try { this.signalProcess(pid, signal) } catch { /* a concurrent process exit is confirmed by the next ps check */ }
+  }
+
+  private async waitForProcessExit(pid: number, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const command = await this.processCommand(pid);
+      if (!command || !this.isBundledProcessCommand(command)) return true;
+      await this.delay(100);
+    }
+    const command = await this.processCommand(pid);
+    return !command || !this.isBundledProcessCommand(command);
+  }
+
+  private childEnvironment(): NodeJS.ProcessEnv {
+    const environment: NodeJS.ProcessEnv = {};
+    for (const name of ['HOME', 'USER', 'LOGNAME', 'TMPDIR', 'PATH'] as const) {
+      const value = process.env[name];
+      if (value !== undefined) environment[name] = value;
+    }
+    environment.TS_LOGS_DIR = this.logsDirectory;
+    return environment;
+  }
+
+  private readProcessCommand(pid: number): Promise<string | null> {
+    return new Promise((resolve, reject) => {
+      nodeExecFile('/bin/ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', windowsHide: true }, (error, stdout) => {
+        if (error) {
+          if ((error as NodeJS.ErrnoException).code === 1) { resolve(null); return }
+          reject(error);
+          return;
+        }
+        resolve(String(stdout ?? '').trim() || null);
+      });
+    });
   }
 }
 

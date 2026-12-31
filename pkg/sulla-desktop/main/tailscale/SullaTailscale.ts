@@ -14,6 +14,7 @@ import { SystemTailscaleDetector } from './SystemTailscaleDetector';
 import { BuiltInTailscaled, NodeCommandExecutor, TailscaleHostNameProvider } from './TailscaleProcess';
 import { TailscaleLocalClient } from './TailscaleLocalClient';
 
+import type { Dispatcher } from 'undici';
 import type { TailscaleEnabledStore } from './TailscaleEnabledStore';
 import type { TailnetDialRoute } from './TailnetDialer';
 import type { SystemTailscaleSession } from './SystemTailscaleDetector';
@@ -84,8 +85,15 @@ export class SullaTailscale {
 
   /** Restores the enabled setting and starts the selected backend if it was enabled. */
   async start(): Promise<void> {
+    let enabled = false;
     try {
-      if (!(await this.enabledStore.getEnabled())) return;
+      await this.daemon.reapOrphan();
+      enabled = await this.enabledStore.getEnabled();
+      if (!enabled) {
+        this.activeRoute = null; this.activeCli = null;
+        await this.daemon.clearLogs(); this.publishStatus(this.stoppedStatus(false, 'off'));
+        return;
+      }
       const target = await this.resolveTarget(true);
       if (target) await this.ensureNodeUp(target);
       this.startMonitor();
@@ -94,7 +102,7 @@ export class SullaTailscale {
       this.activeRoute = null;
       this.activeCli = null;
       console.warn('[Tailscale] Enabled runtime could not start:', error instanceof Error ? error.message : 'unknown error');
-      this.publishStatus(this.stoppedStatus(true, 'built-in'));
+      this.publishStatus(this.stoppedStatus(enabled, enabled ? 'built-in' : 'off'));
     }
   }
 
@@ -135,6 +143,7 @@ export class SullaTailscale {
       this.activeRoute = null;
       this.activeCli = null;
       try { await this.daemon.stop() } catch (error) { failure ??= error }
+      try { await this.daemon.clearLogs() } catch (error) { failure ??= error }
       const status = this.publishStatus(this.stoppedStatus(false, 'off'));
       if (failure) throw new TailscaleError('daemon_failed', 'Tailscale was stopped but its preference could not be saved cleanly', { cause: failure });
       return status;
@@ -196,6 +205,7 @@ export class SullaTailscale {
       if (target?.mode === 'built-in' || !target) await this.daemon.clearState();
       else await this.daemon.stop();
     } catch (error) { failure ??= error }
+    try { await this.daemon.clearLogs() } catch (error) { failure ??= error }
     this.publishStatus(this.stoppedStatus(false, 'off'));
     if (failure) throw new TailscaleError('daemon_failed', 'Tailscale logout cleanup did not complete cleanly', { cause: failure });
   }
@@ -241,9 +251,16 @@ export class SullaTailscale {
     return () => this.listeners.delete(listener);
   }
 
-  /** Builds the optional Node HTTP(S) agent for tailnet MagicDNS names and 100.x peers. */
-  agentFor(url: string): import('node:http').Agent | import('node:https').Agent | undefined {
+  /** Builds a Node HTTP(S) agent for a live tailnet peer; never falls back to normal networking. */
+  async agentFor(url: string): Promise<import('node:http').Agent> {
+    await this.requireRunningRoute();
     return this.dialer.agentFor(url);
+  }
+
+  /** Builds an Undici dispatcher whose sockets use this service's tailnet dial route. */
+  async dispatcherFor(url: string): Promise<Dispatcher> {
+    await this.requireRunningRoute();
+    return this.dialer.dispatcherFor(url);
   }
 
   private async resolveTarget(ensureBuiltIn: boolean, resetRestartBudget = false): Promise<BackendTarget | null> {
@@ -275,6 +292,24 @@ export class SullaTailscale {
   private setRoute(target: BackendTarget): void {
     this.activeRoute = target.mode === 'built-in' ? { mode: 'built-in', socks5Port: this.daemon.socks5Port } : { mode: 'system' };
     this.activeCli = target.client.cli();
+  }
+
+  private async requireRunningRoute(): Promise<BackendTarget> {
+    if (!(await this.enabledStore.getEnabled())) {
+      this.activeRoute = null;
+      this.activeCli = null;
+      throw new TailscaleError('not_enabled', 'Tailscale is not enabled');
+    }
+    try {
+      const target = await this.resolveTarget(false);
+      if (!target || (target.rawStatus ?? await target.client.status()).BackendState !== 'Running') throw new TailscaleError('not_enabled', 'Tailscale is not running');
+      this.setRoute(target);
+      return target;
+    } catch (error) {
+      this.activeRoute = null; this.activeCli = null;
+      if (error instanceof TailscaleError) throw error;
+      throw new TailscaleError('not_enabled', 'Tailscale is not running', { cause: error });
+    }
   }
 
   private async ensureNodeUp(target: BackendTarget): Promise<void> {

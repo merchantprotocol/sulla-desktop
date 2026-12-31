@@ -8,8 +8,10 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 
+import { Agent as UndiciAgent } from 'undici';
 import { TailscaleError } from './TailscaleError';
 
+import type { Dispatcher } from 'undici';
 import type { TailnetDialOptions } from '@pkg/shared/tailscale';
 import type { ClientRequestArgs } from 'node:http';
 
@@ -39,15 +41,55 @@ export class TailnetDialer {
     }
   }
 
-  /** Returns a Node HTTP(S) agent only for tailnet addresses in built-in mode. */
-  agentFor(urlValue: string): http.Agent | https.Agent | undefined {
+  /** Returns a Node HTTP(S) agent for tailnet addresses or throws instead of using normal networking. */
+  agentFor(urlValue: string): http.Agent | https.Agent {
     const route = this.route();
-    if (!route || route.mode !== 'built-in') return undefined;
-    let url: URL;
-    try { url = new URL(urlValue) } catch { return undefined }
+    if (!route) throw new TailscaleError('not_enabled', 'Tailscale is not enabled');
+    const url = this.parseTailnetUrl(urlValue);
     const protocol = url.protocol.toLowerCase();
-    if (!['http:', 'https:'].includes(protocol) || !this.isTailnetHost(url.hostname)) return undefined;
     return protocol === 'https:' ? new TailnetHttpsAgent(this) : new TailnetHttpAgent(this);
+  }
+
+  /** Returns an Undici dispatcher that dials peers through this tailnet route. */
+  dispatcherFor(urlValue: string): Dispatcher {
+    const route = this.route();
+    if (!route) throw new TailscaleError('not_enabled', 'Tailscale is not enabled');
+    const url = this.parseTailnetUrl(urlValue);
+    const protocol = url.protocol.toLowerCase();
+    const dnsName = net.isIP(url.hostname) ? undefined : url.hostname.toLowerCase().replace(/\.$/, '');
+    if (protocol === 'https:' && !dnsName) throw new TailscaleError('peer_unreachable', 'HTTPS Tailscale peers require a MagicDNS name');
+    return new UndiciAgent({
+      connect: (options, callback) => {
+        const host = typeof options.hostname === 'string' ? options.hostname : url.hostname;
+        const port = Number(options.port) || Number(url.port) || (protocol === 'https:' ? 443 : 80);
+        void this.dial(host, port).then((rawSocket) => {
+          if (protocol === 'http:') {
+            callback(null, rawSocket);
+            return;
+          }
+          const socket = tls.connect({
+            socket: rawSocket,
+            host,
+            port,
+            servername: dnsName,
+            rejectUnauthorized: true,
+          });
+          let settled = false;
+          const fail = (error: Error): void => {
+            if (settled) return;
+            settled = true;
+            callback(error, null);
+          };
+          socket.once('error', fail);
+          socket.once('secureConnect', () => {
+            if (settled) return;
+            settled = true;
+            socket.off('error', fail);
+            callback(null, socket);
+          });
+        }, (error) => callback(error instanceof Error ? error : new Error(String(error)), null));
+      },
+    });
   }
 
   private connectDirect(host: string, port: number, timeoutMs: number): Promise<net.Socket> {
@@ -187,6 +229,17 @@ export class TailnetDialer {
     if (net.isIP(normalized) !== 4) return false;
     const [first, second] = normalized.split('.').map(Number);
     return first === 100 && second >= 64 && second <= 127;
+  }
+
+  private parseTailnetUrl(urlValue: string): URL {
+    let url: URL;
+    try { url = new URL(urlValue) } catch (error) {
+      throw new TailscaleError('peer_unreachable', 'A valid tailnet peer URL is required', { cause: error });
+    }
+    if (!['http:', 'https:'].includes(url.protocol.toLowerCase()) || !this.isTailnetHost(url.hostname)) {
+      throw new TailscaleError('peer_unreachable', 'A tailnet peer URL is required');
+    }
+    return url;
   }
 }
 
