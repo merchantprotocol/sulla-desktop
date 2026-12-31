@@ -207,8 +207,8 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
     expect(content.body).toBe('edited live');
   });
 
-  it('refuses a stale live flush after replacement, then saves new web and live edits without old state', async() => {
-    // risk: a CRDT session from a prior backing document must not resurrect replaced bytes.
+  it('merges stale live edits with a Files-mount replacement, then saves new web and live edits', async() => {
+    // risk: data accuracy — concurrent live and FUSE edits must both survive the remote-edit adoption.
     const fileId = await fixture.createFile('live/external.md');
     const text = 'body of live/external.md';
     const url = `/v1/files/${ fileId }`;
@@ -222,19 +222,25 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
     });
     expect(replacement.status).toBe(200);
     await sync(fileId, peer, editTextDocument(client.doc, 'obsolete edits'), client.state);
-    expect((await fixture.request(`${ url }/live/${ peer }`, 'DELETE')).status).toBe(409);
-    expect((await fixture.request(contentUrl)).body).toBe('external');
+    expect((await fixture.request(`${ url }/live/${ peer }`, 'DELETE')).status).toBe(204);
+    const merged = await fixture.request(contentUrl);
+    expect(merged.body).toContain('external');
+    expect(merged.body).toContain('obsolete edits');
+    const mergedVersionId = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [fileId])).rows[0].current_version_id as string;
+    expect(mergedVersionId).not.toBe(replacement.body.versionId);
+    const webContent = `${ merged.body } + web`;
     const web = await fixture.request(`${ url }/content`, 'PUT', {
-      body: { baseVersionId: replacement.body.versionId, content: 'external + web' },
+      body: { baseVersionId: mergedVersionId, content: webContent },
     });
-    expect(web).toMatchObject({ status:200, body:{ content:'external + web' } });
+    expect(web).toMatchObject({ status:200, body:{ content:webContent } });
     const fresh = await fixture.request(`${ url }/live`, 'POST', { body: {} });
     expect(fresh.status).toBe(200);
     const next = await sync(fileId, fresh.body.peerId, Automerge.init<TextDocument>(), Automerge.initSyncState());
-    expect(next.doc.text).toBe('external + web');
-    await sync(fileId, fresh.body.peerId, editTextDocument(next.doc, 'external + web + live'), next.state);
+    expect(next.doc.text).toBe(webContent);
+    const liveContent = `${ webContent } + live`;
+    await sync(fileId, fresh.body.peerId, editTextDocument(next.doc, liveContent), next.state);
     expect((await fixture.request(`${ url }/live/${ fresh.body.peerId }`, 'DELETE')).status).toBe(204);
-    expect((await fixture.request(contentUrl)).body).toBe('external + web + live');
+    expect((await fixture.request(contentUrl)).body).toBe(liveContent);
   });
 
   it.each([true,false])('reconnects the same desktop client with replacement=%s', async(replace)=>{
