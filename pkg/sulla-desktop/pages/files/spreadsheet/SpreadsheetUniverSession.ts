@@ -284,7 +284,7 @@ export class SpreadsheetUniverSession {
     const summary = this.adapterDocument().sheets.find(item => item.id === sheet.getSheetId());
 
     if (!summary || summary.rowCount <= 1 || column < 0 || column >= summary.colCount) return [];
-    const values = sheet.getRange(1, column, summary.rowCount - 1, 1).getDisplayValues().map(row => row[0] ?? '');
+    const values = sheet.getRange(1, column, summary.rowCount - 1, 1).getDisplayValues().map((row:readonly string[]) => row[0] ?? '');
 
     return this.sortFilter.uniqueValues(values);
   }
@@ -389,7 +389,7 @@ export class SpreadsheetUniverSession {
           start:{ row:bounds.startRow, col:bounds.startColumn },
           end:{ row:bounds.endRow, col:bounds.endColumn },
         };
-        const values = range.getCellDataGrid();
+        const values = range.getCellDataGrid().map(row => row.map(cell => cell ?? null));
         const replay = this.sortFilter.sortReplay(this.historyIntent, sheetId, cellRange, values);
 
         if (this.sortFilter.hasTrackedReplayRange(this.historyIntent, sheetId, cellRange)) {
@@ -469,7 +469,7 @@ export class SpreadsheetUniverSession {
 
     if (!sheet || !summary || summary.rowCount <= 1) return displayValues;
     for (const column of this.sortFilter.selectedColumns(sheetId).keys()) {
-      displayValues.set(column, sheet.getRange(1, column, summary.rowCount - 1, 1).getDisplayValues().map(row => row[0] ?? ''));
+      displayValues.set(column, sheet.getRange(1, column, summary.rowCount - 1, 1).getDisplayValues().map((row:readonly string[]) => row[0] ?? ''));
     }
 
     return displayValues;
