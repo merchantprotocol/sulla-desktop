@@ -101,6 +101,24 @@ describe('files/spreadsheet_create · xlsx', () => {
     }));
   });
 
+  // risk: data accuracy — a spreadsheet an agent creates must be formattable in the grid (B6)
+  it('a newly created xlsx accepts formatting (bold, currency) and saves it', async() => {
+    const bench = new CreateBench();
+
+    await bench.create('formatted.xlsx', 'xlsx', undefined, BUDGET_ROWS);
+    const opened = new OoxmlSpreadsheetCodec().open(bench.files.byPath('Budgets/formatted.xlsx')!.versions[0].bytes, 'formatted.xlsx');
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    const sheetId = opened.document.sheets[0].id;
+    const blocked = opened.document.apply([{
+      op: 'set-style', sheetId, range: { start: { row: 1, col: 1 }, end: { row: 3, col: 1 } }, style: { bold: true, numberFormat: '$#,##0.00' },
+    }]);
+
+    expect(blocked.map(issue => issue.reason)).toEqual([]);
+    expect(opened.document.save().ok).toBe(true);
+  });
+
   it('defaults to one sheet named Sheet1 when sheet_names is omitted', async() => {
     const bench = new CreateBench();
 
