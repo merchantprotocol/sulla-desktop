@@ -71,6 +71,10 @@ export class SheetDbPageFrameBridge {
     }
   }
 
+  private payloadRecord(payload:unknown):Record<string, unknown> {
+    return payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+  }
+
   private async request(event:MessageEvent, message:PageMessage):Promise<void> {
     const requestId = this.safeId(message.requestId);
     if (!requestId) return;
@@ -78,10 +82,11 @@ export class SheetDbPageFrameBridge {
     const bridgeToken = this.bridgeToken;
     try {
       if (!bridgeToken || message.bridgeToken !== bridgeToken) throw new Error('Stale sheet bridge token. Reload the page.');
+      if (typeof message.operation !== 'string') throw new Error('Sheet page request is missing an operation.');
       const result = await this.ipc.invoke('sheetdb:page:request', {
         bridgeToken,
         operation:message.operation,
-        payload:message.payload,
+        payload:this.payloadRecord(message.payload),
       });
       if (this.disposed || generation !== this.openGeneration || event.source !== this.frame?.contentWindow) return;
       this.post(event, { type:'sulla-sheet:response', requestId, ok:true, result });

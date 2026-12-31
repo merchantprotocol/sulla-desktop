@@ -42,6 +42,7 @@ export class SheetDatabaseCellPresenter {
     if (value.type === 'files') return value.paths.join(', ');
     if (value.type === 'rollup') return value.value === null ? '' : String(value.value);
     if (value.type === 'number' || value.type === 'currency') return this.numeric(value.type, value.value, column);
+    if (!('text' in value)) return '';
     if (value.type === 'person') return value.text.replace(/^agent:/i, '');
     return value.text;
   }
