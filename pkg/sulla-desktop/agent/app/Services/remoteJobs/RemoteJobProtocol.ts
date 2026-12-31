@@ -103,7 +103,16 @@ export class RemoteJobProtocol {
 
   /** Stable UUIDv5-style link id, distinct for each part of a chunked result. */
   static resultEnvelopeId(body: RemoteJobResultBody): string {
-    const name = JSON.stringify([body.remoteJobId, body.taskIndex, 'result', body.part?.index ?? null]);
+    // Bind the id to the exact allowlisted payload as well as its stable task/part
+    // identity. Retries of identical data reuse the id; a changed result cannot
+    // be mistaken for an already-persisted part with different contents.
+    const name = JSON.stringify([
+      body.remoteJobId,
+      body.taskIndex,
+      'result',
+      body.part?.index ?? null,
+      RemoteJobProtocol.canonicalValue(body),
+    ]);
     const bytes = createHash('sha1')
       .update(Buffer.from(RemoteJobProtocol.RESULT_ID_NAMESPACE, 'hex'))
       .update(name, 'utf8')
