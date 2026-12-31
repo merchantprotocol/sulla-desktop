@@ -45,11 +45,10 @@ export class AgentChatTabCloser {
     const taskCallerId = AgentChatTabCloser.filesSurfaceCallerId(job.jobId, taskIndex);
     this.lease().releaseHolder(taskCallerId);
     const task = job.tasks[taskIndex];
-    FilesSurfaceService.getInstance().closeCaller(taskCallerId);
     if (task?.threadId) {
       this.lease().releaseHolder(task.threadId);
-      FilesSurfaceService.getInstance().closeCaller(task.threadId);
     }
+    AgentChatTabCloser.closeFilesSurfaces(job, taskIndex);
     if (!task?.threadId) return false;
     if (job.visibility !== 'tab' && task.promotedToTab !== true) return false;
     return this.send({
@@ -69,5 +68,22 @@ export class AgentChatTabCloser {
   /** Hidden Files surfaces are scoped per task, including siblings in one job. */
   static filesSurfaceCallerId(jobId: string, taskIndex: number): string {
     return `${ jobId }#${ taskIndex }`;
+  }
+
+  /** Close only surface renderers, safe to call from registry terminal transitions without tab UI effects. */
+  static closeFilesSurfaces(job: ClosableAgentJob, taskIndex?: number): number {
+    const indices = taskIndex === undefined ? job.tasks.map((_task, index) => index) : [taskIndex];
+    const callerIds = new Set<string>();
+    for (const index of indices) {
+      callerIds.add(AgentChatTabCloser.filesSurfaceCallerId(job.jobId, index));
+      const threadId = job.tasks[index]?.threadId;
+      if (threadId) callerIds.add(threadId);
+    }
+    let closed = 0;
+    const surfaces = FilesSurfaceService.getInstance();
+    for (const callerId of callerIds) {
+      try { closed += surfaces.closeCaller(callerId) } catch { /* surface teardown must not prevent task settlement */ }
+    }
+    return closed;
   }
 }
