@@ -3,9 +3,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { BooleanNumber, CellValueType, WorksheetHiddenState, type ICellData, type IWorkbookData, type IWorksheetData } from '@univerjs/presets';
+import {
+  BooleanNumber, BorderStyleTypes, CellValueType, HorizontalAlign, VerticalAlign, WorksheetHiddenState, WrapStrategy,
+  type ICellData, type IWorkbookData, type IWorksheetData,
+} from '@univerjs/presets';
 
-import type { CellValue, SpreadsheetCell, SpreadsheetDocument, SpreadsheetEdit, SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type {
+  CellRange, CellValue, SpreadsheetCell, SpreadsheetCellStyle, SpreadsheetDocument, SpreadsheetEdit,
+  SpreadsheetStylePatch, SheetSummary,
+} from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { ISheetValueChangedEventParams } from '@univerjs/preset-sheets-core';
 
 /** Converts the byte-preserving spreadsheet document into a UI-only Univer snapshot and edit stream. */
@@ -15,7 +21,22 @@ export class SpreadsheetDocumentUniverAdapter {
   private static readonly GRID_MIN_ROWS = 1_000;
   private static readonly GRID_MIN_COLUMNS = 26;
 
-  constructor(private readonly document:SpreadsheetDocument) {}
+  constructor(
+    private readonly document:SpreadsheetDocument,
+    private readonly editMapper = new SpreadsheetDocumentUniverEditMapper(),
+  ) {}
+
+  styleEdit(sheetId:string, bounds:UniverRangeBounds, style:SpreadsheetStylePatch):SpreadsheetEdit {
+    return this.editMapper.style(sheetId, bounds, style);
+  }
+
+  columnWidthEdit(sheetId:string, col:number, width:number):SpreadsheetEdit {
+    return this.editMapper.columnWidth(sheetId, col, width);
+  }
+
+  freezeEdit(sheetId:string, rows:number, cols:number):SpreadsheetEdit {
+    return this.editMapper.freeze(sheetId, rows, cols);
+  }
 
   workbookData(fileName:string):Partial<IWorkbookData> {
     this.assertWorkbookSize();
@@ -88,6 +109,9 @@ export class SpreadsheetDocumentUniverAdapter {
     const rowCount = Math.max(summary.rowCount, SpreadsheetDocumentUniverAdapter.GRID_MIN_ROWS);
     const columnCount = Math.max(summary.colCount, SpreadsheetDocumentUniverAdapter.GRID_MIN_COLUMNS);
     const cellData:IWorksheetData['cellData'] = {};
+    const columnData:IWorksheetData['columnData'] = {};
+
+    for (const item of this.document.getColumnWidths?.(summary.id) ?? []) columnData[item.col] = { w:item.width };
 
     if (summary.rowCount > 0 && summary.colCount > 0) {
       const chunkRows = Math.max(1, Math.floor(SpreadsheetDocumentUniverAdapter.RANGE_CELL_LIMIT / summary.colCount));
@@ -128,7 +152,7 @@ export class SpreadsheetDocumentUniverAdapter {
       mergeData:[],
       cellData,
       rowData:{},
-      columnData:{},
+      columnData,
       rowHeader:{ width:46 },
       columnHeader:{ height:20 },
       showGridlines:BooleanNumber.TRUE,
@@ -138,9 +162,37 @@ export class SpreadsheetDocumentUniverAdapter {
 
   private cellData(cell:SpreadsheetCell):ICellData | undefined {
     const data = this.valueData(cell.value);
+    const styleData = cell.style ? this.styleData(cell.style) : undefined;
+    const style = styleData && Object.keys(styleData).length ? styleData : undefined;
 
-    if (cell.formula === undefined) return cell.value.kind === 'empty' ? undefined : data;
-    return { ...data, f:cell.formula.startsWith('=') ? cell.formula : `=${ cell.formula }` };
+    if (cell.formula === undefined) return cell.value.kind === 'empty' && !style ? undefined : { ...data, ...(style ? { s:style } : {}) };
+    return { ...data, ...(style ? { s:style } : {}), f:cell.formula.startsWith('=') ? cell.formula : `=${ cell.formula }` };
+  }
+
+  private styleData(style:SpreadsheetCellStyle):NonNullable<Exclude<ICellData['s'], string>> {
+    const data:NonNullable<Exclude<ICellData['s'], string>> = {};
+
+    if (style.bold !== undefined) data.bl = style.bold ? BooleanNumber.TRUE : BooleanNumber.FALSE;
+    if (style.italic !== undefined) data.it = style.italic ? BooleanNumber.TRUE : BooleanNumber.FALSE;
+    if (style.underline !== undefined) data.ul = { s:style.underline ? BooleanNumber.TRUE : BooleanNumber.FALSE };
+    if (style.fontColor) data.cl = { rgb:style.fontColor };
+    if (style.fillColor) data.bg = { rgb:style.fillColor };
+    if (style.numberFormat) data.n = { pattern:style.numberFormat };
+    if (style.horizontalAlign) data.ht = style.horizontalAlign === 'left' ? HorizontalAlign.LEFT
+      : style.horizontalAlign === 'center' ? HorizontalAlign.CENTER : HorizontalAlign.RIGHT;
+    if (style.verticalAlign) data.vt = style.verticalAlign === 'top' ? VerticalAlign.TOP
+      : style.verticalAlign === 'middle' ? VerticalAlign.MIDDLE : VerticalAlign.BOTTOM;
+    if (style.wrap !== undefined) data.tb = style.wrap ? WrapStrategy.WRAP : WrapStrategy.CLIP;
+    if (style.borderEdges) {
+      data.bd = {
+        ...(style.borderEdges.top ? { t:{ s:BorderStyleTypes.THIN, cl:{ rgb:style.borderColors?.top ?? '#000000' } } } : {}),
+        ...(style.borderEdges.right ? { r:{ s:BorderStyleTypes.THIN, cl:{ rgb:style.borderColors?.right ?? '#000000' } } } : {}),
+        ...(style.borderEdges.bottom ? { b:{ s:BorderStyleTypes.THIN, cl:{ rgb:style.borderColors?.bottom ?? '#000000' } } } : {}),
+        ...(style.borderEdges.left ? { l:{ s:BorderStyleTypes.THIN, cl:{ rgb:style.borderColors?.left ?? '#000000' } } } : {}),
+      };
+    }
+
+    return data;
   }
 
   private valueData(value:CellValue):ICellData {
@@ -191,3 +243,25 @@ export class SpreadsheetDocumentUniverAdapter {
 }
 
 type UniverWorkbook = { getSheetBySheetId(sheetId:string):{ getRange(row:number, column:number, numRows:number, numColumns:number):{ setValues(values:ICellData[][]):unknown } } | null };
+
+interface UniverRangeBounds { startRow:number; startColumn:number; endRow:number; endColumn:number }
+
+/** Produces the shared-contract edits corresponding to a selected Univer range. */
+export class SpreadsheetDocumentUniverEditMapper {
+  style(sheetId:string, bounds:UniverRangeBounds, style:SpreadsheetStylePatch):SpreadsheetEdit {
+    const range:CellRange = {
+      start:{ row:bounds.startRow, col:bounds.startColumn },
+      end:{ row:bounds.endRow, col:bounds.endColumn },
+    };
+
+    return { op:'set-style', sheetId, range, style };
+  }
+
+  columnWidth(sheetId:string, col:number, width:number):SpreadsheetEdit {
+    return { op:'set-col-width', sheetId, col, width };
+  }
+
+  freeze(sheetId:string, rows:number, cols:number):SpreadsheetEdit {
+    return { op:'set-freeze', sheetId, rows, cols };
+  }
+}

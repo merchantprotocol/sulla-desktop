@@ -30,6 +30,8 @@ export interface OoxmlWorkbookParts {
   relationshipsBytes: Uint8Array;
   contentTypesBytes: Uint8Array;
   sharedStrings: string[];
+  stylesName: string | null;
+  stylesBytes: Uint8Array | null;
 }
 
 /** Resolves workbook sheet metadata and OOXML relationships without a DOM. */
@@ -57,11 +59,15 @@ export class OoxmlWorkbookIndex {
     const sheets = this.sheets(workbookXml, relationships);
     const sharedRelationship = [...relationships.values()].find(item => item.type.endsWith('/sharedStrings'));
     const sharedName = sharedRelationship ? this.resolvePart(workbookName, sharedRelationship.target) : null;
+    const stylesRelationship = [...relationships.values()].find(item => item.type.endsWith('/styles'));
+    const stylesName = stylesRelationship ? this.resolvePart(workbookName, stylesRelationship.target) : null;
 
     this.parts = {
       workbookName, relationshipsName, contentTypesName, workbookXml, relationshipsXml, contentTypesXml,
       workbookBytes, relationshipsBytes, contentTypesBytes,
       sharedStrings: sharedName && zip.hasPart(sharedName) ? this.readSharedStrings(zip.readPart(sharedName)) : [],
+      stylesName,
+      stylesBytes: stylesName && zip.hasPart(stylesName) ? zip.readPart(stylesName) : null,
     };
     this.initialSheets = sheets.map(sheet => ({ ...sheet, readOnly: sheet.readOnly || this.hasPivotRelationship(sheet.partName) }));
     this.preservedFeatures = this.findPreservedFeatures(workbookXml, sheets);

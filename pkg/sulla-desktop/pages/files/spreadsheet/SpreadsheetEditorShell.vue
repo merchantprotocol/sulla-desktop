@@ -16,6 +16,46 @@
       </button>
     </header>
 
+    <div class="spreadsheet-format-toolbar" role="toolbar" aria-label="Cell formatting and sheet layout">
+      <button type="button" @click="applyStyle({ bold: true })">Bold</button>
+      <button type="button" @click="applyStyle({ bold: false })">Clear bold</button>
+      <button type="button" @click="applyStyle({ italic: true })">Italic</button>
+      <button type="button" @click="applyStyle({ italic: false })">Clear italic</button>
+      <button type="button" @click="applyStyle({ underline: true })">Underline</button>
+      <button type="button" @click="applyStyle({ underline: false })">Clear underline</button>
+      <label>Text <input v-model="fontColor" aria-label="Text color" type="color" @change="applyStyle({ fontColor })" /></label>
+      <label>Fill <input v-model="fillColor" aria-label="Fill color" type="color" @change="applyStyle({ fillColor })" /></label>
+      <label>Border
+        <select v-model="borderMode" aria-label="Border">
+          <option value="all">All</option><option value="outer">Outside</option><option value="bottom">Bottom</option><option value="none">None</option>
+        </select>
+      </label>
+      <button type="button" @click="applyStyle({ border: borderMode })">Apply border</button>
+      <label>Format
+        <select v-model="numberFormat" aria-label="Number format" @change="applyStyle({ numberFormat })">
+          <option value="$#,##0.00">Currency</option><option value="yyyy-mm-dd">Date</option><option value="0%">Percent</option>
+        </select>
+      </label>
+      <label>Horizontal
+        <select v-model="horizontalAlign" aria-label="Horizontal alignment" @change="applyStyle({ horizontalAlign })">
+          <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
+        </select>
+      </label>
+      <label>Vertical
+        <select v-model="verticalAlign" aria-label="Vertical alignment" @change="applyStyle({ verticalAlign })">
+          <option value="top">Top</option><option value="middle">Middle</option><option value="bottom">Bottom</option>
+        </select>
+      </label>
+      <button type="button" @click="applyStyle({ wrap: true })">Wrap</button>
+      <button type="button" @click="applyStyle({ wrap: false })">Unwrap</button>
+      <label>Column px <input v-model.number="columnWidth" aria-label="Column width in pixels" type="number" min="6" max="1790" /></label>
+      <button type="button" @click="applyColumnWidth">Set width</button>
+      <label>Freeze rows <input v-model.number="freezeRows" aria-label="Frozen row count" type="number" min="0" max="1048575" /></label>
+      <label>Freeze cols <input v-model.number="freezeCols" aria-label="Frozen column count" type="number" min="0" max="16383" /></label>
+      <button type="button" @click="applyFreeze">Set freeze</button>
+      <button type="button" @click="controller.applyFreeze(0, 0)">Unfreeze</button>
+    </div>
+
     <p v-if="state.notice" role="status" class="spreadsheet-notice">
       {{ state.notice }}
     </p>
@@ -58,9 +98,19 @@ import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFacto
 
 import type { SpreadsheetEditorSnapshot } from './SpreadsheetEditorController';
 import type { BrowserTab } from '@pkg/composables/useBrowserTabs';
+import type { SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 
 const props = defineProps<{ tabId:string; documentFile:NonNullable<BrowserTab['documentFile']> }>();
 const gridRoot = ref<HTMLElement | null>(null);
+const fontColor = ref('#000000');
+const fillColor = ref('#fff2cc');
+const borderMode = ref<'none' | 'all' | 'outer' | 'bottom'>('all');
+const numberFormat = ref('$#,##0.00');
+const horizontalAlign = ref<'left' | 'center' | 'right'>('left');
+const verticalAlign = ref<'top' | 'middle' | 'bottom'>('middle');
+const columnWidth = ref(120);
+const freezeRows = ref(1);
+const freezeCols = ref(0);
 const state = ref<SpreadsheetEditorSnapshot>({
   loading:true,
   fileName:'',
@@ -100,6 +150,18 @@ function activateSheet(sheetId:string):void {
 
 function saveNow():void {
   void controller.saveNow();
+}
+
+function applyStyle(style:SpreadsheetStylePatch):void {
+  controller.applyStyle(style);
+}
+
+function applyColumnWidth():void {
+  controller.applyColumnWidth(columnWidth.value);
+}
+
+function applyFreeze():void {
+  controller.applyFreeze(freezeRows.value, freezeCols.value);
 }
 
 function onKeydown(event:KeyboardEvent):void {
@@ -153,13 +215,45 @@ function onKeydown(event:KeyboardEvent):void {
 }
 
 .spreadsheet-save-button,
-.spreadsheet-sheet-picker button {
+.spreadsheet-sheet-picker button,
+.spreadsheet-format-toolbar button,
+.spreadsheet-format-toolbar select,
+.spreadsheet-format-toolbar input[type="number"] {
   border: 1px solid var(--border-default);
   border-radius: 6px;
   padding: 5px 10px;
   color: var(--text-primary);
   background: var(--bg-surface);
   font-size: 12px;
+}
+
+.spreadsheet-format-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border-default);
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+
+.spreadsheet-format-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.spreadsheet-format-toolbar input[type="color"] {
+  width: 26px;
+  height: 25px;
+  padding: 1px;
+}
+
+.spreadsheet-format-toolbar input[type="number"] {
+  width: 70px;
 }
 
 .spreadsheet-save-button:disabled {

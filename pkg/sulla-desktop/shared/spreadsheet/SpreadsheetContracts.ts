@@ -40,6 +40,20 @@ export interface SpreadsheetCell {
   unevaluated?: boolean;
   /** Index into the file's own style table; codecs append styles, never renumber. */
   styleRef?: number;
+  /** Supported visual properties for the grid; the codec keeps the styleRef authoritative. */
+  style?: SpreadsheetCellStyle;
+}
+
+/** Readable subset of a cell style, including border edges from an existing workbook. */
+export interface SpreadsheetCellStyle extends SpreadsheetStylePatch {
+  borderEdges?: { top: boolean; right: boolean; bottom: boolean; left: boolean };
+  borderColors?: Partial<Record<'top' | 'right' | 'bottom' | 'left', string>>;
+}
+
+export interface SpreadsheetColumnWidth {
+  col: number;
+  /** Width in layout pixels, matching the grid's column-width API. */
+  width: number;
 }
 
 /** A feature Sulla shows but does not edit. It is kept byte-for-byte on save. */
@@ -87,7 +101,7 @@ export type SpreadsheetEdit =
   | { op: 'delete-sheet'; sheetId: string }
   | { op: 'rename-sheet'; sheetId: string; name: string }
   | { op: 'move-sheet'; sheetId: string; index: number }
-  // B2 ops; codecs refuse them with a SpreadsheetBlockedEdit until implemented.
+  // B2 operations. The OOXML codec supports formatting, width and freeze; unsafe merges remain blocked.
   | { op: 'set-style'; sheetId: string; range: CellRange; style: SpreadsheetStylePatch }
   | { op: 'set-col-width'; sheetId: string; col: number; width: number }
   | { op: 'merge' | 'unmerge'; sheetId: string; range: CellRange }
@@ -137,6 +151,8 @@ export type SpreadsheetOpenResult =
 export interface SpreadsheetDocument extends SpreadsheetWorkbookView {
   /** Validate an edit against the current state without applying it (UI greys out / agent gets reason). */
   check(edit: SpreadsheetEdit): SpreadsheetBlockedEdit | null;
+  /** Widths of explicitly-sized columns, in grid layout pixels. */
+  getColumnWidths?(sheetId: string): readonly SpreadsheetColumnWidth[];
   /** Apply edits in memory. All-or-nothing: if any is blocked, none apply. */
   apply(edits: readonly SpreadsheetEdit[]): SpreadsheetBlockedEdit[];
   /** Produce file bytes. No edits applied => the original bytes, unchanged: true. */

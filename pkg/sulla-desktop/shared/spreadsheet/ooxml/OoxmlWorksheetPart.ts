@@ -21,6 +21,8 @@ export interface OoxmlCellNode {
 }
 
 interface OoxmlRowNode { index: number; start: number; closeStart: number; end: number; openingTag: string; closingName: string; selfClosing: boolean }
+interface OoxmlColumnNode { min: number; max: number; start: number; end: number; raw: string; selfClosing: boolean; width?: number }
+interface OoxmlElement { name: string; start: number; openEnd: number; closeStart: number; end: number; openTag: string; selfClosing: boolean }
 interface MutableCell {
   token: XmlToken;
   formula: string;
@@ -37,8 +39,12 @@ export class OoxmlWorksheetPart {
   readonly originalBytes: Uint8Array;
   readonly cells = new Map<string, OoxmlCellNode>();
   readonly rows = new Map<number, OoxmlRowNode>();
+  readonly columnWidths = new Map<number, number>();
+  readonly frozen: { rows: number; cols: number };
+  defaultColumnWidth = 64;
   rowCount = 0;
   colCount = 0;
+  private readonly columnNodes: OoxmlColumnNode[] = [];
   private readonly textCodec = new XmlTextCodec();
   private sheetDataOpenEnd = -1;
   private sheetDataCloseStart = -1;
@@ -55,6 +61,7 @@ export class OoxmlWorksheetPart {
     this.originalBytes = new Uint8Array(bytes);
     this.xml = this.textCodec.decode(bytes);
     this.parse();
+    this.frozen = this.readFreeze();
   }
 
   cellKey(address: CellAddress): string {
@@ -65,8 +72,14 @@ export class OoxmlWorksheetPart {
     return `${ this.columnName(address.col) }${ address.row + 1 }`;
   }
 
-  write(overrides: ReadonlyMap<string, SpreadsheetCell | null>): Uint8Array {
-    if (!overrides.size) return new Uint8Array(this.originalBytes);
+  write(
+    overrides: ReadonlyMap<string, SpreadsheetCell | null>,
+    freeze: { rows: number; cols: number } = this.frozen,
+    columnWidthOverrides: ReadonlyMap<number, number> = new Map(),
+  ): Uint8Array {
+    const freezeChanged = freeze.rows !== this.frozen.rows || freeze.cols !== this.frozen.cols;
+
+    if (!overrides.size && !freezeChanged && !columnWidthOverrides.size) return new Uint8Array(this.originalBytes);
     const patches: Array<{ start: number; end: number; replacement: string }> = [];
     const insertions = new Map<string, Array<{ address: CellAddress; cell: SpreadsheetCell }>>();
     const finalCells = new Map(this.cells);
@@ -161,19 +174,55 @@ export class OoxmlWorksheetPart {
         if (start >= 0) patches.push({ start, end: start + this.dimensionTag.length, replacement: updated });
       }
     }
-    const result = this.applyPatches(this.xml, patches);
+    let result = this.applyPatches(this.xml, patches);
+
+    if (freezeChanged) result = this.writeFreeze(result, freeze);
+    if (columnWidthOverrides.size) result = this.writeColumnWidths(result, columnWidthOverrides);
 
     return this.textCodec.encode(result, this.originalBytes);
+  }
+
+  canSetColumnWidth(col: number): boolean {
+    return this.columnNodes.filter(node => node.min <= col + 1 && node.max >= col + 1).length <= 1;
+  }
+
+  columnWidth(col: number): number | undefined {
+    return this.columnWidths.get(col);
   }
 
   private parse(): void {
     const tokenizer = new StreamingXmlTokenizer(this.xml);
     let currentRow: { index: number; start: number; closeStart: number; end: number } | null = null;
+    let currentColumn: { token: XmlToken; min: number; max: number; width?: number } | null = null;
+    let inCols = false;
     let currentCell: MutableCell | null = null;
     let token;
 
     while ((token = tokenizer.next())) {
       if (token.kind === 'start' && token.localName === 'dimension') this.dimensionTag = token.raw;
+      if (token.kind === 'start' && token.localName === 'sheetFormatPr') {
+        const defaultWidth = Number(token.attributes.defaultColWidth);
+
+        if (Number.isFinite(defaultWidth) && defaultWidth > 0) this.defaultColumnWidth = this.toPixels(defaultWidth);
+      }
+      if (token.kind === 'start' && token.localName === 'cols') inCols = !token.selfClosing;
+      if (inCols && token.kind === 'start' && token.localName === 'col') {
+        const min = Number(token.attributes.min);
+        const max = Number(token.attributes.max);
+        const width = Number(token.attributes.width);
+
+        if (Number.isInteger(min) && Number.isInteger(max) && min > 0 && max >= min) {
+          currentColumn = { token, min, max, ...(Number.isFinite(width) && width > 0 ? { width } : {}) };
+          if (token.selfClosing) {
+            this.addColumn(currentColumn, token.end);
+            currentColumn = null;
+          }
+        }
+      } else if (inCols && token.kind === 'end' && token.localName === 'col' && currentColumn) {
+        this.addColumn(currentColumn, token.end);
+        currentColumn = null;
+      }
+      if (token.kind === 'end' && token.localName === 'cols') inCols = false;
       if (token.kind === 'start' && token.localName === 'sheetData') {
         this.sheetDataOpenEnd = token.end;
         this.sheetDataOpenTag = token.raw;
@@ -266,6 +315,13 @@ export class OoxmlWorksheetPart {
 
   private serializeCell(cell: SpreadsheetCell, address: CellAddress, node: OoxmlCellNode | null): string {
     const ref = this.ref(address);
+
+    if (node && JSON.stringify(cell.value) === JSON.stringify(node.cell.value) && cell.formula === node.cell.formula) {
+      let opening = node.openingTag;
+
+      opening = cell.styleRef === undefined ? this.removeAttribute(opening, 's') : this.setAttribute(opening, 's', String(cell.styleRef));
+      return `${ opening }${ node.raw.slice(node.openingTag.length) }`;
+    }
     const openingName = node ? /^<([^\s/>]+)/.exec(node.openingTag)?.[1] ?? 'c' : 'c';
     let opening = node?.openingTag ?? `<${ openingName } r="${ ref }"/>`;
 
@@ -368,5 +424,257 @@ export class OoxmlWorksheetPart {
     }
 
     return name;
+  }
+
+  private addColumn(column: { token: XmlToken; min: number; max: number; width?: number }, end: number): void {
+    const node: OoxmlColumnNode = {
+      min: column.min, max: column.max, start: column.token.start, end,
+      raw: this.xml.slice(column.token.start, end), selfClosing: column.token.selfClosing,
+      ...(column.width ? { width: column.width } : {}),
+    };
+
+    this.columnNodes.push(node);
+    if (node.width) {
+      for (let index = node.min - 1; index < node.max; index++) this.columnWidths.set(index, this.toPixels(node.width));
+    }
+  }
+
+  private readFreeze(): { rows: number; cols: number } {
+    const sheetViews = this.childElementsOf(this.xml, 'worksheet', 'sheetViews')[0];
+    const sheetView = sheetViews ? this.childElementsOf(this.xml, 'sheetViews', 'sheetView')[0] : undefined;
+    const pane = sheetView ? this.childElementsOf(this.xml, 'sheetView', 'pane')[0] : undefined;
+    const attrs = pane ? this.attributes(pane.openTag) : {};
+
+    if (!pane || attrs.state !== 'frozen') return { rows: 0, cols: 0 };
+
+    return {
+      rows: this.validSplit(attrs.ySplit),
+      cols: this.validSplit(attrs.xSplit),
+    };
+  }
+
+  private writeFreeze(xml: string, freeze: { rows: number; cols: number }): string {
+    const shouldFreeze = freeze.rows > 0 || freeze.cols > 0;
+    const views = this.childElementsOf(xml, 'worksheet', 'sheetViews')[0];
+
+    if (!views && !shouldFreeze) return xml;
+    const pane = shouldFreeze ? this.freezePane(freeze) : '';
+    const paneName = freeze.rows && freeze.cols ? 'bottomRight' : freeze.rows ? 'bottomLeft' : 'topRight';
+
+    if (!views) {
+      const sheetData = this.childElementsOf(xml, 'worksheet', 'sheetData')[0];
+      const sheetFormat = this.childElementsOf(xml, 'worksheet', 'sheetFormatPr')[0];
+      const cols = this.childElementsOf(xml, 'worksheet', 'cols')[0];
+      const insertAt = sheetFormat?.start ?? cols?.start ?? sheetData?.start ?? this.rootElement(xml)?.closeStart;
+
+      if (insertAt === undefined) throw new Error('Worksheet is missing its root element');
+      const view = `<sheetViews><sheetView workbookViewId="0">${ pane }<selection pane="${ paneName }"/></sheetView></sheetViews>`;
+
+      return `${ xml.slice(0, insertAt) }${ view }${ xml.slice(insertAt) }`;
+    }
+    const sheetViewsChildren = this.childElementsOf(xml, 'sheetViews', 'sheetView');
+    let sheetView = sheetViewsChildren[0];
+
+    if (!sheetView) {
+      const view = shouldFreeze ? `<sheetView workbookViewId="0">${ pane }<selection pane="${ paneName }"/></sheetView>` : '';
+
+      return shouldFreeze ? this.replaceElementContent(xml, views, view) : xml;
+    }
+    if (sheetView.selfClosing) {
+      const view = this.expandElement(sheetView, `${ pane }${ shouldFreeze ? `<selection pane="${ paneName }"/>` : '' }`);
+
+      return this.replaceSpan(xml, sheetView.start, sheetView.end, view);
+    }
+    let viewXml = xml.slice(sheetView.start, sheetView.end);
+    const relativeView = this.shiftElement(sheetView, -sheetView.start);
+    const panes = this.childElementsOf(viewXml, 'sheetView', 'pane');
+    const selections = this.childElementsOf(viewXml, 'sheetView', 'selection');
+    const patches: Array<{ start: number; end: number; replacement: string }> = [];
+
+    if (panes.length) {
+      patches.push({ start: panes[0].start, end: panes[0].end, replacement: pane });
+      for (const extra of panes.slice(1)) patches.push({ start: extra.start, end: extra.end, replacement: '' });
+    } else if (shouldFreeze) patches.push({ start: relativeView.openEnd, end: relativeView.openEnd, replacement: pane });
+    if (shouldFreeze) {
+      if (selections.length) {
+        const first = selections[0];
+        patches.push({ start: first.start, end: first.end, replacement: this.setAttribute(first.openTag, 'pane', paneName) });
+        for (const extra of selections.slice(1)) patches.push({ start: extra.start, end: extra.end, replacement: '' });
+      } else patches.push({ start: relativeView.closeStart, end: relativeView.closeStart, replacement: `<selection pane="${ paneName }"/>` });
+    } else {
+      for (const selection of selections) patches.push({ start: selection.start, end: selection.end, replacement: this.removeAttribute(selection.openTag, 'pane') });
+    }
+    viewXml = this.applyPatches(viewXml, patches);
+
+    return this.replaceSpan(xml, sheetView.start, sheetView.end, viewXml);
+  }
+
+  private writeColumnWidths(xml: string, overrides: ReadonlyMap<number, number>): string {
+    for (const col of overrides.keys()) if (!this.canSetColumnWidth(col)) throw new Error(`Column ${ col + 1 } has overlapping OOXML column definitions`);
+    const targets = [...overrides.entries()].sort((left, right) => left[0] - right[0]);
+    const consumed = new Set<number>();
+    const records: Array<{ min: number; xml: string }> = [];
+
+    for (const node of this.columnNodes) {
+      if (!node.selfClosing) throw new Error('Non-empty OOXML column definitions cannot be patched safely');
+      const edits = targets.filter(([col]) => col + 1 >= node.min && col + 1 <= node.max);
+      let cursor = node.min;
+
+      for (const [col, width] of edits) {
+        const oneBased = col + 1;
+
+        if (cursor < oneBased) records.push({ min: cursor, xml: this.columnRange(node.raw, cursor, oneBased - 1) });
+        const updated = this.setAttribute(this.setAttribute(node.raw, 'min', String(oneBased)), 'max', String(oneBased));
+
+        records.push({ min: oneBased, xml: this.setAttribute(this.setAttribute(updated, 'width', this.toExcelWidth(width)), 'customWidth', '1') });
+        consumed.add(col);
+        cursor = oneBased + 1;
+      }
+      if (cursor <= node.max) records.push({ min: cursor, xml: this.columnRange(node.raw, cursor, node.max) });
+    }
+    for (const [col, width] of targets) {
+      if (consumed.has(col)) continue;
+      const oneBased = col + 1;
+
+      records.push({ min: oneBased, xml: `<col min="${ oneBased }" max="${ oneBased }" width="${ this.toExcelWidth(width) }" customWidth="1"/>` });
+    }
+    records.sort((left, right) => left.min - right.min);
+    const columns = records.map(record => record.xml).join('');
+    const container = this.childElementsOf(xml, 'worksheet', 'cols')[0];
+
+    if (container && !container.selfClosing) {
+      const openEnd = container.openEnd;
+      const closeStart = container.closeStart;
+
+      return this.replaceSpan(xml, openEnd, closeStart, columns);
+    }
+    if (container?.selfClosing) return this.replaceSpan(xml, container.start, container.end, `<cols>${ columns }</cols>`);
+    const sheetData = this.childElementsOf(xml, 'worksheet', 'sheetData')[0];
+
+    if (!sheetData) throw new Error('Worksheet is missing its sheetData element');
+    return `${ xml.slice(0, sheetData.start) }<cols>${ columns }</cols>${ xml.slice(sheetData.start) }`;
+  }
+
+  private columnRange(source: string, min: number, max: number): string {
+    return this.setAttribute(this.setAttribute(source, 'min', String(min)), 'max', String(max));
+  }
+
+  private freezePane(freeze: { rows: number; cols: number }): string {
+    const attrs = [
+      ...(freeze.cols ? [`xSplit="${ freeze.cols }"`] : []),
+      ...(freeze.rows ? [`ySplit="${ freeze.rows }"`] : []),
+      `topLeftCell="${ this.cellRef(freeze.rows, freeze.cols) }"`,
+      `activePane="${ freeze.rows && freeze.cols ? 'bottomRight' : freeze.rows ? 'bottomLeft' : 'topRight' }"`,
+      'state="frozen"',
+    ];
+
+    return `<pane ${ attrs.join(' ') }/>`;
+  }
+
+  private childElementsOf(xml: string, parentName: string, childName: string): OoxmlElement[] {
+    const tokenizer = new StreamingXmlTokenizer(xml);
+    const stack: Array<{ name: string; start: number; openEnd: number; openTag: string; selfClosing: boolean; parentName: string }> = [];
+    const output: OoxmlElement[] = [];
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start') {
+        const parent = stack.at(-1)?.name ?? '';
+        const frame = { name: token.localName, start: token.start, openEnd: token.end, openTag: token.raw, selfClosing: token.selfClosing, parentName: parent };
+
+        if (parent === parentName && token.localName === childName && token.selfClosing) {
+          output.push({ name: token.localName, start: token.start, openEnd: token.end, closeStart: token.end, end: token.end, openTag: token.raw, selfClosing: true });
+        } else if (!token.selfClosing) stack.push(frame);
+        else if (parent === parentName && token.localName === childName) output.push({ name: token.localName, start: token.start, openEnd: token.end, closeStart: token.end, end: token.end, openTag: token.raw, selfClosing: true });
+      } else if (token.kind === 'end') {
+        const frame = stack.pop();
+
+        if (frame && frame.parentName === parentName && frame.name === childName) {
+          output.push({ name: frame.name, start: frame.start, openEnd: frame.openEnd, closeStart: token.start, end: token.end, openTag: frame.openTag, selfClosing: false });
+        }
+      }
+    }
+
+    return output;
+  }
+
+  private rootElement(xml: string): OoxmlElement | undefined {
+    const tokenizer = new StreamingXmlTokenizer(xml);
+
+    while (true) {
+      const token = tokenizer.next();
+
+      if (!token) return undefined;
+      if (token.kind === 'start' && !token.selfClosing) return { name: token.localName, start: token.start, openEnd: token.end, closeStart: xml.length, end: xml.length, openTag: token.raw, selfClosing: false };
+    }
+  }
+
+  private replaceElementContent(xml: string, element: OoxmlElement, contents: string): string {
+    if (element.selfClosing) return this.replaceSpan(xml, element.start, element.end, this.expandElement(element, contents));
+
+    return this.replaceSpan(xml, element.openEnd, element.closeStart, contents);
+  }
+
+  private expandElement(element: OoxmlElement, contents: string): string {
+    const opening = element.openTag.replace(/\s*\/\s*>$/, '>');
+    const name = /^<([^\s/>]+)/.exec(opening)?.[1] ?? element.name;
+
+    return `${ opening }${ contents }</${ name }>`;
+  }
+
+  private shiftElement(element: OoxmlElement, offset: number): OoxmlElement {
+    return { ...element, start: element.start + offset, openEnd: element.openEnd + offset, closeStart: element.closeStart + offset, end: element.end + offset };
+  }
+
+  private replaceSpan(xml: string, start: number, end: number, replacement: string): string {
+    return `${ xml.slice(0, start) }${ replacement }${ xml.slice(end) }`;
+  }
+
+  private validSplit(value: string | undefined): number {
+    const split = Number(value ?? 0);
+
+    return Number.isInteger(split) && split > 0 ? split : 0;
+  }
+
+  private attributes(tag: string): Record<string, string> {
+    const token = new StreamingXmlTokenizer(tag).next();
+
+    return token?.kind === 'start' ? token.attributes : {};
+  }
+
+  private setAttribute(tag: string, name: string, value: string): string {
+    const escaped = StreamingXmlTokenizer.escapeAttribute(value);
+    const pattern = new RegExp(`(\\s${ name }\\s*=\\s*)(["'])(.*?)\\2`);
+
+    if (pattern.test(tag)) return tag.replace(pattern, `$1"${ escaped }"`);
+    const close = /\s*\/?>$/.exec(tag)?.[0] ?? '>';
+
+    return `${ tag.slice(0, -close.length) } ${ name }="${ escaped }"${ close }`;
+  }
+
+  private removeAttribute(tag: string, name: string): string {
+    return tag.replace(new RegExp(`\\s${ name }\\s*=\\s*(?:"[^"]*"|'[^']*')`), '');
+  }
+
+  private cellRef(row: number, col: number): string {
+    let value = col + 1;
+    let name = '';
+
+    while (value > 0) {
+      const digit = (value - 1) % 26;
+
+      name = String.fromCharCode(65 + digit) + name;
+      value = Math.floor((value - 1) / 26);
+    }
+
+    return `${ name }${ row + 1 }`;
+  }
+
+  private toPixels(excelWidth: number): number {
+    return Math.round(excelWidth * 7 + 5);
+  }
+
+  private toExcelWidth(pixels: number): string {
+    return String(Math.round(Math.max(0, (pixels - 5) / 7) * 100) / 100);
   }
 }
