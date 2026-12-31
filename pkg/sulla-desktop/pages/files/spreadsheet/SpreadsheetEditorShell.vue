@@ -54,6 +54,7 @@
       <label>Freeze cols <input v-model.number="freezeCols" aria-label="Frozen column count" type="number" min="0" max="16383" /></label>
       <button type="button" @click="applyFreeze">Set freeze</button>
       <button type="button" @click="controller.applyFreeze(0, 0)">Unfreeze</button>
+      <button type="button" class="spreadsheet-chart-action" :aria-pressed="chartPanelOpen" @click="toggleChartPanel">Chart</button>
     </div>
 
     <p v-if="state.notice" role="status" class="spreadsheet-notice">
@@ -78,6 +79,36 @@
 
     <div class="spreadsheet-grid-frame">
       <div ref="gridRoot" class="spreadsheet-grid" />
+      <SpreadsheetChartOverlay :charts="state.charts" :active-sheet-id="state.activeSheetId" />
+      <section v-if="chartPanelOpen" class="spreadsheet-chart-panel" aria-label="Create a chart">
+        <header class="spreadsheet-chart-panel-header">
+          <h2>Chart</h2>
+          <button type="button" aria-label="Close chart panel" @click="chartPanelOpen = false">×</button>
+        </header>
+        <div class="spreadsheet-chart-panel-body">
+          <div class="spreadsheet-chart-field">
+            <span class="spreadsheet-chart-field-label">Type</span>
+            <div class="spreadsheet-chart-types" role="group" aria-label="Chart type">
+              <button
+                v-for="item in chartTypes"
+                :key="item.value"
+                type="button"
+                :class="{ active: chartType === item.value }"
+                :aria-pressed="chartType === item.value"
+                @click="chartType = item.value"
+              >
+                {{ item.label }}
+              </button>
+            </div>
+          </div>
+          <label class="spreadsheet-chart-field">
+            <span class="spreadsheet-chart-field-label">Title</span>
+            <input v-model="chartTitle" type="text" maxlength="255" placeholder="Chart title" />
+          </label>
+          <p class="spreadsheet-chart-hint">Select a table with a header row, category labels, and values. The chart stays linked to those cells.</p>
+          <button type="button" class="spreadsheet-chart-insert" @click="insertChart">Insert chart</button>
+        </div>
+      </section>
       <div v-if="state.loading" class="spreadsheet-loading" role="status">Opening spreadsheet…</div>
     </div>
   </main>
@@ -95,10 +126,12 @@ import { DesktopSpreadsheetFileIoPort } from './io/DesktopSpreadsheetFileIoPort'
 import { SpreadsheetFileGateway } from './io/SpreadsheetFileGateway';
 import { SpreadsheetSaveSchedulerFactory } from './io/SpreadsheetSaveSchedulerFactory';
 import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFactory';
+import SpreadsheetChartOverlay from './SpreadsheetChartOverlay.vue';
 
 import type { SpreadsheetEditorSnapshot } from './SpreadsheetEditorController';
 import type { BrowserTab } from '@pkg/composables/useBrowserTabs';
 import type { SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
 
 const props = defineProps<{ tabId:string; documentFile:NonNullable<BrowserTab['documentFile']> }>();
 const gridRoot = ref<HTMLElement | null>(null);
@@ -111,10 +144,19 @@ const verticalAlign = ref<'top' | 'middle' | 'bottom'>('middle');
 const columnWidth = ref(120);
 const freezeRows = ref(1);
 const freezeCols = ref(0);
+const chartPanelOpen = ref(false);
+const chartType = ref<SpreadsheetChartType>('bar');
+const chartTitle = ref('');
+const chartTypes = [
+  { value:'bar', label:'Bar' },
+  { value:'line', label:'Line' },
+  { value:'pie', label:'Pie' },
+] as const;
 const state = ref<SpreadsheetEditorSnapshot>({
   loading:true,
   fileName:'',
   sheets:[],
+  charts:[],
   activeSheetId:'',
   save:{ status:'saved', label:'Saved', versionId:'' },
   error:'',
@@ -162,6 +204,14 @@ function applyColumnWidth():void {
 
 function applyFreeze():void {
   controller.applyFreeze(freezeRows.value, freezeCols.value);
+}
+
+function toggleChartPanel():void {
+  chartPanelOpen.value = !chartPanelOpen.value;
+}
+
+function insertChart():void {
+  if (controller.createChart(chartType.value, chartTitle.value)) chartPanelOpen.value = false;
 }
 
 function onKeydown(event:KeyboardEvent):void {
@@ -299,6 +349,129 @@ function onKeydown(event:KeyboardEvent):void {
   min-height: 0;
 }
 
+.spreadsheet-chart-action[aria-pressed="true"] {
+  border-color: var(--border-focus);
+  background: var(--bg-surface-hover);
+}
+
+.spreadsheet-chart-panel {
+  position: absolute;
+  z-index: 7;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  width: 312px;
+  max-width: calc(100% - 16px);
+  flex-direction: column;
+  overflow: hidden;
+  border-left: 1px solid var(--border-default);
+  color: var(--text-primary);
+  background: var(--bg-page);
+  box-shadow: var(--shadow-md, 0 10px 28px rgb(15 23 42 / 14%));
+}
+
+.spreadsheet-chart-panel-header {
+  display: flex;
+  height: 48px;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border-default);
+  padding: 0 12px 0 16px;
+}
+
+.spreadsheet-chart-panel-header h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.spreadsheet-chart-panel-header button,
+.spreadsheet-chart-types button,
+.spreadsheet-chart-field input,
+.spreadsheet-chart-insert {
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  font-size: 12px;
+}
+
+.spreadsheet-chart-panel-header button {
+  width: 30px;
+  height: 30px;
+  font-size: 20px;
+}
+
+.spreadsheet-chart-panel-body {
+  overflow: auto;
+  padding: 14px 16px 20px;
+}
+
+.spreadsheet-chart-field {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.spreadsheet-chart-field-label {
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.spreadsheet-chart-types {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  padding: 3px;
+  background: var(--bg-surface-hover);
+}
+
+.spreadsheet-chart-types button {
+  padding: 8px 4px;
+  color: var(--text-secondary);
+  background: transparent;
+}
+
+.spreadsheet-chart-types button.active {
+  color: var(--text-primary);
+  background: var(--bg-page);
+  box-shadow: 0 1px 2px rgb(15 23 42 / 12%);
+}
+
+.spreadsheet-chart-field input {
+  height: 34px;
+  padding: 0 10px;
+  outline: none;
+}
+
+.spreadsheet-chart-field input:focus {
+  border-color: var(--border-focus);
+}
+
+.spreadsheet-chart-hint {
+  margin: 0 0 16px;
+  border-radius: 10px;
+  padding: 10px 12px;
+  color: var(--text-secondary);
+  background: var(--bg-surface-hover);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.spreadsheet-chart-insert {
+  width: 100%;
+  padding: 9px 12px;
+  border-color: var(--accent-primary);
+  color: var(--text-on-accent, #fff);
+  background: var(--accent-primary);
+  font-weight: 600;
+}
+
 .spreadsheet-grid {
   width: 100%;
   height: 100%;
@@ -313,5 +486,19 @@ function onKeydown(event:KeyboardEvent):void {
   color: var(--text-secondary);
   background: var(--bg-surface);
   font-size: 13px;
+}
+
+@media (max-width: 560px) {
+  .spreadsheet-chart-panel {
+    top: auto;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    width: auto;
+    max-height: 62%;
+    border-top: 1px solid var(--border-default);
+    border-left: 0;
+    border-radius: 18px 18px 0 0;
+  }
 }
 </style>

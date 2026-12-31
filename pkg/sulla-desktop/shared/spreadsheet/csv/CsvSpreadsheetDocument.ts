@@ -221,8 +221,10 @@ export class CsvSpreadsheetDocument implements SpreadsheetDocument {
       return blocked('CSV files have a single sheet');
     }
 
+    if (edit.op === 'add-chart') return blocked('CSV files cannot store native charts; save as Excel (.xlsx) to add one.');
+
     if (edit.op === 'set-style' || edit.op === 'set-col-width' || edit.op === 'merge' || edit.op === 'unmerge'
-      || edit.op === 'set-freeze' || edit.op === 'add-chart') {
+      || edit.op === 'set-freeze') {
       return blocked("CSV can't store formatting");
     }
 

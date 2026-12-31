@@ -84,6 +84,8 @@ export interface SpreadsheetWorkbookView {
   readonly format: SpreadsheetFormat;
   readonly sheets: readonly SheetSummary[];
   readonly preserved: readonly PreservedFeature[];
+  /** Supported native charts attached to workbook sheets. */
+  readonly charts?: readonly SpreadsheetChart[];
   /** Human-readable warnings, e.g. CSV encoding ambiguity (Latin-1 vs Windows-1252). */
   readonly warnings: readonly string[];
   readCell(sheetId: string, address: CellAddress): SpreadsheetCell;
@@ -122,6 +124,24 @@ export interface SpreadsheetChartSpec {
   dataRange: CellRange;
   title?: string;
   anchor: CellAddress;
+  /** Series references. Codecs may derive these from dataRange when omitted. */
+  series?: readonly SpreadsheetChartSeries[];
+}
+
+/** One native chart series. Categories, values, and an optional title can live on another sheet. */
+export interface SpreadsheetChartSeries {
+  name: string;
+  sheetId: string;
+  categoryRange: CellRange;
+  valueRange: CellRange;
+  titleRange?: CellRange;
+}
+
+/** Read-side chart identity plus the worksheet drawing anchor. */
+export interface SpreadsheetChart extends SpreadsheetChartSpec {
+  id: string;
+  sheetId: string;
+  series: readonly SpreadsheetChartSeries[];
 }
 
 /** Why an edit was refused. Shown to the human and returned to agents verbatim. */
