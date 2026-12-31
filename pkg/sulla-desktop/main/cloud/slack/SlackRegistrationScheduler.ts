@@ -28,6 +28,7 @@ export class SlackRegistrationScheduler {
   private readonly pendingForcedAccounts = new Set<string>();
   private pendingAllAccounts = false;
   private inFlight: Promise<void> | null = null;
+  private inFlightCoversAllAccounts = false;
   private stopped = false;
   private disposed = false;
 
@@ -50,6 +51,8 @@ export class SlackRegistrationScheduler {
     this.stopped = false;
     if (this.credentialDebounceTimer) clearTimeout(this.credentialDebounceTimer);
     this.credentialDebounceTimer = null;
+    // An all-accounts pass already running covers this request; only a partial pass needs a follow-up.
+    if (this.inFlight && this.inFlightCoversAllAccounts && !this.stopped) return this.inFlight;
     this.pendingAllAccounts = true;
     return this.runPending();
   }
@@ -129,6 +132,7 @@ export class SlackRegistrationScheduler {
       }
     });
     this.inFlight = run;
+    this.inFlightCoversAllAccounts = allAccounts;
     return run;
   }
 
