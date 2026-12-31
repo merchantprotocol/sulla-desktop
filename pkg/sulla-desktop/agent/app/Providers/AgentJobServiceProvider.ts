@@ -81,6 +81,7 @@ export class AgentJobServiceProvider {
   readonly custodyLineage: JobTaskCustodyLineage;
   private remoteJobsStart?: Promise<void>;
   private remoteJobsRefresh?: Promise<void>;
+  private activeRemoteJobsLink?: ReturnType<typeof MacLinkPort.instance>;
 
   constructor(runActivity: RunActivityReader & SettledRunActivity = RunActivity, powerHold: AgentWorkPowerHold = new LazySleepPreventionHold()) {
     const connection = new DesktopPostgresConnection(postgresClient);
@@ -201,8 +202,11 @@ export class AgentJobServiceProvider {
   private async refreshRemoteJobLinkBindings(): Promise<void> {
     // Epic A currently exposes no registry-install event; each startup/use
     // resolves the current link and rebinds the receiver/listeners when it changed.
+    const link = MacLinkPort.instance();
+    if (this.activeRemoteJobsLink === link) return;
     await this.remoteJobService?.start();
     await this.remoteJobMirror?.start();
+    this.activeRemoteJobsLink = link;
   }
 }
 

@@ -45,6 +45,22 @@ export interface RemoteJobSyncReplayer {
 export interface RemoteAgentResolver {
   findBySlug(slug: string): Promise<RemoteAgentDefinition | null>;
 }
+export interface RemoteDefaultAgentResolver {
+  resolve(): Promise<string>;
+}
+
+/** Uses the executor Mac's live Sulla graph channel, as local spawn_agent inherits its parent channel. */
+export class GraphRegistryRemoteDefaultAgentResolver implements RemoteDefaultAgentResolver {
+  async resolve(): Promise<string> {
+    const [{ GraphRegistry }, { SULLA_DESKTOP_CHANNEL_ID }] = await Promise.all([
+      import('../../../services/GraphRegistry'),
+      import('../../../services/ChatAgentRouting'),
+    ]);
+    const threadId = GraphRegistry.findThreadByChannel(SULLA_DESKTOP_CHANNEL_ID);
+    const channel = threadId ? (GraphRegistry.get(threadId)?.state.metadata as any)?.wsChannel : undefined;
+    return String(channel ?? SULLA_DESKTOP_CHANNEL_ID).trim() || SULLA_DESKTOP_CHANNEL_ID;
+  }
+}
 export interface RemoteAgentDefinition {
   slug: string;
   enabled: boolean;
@@ -77,6 +93,7 @@ export class RemoteJobExecutor {
     private readonly isPeerPaired: (deviceId: string) => boolean = () => false,
     private readonly isPairBindingCurrent: (binding: RemoteJobPeerBinding) => boolean = () => false,
     private readonly syncReplayer?: RemoteJobSyncReplayer,
+    private readonly defaultAgentResolver: RemoteDefaultAgentResolver = new GraphRegistryRemoteDefaultAgentResolver(),
   ) {}
 
   start(processor: RemoteJobInboxProcessor): void {
@@ -165,8 +182,9 @@ export class RemoteJobExecutor {
       await this.reject(record.peerDeviceId, body.requestId, 'depth_limit', `Maximum sub-agent depth ${ MAX_SUBAGENT_DEPTH } reached.`);
       return;
     }
-    const agentId = body.task.agentId?.trim() || 'sulla-desktop';
-    const admission = await this.admitAgent(agentId);
+    const requestedAgentId = body.task.agentId?.trim();
+    const agentId = requestedAgentId || await this.defaultAgentResolver.resolve();
+    const admission = requestedAgentId ? await this.admitAgent(agentId) : await this.admitDefaultAgent(agentId);
     if (admission) {
       await this.reject(record.peerDeviceId, body.requestId, admission.code, admission.message);
       return;
@@ -182,7 +200,7 @@ export class RemoteJobExecutor {
       return;
     }
     if (!this.isAuthorized(record)) return;
-    if (!job) job = await this.jobs.createJob([this.task(body, requestFingerprint)], 'remote', parentThreadId, this.jobOptions(record.peerDeviceId));
+    if (!job) job = await this.jobs.createJob([this.task(body, requestFingerprint, agentId)], 'remote', parentThreadId, this.jobOptions(record.peerDeviceId));
     const taskIndex = 0;
     const link = await this.links.create({
       localJobId: job.jobId,
@@ -292,6 +310,20 @@ export class RemoteJobExecutor {
     return undefined;
   }
 
+  private async admitDefaultAgent(slug: string): Promise<{ code: string; message: string } | undefined> {
+    const normalized = slug.trim();
+    if (!normalized) return { code: 'unknown_agent', message: 'The executor Mac default agent could not be resolved.' };
+    if (normalized.toLocaleLowerCase() === 'heartbeat') {
+      return { code: 'heartbeat_singleton', message: 'Heartbeat is a singleton; a remote spawn cannot start another instance.' };
+    }
+    const definition = await this.agentResolver.findBySlug(normalized);
+    const channel = definition?.channel ?? definition?.config?.channel;
+    if (definition && (definition.slug === 'heartbeat' || channel === 'heartbeat')) {
+      return { code: 'heartbeat_singleton', message: 'Heartbeat is a singleton; a remote spawn cannot start another instance.' };
+    }
+    return undefined;
+  }
+
   private matchesLink(record: RemoteJobInboxRecord, link: AgentJobRemoteLink): boolean {
     return this.isAuthorized(record) && record.peerDeviceId === link.peerDeviceId
       && record.peerEpoch === link.peerEpoch
@@ -299,12 +331,12 @@ export class RemoteJobExecutor {
       && record.peerPairedAt === link.peerPairedAt;
   }
 
-  private task(body: RemoteJobSpawnBody, requestFingerprint: string): AgentJobTask {
+  private task(body: RemoteJobSpawnBody, requestFingerprint: string, agentId: string): AgentJobTask {
     const taskIndex = 0;
     const threadId = `remote-agent-${ body.requestId }-${ taskIndex }`;
     return {
-      agentId: body.task.agentId?.trim() || 'sulla-desktop',
-      label: body.task.label?.trim() || body.task.agentId?.trim() || 'Remote agent',
+      agentId,
+      label: body.task.label?.trim() || agentId || 'Remote agent',
       prompt: body.task.prompt,
       status: 'queued',
       spawnMode: 'async',
