@@ -28,6 +28,12 @@ export interface SpreadsheetEditorSnapshot {
   remoteUpdate:SpreadsheetRemoteUpdate | null;
 }
 
+interface SpreadsheetEditHistoryEntry {
+  beforeEditCount:number;
+  afterEditCount:number;
+  edits:readonly SpreadsheetEdit[];
+}
+
 /** Orchestrates the version-pinned Files read, document-backed grid edits, and scheduler saves. */
 export class SpreadsheetEditorController {
   private document:SpreadsheetDocument | undefined;
@@ -36,6 +42,8 @@ export class SpreadsheetEditorController {
   private grid:ReturnType<SpreadsheetUniverSessionFactory['create']> | undefined;
   private gridContainer:HTMLElement | undefined;
   private readonly liveRefresh:SpreadsheetLiveRefreshController;
+  private readonly undoHistory:SpreadsheetEditHistoryEntry[] = [];
+  private readonly redoHistory:SpreadsheetEditHistoryEntry[] = [];
   private reloadInProgress = false;
   private unsavedSaveFailure = false;
   private rollbackFailed = false;
@@ -99,6 +107,8 @@ export class SpreadsheetEditorController {
       this.unsavedSaveFailure = false;
       this.rollbackFailed = false;
       this.lastSavedEditCount = 0;
+      this.undoHistory.length = 0;
+      this.redoHistory.length = 0;
       this.scheduler = this.saveSchedulerFactory.create(this.gateway, fileRef, file.version);
       this.saveSubscription = this.scheduler.subscribe(save => this.onSaveSnapshot(save));
       const firstSheet = this.document.sheets.find(sheet => !sheet.hidden) ?? this.document.sheets[0];
@@ -188,11 +198,11 @@ export class SpreadsheetEditorController {
   }
 
   undo():boolean {
-    return this.grid?.undo() ?? false;
+    return this.replayEditHistory('undo');
   }
 
   redo():boolean {
-    return this.grid?.redo() ?? false;
+    return this.replayEditHistory('redo');
   }
 
   applyStyle(style:SpreadsheetStylePatch):boolean {
@@ -401,9 +411,10 @@ export class SpreadsheetEditorController {
     if (!saved.ok) {
       return this.rollbackUnsavedEdits(saved.blocked.map(issue => issue.reason).join(' ') || 'The spreadsheet cannot be saved safely.');
     }
-    if (saved.unchanged) return true;
-
-    const appliedEditCount = this.document.editCount - beforeEditCount;
+    if (saved.unchanged) {
+      this.document.revertTo?.(beforeEditCount);
+      return true;
+    }
 
     try {
       const label = edits.some(edit => edit.op === 'add-chart') ? 'Inserted spreadsheet chart'
@@ -412,13 +423,90 @@ export class SpreadsheetEditorController {
       this.scheduler.schedule(saved.bytes, label);
       this.unsavedSaveFailure = false;
       this.rollbackFailed = false;
-      this.lastSavedEditCount += appliedEditCount;
+      this.recordEditHistory(beforeEditCount);
+      this.lastSavedEditCount = this.document.editCount;
       this.publish({ save:this.scheduler.snapshot, error:'', notice:'' });
       return true;
     }
     catch (error) {
       return this.rollbackUnsavedEdits(error);
     }
+  }
+
+  private recordEditHistory(beforeEditCount:number):void {
+    const document = this.document;
+
+    if (!document) return;
+    const afterEditCount = document.editCount;
+
+    if (afterEditCount <= beforeEditCount) return;
+    this.undoHistory.push({
+      beforeEditCount,
+      afterEditCount,
+      edits:document.edits.slice(beforeEditCount),
+    });
+    this.redoHistory.length = 0;
+  }
+
+  private replayEditHistory(direction:'undo' | 'redo'):boolean {
+    const document = this.document;
+    const scheduler = this.scheduler;
+    const source = direction === 'undo' ? this.undoHistory : this.redoHistory;
+    const entry = source.at(-1);
+
+    if (!document || !scheduler || !entry || !document.revertTo || this.disposed || this.reloadInProgress) return false;
+    const previousEditCount = document.editCount;
+    const expectedEditCount = direction === 'undo' ? entry.afterEditCount : entry.beforeEditCount;
+
+    if (previousEditCount !== expectedEditCount) {
+      this.publish({ error:'Spreadsheet undo history no longer matches the current edit log. Reload the spreadsheet before continuing.' });
+      return false;
+    }
+    const viewport = this.grid?.captureViewport();
+
+    try {
+      if (direction === 'undo') document.revertTo(entry.beforeEditCount);
+      else {
+        const blocked = document.apply(entry.edits);
+
+        if (blocked.length) throw new Error(blocked.map(issue => issue.reason).join(' '));
+      }
+      const saved = document.save();
+
+      if (!saved.ok) throw new Error(saved.blocked.map(issue => issue.reason).join(' ') || 'The spreadsheet could not be saved safely.');
+      if (!saved.unchanged || scheduler.snapshot.status !== 'saved') {
+        scheduler.schedule(saved.bytes, direction === 'undo' ? 'Undid spreadsheet edit' : 'Redid spreadsheet edit');
+      }
+    }
+    catch (error) {
+      try {
+        if (direction === 'undo') {
+          const blocked = document.apply(entry.edits);
+
+          if (blocked.length) throw new Error(blocked.map(issue => issue.reason).join(' '));
+        } else document.revertTo(previousEditCount);
+      }
+      catch (rollbackError) {
+        this.rollbackFailed = true;
+        this.publish({ error:`Undo/redo failed and the edit log could not be restored safely: ${ this.errorMessage(rollbackError) }. Reload the spreadsheet before editing again.` });
+        return false;
+      }
+      this.publish({ error:this.errorMessage(error) });
+      return false;
+    }
+
+    source.pop();
+    if (direction === 'undo') this.redoHistory.push(entry);
+    else this.undoHistory.push({ beforeEditCount:previousEditCount, afterEditCount:document.editCount, edits:entry.edits });
+    this.lastSavedEditCount = document.editCount;
+    this.unsavedSaveFailure = false;
+    this.rollbackFailed = false;
+    const activeSheetId = this.usableSheetId(this.stateValue.activeSheetId);
+
+    this.publish({ charts:this.chartViews(), sheets:document.sheets, activeSheetId, error:'', notice:'' });
+    if (!this.refreshGrid(activeSheetId)) return false;
+    if (viewport) this.currentGrid()?.restoreViewport(viewport, activeSheetId);
+    return true;
   }
 
   private onSaveSnapshot(save:SpreadsheetSaveSnapshot):void {
@@ -551,6 +639,8 @@ export class SpreadsheetEditorController {
     const previousSaveFailure = this.unsavedSaveFailure;
     const previousRollbackFailure = this.rollbackFailed;
     const previousSavedEditCount = this.lastSavedEditCount;
+    const previousUndoHistory = [...this.undoHistory];
+    const previousRedoHistory = [...this.redoHistory];
     let replaced = false;
 
     this.reloadInProgress = true;
@@ -579,6 +669,8 @@ export class SpreadsheetEditorController {
       this.grid?.dispose();
       this.grid = undefined;
       this.document = opened.document;
+      this.undoHistory.length = 0;
+      this.redoHistory.length = 0;
       this.scheduler = this.saveSchedulerFactory.create(this.gateway, this.fileReference(), file.version);
       this.saveSubscription = this.scheduler.subscribe(save => this.onSaveSnapshot(save));
       this.unsavedSaveFailure = false;
@@ -610,6 +702,8 @@ export class SpreadsheetEditorController {
         this.unsavedSaveFailure = previousSaveFailure;
         this.rollbackFailed = previousRollbackFailure;
         this.lastSavedEditCount = previousSavedEditCount;
+        this.undoHistory.splice(0, this.undoHistory.length, ...previousUndoHistory);
+        this.redoHistory.splice(0, this.redoHistory.length, ...previousRedoHistory);
         this.grid = undefined;
         if (previousHadLocalEdits) {
           const recovered = previousDocument.save();

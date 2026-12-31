@@ -4,8 +4,10 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { SheetValueChangeType } from '@univerjs/preset-sheets-core';
-import { ICommandService } from '@univerjs/core';
-import { SetRowHiddenMutation, SetRowVisibleMutation } from '@univerjs/sheets';
+import { ICommandService, Direction } from '@univerjs/core';
+import { DeltaColumnWidthCommand, InsertColCommand, InsertRowCommand, RemoveColCommand, RemoveRowCommand, SetColWidthCommand, SetRowHiddenMutation, SetRowVisibleMutation } from '@univerjs/sheets';
+import { SetWorksheetColAutoWidthCommand } from '@univerjs/sheets-ui';
+import type { ICommandInfo } from '@univerjs/core';
 import type { ISheetValueChangedEventParams } from '@univerjs/sheets/lib/types/facade/f-event';
 import { createUniver, LocaleType } from '@univerjs/presets';
 import SheetsCoreEnUS from '@univerjs/preset-sheets-core/locales/en-US'; // typed locally for legacy Node resolution
@@ -43,6 +45,9 @@ export class SpreadsheetUniverSession {
   private readonly commandService:ICommandService;
   private readonly sortFilter = new SpreadsheetSortFilterController();
   private readonly changeSubscription:{ dispose():void };
+  private readonly commandSubscription:{ dispose():void };
+  private readonly pendingColumnWidthChanges = new Set<number>();
+  private readonly onPointerUp = ():void => { void Promise.resolve().then(() => this.persistPendingColumnWidths()); };
   private restoring = false;
   private historyIntent:'undo' | 'redo' | undefined;
   private disposed = false;
@@ -59,7 +64,7 @@ export class SpreadsheetUniverSession {
     const created = createUniver({
       locale:LocaleType.EN_US,
       locales:{ [LocaleType.EN_US]:SheetsCoreEnUS },
-      presets:[UniverSheetsCorePreset({ container, header:true, toolbar:false, footer:false, formulaBar:true, contextMenu:false })],
+      presets:[UniverSheetsCorePreset({ container, header:true, toolbar:false, footer:false, formulaBar:true, contextMenu:true })],
     });
     this.univer = created.univer;
     this.univerAPI = created.univerAPI;
@@ -69,6 +74,9 @@ export class SpreadsheetUniverSession {
 
     if (firstVisible) this.workbook.setActiveSheet(firstVisible.id);
     this.changeSubscription = this.univerAPI.addEvent(this.univerAPI.Event.SheetValueChanged, (event:ISheetValueChangedEventParams) => this.onSheetValueChanged(event));
+    this.commandSubscription = this.commandService.onCommandExecuted(command => this.onCommandExecuted(command));
+    container.ownerDocument.addEventListener('pointerup', this.onPointerUp, true);
+    container.ownerDocument.addEventListener('pointercancel', this.onPointerUp, true);
   }
 
   activateSheet(sheetId:string):boolean {
@@ -385,7 +393,105 @@ export class SpreadsheetUniverSession {
     if (this.disposed) return;
     this.disposed = true;
     this.changeSubscription.dispose();
+    this.commandSubscription.dispose();
+    this.container.ownerDocument.removeEventListener('pointerup', this.onPointerUp, true);
+    this.container.ownerDocument.removeEventListener('pointercancel', this.onPointerUp, true);
     this.univer.dispose();
+  }
+
+  private onCommandExecuted(command:Readonly<ICommandInfo>):void {
+    if (this.disposed || this.restoring) return;
+    const params = command.params as {
+      unitId?:string;
+      subUnitId?:string;
+      direction?:Direction;
+      anchorCol?:number;
+      value?:number;
+      range?:{ startRow?:number; startColumn?:number; endRow?:number; endColumn?:number };
+      ranges?:readonly { startRow?:number; startColumn?:number; endRow?:number; endColumn?:number }[];
+    } | undefined;
+
+    if (command.id === DeltaColumnWidthCommand.id) {
+      if (Number.isInteger(params?.anchorCol) && (params?.anchorCol as number) >= 0) this.pendingColumnWidthChanges.add(params?.anchorCol as number);
+      return;
+    }
+    const sheet = this.workbook.getActiveSheet();
+    const sheetId = params?.subUnitId ?? sheet.getSheetId();
+
+    if (!params || params.unitId && params.unitId !== this.workbook.getId() || sheetId !== sheet.getSheetId()) return;
+    if (command.id === SetColWidthCommand.id || command.id === SetWorksheetColAutoWidthCommand.id) {
+      const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+      const selectedBounds = selected?.getRange();
+      const ranges = params.ranges?.length ? params.ranges : selectedBounds ? [selectedBounds] : [];
+      const columns = new Set<number>();
+
+      for (const range of ranges) {
+        if (!Number.isInteger(range.startColumn) || !Number.isInteger(range.endColumn)) continue;
+        const startColumn = range.startColumn as number;
+        const endColumn = range.endColumn as number;
+
+        for (let column = startColumn; column <= endColumn; column++) columns.add(column);
+      }
+      this.persistColumnWidths(sheetId, [...columns]);
+      return;
+    }
+    if (![InsertRowCommand.id, InsertColCommand.id, RemoveRowCommand.id, RemoveColCommand.id].includes(command.id)) return;
+    const range = params.range;
+
+    if (!range || !this.isValidNativeRange(range)) return;
+    const isRow = command.id === InsertRowCommand.id || command.id === RemoveRowCommand.id;
+    const isInsert = command.id === InsertRowCommand.id || command.id === InsertColCommand.id;
+    const ranges = isInsert ? [range] : (params.ranges?.length ? params.ranges : [range]);
+    const edits = ranges
+      .filter((candidate):candidate is typeof range => this.isValidNativeRange(candidate))
+      .map(candidate => {
+        const start = isRow ? candidate.startRow as number : candidate.startColumn as number;
+        const end = isRow ? candidate.endRow as number : candidate.endColumn as number;
+        const after = isInsert && (isRow ? params.direction === Direction.DOWN : params.direction === Direction.RIGHT);
+
+        return { op:isRow ? (isInsert ? 'insert-rows' : 'delete-rows') : (isInsert ? 'insert-cols' : 'delete-cols'), sheetId, index:after ? end + 1 : start, count:end - start + 1 } as SpreadsheetEdit & { index:number; count:number };
+      })
+      .sort((left, right) => isInsert ? left.index - right.index : right.index - left.index);
+
+    if (!edits.length) return;
+    this.applyEdits(edits);
+    this.refreshGrid(sheetId);
+  }
+
+  private isValidNativeRange(range:{ startRow?:number; startColumn?:number; endRow?:number; endColumn?:number }):boolean {
+    return Number.isInteger(range.startRow) && Number.isInteger(range.startColumn)
+      && Number.isInteger(range.endRow) && Number.isInteger(range.endColumn)
+      && (range.startRow as number) >= 0 && (range.startColumn as number) >= 0
+      && (range.endRow as number) >= (range.startRow as number)
+      && (range.endColumn as number) >= (range.startColumn as number);
+  }
+
+  private persistPendingColumnWidths():void {
+    if (this.disposed || !this.pendingColumnWidthChanges.size) return;
+    const columns = [...this.pendingColumnWidthChanges];
+
+    this.pendingColumnWidthChanges.clear();
+    this.persistColumnWidths(this.workbook.getActiveSheet().getSheetId(), columns);
+  }
+
+  private persistColumnWidths(sheetId:string, columns:readonly number[]):void {
+    const sheet = this.workbook.getSheetBySheetId(sheetId);
+    const summary = this.document.sheets.find(item => item.id === sheetId);
+
+    if (!sheet || !summary) return;
+    const originalWidths = new Map((this.document.getColumnWidths?.(sheetId) ?? []).map(item => [item.col, item.width]));
+    const edits = columns.map(col => ({ col, width:sheet.getColumnWidth(col) }))
+      .filter(item => Number.isInteger(item.col) && item.col >= 0 && Math.abs(item.width - (originalWidths.get(item.col) ?? 100)) >= 0.01)
+      .map(item => this.adapter.columnWidthEdit(sheetId, item.col, item.width));
+
+    if (!edits.length || this.applyEdits(edits) || this.disposed) return;
+    this.restoring = true;
+    try {
+      for (const col of columns) sheet.setColumnWidth(col, originalWidths.get(col) ?? 100);
+    }
+    finally {
+      this.restoring = false;
+    }
   }
 
   private onSheetValueChanged(event:ISheetValueChangedEventParams):void {
@@ -413,7 +519,8 @@ export class SpreadsheetUniverSession {
         }
       }
     }
-    const edits = this.adapter.editsFrom(event);
+    const sheet = this.workbook.getSheetBySheetId(sheetId);
+    const edits = this.adapter.editsFrom(event, (row, col) => sheet?.getRange(row, col).getCellStyleData()?.n?.pattern);
 
     if (!edits.length) return;
     if (!this.historyIntent) this.sortFilter.invalidateRedoHistory();

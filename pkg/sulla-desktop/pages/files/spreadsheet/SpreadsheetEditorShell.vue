@@ -384,6 +384,10 @@ function onKeydown(event:KeyboardEvent):void {
   if (!(event.metaKey || event.ctrlKey)) {
     return;
   }
+  const target = event.target as HTMLElement | null;
+
+  // Let the cell editor and formula bar use their native text-field undo stack.
+  if (target?.closest('.spreadsheet-editor-shell') && target.matches('input, textarea, select, [contenteditable="true"]')) return;
   const key = event.key.toLocaleLowerCase('en-US');
 
   if (key === 's') {
