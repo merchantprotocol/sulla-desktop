@@ -48,9 +48,10 @@ const model=reactive(new RichLinkPopoverModel(props.candidates,props.href));
 const mode=ref(props.mode);
 const labelValue=ref(props.linkTitle);
 const hrefInput=ref<HTMLInputElement>();
-const isWebQuery=computed(()=>/^(?:https?:\/\/|www\.)/i.test(model.query));
+const isWebQuery=computed(()=>/^(?:https?:\/\/|www\.|[\w.-]+\.[a-z]{2,}(?:\/|$))/i.test(model.query));
 watch(()=>props.candidates,candidates=>model.replaceCandidates(candidates));
 watch(()=>props.mode,value=>{mode.value=value});
+watch(()=>props.open,open=>{if(open)mode.value=props.mode});
 watch(()=>props.linkTitle,value=>{labelValue.value=value});
 watch(()=>[props.href,props.open] as const,async([href,open])=>{model.setQuery(href);if(open&&props.mode!=='preview'){await nextTick();hrefInput.value?.focus({preventScroll:true});hrefInput.value?.select()}});
 function setQuery(value:string){model.setQuery(value)}
