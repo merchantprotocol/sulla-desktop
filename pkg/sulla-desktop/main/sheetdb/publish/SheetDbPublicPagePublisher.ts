@@ -183,7 +183,7 @@ export class SheetDbPublicPagePublisher {
     const links = this.resolveLinks();
     const allLinks = await links.list();
     const matches = allLinks.filter(link => link.targetType === 'file' && (
-      fileIds.has(link.targetId) || (link.id === knownLinkId && (!knownFileId || link.targetId === knownFileId))
+      (link.targetId !== undefined && fileIds.has(link.targetId)) || (link.id === knownLinkId && (!knownFileId || link.targetId === knownFileId))
     ));
     for (const link of matches) if (!link.revokedAt) await links.revoke(link.id);
     if (file && typeof file.id === 'string') await this.removeCopy(file.id, collectionId, path);

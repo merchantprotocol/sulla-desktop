@@ -904,6 +904,8 @@ export interface IpcMainInvokeEvents {
   'sheetdb:page:open': (input:{previewToken:string}) => {bridgeToken:string};
   'sheetdb:page:request': (input:{bridgeToken:string;operation:string;payload:Record<string,unknown>}) => unknown;
   'sheetdb:page:close': (input:{bridgeToken:string}) => {closed:boolean};
+  'files-ui:publish-sheet-page': (input: import('@pkg/pages/files/sheet-pages/share/SheetDbPageShareTypes').SheetDbPublicPageRequest) => import('@pkg/pages/files/sheet-pages/share/SheetDbPageShareTypes').SheetDbPublicPageReceipt;
+  'files-ui:revoke-sheet-page': (input: { collectionId: string; grant: import('@pkg/shared/spreadsheet/database/SheetDatabaseContracts').SheetDbPageGrant }) => void;
   'sulla-files:save-content':    (input: { fileId: string; baseVersionId: string; content: string }) => import('@pkg/sulla-desktop/pages/files/types').FilesSaveSuccess | { conflict: import('@pkg/sulla-desktop/pages/files/types').FilesSaveConflict };
   'sulla-files:history':         (input: { fileId: string }) => any[];
   'sulla-files:restore-version': (input: { fileId: string; versionId: string; expectedVersionId?: string }) => { ok: boolean; versionId: string };

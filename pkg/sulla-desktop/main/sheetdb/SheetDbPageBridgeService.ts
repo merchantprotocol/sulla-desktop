@@ -13,7 +13,7 @@ import { SheetDbValueCodec } from '../../shared/spreadsheet/database/SheetDbValu
 
 import type { IpcMainInvokeEvent, Protocol, WebContents } from 'electron';
 import type { SullaFilesIpcApi, SullaFilesIpcRegistrar } from '../SullaFilesIpcSupport';
-import type { SheetDatabaseActor, SheetDbFilter, SheetDbOperation, SheetDbPageGrant, SheetDbRow } from '../../shared/spreadsheet/database/SheetDatabaseContracts';
+import type { SheetDbActor, SheetDbFilter, SheetDbOperation, SheetDbPageGrant, SheetDbRow } from '../../shared/spreadsheet/database/SheetDatabaseContracts';
 
 interface PageBridgeOpenInput { previewToken?:unknown }
 interface PageBridgeRequestInput { bridgeToken?:unknown; operation?:unknown; payload?:unknown }
@@ -244,7 +244,7 @@ export class SheetDbPageBridgeService {
     return { rowId, versionId };
   }
 
-  private async save(resolved:ResolvedSheetDbPageGrant, _actor:SheetDatabaseActor):Promise<string> {
+  private async save(resolved:ResolvedSheetDbPageGrant, _actor:SheetDbActor):Promise<string> {
     const saved = resolved.document.save();
     if (!saved.ok) throw new Error(`The sheet database refused the page write: ${ saved.blocked.map(issue => issue.reason).join('; ') }`);
     if (saved.unchanged) return resolved.workbookVersionId;
@@ -359,7 +359,7 @@ export class SheetDbPageBridgeService {
     return value as Record<string, unknown>;
   }
 
-  private actor(grant:SheetDbPageGrant):SheetDatabaseActor {
+  private actor(grant:SheetDbPageGrant):SheetDbActor {
     const pagePath = grant.pagePath.trim();
     const pageName = pagePath.split(/[\\/]/).filter(Boolean).at(-1) ?? 'Connected page';
     return { kind:'person', id:`page:${ pagePath }`, name:pageName };

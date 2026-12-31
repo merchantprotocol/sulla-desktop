@@ -461,7 +461,8 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       let validationCell = existingCell;
 
       if (beforeType === 'status' && next.type === 'status' && existingCell.formula === undefined && existingCell.value.kind === 'text') {
-        const oldOption = beforeStatusOptions.find(item => item.label.toLocaleLowerCase('en-US') === existingCell.value.text.trim().toLocaleLowerCase('en-US'));
+        const existingText = existingCell.value.text.trim().toLocaleLowerCase('en-US');
+        const oldOption = beforeStatusOptions.find(item => item.label.toLocaleLowerCase('en-US') === existingText);
         const newOption = oldOption && next.options.statusOptions?.find(item => item.id === oldOption.id);
 
         if (oldOption && newOption && oldOption.label !== newOption.label) {
