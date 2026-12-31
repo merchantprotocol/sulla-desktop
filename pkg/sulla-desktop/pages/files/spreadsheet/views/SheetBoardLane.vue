@@ -30,7 +30,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import SheetBoardCard from './SheetBoardCard.vue';
 import { SheetBoardVirtualizer } from './SheetBoardVirtualizer';
@@ -53,6 +53,7 @@ const virtualizer = new SheetBoardVirtualizer();
 const scrollRoot = ref<HTMLElement | null>(null);
 const scrollTop = ref(0);
 const viewportHeight = ref(620);
+let resizeObserver:ResizeObserver | undefined;
 const visible = computed(() => virtualizer.window(scrollTop.value, viewportHeight.value, props.rows.length));
 const visibleRows = computed(() => props.rows.slice(visible.value.start, visible.value.end));
 const statusStyle = computed(() => ({ '--lane-color':props.option.color || 'var(--accent-primary)' }));
@@ -74,7 +75,14 @@ function forwardMove(rowId:string, option:SheetDbStatusOption):void {
   emit('move', rowId, option);
 }
 
-onMounted(() => refreshWindow());
+onMounted(() => {
+  refreshWindow();
+  if (scrollRoot.value) {
+    resizeObserver = new ResizeObserver(() => refreshWindow());
+    resizeObserver.observe(scrollRoot.value);
+  }
+});
+onBeforeUnmount(() => resizeObserver?.disconnect());
 watch(() => props.rows.length, () => {
   if (scrollRoot.value) scrollRoot.value.scrollTop = 0;
   refreshWindow();
