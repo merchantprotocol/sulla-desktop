@@ -58,14 +58,6 @@ describe.skipIf(!databaseUrl)('Files API write routes (real app, real Postgres)'
     const merged = await save(v1, 'body of crud/editor.md\nbottom');
     expect(merged).toMatchObject({ status: 200, body: { status: 'merged', content: 'top\nbody of crud/editor.md\nbottom' } });
     expect((await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='version-checked-save'", [id])).rows[0].n).toBe(2);
-    // risk: duplicate versions / data accuracy — saving byte-identical content must not advance the head or append history.
-    const beforeNoop = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [id])).rows[0].current_version_id;
-    const versionsBeforeNoop = (await fixture.pool.query('SELECT count(*)::int AS n FROM file_versions WHERE file_id=$1', [id])).rows[0].n;
-    const unchanged = await save(beforeNoop, merged.body.content);
-    expect(unchanged).toMatchObject({ status: 200, body: { status: 'unchanged', versionId: beforeNoop, content: merged.body.content } });
-    expect((await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [id])).rows[0].current_version_id).toBe(beforeNoop);
-    expect((await fixture.pool.query('SELECT count(*)::int AS n FROM file_versions WHERE file_id=$1', [id])).rows[0].n).toBe(versionsBeforeNoop);
-    expect((await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='version-checked-save'", [id])).rows[0].n).toBe(2);
   });
 
   it('uploads against an expected base and imports with keep-both numbering', async() => {

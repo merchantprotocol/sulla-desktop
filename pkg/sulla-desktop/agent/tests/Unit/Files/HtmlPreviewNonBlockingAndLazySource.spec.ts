@@ -694,7 +694,6 @@ describe('LiveDocumentSessionController · pending fallback & CRDT reconciliatio
       setLiveBinding:          b => { state.liveBinding = b },
       setLiveState:            s => { state.liveState = s },
       setPeers:                p => { state.peers = p },
-      setRemoteEdit:           () => undefined,
       setRecoveryDrafts:       d => { state.recoveryDrafts = d },
       setEditingBlocked:       b => { state.editingBlocked = b },
     };
