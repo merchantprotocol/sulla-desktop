@@ -14,6 +14,8 @@ import { SullaFilesIpcOpenedCopyService } from './SullaFilesIpcOpenedCopyService
 import { SullaFilesIpcOperationHandlers } from './SullaFilesIpcOperationHandlers';
 import { SullaFilesIpcSpreadsheetHandlers } from './SullaFilesIpcSpreadsheetHandlers';
 import { SheetDbPublicPageIpcHandlers } from './sheetdb/publish/SheetDbPublicPageIpcHandlers';
+import { SheetDbPageBridgeService } from './sheetdb/SheetDbPageBridgeService';
+import { SheetDbPageGrantResolver } from './sheetdb/SheetDbPageGrantResolver';
 import { FilesPreviewFolderIndexCache } from './FilesPreviewFolderIndexCache';
 import { FilesPreviewTokenRegistry } from './FilesPreviewTokenRegistry';
 import { SullaFilesIpcPreviewService, type FilesAppPreviewSessionLookup } from './SullaFilesIpcPreviewService';
@@ -31,6 +33,10 @@ import { openUrlInApp } from '@pkg/window';
 import { INLINE_HTML_PREVIEW_PARTITION } from '@pkg/shared/inlineHtmlPreview';
 import { CHAT_PANE_WEB_PARTITION } from '@pkg/shared/chatPaneWeb';
 import { INTEGRATION_PANEL_GUEST_PARTITION } from '@pkg/shared/integrationPanelGuest';
+import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
+import { SpreadsheetCodecRegistry } from '@pkg/pages/files/spreadsheet/SpreadsheetCodecRegistry';
+import { SheetDatabaseOpenerRegistry } from '@pkg/agent/tools/files/spreadsheet/database/SheetDatabaseOpenerRegistry';
+import { WorkbookSheetDatabaseOpener } from '@pkg/shared/spreadsheet/database/WorkbookSheetDatabaseOpener';
 
 import type { Protocol } from 'electron';
 import type { SullaFilesClient } from './sullaFilesClient';
@@ -125,6 +131,19 @@ export class SullaFilesIpcProvider {
       InlineHtmlPreviewSessionPolicy.INTEGRATION_PANEL,
     ).install();
     const previewRead = new SullaFilesIpcPreviewReadService(api);
+    const sheetPageBridge = new SheetDbPageBridgeService(
+      api,
+      previewTokens,
+      new SheetDbPageGrantResolver(
+        api,
+        new SpreadsheetCodecRegistry([new OoxmlSpreadsheetCodec()]),
+        new SheetDatabaseOpenerRegistry(new WorkbookSheetDatabaseOpener()),
+      ),
+    );
+    sheetPageBridge.register(ipc);
+    try { sheetPageBridge.initialize(protocol) } catch (error) { logger.error('Connected sheet page SDK protocol failed to initialize:', error) }
+    try { sheetPageBridge.initialize(previewSession.protocol) } catch (error) { logger.error('Isolated connected sheet page SDK protocol failed to initialize:', error) }
+    desktop.onceWillQuit(() => sheetPageBridge.dispose());
     this.deps.registerUseCaseSuggestions(watcher);
     void services.fileProvider().start();
     desktop.onceWillQuit(() => { void services.fileProvider().stop() });

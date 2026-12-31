@@ -321,9 +321,14 @@ export class InlineHtmlPreviewSessionPolicy {
 
     if (url.protocol === 'app:' || url.protocol === 'file:') return true;
     if (url.protocol === 'sulla-files-preview:') return this.isPublicWeb || !this.isAllowedCapabilityOrigin(url);
+    if (url.protocol === 'sulla-sheet:') return this.isPublicWeb || this.isIntegrationPanel || !this.isAllowedSheetSdkUrl(url);
     if (url.protocol === 'data:' || url.protocol === 'blob:') return false;
     if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) return true;
     return this.isPrivateNetworkHost(url.hostname);
+  }
+
+  private isAllowedSheetSdkUrl(url:URL):boolean {
+    return url.hostname === 'sdk.js' && (url.pathname === '/' || url.pathname === '/sdk.js') && !url.username && !url.password;
   }
 
   private async routeExternalLink(candidate: string): Promise<void> {
