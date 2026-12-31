@@ -52,7 +52,7 @@ function sort(direction:SpreadsheetSortDirection):void {
 <style scoped>
 .spreadsheet-sort-filter-toolbar {
   position: relative;
-  z-index: 4;
+  z-index: 20;
   display: flex;
   min-height: 36px;
   flex: 0 0 auto;
