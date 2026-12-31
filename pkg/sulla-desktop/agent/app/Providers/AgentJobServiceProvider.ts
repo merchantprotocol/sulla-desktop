@@ -45,6 +45,12 @@ import { NoopCustodyChangeNotifier } from '../Services/JobCustodyTypes';
 import { AgentWorkSleepPrevention, type AgentWorkPowerHold } from '../Services/AgentWorkSleepPrevention';
 import { LazySleepPreventionHold } from '../Services/LazySleepPreventionHold';
 import { SettledAgentWorkCleanup, type SettledRunActivity } from '../Services/SettledAgentWorkCleanup';
+import { MacLinkRegistry } from '../../../main/macLink/MacLinkRegistry';
+import { AgentJobRemoteLinkRepository } from '../Services/remoteJobs/AgentJobRemoteLinkRepository';
+import { RemoteJobInbox } from '../Services/remoteJobs/RemoteJobInbox';
+import { RemoteJobInboxProcessor } from '../Services/remoteJobs/RemoteJobInboxProcessor';
+import { RemoteJobInboxRepository } from '../Services/remoteJobs/RemoteJobInboxRepository';
+import { RemoteJobMirror } from '../Services/remoteJobs/RemoteJobMirror';
 
 export class AgentJobServiceProvider {
   readonly jobs: AgentJobRepository;
@@ -63,15 +69,22 @@ export class AgentJobServiceProvider {
   readonly completionAcknowledgements: CompletionAcknowledgementService;
   readonly delivery: JobCompletionDelivery;
   readonly wrapUp: JobWrapUpService;
+  readonly stops: JobStopService;
+  readonly remoteJobLinks: AgentJobRemoteLinkRepository;
+  readonly remoteJobProcessor: RemoteJobInboxProcessor;
+  remoteJobInbox?: RemoteJobInbox;
+  remoteJobMirror?: RemoteJobMirror;
   readonly custody: JobCustodyService;
   readonly custodyCallerVerifier: CustodyCallerVerifier;
   readonly custodyLineage: JobTaskCustodyLineage;
+  private remoteJobsStart?: Promise<void>;
 
   constructor(runActivity: RunActivityReader & SettledRunActivity = RunActivity, powerHold: AgentWorkPowerHold = new LazySleepPreventionHold()) {
     const connection = new DesktopPostgresConnection(postgresClient);
     this.jobs = new AgentJobRepository(connection);
     this.children = new AgentJobChildrenQuery(connection);
     this.messaging = new AgentJobMessagingRepository(connection);
+    this.remoteJobLinks = new AgentJobRemoteLinkRepository();
     this.reviewItems = new AgentJobReviewItemRepository(connection);
     this.reviewGate = new ReviewObligationGate(this.reviewItems);
     const clock = new SystemClock();
@@ -82,7 +95,7 @@ export class AgentJobServiceProvider {
     this.activity = new AgentTaskActivityProjector(runActivity);
     const titles = new ConversationTitleRepository(connection);
     const strandedEpisodes = new StrandedEpisodeRepository(connection);
-    this.fleet = new AgentFleetProjectionService(this.states, this.messaging, titles, Date.now, strandedEpisodes, this.activity, this.reviewItems);
+    this.fleet = new AgentFleetProjectionService(this.states, this.messaging, titles, Date.now, strandedEpisodes, this.activity, this.reviewItems, this.remoteJobLinks);
     this.stranded = new StrandedManagerScheduler(this.fleet, new StrandedManagerDetector(Date.now, new RunActivityManagerActivitySource(runActivity)),
       strandedEpisodes, new StrandedManagerAlertService(completionInboxStore));
     const recovery = new JobRecoveryService(this.jobs);
@@ -96,13 +109,46 @@ export class AgentJobServiceProvider {
     const custodyPolicy = new JobCustodyAuthorityPolicy(liveness, this.custodyLineage, new TopLevelHumanSessionAuthorityRule(conversations));
     this.custody = new JobCustodyService(custodyRepository, custodyPolicy, new NoopCustodyChangeNotifier(), clock);
     this.custodyCallerVerifier = new CustodyCallerVerifier(taskLocator, conversations);
-    const stops = new JobStopService(this.states, this.runtime, clock, taskLocator);
+    this.stops = new JobStopService(this.states, this.runtime, clock, taskLocator);
     const messages: JobWrapUpMessageSender = { send: async(input) => { const { sendJobMessage } = await import('../../tools/agents/send_job_message'); return sendJobMessage(input); } };
-    this.wrapUp = new JobWrapUpService(stops, messages);
+    this.wrapUp = new JobWrapUpService(this.stops, messages);
     this.messaging.onMessagesDelivered((ids, threadId) => this.wrapUp.messagesConsumed(ids, threadId));
-    this.service = new AgentJobService(this.jobs, this.runtime, recovery, clock, new JobIdGenerator(clock), taskLocator, this.states, stops, this.wrapUp);
+    this.service = new AgentJobService(this.jobs, this.runtime, recovery, clock, new JobIdGenerator(clock), taskLocator, this.states, this.stops, this.wrapUp);
     this.completionAcknowledgements = new CompletionAcknowledgementService(this.service, strandedEpisodes, completionInboxStore);
     this.delivery = new JobCompletionDelivery(this.service);
+    this.remoteJobProcessor = new RemoteJobInboxProcessor();
+  }
+
+  /** Starts the one durable jobs-channel receiver after desktop storage is ready. */
+  startRemoteJobs(): Promise<void> {
+    if (!this.remoteJobsStart) {
+      let mirror = this.remoteJobMirror;
+      if (!mirror) {
+        const link = MacLinkRegistry.instance();
+        const inbox = new RemoteJobInbox(new RemoteJobInboxRepository(), link);
+        mirror = new RemoteJobMirror({
+          link,
+          inbox,
+          processor: this.remoteJobProcessor,
+          links: this.remoteJobLinks,
+          jobs: this.service,
+          states: this.states,
+          messaging: this.messaging,
+          delivery: this.delivery,
+          runtime: this.runtime,
+          stops: this.stops,
+        });
+        this.remoteJobInbox = inbox;
+        this.remoteJobMirror = mirror;
+      }
+      const started = mirror.start();
+      const tracked = started.catch(error => {
+        if (this.remoteJobsStart === tracked) this.remoteJobsStart = undefined;
+        throw error;
+      });
+      this.remoteJobsStart = tracked;
+    }
+    return this.remoteJobsStart;
   }
 }
 

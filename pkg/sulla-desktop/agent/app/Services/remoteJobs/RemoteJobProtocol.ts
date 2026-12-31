@@ -1,0 +1,83 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+export type RemoteJobMessageType =
+  | 'job.spawn' | 'job.accepted' | 'job.rejected' | 'job.state' | 'job.checkin'
+  | 'job.message' | 'job.stop' | 'job.stopped' | 'job.result' | 'job.tick' | 'job.sync';
+
+export interface RemoteJobParent { deviceId: string; jobId: string; taskIndex: number; threadId: string; depth: number }
+export interface RemoteSpawnTask { taskIndex: number; agentId?: string; label?: string; prompt: string; contract?: unknown; model?: string; provider?: string; runLocation?: 'vm' | 'container' }
+export interface RemoteJobSpawnBody { v: 1; requestId: string; parent: RemoteJobParent; task: RemoteSpawnTask }
+export interface RemoteJobAcceptedBody { v: 1; requestId: string; remoteJobId: string; remoteTaskIndex: number; threadId: string; acceptedAt: string }
+export interface RemoteJobRejectedBody { v: 1; requestId: string; code: string; message: string }
+export interface RemoteJobStateBody { v: 1; remoteJobId: string; taskIndex: number; status: string; lifecycleStatus: string; wakeAt?: string; waitReason?: string; stateReason?: string; at: string }
+export interface RemoteJobCheckinBody { v: 1; remoteJobId: string; taskIndex: number; checkinId: string; summary: string; blockers?: string[]; filesTouched?: string[]; at: string }
+export interface RemoteJobMessageBody { v: 1; parentDeviceId: string; requestId: string; remoteJobId?: string; taskIndex?: number; messageId: string; text: string; fromLabel: string }
+export interface RemoteJobStopBody { v: 1; stopId: string; remoteJobId?: string; requestId: string; parentDeviceId: string; taskIndex?: number; mode: 'now' | 'wrap_up'; graceMs?: number; reason: string; sentAt: string }
+export interface RemoteJobStoppedBody { v: 1; stopId: string; remoteJobId?: string; requestId?: string; taskIndex?: number; receivedAt: string; stoppedAt: string; partial: boolean }
+export interface RemoteJobResultBody { v: 1; remoteJobId: string; taskIndex: number; status: string; summary: string; result?: unknown; output?: unknown; returnedAt: string; part?: { index: number; count: number } }
+export interface RemoteJobTickBody { v: 1; remoteJobId: string; taskIndex: number; lastActivityAt: string }
+export interface RemoteJobSyncBody { v: 1; requestId: string; remoteJobId: string; parentDeviceId: string; parentJobId: string; parentTaskIndex: number; known?: boolean }
+
+export type RemoteJobBody = RemoteJobSpawnBody | RemoteJobAcceptedBody | RemoteJobRejectedBody | RemoteJobStateBody
+  | RemoteJobCheckinBody | RemoteJobMessageBody | RemoteJobStopBody | RemoteJobStoppedBody | RemoteJobResultBody | RemoteJobTickBody | RemoteJobSyncBody;
+
+/** Versioned, closed-set validator for the jobs-channel wire protocol. */
+export class RemoteJobProtocol {
+  static readonly VERSION = 1 as const;
+  static readonly MESSAGE_TYPES: readonly RemoteJobMessageType[] = [
+    'job.spawn', 'job.accepted', 'job.rejected', 'job.state', 'job.checkin', 'job.message',
+    'job.stop', 'job.stopped', 'job.result', 'job.tick', 'job.sync',
+  ];
+
+  static parse(type: string, value: unknown): RemoteJobBody | undefined {
+    if (!RemoteJobProtocol.isRecord(value) || value.v !== RemoteJobProtocol.VERSION) return undefined;
+    const body = value;
+    const string = (key: string): boolean => typeof body[key] === 'string' && (body[key] as string).length > 0;
+    const optionalString = (key: string): boolean => body[key] === undefined || typeof body[key] === 'string';
+    const index = (key: string): boolean => Number.isInteger(body[key]) && Number(body[key]) >= 0;
+    switch (type) {
+      case 'job.spawn': {
+        const parent = body.parent;
+        const task = body.task;
+        if (!string('requestId') || !RemoteJobProtocol.isRecord(parent) || !RemoteJobProtocol.isRecord(task)) return undefined;
+        if (!RemoteJobProtocol.hasStrings(parent, ['deviceId', 'jobId', 'threadId']) || !RemoteJobProtocol.hasIndexes(parent, ['taskIndex', 'depth'])) return undefined;
+        if (!RemoteJobProtocol.indexValue(task.taskIndex) || typeof task.prompt !== 'string' || !task.prompt.trim()) return undefined;
+        if (!RemoteJobProtocol.optionalStrings(task, ['agentId', 'label', 'model', 'provider'])
+          || (task.runLocation !== undefined && task.runLocation !== 'vm' && task.runLocation !== 'container')) return undefined;
+        return body as unknown as RemoteJobSpawnBody;
+      }
+      case 'job.accepted': return string('requestId') && string('remoteJobId') && index('remoteTaskIndex') && string('threadId') && string('acceptedAt') ? body as unknown as RemoteJobAcceptedBody : undefined;
+      case 'job.rejected': return string('requestId') && string('code') && string('message') ? body as unknown as RemoteJobRejectedBody : undefined;
+      case 'job.state': return string('remoteJobId') && index('taskIndex') && string('status') && string('lifecycleStatus') && string('at')
+        && optionalString('wakeAt') && optionalString('waitReason') && optionalString('stateReason') ? body as unknown as RemoteJobStateBody : undefined;
+      case 'job.checkin': return string('remoteJobId') && index('taskIndex') && string('checkinId') && string('summary') && string('at')
+        && RemoteJobProtocol.stringArray(body.blockers) && RemoteJobProtocol.stringArray(body.filesTouched) ? body as unknown as RemoteJobCheckinBody : undefined;
+      case 'job.message': return string('parentDeviceId') && string('requestId') && optionalString('remoteJobId') && (body.taskIndex === undefined || index('taskIndex')) && string('messageId') && string('text') && string('fromLabel') ? body as unknown as RemoteJobMessageBody : undefined;
+      case 'job.stop': return string('stopId') && string('requestId') && string('parentDeviceId')
+        && (body.taskIndex === undefined || index('taskIndex')) && (body.mode === 'now' || body.mode === 'wrap_up')
+        && (body.graceMs === undefined || (typeof body.graceMs === 'number' && Number.isFinite(body.graceMs) && body.graceMs >= 0))
+        && typeof body.reason === 'string' && string('sentAt') ? body as unknown as RemoteJobStopBody : undefined;
+      case 'job.stopped': return string('stopId') && (string('remoteJobId') || string('requestId')) && (body.taskIndex === undefined || index('taskIndex'))
+        && string('receivedAt') && string('stoppedAt') && typeof body.partial === 'boolean' ? body as unknown as RemoteJobStoppedBody : undefined;
+      case 'job.result': return string('remoteJobId') && index('taskIndex') && string('status') && typeof body.summary === 'string' && string('returnedAt')
+        && (body.part === undefined || (RemoteJobProtocol.isRecord(body.part) && indexValue(body.part.index) && indexValue(body.part.count) && Number(body.part.count) > 0 && Number(body.part.index) < Number(body.part.count)))
+        ? body as unknown as RemoteJobResultBody : undefined;
+      case 'job.tick': return string('remoteJobId') && index('taskIndex') && string('lastActivityAt') ? body as unknown as RemoteJobTickBody : undefined;
+      case 'job.sync': return string('requestId') && string('remoteJobId') && string('parentDeviceId') && string('parentJobId') && index('parentTaskIndex')
+        && (body.known === undefined || typeof body.known === 'boolean') ? body as unknown as RemoteJobSyncBody : undefined;
+      default: return undefined;
+    }
+  }
+
+  static validate(type: string, value: unknown): value is RemoteJobBody { return RemoteJobProtocol.parse(type, value) !== undefined; }
+
+  private static isRecord(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value); }
+  private static hasStrings(value: Record<string, unknown>, keys: string[]): boolean { return keys.every(key => typeof value[key] === 'string' && (value[key] as string).length > 0); }
+  private static hasIndexes(value: Record<string, unknown>, keys: string[]): boolean { return keys.every(key => RemoteJobProtocol.indexValue(value[key])); }
+  private static optionalStrings(value: Record<string, unknown>, keys: string[]): boolean { return keys.every(key => value[key] === undefined || typeof value[key] === 'string'); }
+  private static stringArray(value: unknown): boolean { return value === undefined || (Array.isArray(value) && value.every(item => typeof item === 'string')); }
+  private static indexValue(value: unknown): boolean { return Number.isInteger(value) && Number(value) >= 0; }
+}

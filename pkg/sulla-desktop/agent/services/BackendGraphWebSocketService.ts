@@ -3461,6 +3461,9 @@ export class BackendGraphWebSocketService {
     });
     if (connectivityFailed) throw new Error('Backend graph startup readiness could not be restored');
     await agentWaitProvider.scheduler.start();
+    // The Mac Link receiver persists the jobs-channel envelope before acking it;
+    // mirror rehydration runs independently of local runner recovery.
+    void agentJobProvider.startRemoteJobs().catch(error => console.warn('[BackendGraphWS] Remote-job recovery failed:', error));
     // Provider import and heartbeat storage can wait on vault/DB initialization; neither may gate job recovery.
     void import('../app/Providers/ChatHeartbeatServiceProvider')
       .then(({ chatHeartbeatProvider }) => chatHeartbeatProvider.rehydrateJobHeartbeats())
@@ -3483,7 +3486,8 @@ export class BackendGraphWebSocketService {
     // Undefined until the durable job claim succeeds. A claim consumes one restart
     // attempt for the whole job, not one per sibling or decision recheck.
     const pending = new Map<string, Set<string> | undefined>((await agentJobProvider.jobs.jobsForList(1, false))
-      .filter(job => job.createdAt <= this.recoveryCutoff && job.status === 'running' && job.visibility !== 'tab')
+      .filter(job => job.createdAt <= this.recoveryCutoff && job.status === 'running' && job.visibility !== 'tab'
+        && !job.tasks.some(task => task.remote !== undefined || task.runLocation === 'remote'))
       .map(job => [job.jobId, undefined]));
     const releaseTaskFromPending = (job: Job, taskIndex: number): void => {
       const task = job.tasks[taskIndex];
@@ -3500,7 +3504,7 @@ export class BackendGraphWebSocketService {
     };
     const eligibleTask = async(job: Job, taskIndex: number): Promise<boolean> => {
       const task = job.tasks[taskIndex];
-      if (!task || task.status !== 'running' || !task.threadId || task.returnedAt || this.recoveryAbort.signal.aborted) return false;
+      if (!task || task.remote || task.runLocation === 'remote' || task.status !== 'running' || !task.threadId || task.returnedAt || this.recoveryAbort.signal.aborted) return false;
       const remaining = pending.get(job.jobId);
       const key = keyOf(task, taskIndex);
       if (remaining && !remaining.has(key)) return false;
