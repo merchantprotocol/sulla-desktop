@@ -284,9 +284,9 @@ export class CsvSpreadsheetDocument implements SpreadsheetDocument {
       const end = edit.range.end.row;
       const rowCount = end - start + 1;
 
-      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end >= state.rowIds.length
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end >= state.rowIds.length
         || edit.range.start.col < 0 || edit.range.end.col < edit.range.start.col || edit.order.length !== rowCount) {
-        return blocked('The sort range or row order is invalid.');
+        return blocked('The sort range must start below the header row and contain a valid row order.');
       }
 
       const seen = new Set<number>();

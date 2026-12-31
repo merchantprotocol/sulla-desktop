@@ -4,6 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { SheetValueChangeType } from '@univerjs/preset-sheets-core';
+import { ICommandService } from '@univerjs/core';
+import { SetRowHiddenMutation, SetRowVisibleMutation } from '@univerjs/sheets';
 import type { ISheetValueChangedEventParams } from '@univerjs/sheets/lib/types/facade/f-event';
 import { createUniver, LocaleType } from '@univerjs/presets';
 import SheetsCoreEnUS from '@univerjs/preset-sheets-core/locales/en-US'; // typed locally for legacy Node resolution
@@ -12,8 +14,15 @@ import '@univerjs/preset-sheets-core/lib/index.css';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 
 import { SpreadsheetDocumentUniverAdapter } from './SpreadsheetDocumentUniverAdapter';
+import {
+  SpreadsheetSortFilterController,
+  type SpreadsheetFilterValue,
+  type SpreadsheetSortDirection,
+  type SpreadsheetSortFilterSnapshot,
+  type SpreadsheetSortReplay,
+} from './SpreadsheetSortFilterController';
 
-import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { CellRange, SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
 
 type UniverWorkbook = ReturnType<ReturnType<typeof createUniver>['univerAPI']['createWorkbook']>;
@@ -30,13 +39,16 @@ export class SpreadsheetUniverSession {
   private readonly univerAPI:ReturnType<typeof createUniver>['univerAPI'];
   private readonly workbook:UniverWorkbook;
   private readonly adapter:SpreadsheetDocumentUniverAdapter;
+  private readonly commandService:ICommandService;
+  private readonly sortFilter = new SpreadsheetSortFilterController();
   private readonly changeSubscription:{ dispose():void };
   private restoring = false;
+  private historyIntent:'undo' | 'redo' | undefined;
   private disposed = false;
 
   constructor(
     private readonly container:HTMLElement,
-    document:SpreadsheetDocument,
+    private readonly document:SpreadsheetDocument,
     fileName:string,
     private readonly applyEdits:(edits:readonly SpreadsheetEdit[]) => boolean,
     private readonly reportError:(message:string) => void,
@@ -50,6 +62,7 @@ export class SpreadsheetUniverSession {
     });
     this.univer = created.univer;
     this.univerAPI = created.univerAPI;
+    this.commandService = this.univer.__getInjector().get(ICommandService);
     this.workbook = this.univerAPI.createWorkbook(this.adapter.workbookData(fileName));
     const firstVisible = document.sheets.find(sheet => !sheet.hidden) ?? document.sheets[0];
 
@@ -219,6 +232,142 @@ export class SpreadsheetUniverSession {
     }
   }
 
+  sortColumn(direction:SpreadsheetSortDirection, column?:number):boolean {
+    if (this.disposed) return false;
+    const sheet = this.workbook.getActiveSheet();
+    const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+    const bounds = selected?.getRange();
+    const sortColumn = column ?? bounds?.startColumn;
+
+    if (sortColumn === undefined) {
+      this.reportError('Select a column before sorting.');
+      return false;
+    }
+    const edit = this.sortFilter.createSortEdit(this.adapterDocument(), sheet.getSheetId(), sortColumn, direction);
+
+    if (!edit) return true;
+    const before = this.adapter.rangeData(edit.sheetId, edit.range);
+
+    if (!this.applyEdits([edit])) return false;
+    const after = this.adapter.rangeData(edit.sheetId, edit.range);
+    const rowCount = edit.range.end.row - edit.range.start.row + 1;
+    const columnCount = edit.range.end.col - edit.range.start.col + 1;
+
+    try {
+      this.restoring = true;
+      sheet.getRange(edit.range.start.row, edit.range.start.col, rowCount, columnCount).setValues(after);
+      this.sortFilter.recordSort(edit, before, after);
+      if (this.sortFilter.hasActiveFilter(edit.sheetId)) this.applyFilterRows(edit.sheetId);
+      return true;
+    }
+    catch (error) {
+      this.reportError(`The spreadsheet was sorted but the grid could not refresh: ${ this.errorMessage(error) }`);
+      this.applyEdits([this.sortFilter.inverseEdit(edit)]);
+      return false;
+    }
+    finally {
+      this.restoring = false;
+    }
+  }
+
+  toggleFilter(enabled:boolean):boolean {
+    if (this.disposed) return false;
+    const sheetId = this.workbook.getActiveSheet().getSheetId();
+
+    this.sortFilter.setEnabled(sheetId, enabled);
+    this.applyFilterRows(sheetId, !enabled);
+    return true;
+  }
+
+  filterValues(column:number):readonly SpreadsheetFilterValue[] {
+    const sheet = this.workbook.getActiveSheet();
+    const summary = this.adapterDocument().sheets.find(item => item.id === sheet.getSheetId());
+
+    if (!summary || summary.rowCount <= 1 || column < 0 || column >= summary.colCount) return [];
+    const values = sheet.getRange(1, column, summary.rowCount - 1, 1).getDisplayValues().map(row => row[0] ?? '');
+
+    return this.sortFilter.uniqueValues(values);
+  }
+
+  filterSelection(column:number):readonly string[] {
+    const sheetId = this.workbook.getActiveSheet().getSheetId();
+
+    return this.sortFilter.selectedValues(sheetId, column, this.filterValues(column));
+  }
+
+  applyFilter(column:number, values:readonly string[]):boolean {
+    if (this.disposed) return false;
+    const sheetId = this.workbook.getActiveSheet().getSheetId();
+    const available = this.filterValues(column);
+
+    this.sortFilter.setEnabled(sheetId, true);
+    this.sortFilter.setSelectedValues(sheetId, column, values, available);
+    this.applyFilterRows(sheetId, !this.sortFilter.hasActiveFilter(sheetId));
+    return true;
+  }
+
+  clearFilter(column:number):boolean {
+    if (this.disposed) return false;
+    const sheetId = this.workbook.getActiveSheet().getSheetId();
+
+    this.sortFilter.clearColumn(sheetId, column);
+    this.applyFilterRows(sheetId, !this.sortFilter.hasActiveFilter(sheetId));
+    return true;
+  }
+
+  filterSnapshot():SpreadsheetSortFilterSnapshot {
+    const sheet = this.workbook.getActiveSheet();
+    const sheetId = sheet.getSheetId();
+    const summary = this.adapterDocument().sheets.find(item => item.id === sheetId);
+    const totalRows = Math.max(0, (summary?.rowCount ?? 0) - 1);
+    const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+    const selectedColumn = selected?.getRange()?.startColumn ?? 0;
+    const columns = Array.from({ length:summary?.colCount ?? 0 }, (_, index) => ({
+      index,
+      label:this.columnLabel(sheet, index),
+      width:sheet.getColumnWidth(index),
+      filtered:this.sortFilter.isColumnFiltered(sheetId, index),
+    }));
+    const valuesByColumn = this.filterDisplayValues(sheetId);
+    const hiddenCount = this.sortFilter.hiddenRows(sheetId, valuesByColumn, totalRows).length;
+
+    return {
+      enabled:this.sortFilter.isEnabled(sheetId),
+      active:this.sortFilter.hasActiveFilter(sheetId),
+      visibleRows:Math.max(0, totalRows - hiddenCount),
+      totalRows,
+      selectedColumn,
+      selectedColumnLabel:this.columnLabel(sheet, selectedColumn),
+      selectedColumnNumeric:this.isNumericColumn(selectedColumn),
+      columns,
+    };
+  }
+
+  isNumericColumn(column:number):boolean {
+    const sheetId = this.workbook.getActiveSheet().getSheetId();
+    const summary = this.document.sheets.find(item => item.id === sheetId);
+    let numeric = false;
+
+    if (!summary || column < 0 || column >= summary.colCount) return false;
+    for (let row = 1; row < summary.rowCount; row++) {
+      const value = this.document.readCell(sheetId, { row, col:column }).value;
+
+      if (value.kind === 'empty' || (value.kind === 'text' && value.text === '')) continue;
+      if (value.kind !== 'number' && value.kind !== 'date') return false;
+      numeric = true;
+    }
+
+    return numeric;
+  }
+
+  undo():boolean {
+    return this.runHistoryCommand('undo');
+  }
+
+  redo():boolean {
+    return this.runHistoryCommand('redo');
+  }
+
   dispose():void {
     if (this.disposed) return;
     this.disposed = true;
@@ -231,9 +380,30 @@ export class SpreadsheetUniverSession {
     const sheetId = event.payload.params.subUnitId;
 
     if (event.payload.params.unitId !== this.workbook.getId()) return;
+    if (this.historyIntent && event.effectedRanges.length === 1) {
+      const range = event.effectedRanges[0];
+      const bounds = range?.getRange();
+
+      if (bounds) {
+        const cellRange:CellRange = {
+          start:{ row:bounds.startRow, col:bounds.startColumn },
+          end:{ row:bounds.endRow, col:bounds.endColumn },
+        };
+        const values = range.getCellDataGrid();
+        const replay = this.sortFilter.sortReplay(this.historyIntent, sheetId, cellRange, values);
+
+        if (this.sortFilter.hasTrackedReplayRange(this.historyIntent, sheetId, cellRange)) {
+          if (replay && this.commitSortReplay(replay, sheetId, event)) return;
+          this.reportError('The sort undo history no longer matches this grid state. Reload the spreadsheet before editing again.');
+          this.restoreValueChange(sheetId, event);
+          return;
+        }
+      }
+    }
     const edits = this.adapter.editsFrom(event);
 
     if (!edits.length) return;
+    if (!this.historyIntent) this.sortFilter.invalidateRedoHistory();
     let restore = false;
 
     try {
@@ -243,8 +413,15 @@ export class SpreadsheetUniverSession {
       this.reportError(this.errorMessage(error));
       restore = true;
     }
-    if (!restore) return;
+    if (!restore) {
+      if (this.sortFilter.hasActiveFilter(sheetId)) this.applyFilterRows(sheetId);
+      return;
+    }
 
+    this.restoreValueChange(sheetId, event);
+  }
+
+  private restoreValueChange(sheetId:string, event:ISheetValueChangedEventParams):void {
     this.restoring = true;
     try {
       this.adapter.restoreRanges(this.workbook, sheetId, event);
@@ -255,6 +432,127 @@ export class SpreadsheetUniverSession {
     finally {
       this.restoring = false;
     }
+  }
+
+  private commitSortReplay(replay:SpreadsheetSortReplay, sheetId:string, event:ISheetValueChangedEventParams):boolean {
+    if (!this.applyEdits([replay.edit])) {
+      this.restoreValueChange(sheetId, event);
+      return false;
+    }
+
+    this.sortFilter.acceptSortReplay(replay);
+    if (this.sortFilter.hasActiveFilter(sheetId)) this.applyFilterRows(sheetId);
+    return true;
+  }
+
+  private runHistoryCommand(intent:'undo' | 'redo'):boolean {
+    if (this.disposed) return false;
+    this.historyIntent = intent;
+    try {
+      if (intent === 'undo') this.workbook.undo();
+      else this.workbook.redo();
+      return true;
+    }
+    catch (error) {
+      this.reportError(this.errorMessage(error));
+      return false;
+    }
+    finally {
+      this.historyIntent = undefined;
+    }
+  }
+
+  private filterDisplayValues(sheetId:string):ReadonlyMap<number, readonly string[]> {
+    const sheet = this.workbook.getSheetBySheetId(sheetId);
+    const summary = this.adapterDocument().sheets.find(item => item.id === sheetId);
+    const displayValues = new Map<number, readonly string[]>();
+
+    if (!sheet || !summary || summary.rowCount <= 1) return displayValues;
+    for (const column of this.sortFilter.selectedColumns(sheetId).keys()) {
+      displayValues.set(column, sheet.getRange(1, column, summary.rowCount - 1, 1).getDisplayValues().map(row => row[0] ?? ''));
+    }
+
+    return displayValues;
+  }
+
+  private applyFilterRows(sheetId:string, restoreAllWhenCleared = false):void {
+    const sheet = this.workbook.getSheetBySheetId(sheetId);
+    const summary = this.adapterDocument().sheets.find(item => item.id === sheetId);
+
+    if (!sheet || !summary) return;
+    const rowCount = Math.max(0, summary.rowCount - 1);
+
+    if (!rowCount) return;
+    if (!this.sortFilter.hasActiveFilter(sheetId)) {
+      if (restoreAllWhenCleared) this.setRowsVisible(sheetId, 1, rowCount);
+      return;
+    }
+    this.setRowsVisible(sheetId, 1, rowCount);
+    const valuesByColumn = this.filterDisplayValues(sheetId);
+    const hidden = this.sortFilter.hiddenRows(sheetId, valuesByColumn, rowCount);
+    let start:number | undefined;
+    let previous:number | undefined;
+
+    for (const row of hidden) {
+      if (start === undefined) {
+        start = row;
+        previous = row;
+      } else if (row === (previous ?? row) + 1) previous = row;
+      else {
+        this.setRowsHidden(sheetId, start, (previous ?? start) - start + 1);
+        start = row;
+        previous = row;
+      }
+    }
+    if (start !== undefined) this.setRowsHidden(sheetId, start, (previous ?? start) - start + 1);
+  }
+
+  private setRowsVisible(sheetId:string, startRow:number, count:number):void {
+    const endRow = startRow + count - 1;
+    const sheet = this.workbook.getSheetBySheetId(sheetId);
+
+    if (!sheet) return;
+
+    this.commandService.syncExecuteCommand(SetRowVisibleMutation.id, {
+      unitId:this.workbook.getId(),
+      subUnitId:sheetId,
+      ranges:[{ startRow, endRow, startColumn:0, endColumn:Math.max(0, sheet.getColumnCount() - 1) }],
+    });
+  }
+
+  private setRowsHidden(sheetId:string, startRow:number, count:number):void {
+    const endRow = startRow + count - 1;
+    const sheet = this.workbook.getSheetBySheetId(sheetId);
+
+    if (!sheet) return;
+
+    this.commandService.syncExecuteCommand(SetRowHiddenMutation.id, {
+      unitId:this.workbook.getId(),
+      subUnitId:sheetId,
+      ranges:[{ startRow, endRow, startColumn:0, endColumn:Math.max(0, sheet.getColumnCount() - 1) }],
+    });
+  }
+
+  private columnLabel(sheet:ReturnType<UniverWorkbook['getActiveSheet']>, column:number):string {
+    const label = sheet.getRange(0, column).getDisplayValue();
+
+    return label || `Column ${ this.columnName(column) }`;
+  }
+
+  private columnName(column:number):string {
+    let value = column + 1;
+    let result = '';
+
+    while (value > 0) {
+      result = String.fromCharCode(65 + ((value - 1) % 26)) + result;
+      value = Math.floor((value - 1) / 26);
+    }
+
+    return result;
+  }
+
+  private adapterDocument():SpreadsheetDocument {
+    return this.document;
   }
 
   private errorMessage(error:unknown):string {

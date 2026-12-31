@@ -14,6 +14,121 @@ export interface OoxmlFormulaReferenceResult {
 
 /** Rewrites A1 references affected by a row or column insertion/deletion. */
 export class OoxmlFormulaReferenceMapper {
+  rewriteForRowSort(
+    formula:string,
+    formulaSheetName:string,
+    targetSheetName:string,
+    firstRow:number,
+    lastRow:number,
+    mappedRows:ReadonlyMap<number, number>,
+  ):OoxmlFormulaReferenceResult {
+    const output:string[] = [];
+    let cursor = 0;
+    let rangeSheetName:string | null = null;
+
+    while (cursor < formula.length) {
+      const char = formula[cursor];
+
+      if (char === '"') {
+        const end = this.stringEnd(formula, cursor);
+
+        output.push(formula.slice(cursor, end));
+        cursor = end;
+        continue;
+      }
+      if (char === '[') {
+        const end = formula.indexOf(']', cursor + 1);
+
+        if (end < 0) return { formula, blocked:'A formula has an unmatched bracketed reference that cannot be sorted safely.' };
+        output.push(formula.slice(cursor, end + 1));
+        cursor = end + 1;
+        continue;
+      }
+
+      const quoted = char === '\'' ? this.quotedQualifier(formula, cursor) : null;
+      const qualifier = quoted ?? this.unquotedQualifier(formula, cursor);
+
+      if (qualifier) {
+        if (formula[cursor - 1] === ':' || qualifier.name.includes(':')) {
+          return { formula, blocked:'A formula uses a 3-D sheet reference that cannot be sorted safely.' };
+        }
+        const external = formula.slice(0, cursor).lastIndexOf(']') > formula.slice(0, cursor).lastIndexOf('!');
+        const reference = this.readReference(formula, qualifier.end);
+
+        if (!reference) {
+          output.push(formula.slice(cursor, qualifier.end));
+          cursor = qualifier.end;
+          continue;
+        }
+        const isTarget = !external && qualifier.name.toLocaleLowerCase('en-US') === targetSheetName.toLocaleLowerCase('en-US');
+        const next = this.readRangeEndpoint(formula, reference.end);
+
+        if (isTarget && next) {
+          const secondSheet = next.qualifier?.name ?? qualifier.name;
+
+          if (next.qualifier?.name.includes(':')) return { formula, blocked:'A formula uses a 3-D sheet reference that cannot be sorted safely.' };
+          if (secondSheet.toLocaleLowerCase('en-US') !== targetSheetName.toLocaleLowerCase('en-US')) {
+            return { formula, blocked:'A cross-sheet formula range intersects the rows being sorted and cannot be kept correct.' };
+          }
+          if (secondSheet.toLocaleLowerCase('en-US') === targetSheetName.toLocaleLowerCase('en-US') && !next.external) {
+            const rows = this.sortedRangeRows(reference.row, next.reference.row, firstRow, lastRow, mappedRows);
+
+            if (!rows) return { formula, blocked:'A formula range would become non-contiguous after sorting and cannot be kept correct.' };
+            output.push(formula.slice(cursor, qualifier.end));
+            output.push(this.referenceWithRow(formula, qualifier.end, reference, rows.start));
+            output.push(formula.slice(reference.end, next.reference.start));
+            output.push(this.referenceWithRow(formula, next.reference.start, next.reference, rows.end));
+            cursor = next.reference.end;
+            rangeSheetName = null;
+            continue;
+          }
+        }
+        output.push(formula.slice(cursor, qualifier.end));
+        output.push(isTarget ? this.referenceWithRow(formula, qualifier.end, reference, this.mapRow(reference.row, firstRow, lastRow, mappedRows)) : formula.slice(qualifier.end, reference.end));
+        rangeSheetName = formula[reference.end] === ':' ? qualifier.name : null;
+        cursor = reference.end;
+        continue;
+      }
+
+      const reference = this.readReference(formula, cursor);
+
+      if (!reference) {
+        output.push(char);
+        if (rangeSheetName && char !== ':' && char !== '$' && !/[A-Za-z\s]/.test(char)) rangeSheetName = null;
+        cursor++;
+        continue;
+      }
+      const referenceSheet = rangeSheetName ?? formulaSheetName;
+      const isTarget = referenceSheet.toLocaleLowerCase('en-US') === targetSheetName.toLocaleLowerCase('en-US');
+      const next = this.readRangeEndpoint(formula, reference.end);
+
+      if (isTarget && next) {
+        const secondSheet = next.qualifier?.name ?? referenceSheet;
+
+        if (next.qualifier?.name.includes(':')) return { formula, blocked:'A formula uses a 3-D sheet reference that cannot be sorted safely.' };
+        if (secondSheet.toLocaleLowerCase('en-US') !== targetSheetName.toLocaleLowerCase('en-US')) {
+          return { formula, blocked:'A cross-sheet formula range intersects the rows being sorted and cannot be kept correct.' };
+        }
+        if (secondSheet.toLocaleLowerCase('en-US') === targetSheetName.toLocaleLowerCase('en-US') && !next.external) {
+          const rows = this.sortedRangeRows(reference.row, next.reference.row, firstRow, lastRow, mappedRows);
+
+          if (!rows) return { formula, blocked:'A formula range would become non-contiguous after sorting and cannot be kept correct.' };
+          output.push(this.referenceWithRow(formula, cursor, reference, rows.start));
+          output.push(formula.slice(reference.end, next.reference.start));
+          output.push(this.referenceWithRow(formula, next.reference.start, next.reference, rows.end));
+          cursor = next.reference.end;
+          rangeSheetName = null;
+          continue;
+        }
+      }
+      output.push(isTarget ? this.referenceWithRow(formula, cursor, reference, this.mapRow(reference.row, firstRow, lastRow, mappedRows)) : formula.slice(cursor, reference.end));
+      rangeSheetName = this.nextNonWhitespaceCharacter(formula, reference.end) === ':' ? referenceSheet : null;
+      cursor = reference.end;
+    }
+
+    return { formula:output.join('') };
+  }
+
   rewrite(
     formula:string,
     formulaSheetName:string,
@@ -169,6 +284,65 @@ export class OoxmlFormulaReferenceMapper {
     return { col, row, colAbsolute:columnAbsolute, rowAbsolute, end };
   }
 
+  private readRangeEndpoint(formula:string, firstEnd:number):RangeEndpoint | null {
+    let colon = firstEnd;
+
+    while (colon < formula.length && /\s/.test(formula[colon])) colon++;
+    if (formula[colon] !== ':') return null;
+    let start = colon + 1;
+
+    while (start < formula.length && /\s/.test(formula[start])) start++;
+    const char = formula[start];
+    const quoted = char === '\'' ? this.quotedQualifier(formula, start) : null;
+    const qualifier = quoted ?? this.unquotedQualifier(formula, start);
+    const reference = this.readReference(formula, qualifier?.end ?? start);
+
+    if (!reference) return null;
+    const external = !!qualifier && formula.slice(0, start).lastIndexOf(']') > formula.slice(0, start).lastIndexOf('!');
+
+    return { reference:{ ...reference, start:qualifier?.end ?? start }, qualifier, external };
+  }
+
+  private sortedRangeRows(
+    first:number,
+    last:number,
+    firstAffected:number,
+    lastAffected:number,
+    mappedRows:ReadonlyMap<number, number>,
+  ):{ start:number; end:number } | null {
+    const low = Math.min(first, last);
+    const high = Math.max(first, last);
+    const mapped:number[] = [];
+    let min = Number.POSITIVE_INFINITY;
+    let max = Number.NEGATIVE_INFINITY;
+
+    for (let row = low; row <= high; row++) {
+      const mappedRow = this.mapRow(row, firstAffected, lastAffected, mappedRows);
+
+      mapped.push(mappedRow);
+      min = Math.min(min, mappedRow);
+      max = Math.max(max, mappedRow);
+    }
+    const unique = new Set(mapped);
+
+    if (unique.size !== mapped.length || max - min + 1 !== mapped.length) return null;
+
+    return first <= last ? { start:min, end:max } : { start:max, end:min };
+  }
+
+  private mapRow(row:number, first:number, last:number, mappedRows:ReadonlyMap<number, number>):number {
+    return row >= first && row <= last ? (mappedRows.get(row) ?? row) : row;
+  }
+
+  private referenceWithRow(formula:string, start:number, reference:CellReference, row:number):string {
+    if (reference.row === row) return formula.slice(start, reference.end);
+    const text = formula.slice(start, reference.end);
+    const digits = String(reference.row + 1);
+    const index = text.length - digits.length;
+
+    return `${ text.slice(0, index) }${ row + 1 }`;
+  }
+
   private quotedQualifier(formula:string, start:number):{ name:string; end:number } | null {
     let name = '';
     let cursor = start + 1;
@@ -267,4 +441,10 @@ interface CellReference {
   colAbsolute:boolean;
   rowAbsolute:boolean;
   end:number;
+}
+
+interface RangeEndpoint {
+  reference:CellReference & { start:number };
+  qualifier:{ name:string; end:number } | null;
+  external:boolean;
 }
