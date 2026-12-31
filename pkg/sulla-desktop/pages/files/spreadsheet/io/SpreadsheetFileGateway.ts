@@ -14,6 +14,8 @@ export interface SpreadsheetFileRead {
   bytes:Uint8Array;
   version:string;
   name:string;
+  path?:string;
+  collectionId?:string;
   size:number;
   mime:string;
 }
@@ -31,6 +33,8 @@ export type SpreadsheetFileSaveResult =
 
 export interface SpreadsheetFileChange {
   currentVersion:string | null;
+  path?:string;
+  collectionId?:string;
 }
 
 export interface SpreadsheetFileWatchHandle {
@@ -52,6 +56,8 @@ class SpreadsheetFileWatchSession implements SpreadsheetFileWatchHandle {
 
   constructor(
     baseVersion:string | null,
+    private currentPath:string,
+    private currentCollectionId:string,
     private readonly onChange:(change:SpreadsheetFileChange)=>void,
     private readonly onDispose:() => void,
   ) {
@@ -67,8 +73,14 @@ class SpreadsheetFileWatchSession implements SpreadsheetFileWatchHandle {
   }
 
   accept(change:SpreadsheetFileChange):void {
-    if (this.disposed || change.currentVersion === this.currentVersion) return;
+    if (this.disposed) return;
+    const locationChanged = (change.path !== undefined && change.path !== this.currentPath)
+      || (change.collectionId !== undefined && change.collectionId !== this.currentCollectionId);
+
+    if (change.currentVersion === this.currentVersion && !locationChanged) return;
     this.currentVersion = change.currentVersion;
+    if (change.path !== undefined) this.currentPath = change.path;
+    if (change.collectionId !== undefined) this.currentCollectionId = change.collectionId;
     this.onChange(change);
   }
 
@@ -127,7 +139,7 @@ export class SpreadsheetFileGateway {
     if (!baseVersion) throw new Error('Read the spreadsheet before watching its Files version.');
 
     let session:SpreadsheetFileWatchSession;
-    session = new SpreadsheetFileWatchSession(baseVersion, change => {
+    session = new SpreadsheetFileWatchSession(baseVersion, fileRef.path, fileRef.collectionId, (change:SpreadsheetFileChange) => {
       if (change.currentVersion) this.versions.set(key, change.currentVersion);
       else {
         this.versions.delete(key);

@@ -10,6 +10,8 @@ import type { SpreadsheetFileChange, SpreadsheetFileIoPort, SpreadsheetFileRead,
 
 interface FilesMetadata {
   path?:unknown;
+  collection_id?:unknown;
+  collectionId?:unknown;
   mime?:unknown;
   current_version_id?:unknown;
 }
@@ -23,6 +25,8 @@ interface SpreadsheetChangedIpcEvent {
   watchId:string;
   fileId:string;
   currentVersion:string | null;
+  path:string;
+  collectionId:string;
 }
 
 /** Desktop IPC implementation; content flows through Files' binary preview and streamed-upload APIs. */
@@ -30,11 +34,14 @@ export class DesktopSpreadsheetFileIoPort implements SpreadsheetFileIoPort {
   constructor(private readonly ipc:typeof ipcRenderer = ipcRenderer) {}
 
   async read(fileRef:SpreadsheetFileRef):Promise<SpreadsheetFileRead> {
-    const metadata = await this.ipc.invoke('sulla-files:metadata', { fileId:fileRef.fileId }) as FilesMetadata;
+    const metadata = await this.readMetadata(fileRef.fileId);
     if (typeof metadata.current_version_id !== 'string' || !metadata.current_version_id) {
       throw new Error('This spreadsheet has no readable Files version.');
     }
-    const filePath = typeof metadata.path === 'string' ? metadata.path : fileRef.path;
+    const location = this.currentLocation(metadata) ?? { path:fileRef.path, collectionId:fileRef.collectionId };
+    fileRef.path = location.path;
+    fileRef.collectionId = location.collectionId;
+    const filePath = location.path;
     // Unlike preview-read (which deliberately caps document previews), this version-pinned
     // content route streams the complete Files object and has no renderer preview-size cap.
     const preview = await this.ipc.invoke('sulla-files:preview', {
@@ -46,16 +53,24 @@ export class DesktopSpreadsheetFileIoPort implements SpreadsheetFileIoPort {
       bytes,
       version:metadata.current_version_id,
       name:filePath.split('/').at(-1) ?? filePath,
+      path:filePath,
+      collectionId:location.collectionId,
       size:bytes.byteLength,
       mime:typeof metadata.mime === 'string' ? metadata.mime : preview.mime ?? fileRef.mime ?? 'application/octet-stream',
     };
   }
 
   async save(fileRef:SpreadsheetFileRef, bytes:Uint8Array, baseVersion:string, message?:string):Promise<SpreadsheetFileSaveResult> {
+    const metadata = await this.readMetadata(fileRef.fileId);
+    const location = this.currentLocation(metadata);
+
+    if (!location) throw new Error('Files could not resolve the spreadsheet\'s current location before saving.');
+    fileRef.path = location.path;
+    fileRef.collectionId = location.collectionId;
     const result = await this.ipc.invoke('sulla-files:spreadsheet-save-bytes', {
       fileId:fileRef.fileId,
-      collectionId:fileRef.collectionId,
-      path:fileRef.path,
+      collectionId:location.collectionId,
+      path:location.path,
       mime:fileRef.mime ?? 'application/octet-stream',
       baseVersionId:baseVersion,
       ...(message ? { message } : {}),
@@ -74,7 +89,11 @@ export class DesktopSpreadsheetFileIoPort implements SpreadsheetFileIoPort {
     let disposed = false;
     let stopped = false;
     const listener = (_event:IpcRendererEvent, event:SpreadsheetChangedIpcEvent):void => {
-      if (!disposed && event.watchId === watchId && event.fileId === fileRef.fileId) onChange({ currentVersion:event.currentVersion });
+      if (!disposed && event.watchId === watchId && event.fileId === fileRef.fileId) {
+        fileRef.path = event.path;
+        fileRef.collectionId = event.collectionId;
+        onChange({ currentVersion:event.currentVersion, path:event.path, collectionId:event.collectionId });
+      }
     };
     this.ipc.on('sulla-files:spreadsheet-changed', listener);
     const ready = this.ipc.invoke('sulla-files:spreadsheet-watch-start', {
@@ -107,5 +126,18 @@ export class DesktopSpreadsheetFileIoPort implements SpreadsheetFileIoPort {
     if (value instanceof ArrayBuffer) return new Uint8Array(value);
     if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
     throw new Error('Files returned a non-binary spreadsheet payload.');
+  }
+
+  private readMetadata(fileId:string):Promise<FilesMetadata> {
+    return this.ipc.invoke('sulla-files:metadata', { fileId }) as Promise<FilesMetadata>;
+  }
+
+  private currentLocation(metadata:FilesMetadata):{ path:string; collectionId:string } | null {
+    const path = typeof metadata.path === 'string' ? metadata.path : undefined;
+    const collectionId = typeof metadata.collection_id === 'string' ? metadata.collection_id
+      : typeof metadata.collectionId === 'string' ? metadata.collectionId : undefined;
+
+    if (!path || !collectionId) return null;
+    return { path, collectionId };
   }
 }

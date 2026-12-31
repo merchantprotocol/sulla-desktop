@@ -34,7 +34,7 @@ export class OoxmlFormulaDependency {
 
   referencesSheet(state: OoxmlDocumentState, name: string): boolean {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const reference = new RegExp(`(?:'${ escaped.replace(/'/g, "''") }'|${ escaped })!`, 'i');
+    const reference = new RegExp(`(?:'${ escaped.replace(/'/g, "''") }'|${ escaped })!`, 'iu');
 
     for (const sheet of state.sheets) for (const cell of this.allCells(sheet)) if (cell.cell.formula && reference.test(cell.cell.formula)) return true;
 
@@ -42,7 +42,7 @@ export class OoxmlFormulaDependency {
   }
 
   private referencesAffected(formula: string, formulaSheet: OoxmlSheetState, state: OoxmlDocumentState, affected: ReadonlySet<string>): boolean {
-    const pattern = /(?:(?:'((?:[^']|'')+)'|([A-Za-z_][A-Za-z0-9_. ]+))!)?\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?/gi;
+    const pattern = /(?:(?:'((?:[^']|'')+)'|([\p{L}_][\p{L}\p{N}_.]*))!)?\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?/giu;
     let match: RegExpExecArray | null;
 
     while ((match = pattern.exec(formula))) {

@@ -68,6 +68,11 @@ export class SpreadsheetEditorController {
       reloadLatest:(versionId, discardLocalEdits) => this.reloadLatestFromFiles(versionId, discardLocalEdits),
       setRemoteUpdate:update => this.publish({ remoteUpdate:update }),
       setNotice:notice => this.publish({ notice }),
+      fileLocationChanged:(path, collectionId) => {
+        this.documentFile.path = path;
+        this.documentFile.collectionId = collectionId;
+        this.publish({ fileName:path.split('/').at(-1) || this.stateValue.fileName });
+      },
     });
   }
 
@@ -84,6 +89,8 @@ export class SpreadsheetEditorController {
       const file = await this.gateway.read(fileRef);
 
       if (this.disposed) return;
+      if (file.path) this.documentFile.path = file.path;
+      if (file.collectionId) this.documentFile.collectionId = file.collectionId;
       const codec = this.codecs.forFileName(file.name || fileRef.path);
       const opened = codec.open(file.bytes, file.name || fileRef.path);
 

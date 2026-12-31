@@ -48,6 +48,8 @@ interface SpreadsheetVersionNotice {
   watchId:string;
   fileId:string;
   currentVersion:string | null;
+  path:string;
+  collectionId:string;
 }
 
 /** Binary spreadsheet saves and independent journal subscriptions for open grid editors. */
@@ -186,7 +188,7 @@ export class SullaFilesIpcSpreadsheetHandlers {
       metadata = await this.api.json(`/v1/files/${ encodeURIComponent(watch.fileId) }`);
     } catch (error) {
       if (error instanceof FilesApiError && (error.status === 403 || error.status === 404)) {
-        this.emitChange(collection.sender, watch, null);
+        this.emitChange(collection.sender, watch, null, watch.path, watch.collectionId);
         return;
       }
       throw error;
@@ -194,16 +196,16 @@ export class SullaFilesIpcSpreadsheetHandlers {
     const currentVersionId = typeof metadata.current_version_id === 'string' ? metadata.current_version_id : null;
     const currentPath = typeof metadata.path === 'string' ? metadata.path : watch.path;
     const currentCollectionId = typeof metadata.collection_id === 'string' ? metadata.collection_id : watch.collectionId;
-    if (currentVersionId === watch.currentVersionId && currentPath === watch.path && currentCollectionId === watch.collectionId) return;
-    watch.path = currentPath;
-    this.emitChange(collection.sender, watch, currentVersionId);
+    this.emitChange(collection.sender, watch, currentVersionId, currentPath, currentCollectionId);
   }
 
-  private emitChange(sender:WebContents, watch:SpreadsheetWatchState, currentVersion:string | null):void {
-    if (currentVersion === watch.currentVersionId) return;
+  private emitChange(sender:WebContents, watch:SpreadsheetWatchState, currentVersion:string | null, path:string, collectionId:string):void {
+    if (currentVersion === watch.currentVersionId && path === watch.path && collectionId === watch.collectionId) return;
     watch.currentVersionId = currentVersion;
+    watch.path = path;
+    watch.collectionId = collectionId;
     if (!sender.isDestroyed()) {
-      const event:SpreadsheetVersionNotice = { watchId:watch.watchId, fileId:watch.fileId, currentVersion };
+      const event:SpreadsheetVersionNotice = { watchId:watch.watchId, fileId:watch.fileId, currentVersion, path, collectionId };
       sender.send('sulla-files:spreadsheet-changed', event);
     }
   }
