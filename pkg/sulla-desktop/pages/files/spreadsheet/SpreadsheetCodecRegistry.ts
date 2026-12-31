@@ -18,4 +18,11 @@ export class SpreadsheetCodecRegistry {
     if (!codec) throw new Error(`No spreadsheet codec is available for ${ fileName }.`);
     return codec;
   }
+
+  createNewFile(fileName:string):Uint8Array {
+    const format = SpreadsheetFileType.formatForPath(fileName);
+    if (!format || format === 'xlsm') throw new Error(`A new spreadsheet file must use .csv or .xlsx: ${ fileName }`);
+
+    return this.forFileName(fileName).create(format);
+  }
 }

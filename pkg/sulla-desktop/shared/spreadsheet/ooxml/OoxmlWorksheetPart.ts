@@ -28,6 +28,7 @@ interface MutableCell {
   formula: string;
   hasFormula: boolean;
   formulaType?: string;
+  formulaSharedIndex?: string;
   value: string;
   inlineText: string;
   target: 'formula' | 'value' | 'inline' | null;
@@ -263,6 +264,7 @@ export class OoxmlWorksheetPart {
       if (token.kind === 'start' && token.localName === 'f') {
         currentCell.hasFormula = true;
         currentCell.formulaType = token.attributes.t;
+        currentCell.formulaSharedIndex = token.attributes.t === 'shared' ? token.attributes.si : undefined;
         currentCell.target = 'formula';
       } else if (token.kind === 'start' && token.localName === 'v') currentCell.target = 'value';
       else if (token.kind === 'start' && token.localName === 't') currentCell.target = 'inline';
@@ -303,6 +305,7 @@ export class OoxmlWorksheetPart {
     const cell: SpreadsheetCell = {
       value,
       ...(source.hasFormula ? { formula: this.formulas.toDisplay(source.formula) } : {}),
+      ...(source.formulaSharedIndex !== undefined ? { formulaSharedIndex: source.formulaSharedIndex } : {}),
       ...(source.hasFormula && source.formulaType && source.formulaType !== 'normal' ? { unevaluated: true } : {}),
       ...(source.token.attributes.s !== undefined ? { styleRef: Number(source.token.attributes.s) } : {}),
     };
@@ -319,7 +322,8 @@ export class OoxmlWorksheetPart {
   private serializeCell(cell: SpreadsheetCell, address: CellAddress, node: OoxmlCellNode | null): string {
     const ref = this.ref(address);
 
-    if (node && JSON.stringify(cell.value) === JSON.stringify(node.cell.value) && cell.formula === node.cell.formula) {
+    if (node && JSON.stringify(cell.value) === JSON.stringify(node.cell.value) && cell.formula === node.cell.formula
+      && cell.formulaSharedIndex === node.cell.formulaSharedIndex) {
       let opening = node.openingTag;
 
       opening = cell.styleRef === undefined ? this.removeAttribute(opening, 's') : this.setAttribute(opening, 's', String(cell.styleRef));

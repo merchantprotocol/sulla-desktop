@@ -36,6 +36,8 @@ export interface SpreadsheetCell {
   value: CellValue;
   /** Formula text without the leading '=' as stored in the file; absent for constants. */
   formula?: string;
+  /** OOXML shared-formula group index, retained when a follower has no formula text. */
+  formulaSharedIndex?: string;
   /** True when the engine could not evaluate the formula; the formula is kept, never flattened. */
   unevaluated?: boolean;
   /** Index into the file's own style table; codecs append styles, never renumber. */
