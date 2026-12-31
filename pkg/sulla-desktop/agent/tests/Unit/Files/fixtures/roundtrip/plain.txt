@@ -1,0 +1,10 @@
+SHOPPING / TODO
+
+# not a heading
+* not a list item   
+| not | a table
+	indented with a tab
+
+
+Remember to water the plants.
+**not bold** <not html> [[not a link]]

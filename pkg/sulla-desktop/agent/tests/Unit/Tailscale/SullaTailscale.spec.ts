@@ -13,6 +13,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SullaTailscale } from '@pkg/main/tailscale/SullaTailscale';
+import type { SullaCloudSessionPort } from '@pkg/main/tailscale/SullaTailscale';
+import type { SullaNetdProcess } from '@pkg/main/tailscale/SullaNetdProcess';
 import { SystemTailscaleDetector } from '@pkg/main/tailscale/SystemTailscaleDetector';
 import { TailscaleBinaryLocator } from '@pkg/main/tailscale/TailscaleBinaryLocator';
 import { BuiltInTailscaled, TailscaleHostNameProvider, type CommandExecutor } from '@pkg/main/tailscale/TailscaleProcess';
@@ -45,6 +47,8 @@ interface Rig {
   signalled:    number[];
   enabled:      { value: boolean };
   daemonBinary: string;
+  authUpdates:  { accessToken: string; deviceId: string }[];
+  listCalls:    () => number;
 }
 
 let root = '';
@@ -54,8 +58,12 @@ function rig(options: {
   enabled?: boolean;
   system?: Record<string, unknown> | null;
   builtIn?: Record<string, unknown>;
+  prefs?: Record<string, unknown>;
   socks5Port?: number;
   userDataPath?: string;
+  cloudSession?: Partial<SullaCloudSessionPort>;
+  netdState?: Record<string, unknown>;
+  macLinkRegistry?: () => Promise<{ listDevices?: () => Promise<any[]>; revokePeer?: (deviceId: string) => Promise<void> }>;
 } = {}): Rig {
   const resources = path.join(root, 'resources');
   const locator = new TailscaleBinaryLocator({
@@ -74,6 +82,7 @@ function rig(options: {
       const isBuiltIn = binary.startsWith(resources);
       if (!isBuiltIn && (binary !== SYSTEM_CLI || !options.system)) throw new Error('no system Tailscale');
       if (args.includes('status')) return { stdout: JSON.stringify(isBuiltIn ? builtIn : options.system), stderr: '' };
+      if (isBuiltIn && args.includes('prefs') && options.prefs) return { stdout: JSON.stringify(options.prefs), stderr: '' };
       if (args.includes('up')) return { stdout: '', stderr: 'To authenticate, visit:\n\n\thttps://login.tailscale.com/a/abc123\n' };
       return { stdout: '', stderr: '' };
     },
@@ -83,6 +92,36 @@ function rig(options: {
   const signalled: number[] = [];
   const dataPath = options.userDataPath ?? userData;
   const daemonBinary = locator.bundledDaemonPath();
+  const authUpdates: Rig['authUpdates'] = [];
+  let netdRunning = false;
+  let listCallCount = 0;
+  const netd = {
+    stateDirectory: path.join(dataPath, 'tailscale'),
+    socketPath: path.join(dataPath, 'tailscale', 'netd.sock'),
+    proofSocketPath: path.join(dataPath, 'tailscale', 'proof.sock'),
+    get isRunning() { return netdRunning },
+    control: {
+      updateAuth: async(accessToken: string, deviceId: string) => { authUpdates.push({ accessToken, deviceId }) },
+      listDevices: async() => { listCallCount += 1; return [] },
+      approveDevice: async() => undefined,
+      denyDevice: async() => undefined,
+      revokeDevice: async() => undefined,
+    },
+    start: async() => { netdRunning = true; return { controlUrl: 'http://127.0.0.1:43123/', approvalState: 'approved', cloudReachable: true, deviceId: 'device-current', ...options.netdState } },
+    status: async() => ({ controlUrl: 'http://127.0.0.1:43123/', approvalState: 'approved', cloudReachable: true, deviceId: 'device-current', ...options.netdState }),
+    stop: async() => { netdRunning = false },
+  } as unknown as SullaNetdProcess;
+  const cloudSession: SullaCloudSessionPort = {
+    isSignedIn: async() => true,
+    getAccessToken: async() => 'synthetic-cloud-session-token',
+    getNetToken: async() => null,
+    deviceIdentity: async() => ({
+      deviceId: async() => ({ value: 'device-current' }),
+      signBytes: async() => 'synthetic-device-signature',
+    }),
+    ...options.cloudSession,
+  };
+  const proofServer = { start: async() => undefined, stop: async() => undefined } as never;
   const daemon = new BuiltInTailscaled(daemonBinary, dataPath, {
     pathExists:    async() => true,
     allocatePort:  async() => options.socks5Port ?? 45_000,
@@ -102,12 +141,16 @@ function rig(options: {
     executor,
     systemDetector: new SystemTailscaleDetector(locator, executor),
     daemon,
+    netd,
+    proofServer,
+    cloudSession,
+    macLinkRegistry: options.macLinkRegistry,
     hostName:       new TailscaleHostNameProvider({ platform: 'darwin', executor }),
     userDataPath:   () => dataPath,
   });
   rigs.push(tailscale);
 
-  return { tailscale, daemon, commands, spawned, processes, signalled, enabled, daemonBinary };
+  return { tailscale, daemon, commands, spawned, processes, signalled, enabled, daemonBinary, authUpdates, listCalls: () => listCallCount };
 }
 
 let rigs: SullaTailscale[] = [];
@@ -126,18 +169,20 @@ afterEach(async() => {
 const argValue = (args: string[], flag: string) => args.find(arg => arg.startsWith(`${ flag }=`))!.slice(flag.length + 1);
 const exists = (candidate: string) => fs.access(candidate).then(() => true, () => false);
 
-describe('built-in Tailscale sign-in and state (C2)', () => {
+describe('built-in Sulla network sign-in and state (E1, E7)', () => {
   // Story: Jonathon signs in from inside Sulla and stays signed in, with the node named after the Mac
   // Asked: 2026-12-30 · Source: Epic C brief C2 (ACCEPTANCE-mac-to-mac.md)
-  // Catches: no login URL, a node without the Mac's name, or quitting Sulla erasing the sign-in
-  it('returns the login URL, names the node after the Mac and keeps state across quit', async() => {
-    const t = rig({ builtIn: { BackendState: 'NeedsLogin' } });
+  // Catches: an external control URL, an OS-selected node, or quitting Sulla erasing its local node state.
+  it('uses the loopback Sulla control server and never exposes an external auth URL', async() => {
+    const t = rig({ builtIn: { BackendState: 'NeedsLogin', AuthURL: 'https://login.tailscale.com/a/abc123' } });
 
-    await expect(t.tailscale.startLogin()).resolves.toEqual({ authUrl: 'https://login.tailscale.com/a/abc123' });
+    await expect(t.tailscale.startLogin()).resolves.toEqual({ authUrl: null });
 
     const up = t.commands.find(command => command.includes('up'))!;
 
     expect(up).toContain('--hostname=Jonathon-s-MacBook-Pro');
+    expect(up).toContain('--login-server=http://127.0.0.1:43123/');
+    await expect(t.tailscale.status()).resolves.toMatchObject({ mode: 'built-in', authUrl: null });
     const stateDirectory = argValue(t.spawned[0].args, '--statedir');
 
     expect(stateDirectory.startsWith(userData)).toBe(true);
@@ -148,18 +193,16 @@ describe('built-in Tailscale sign-in and state (C2)', () => {
   });
 });
 
-describe('coexistence with an installed Tailscale app (C3)', () => {
-  // Story: Jonathon's own Tailscale app keeps working while Sulla uses or coexists with it
-  // Asked: 2026-12-30 · Source: Epic C brief C3
-  // Catches: Sulla starting a second daemon, or turning Sulla's Tailscale off touching the system app
-  it('uses a signed-in system Tailscale without starting, reconfiguring or stopping it', async() => {
+describe('built-in-only network selection (E1, E4)', () => {
+  // Risk: network isolation — a system Tailscale app must never become Sulla's control plane.
+  it('uses the bundled daemon even when an OS Tailscale app is installed', async() => {
     const t = rig({ system: { BackendState: 'Running' } });
 
     await t.tailscale.start();
-    await expect(t.tailscale.status()).resolves.toMatchObject({ mode: 'system', loggedIn: true });
+    await expect(t.tailscale.status()).resolves.toMatchObject({ mode: 'built-in', loggedIn: true, authUrl: null });
     await t.tailscale.setEnabled(false);
 
-    expect(t.spawned).toHaveLength(0);
+    expect(t.spawned).toHaveLength(1);
     expect(t.commands.filter(command => command[0] === SYSTEM_CLI && !command.includes('status'))).toEqual([]);
   });
 });
@@ -341,15 +384,15 @@ describe('peer access for Mac to Mac (C6)', () => {
   it('refuses peer connections with not_enabled when off', async() => {
     const t = rig({ enabled: false });
 
-    await expect(t.tailscale.agentFor('https://imac.tail1234.ts.net:8443')).rejects.toMatchObject({ code: 'not_enabled' });
-    await expect(t.tailscale.dial('imac.tail1234.ts.net', 8443)).rejects.toMatchObject({ code: 'not_enabled' });
+    await expect(t.tailscale.agentFor('https://imac.acct-test.n.sulladesktop.com:8443')).rejects.toMatchObject({ code: 'not_enabled' });
+    await expect(t.tailscale.dial('imac.acct-test.n.sulladesktop.com', 8443)).rejects.toMatchObject({ code: 'not_enabled' });
     await expect(t.tailscale.peers()).resolves.toEqual([]);
     expect(t.spawned).toHaveLength(0);
   });
 
   // Story: Mac-to-Mac lists the other Mac and reaches it by its tailnet name through the built-in node
   // Asked: 2026-12-30 · Source: Epic C brief C6
-  // Catches: the peer missing, or the name being resolved locally (the Mac cannot resolve *.ts.net)
+  // Catches: the peer missing, or the name being resolved locally (the Mac cannot resolve *.n.sulladesktop.com)
   it('lists the peer and sends its hostname to the SOCKS5 proxy', async() => {
     const requested: string[] = [];
     const proxy = net.createServer((socket) => {
@@ -372,13 +415,13 @@ describe('peer access for Mac to Mac (C6)', () => {
     try {
       const t = rig({
         socks5Port: (proxy.address() as net.AddressInfo).port,
-        builtIn:    { BackendState: 'Running', Peer: { k1: { ID: 'n1', HostName: 'imac', DNSName: 'imac.tail1234.ts.net.', TailscaleIPs: ['100.64.0.9'], Online: true } } },
+        builtIn:    { BackendState: 'Running', Peer: { k1: { ID: 'n1', HostName: 'imac', DNSName: 'imac.acct-test.n.sulladesktop.com.', TailscaleIPs: ['100.64.0.9'], Online: true } } },
       });
 
       await t.tailscale.setEnabled(true);
-      await expect(t.tailscale.peers()).resolves.toMatchObject([{ hostName: 'imac', dnsName: 'imac.tail1234.ts.net', online: true }]);
+      await expect(t.tailscale.peers()).resolves.toMatchObject([{ hostName: 'imac', dnsName: 'imac.acct-test.n.sulladesktop.com', online: true }]);
 
-      const url = 'http://imac.tail1234.ts.net:8443/api/remote/v1/health';
+      const url = 'http://imac.acct-test.n.sulladesktop.com:8443/api/remote/v1/health';
       const agent = await t.tailscale.agentFor(url);
       const body = await new Promise<string>((resolve, reject) => {
         http.get(url, { agent }, (response) => {
@@ -390,9 +433,111 @@ describe('peer access for Mac to Mac (C6)', () => {
       });
 
       expect(body).toBe('ok');
-      expect(requested).toEqual(['imac.tail1234.ts.net']);
+      expect(requested).toEqual(['imac.acct-test.n.sulladesktop.com']);
     } finally {
       proxy.close();
+    }
+  });
+});
+
+describe('container-vault network-token fallback and account-scoped revocation (E6)', () => {
+  it('uses a scoped runtime token when the master session token is unavailable and refreshes before expiry', async() => {
+    let issued = 0;
+    const getNetToken = vi.fn(async() => {
+      issued += 1;
+      return { token: `scoped-token-${issued}`, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+    });
+    const t = rig({ cloudSession: { getAccessToken: async() => '', getNetToken } });
+
+    await t.tailscale.status();
+    expect(getNetToken).toHaveBeenCalledTimes(1);
+    expect(t.authUpdates[0]).toEqual({ accessToken: 'scoped-token-1', deviceId: 'device-current' });
+
+    await t.tailscale.status();
+    expect(getNetToken).toHaveBeenCalledTimes(2);
+    expect(t.authUpdates[1]).toEqual({ accessToken: 'scoped-token-2', deviceId: 'device-current' });
+  });
+
+  it('revokes a cross-account registry peer locally without making its failed Cloud revoke fatal', async() => {
+    const revokePeer = vi.fn(async() => { throw new Error('Cloud returned 404 for foreign account device'); });
+    const t = rig({
+      enabled: false,
+      macLinkRegistry: async() => ({
+        listDevices: async() => [{
+          deviceId: 'family-device', hostName: 'family-mac', deviceType: 'mac', approvalState: 'approved',
+          online: true, lastSeen: null, isOtherAccount: true, trustSource: 'lan-accepted',
+        }],
+        revokePeer,
+      }),
+    });
+
+    await t.tailscale.devices();
+    await expect(t.tailscale.revokeDevice('family-device')).resolves.toBeUndefined();
+    expect(revokePeer).toHaveBeenCalledWith('family-device');
+    expect(t.authUpdates).toEqual([]);
+  });
+
+  it('migrates a legacy tailscaled state file and forces reauth when Running points at a non-Sulla ControlURL (B1)', async() => {
+    const stateDirectory = path.join(userData, 'tailscale');
+    await fs.mkdir(stateDirectory, { recursive: true });
+    await fs.writeFile(path.join(stateDirectory, 'tailscaled.state'), 'legacy-profile');
+
+    const t = rig({
+      builtIn: { BackendState: 'Running', Self: { DNSName: 'legacy.tail1234.ts.net.' } },
+      prefs: { ControlURL: 'https://controlplane.tailscale.com' },
+    });
+    await t.tailscale.start();
+
+    await expect(fs.stat(path.join(stateDirectory, 'tailscaled.state'))).rejects.toThrow();
+    await expect(fs.stat(path.join(stateDirectory, 'tailscaled.state.legacy-backup'))).resolves.toBeDefined();
+    expect(t.commands.some(c => c.includes('logout'))).toBe(true);
+    expect(t.commands.some(c => c.includes('--force-reauth') && c.includes('--login-server=http://127.0.0.1:43123/'))).toBe(true);
+  });
+
+  it('writes the .sulla-net-v1 marker on a fresh state directory so subsequent restarts preserve tailscaled.state (B1)', async() => {
+    const stateDirectory = path.join(userData, 'tailscale');
+    const t = rig();
+    await t.tailscale.start();
+
+    await expect(fs.stat(path.join(stateDirectory, '.sulla-net-v1'))).resolves.toBeDefined();
+    await fs.writeFile(path.join(stateDirectory, 'tailscaled.state'), 'sulla-net-profile');
+    await t.tailscale.stop();
+    await t.tailscale.start();
+
+    await expect(fs.readFile(path.join(stateDirectory, 'tailscaled.state'), 'utf8')).resolves.toBe('sulla-net-profile');
+    await expect(fs.stat(path.join(stateDirectory, 'tailscaled.state.legacy-backup'))).rejects.toThrow();
+  });
+
+  it('stops the built-in daemon as well as netd when Sulla Cloud signs out (B2)', async() => {
+    let signedIn = true;
+    const t = rig({ cloudSession: { isSignedIn: async() => signedIn } });
+
+    await t.tailscale.start();
+    expect(t.daemon.isRunning).toBe(true);
+
+    signedIn = false;
+    await t.tailscale.status();
+    expect(t.daemon.isRunning).toBe(false);
+  });
+
+  it('skips Cloud list-devices polling on 2.5s monitor ticks until revision or eventSeq changes (B3)', async() => {
+    vi.useFakeTimers();
+    try {
+      const mutableNetdState: Record<string, unknown> = { revision: 1, eventSeq: 1 };
+      const t = rig({ netdState: mutableNetdState });
+
+      await t.tailscale.start();
+      const afterStart = t.listCalls();
+
+      await vi.advanceTimersByTimeAsync(2_600);
+      await vi.advanceTimersByTimeAsync(2_600);
+      expect(t.listCalls()).toBe(afterStart);
+
+      mutableNetdState.eventSeq = 2;
+      await vi.advanceTimersByTimeAsync(2_600);
+      expect(t.listCalls()).toBe(afterStart + 1);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

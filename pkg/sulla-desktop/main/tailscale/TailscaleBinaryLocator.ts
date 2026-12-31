@@ -52,7 +52,12 @@ export class TailscaleBinaryLocator {
     return path.join(root, this.platform, TAILSCALE_RESOURCE_DIRECTORY);
   }
 
-  /** Resolves both bundled executables, including the source-tree development fallback. */
+  /** E1b stages sulla-netd beside the tailscale/ directory, not inside it. */
+  private netdPath(root: string): string {
+    return path.join(root, this.platform, 'sulla-netd');
+  }
+
+  /** Resolves the existing daemon/CLI pair without changing the established return shape. */
   async bundled(): Promise<TailscaleBinaries | null> {
     const roots = [this.resourcesPath, path.join(this.appPath, 'resources')].filter(Boolean);
     for (const root of roots) {
@@ -60,6 +65,16 @@ export class TailscaleBinaryLocator {
       const daemon = path.join(directory, 'tailscaled');
       const cli = path.join(directory, 'tailscale');
       if (await this.pathExists(daemon) && await this.pathExists(cli)) return { daemon, cli };
+    }
+    return null;
+  }
+
+  /** Resolves the separately staged netd executable from packaged or development resources. */
+  async bundledNetd(): Promise<string | null> {
+    const roots = [this.resourcesPath, path.join(this.appPath, 'resources')].filter(Boolean);
+    for (const root of roots) {
+      const candidate = this.netdPath(root);
+      if (await this.pathExists(candidate)) return candidate;
     }
     return null;
   }
@@ -72,6 +87,11 @@ export class TailscaleBinaryLocator {
   /** Stable expected CLI path even when the developer has not unpacked the assets yet. */
   bundledCliPath(): string {
     return path.join(this.bundleDirectory(this.resourcesPath || path.join(this.appPath, 'resources')), 'tailscale');
+  }
+
+  /** Stable expected path for the bundled Sulla control/DERP sidecar. */
+  bundledNetdPath(): string {
+    return this.netdPath(this.resourcesPath || path.join(this.appPath, 'resources'));
   }
 
   /** System app CLI candidates retained from TailscaleServeService, never including Sulla's bundle. */

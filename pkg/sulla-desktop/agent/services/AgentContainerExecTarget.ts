@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { AgentSessionDirectory } from './AgentSessionDirectory';
+
 /**
  * Where a shared-workspace session's commands run: the physical workspace
  * container, the session's own worktree and its per-session env (HOME,
@@ -28,10 +30,10 @@ export class AgentContainerExecArgs {
   private static readonly ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
   private static readonly CONTAINER = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/;
 
-  /** `['-i', ...flags, container]`, to follow `docker exec`. */
-  dockerExecArgs(binding: { podId: string; exec?: AgentContainerExecTarget }): string[] {
+  /** `['-i', ...flags, container]`, to follow `docker exec`; plus DROP_ENV for an older container that needs it. */
+  dockerExecArgs(binding: { podId: string; exec?: AgentContainerExecTarget; dropSessionDirEnv?: true }): string[] {
     const exec = binding.exec;
-    if (!exec) return ['-i', binding.podId];
+    if (!exec) return ['-i', binding.podId, ...(binding.dropSessionDirEnv ? AgentSessionDirectory.DROP_ENV : [])];
     if (!AgentContainerExecArgs.CONTAINER.test(exec.container)) throw new Error(`Invalid exec container ${ exec.container }`);
     if (!exec.workdir.startsWith('/') || /[\0\r\n]/.test(exec.workdir)) throw new Error('Invalid exec workdir');
     const env = Object.entries(exec.env).flatMap(([key, value]) => {

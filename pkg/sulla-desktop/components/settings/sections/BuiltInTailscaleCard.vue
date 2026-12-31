@@ -12,129 +12,129 @@ import PrefCard from '../PrefCard.vue';
 
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { TailscaleCardController } from './TailscaleCardController';
+import type { TailnetCardIpc } from './TailscaleCardController';
+import type { NetworkDevicesController } from './NetworkDevicesController';
 
-const card = shallowReactive(new TailscaleCardController({
-  ipc: ipcRenderer,
-  openExternal: url => { window.open(url, '_blank', 'noopener,noreferrer'); },
-  writeClipboard: text => navigator.clipboard.writeText(text),
-}));
+const props = defineProps<{ networkDevices: NetworkDevicesController }>();
+const emit = defineEmits<{ (event: 'open-account-settings'): void }>();
 
-const TAILSCALE_LICENSE_URL = 'https://github.com/tailscale/tailscale/blob/v1.106.8/LICENSE';
-const openLicenses = () => { window.open(TAILSCALE_LICENSE_URL, '_blank', 'noopener,noreferrer'); };
+const card = shallowReactive(new TailscaleCardController({ ipc: ipcRenderer as unknown as TailnetCardIpc }));
+const LICENSES_URL = 'https://github.com/praxeic/sulla-desktop/blob/epic/sulla-network/LICENSES/Tailscale-BSD-3-Clause.txt';
+
+const openLicenses = () => { window.open(LICENSES_URL, '_blank', 'noopener,noreferrer'); };
 
 onMounted(() => { void card.mount(); });
 onBeforeUnmount(() => card.dispose());
 </script>
 
 <template>
-  <PrefCard title="Tailscale" subtitle="Built into Sulla. You don't need the Tailscale app.">
+  <PrefCard title="Your Sulla network" subtitle="Built into Sulla. Connects your Macs and phones using your Sulla account.">
     <template #actions>
-      <span class="ts-pill" :class="card.statusTone" aria-live="polite">{{ card.statusLabel }}</span>
+      <span class="sn-pill" :class="card.statusTone" aria-live="polite">{{ card.statusLabel }}</span>
     </template>
 
-    <div class="tailscale-card-body">
-      <template v-if="card.phase === 'signed-out'">
-        <p class="f6-lead">Sign in to put this Mac on your tailnet. Remote Access and Mac to Mac both use this connection.</p>
-        <div class="f6-acts">
-          <button type="button" class="ts-btn pri" :disabled="card.busy" @click="card.signIn">Sign in to Tailscale</button>
-        </div>
-      </template>
-
-      <template v-else-if="card.phase === 'signing-in'">
-        <div class="f6-wait"><i class="mk-dot spin" aria-hidden="true" /><span>Waiting for you to finish signing in in your browser…</span></div>
-        <p class="f6-lead">Browser didn't open? Copy the link and open it yourself. It stays valid for 10 minutes.</p>
-        <div v-if="card.loginUrl" class="f6-other">
-          <div v-if="card.loginQrSvg" class="ts-qr" role="img" aria-label="QR code for the Tailscale sign-in link" v-html="card.loginQrSvg" />
-          <div class="f6-other-t">
-            <span class="mk-small">Signing in on your phone instead? Scan this, or open the link on any device.</span>
-            <code class="f6-url" :title="card.loginUrl">{{ card.displayLoginUrl }}</code>
-            <div class="f6-acts">
-              <button type="button" class="ts-btn" @click="card.copyLoginLink">{{ card.copied ? 'Copied' : 'Copy link' }}</button>
-              <button type="button" class="ts-btn" :disabled="card.busy" @click="card.signOut">Cancel</button>
-            </div>
-            <span v-if="card.copyError" class="copy-error" role="status">{{ card.copyError }}</span>
+    <div class="sn-card-body">
+      <template v-if="card.phase === 'connected'">
+        <dl class="sn-kv">
+          <dt>This Mac</dt><dd>{{ card.nodeName }}</dd>
+          <dt>Network</dt><dd>{{ card.networkName }}</dd>
+          <dt>Address</dt><dd class="sn-num">{{ card.nodeAddress }}</dd>
+        </dl>
+        <div v-if="props.networkDevices.approvedDevices.length" class="sn-device-list" role="list" aria-label="Devices on your Sulla account">
+          <div v-for="device in props.networkDevices.approvedDevices" :key="device.deviceId" class="sn-device" role="listitem">
+            <span class="sn-device-name">
+              {{ device.hostName }}
+              <small>{{ props.networkDevices.isCurrentDevice(device) ? 'This Mac' : props.networkDevices.presenceLabel(device) }}</small>
+            </span>
+            <span class="sn-route"><i :class="device.online ? 'online' : 'offline'" aria-hidden="true" />{{ props.networkDevices.routeLabel(device) }}</span>
           </div>
         </div>
-        <div v-else class="f6-acts">
-          <button type="button" class="ts-btn" disabled>Preparing sign-in link…</button>
-          <button type="button" class="ts-btn" :disabled="card.busy" @click="card.signOut">Cancel</button>
+        <p v-else-if="!props.networkDevices.loading && props.networkDevices.available" class="sn-note">No other approved devices yet.</p>
+        <div v-if="props.networkDevices.errorMessage" class="sn-note" role="status">{{ props.networkDevices.errorMessage }}</div>
+        <div class="sn-acts sn-split">
+          <span class="sn-note">Signed in to Sulla</span>
+          <span class="sn-acts">
+            <a class="sn-link" href="#network-devices">Manage devices</a>
+            <button type="button" class="sn-btn" :disabled="card.busy" @click="card.turnOff">Turn off</button>
+          </span>
         </div>
       </template>
 
-      <template v-else-if="card.phase === 'connected'">
-        <dl class="f6-kv">
-          <dt>This Mac</dt><dd>{{ card.nodeName }}</dd>
-          <dt>Tailnet</dt><dd>{{ card.tailnetName }}</dd>
-          <dt>Address</dt><dd class="mk-num">{{ card.nodeAddress }}</dd>
-        </dl>
-        <div class="f6-src"><i class="mk-dot ok" aria-hidden="true" /><span>{{ card.sourceLabel }}</span></div>
-        <div class="f6-acts">
-          <button type="button" class="ts-btn" :disabled="card.busy" @click="card.signOut">Sign out</button>
-        </div>
+      <template v-else-if="card.phase === 'pending-approval'">
+        <div class="sn-state"><i class="sn-dot spin" aria-hidden="true" /><span><b>Waiting for approval.</b> Approve this Mac on one of your other devices.</span></div>
+        <p class="sn-lead">This Mac connects as soon as you approve it. No code is needed.</p>
+        <div class="sn-acts sn-split"><span class="sn-note">Signed in to Sulla</span><button type="button" class="sn-btn" :disabled="card.busy" @click="card.turnOff">Turn off</button></div>
       </template>
 
       <template v-else-if="card.phase === 'off'">
-        <div class="f6-wait"><i class="mk-dot off" aria-hidden="true" /><span><b>Signed out.</b> This Mac is off your tailnet and nothing is listening.</span></div>
-        <p class="f6-lead">Remote Access and Mac to Mac are paused until you sign in again. Paired phones and Macs stay paired.</p>
-        <div class="f6-acts">
-          <button type="button" class="ts-btn pri" :disabled="card.busy" @click="card.signIn">Sign in to Tailscale</button>
-        </div>
+        <div class="sn-state"><i class="sn-dot off" aria-hidden="true" /><span><b>Off.</b> This Mac isn't on your Sulla network, and nothing is listening.</span></div>
+        <p class="sn-lead">Remote Access and Mac to Mac are paused. Your devices stay approved, so turning it back on needs no new approval.</p>
+        <div class="sn-acts"><button type="button" class="sn-btn primary" :disabled="card.busy" @click="card.turnOn">Turn on</button></div>
+      </template>
+
+      <template v-else-if="card.phase === 'waiting-for-cloud'">
+        <div class="sn-state" role="status"><i class="sn-dot warn" aria-hidden="true" /><span><b>Waiting for Sulla Cloud.</b> Your connected devices keep working. New devices can join once Cloud is back.</span></div>
+        <div class="sn-acts"><button type="button" class="sn-btn" :disabled="card.busy" @click="card.turnOff">Turn off</button></div>
+      </template>
+
+      <template v-else-if="card.phase === 'denied' || card.phase === 'revoked'">
+        <div class="sn-state" role="status"><i class="sn-dot bad" aria-hidden="true" /><span><b>{{ card.phase === 'denied' ? 'This Mac was denied access.' : 'This Mac’s access was revoked.' }}</b> It can't reach your other devices.</span></div>
+        <p class="sn-lead">Sign in again to request access on an already-approved device.</p>
+      </template>
+
+      <template v-else-if="card.phase === 'signed-out'">
+        <div class="sn-acts sn-split"><span>Sign in to Sulla to connect this Mac.</span><button type="button" class="sn-btn primary" @click="emit('open-account-settings')">Sign in to Sulla</button></div>
       </template>
 
       <template v-else>
-        <div class="f6-err" role="alert">
-          <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" /><path d="M8 4.75v3.75M8 11h.01" /></svg>
-          <span><b>Couldn't reach Tailscale.</b> Check that this Mac is online, then try again.</span>
+        <div class="sn-error" role="alert">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" /><path d="M8 4.75v3.75M8 11h.01" /></svg>
+          <span>{{ card.errorMessage || "This Mac couldn't connect. Check that it's online, then try again." }}</span>
         </div>
-        <div class="f6-acts">
-          <button type="button" class="ts-btn" :disabled="card.busy" @click="card.signIn">Try again</button>
-        </div>
+        <div class="sn-acts"><button type="button" class="sn-btn" :disabled="card.busy" @click="card.tryAgain">Try again</button></div>
       </template>
     </div>
 
-    <div class="f6-foot">Ships signed with Sulla and updates with it · <button type="button" class="mk-link" @click="openLicenses">Open-source licenses</button></div>
+    <div class="sn-foot">Built on open-source networking code that ships with Sulla · <button type="button" class="sn-link" @click="openLicenses">Open-source licenses</button></div>
   </PrefCard>
 </template>
 
 <style scoped>
-.tailscale-card-body { display: grid; gap: 10px; padding: 14px 18px; font-size: 13px; }
-.ts-pill { white-space: nowrap; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 600; }
-.ts-pill.ok { background: var(--bg-success); color: var(--text-success); }
-.ts-pill.muted { background: rgba(148, 163, 184, .14); color: var(--text-secondary); }
-.ts-pill.warn { background: var(--bg-warning); color: var(--text-warning); }
-.ts-pill.bad { background: var(--bg-error); color: var(--text-error); }
-.f6-lead { margin: 0; color: var(--text-secondary); font-size: 12.5px; line-height: 1.5; }
-.f6-wait { display: flex; align-items: center; gap: 10px; }
-.f6-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ts-btn { height: 30px; padding: 0 11px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg-page); color: var(--text-primary); font: 500 12.5px var(--font-body); cursor: pointer; transition: transform .12s var(--ease-std), background .12s; }
-.ts-btn:hover:not(:disabled) { background: var(--bg-surface); }
-.ts-btn:active:not(:disabled) { transform: scale(.97); }
-.ts-btn:disabled { opacity: .45; cursor: not-allowed; }
-.ts-btn.pri { border-color: var(--accent); background: var(--accent); color: #fff; }
-.ts-btn.pri:hover:not(:disabled) { background: var(--accent-primary-hover); }
-.f6-other { display: flex; align-items: center; gap: 14px; padding-top: 12px; border-top: 1px solid var(--border-default); }
-.ts-qr { width: 88px; height: 88px; padding: 6px; flex: none; overflow: hidden; border-radius: 8px; background: #fff; }
-.ts-qr :deep(svg) { display: block; width: 100%; height: 100%; }
-.f6-other-t { display: grid; gap: 6px; min-width: 0; }
-.f6-url { display: block; max-width: 100%; overflow: hidden; padding: 4px 8px; border-radius: 6px; background: var(--bg-surface-alt); color: var(--text-primary); font: 12px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
-.mk-small { color: var(--text-secondary); font-size: 11.5px; line-height: 1.4; }
-.copy-error { color: var(--text-error); font-size: 11.5px; }
-.f6-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; margin: 0; font-size: 12.5px; }
-.f6-kv dt { color: var(--text-secondary); }
-.f6-kv dd { margin: 0; overflow-wrap: anywhere; }
-.f6-src { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 12px; }
-.mk-dot { display: inline-block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--text-muted); }
-.mk-dot.spin { border: 2px solid var(--border-default); border-top-color: var(--accent); background: transparent; animation: spin .7s linear infinite; }
-.mk-dot.ok { background: var(--status-success); }
-.mk-dot.off { background: var(--text-muted); }
-.f6-err { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--status-error) 30%, transparent); border-radius: 8px; background: var(--bg-error); font-size: 12.5px; line-height: 1.45; }
-.f6-err b { display: block; font-weight: 600; }
-.f6-err svg.ic { width: 16px; height: 16px; flex: none; margin-top: 1px; fill: none; stroke: currentColor; stroke-width: 1.4; color: var(--text-error); }
-.f6-foot { padding: 10px 18px; border-top: 1px solid var(--border-default); color: var(--text-muted); font-size: 11.5px; }
-.mk-link { padding: 0; border: 0; background: none; color: var(--text-link); font: inherit; cursor: pointer; }
-@keyframes spin { to { transform: rotate(360deg); } }
-@media (max-width: 520px) {
-  .f6-other { align-items: flex-start; }
-  .ts-qr { width: 72px; height: 72px; }
-}
+.sn-card-body { display: grid; gap: 10px; padding: 14px 18px; font-size: 13px; }
+.sn-pill { white-space: nowrap; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 600; }
+.sn-pill.ok { background: var(--bg-success); color: var(--text-success); }
+.sn-pill.muted { background: rgba(148, 163, 184, .14); color: var(--text-secondary); }
+.sn-pill.warn { background: var(--bg-warning); color: var(--text-warning); }
+.sn-pill.bad { background: var(--bg-error); color: var(--text-error); }
+.sn-lead { margin: 0; color: var(--text-secondary); font-size: 12.5px; line-height: 1.5; }
+.sn-state { display: flex; align-items: center; gap: 10px; line-height: 1.45; }
+.sn-state b { font-weight: 600; }
+.sn-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sn-split { justify-content: space-between; }
+.sn-btn { height: 30px; padding: 0 11px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg-page); color: var(--text-primary); font: 500 12.5px var(--font-body); cursor: pointer; }
+.sn-btn:hover:not(:disabled) { background: var(--bg-surface); }
+.sn-btn:disabled { opacity: .45; cursor: not-allowed; }
+.sn-btn.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+.sn-link { padding: 0; border: 0; background: none; color: var(--text-link); font: inherit; cursor: pointer; text-decoration: none; }
+.sn-link:hover { text-decoration: underline; }
+.sn-device-list { display: grid; gap: 7px; padding: 2px 0; }
+.sn-device { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
+.sn-device-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sn-device-name small { display: block; overflow: hidden; color: var(--text-secondary); font-size: 11.5px; text-overflow: ellipsis; }
+.sn-route { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--text-secondary); font-size: 11.5px; }
+.sn-route i, .sn-dot { display: inline-block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--text-muted); }
+.sn-route i.online, .sn-dot.ok { background: var(--status-success); }
+.sn-route i.offline, .sn-dot.off { background: var(--text-muted); }
+.sn-dot.warn { background: var(--status-warning); }
+.sn-dot.bad { background: var(--status-error); }
+.sn-dot.spin { border: 2px solid var(--border-default); border-top-color: var(--accent); background: transparent; animation: sn-spin .7s linear infinite; }
+.sn-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; margin: 0; font-size: 12.5px; }
+.sn-kv dt { color: var(--text-secondary); }
+.sn-kv dd { margin: 0; overflow-wrap: anywhere; }
+.sn-num { font-variant-numeric: tabular-nums; }
+.sn-note { margin: 0; color: var(--text-secondary); font-size: 11.5px; line-height: 1.4; }
+.sn-error { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--status-error) 30%, transparent); border-radius: 8px; background: var(--bg-error); font-size: 12.5px; line-height: 1.45; }
+.sn-error svg { width: 16px; height: 16px; flex: none; margin-top: 1px; fill: none; stroke: var(--text-error); stroke-width: 1.4; }
+.sn-foot { padding: 10px 18px; border-top: 1px solid var(--border-default); color: var(--text-muted); font-size: 11.5px; }
+@keyframes sn-spin { to { transform: rotate(360deg); } }
 </style>

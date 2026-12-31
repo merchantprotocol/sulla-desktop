@@ -1,0 +1,298 @@
+<!--
+  Sulla Desktop · https://sulladesktop.com
+  Copyright (c) 2025-2026 Praxeic Inc.
+  SPDX-License-Identifier: GPL-2.0-or-later
+  "Sulla" is a trademark. See TRADEMARK.md.
+-->
+<template>
+  <div class="rich-markdown-editor" @contextmenu.stop @keydown.esc.stop="closePopups" @pointerdown.capture="handlePointerDown" @select.stop>
+    <RichEditorToolbar
+      :disabled="readOnly"
+      :source-mode="sourceMode"
+      :can-undo="uiState.canUndo"
+      :can-redo="uiState.canRedo"
+      :style-label="uiState.styleLabel"
+      :active="uiState.active"
+      @command="executeCommand"
+      @toggle-source="toggleSource"
+    />
+    <div class="rich-agent-banner-slot"><slot name="agent-edit-banner" /></div>
+    <div ref="canvas" class="rich-editor-canvas">
+      <div ref="pmHost" v-show="!sourceMode" class="rich-prose-host" aria-label="Markdown document" @contextmenu.prevent="openContextMenu" />
+      <TextEditingArea v-if="sourceMode" ref="sourceEditor" :key="sourceGeneration" :model-value="sourceValue" :read-only="readOnly" :live="activeBinding" />
+      <RichBlockInsertHandle v-if="!readOnly && !sourceMode" :top="uiState.blockTop" @insert="openBlockMenuAtHandle" />
+      <RichBlockMenu v-if="!sourceMode" :open="blockMenuOpen" :style="{left:`${blockMenuPoint.left}px`,top:`${blockMenuPoint.top}px`}" @insert="insertMenuItem" @close="blockMenuOpen=false" />
+      <RichSelectionToolbar
+        :visible="Boolean(uiState.selectionBox) && !sourceMode && !linkOpen && !blockMenuOpen"
+        :left="uiState.selectionBox?.left ?? 0"
+        :top="uiState.selectionBox?.top ?? 0"
+        :disabled="readOnly"
+        :active="uiState.active"
+        @command="executeCommand"
+      />
+      <RichLinkPopover
+        :open="linkOpen"
+        :mode="linkRequest.mode"
+        :href="linkRequest.href"
+        :link-title="linkRequest.label"
+        :show-label="linkRequest.mode==='create'&&!linkRequest.label"
+        :candidates="linkCandidates"
+        :style="{left:`${linkPosition.left}px`,top:`${linkPosition.top}px` }"
+        @close="closeLink"
+        @open="openLinkedTarget"
+        @remove="removeLink"
+        @apply="applyLink"
+        @update-label="updateLinkLabel"
+      />
+      <div v-if="contextMenuOpen" class="rich-context-menu" role="menu" aria-label="Document actions" :style="{left:`${contextMenuPoint.left}px`,top:`${contextMenuPoint.top}px`}" @contextmenu.prevent.stop>
+        <button type="button" role="menuitem" :disabled="readOnly || !uiState.selectedText" @mousedown.prevent @click="runContextCommand('cut')">Cut <kbd>⌘X</kbd></button>
+        <button type="button" role="menuitem" :disabled="!uiState.selectedText" @mousedown.prevent @click="runContextCommand('copy')">Copy <kbd>⌘C</kbd></button>
+        <button type="button" role="menuitem" :disabled="readOnly" @mousedown.prevent @click="runContextCommand('paste')">Paste <kbd>⌘V</kbd></button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import type { FilesItem } from '../types';
+import type { EditorCollaboration } from './codeMirror';
+import { DocumentLineEndings, type DocumentLineEndingInfo } from './DocumentLineEndings';
+import TextEditingArea from './TextEditingArea.vue';
+import { RichDocumentEngine } from './rich/engine/RichDocumentEngine';
+import { RichMarkdownSchemaFactory } from './rich/ui/RichMarkdownSchemaFactory';
+import RichBlockMenu from './rich/ui/RichBlockMenu.vue';
+import type { RichBlockMenuItem } from './rich/ui/RichBlockMenuModel';
+import RichBlockInsertHandle from './rich/ui/RichBlockInsertHandle.vue';
+import RichEditorToolbar from './rich/ui/RichEditorToolbar.vue';
+import type { RichToolbarCommand } from './rich/ui/RichEditorActions';
+import { RichFileLinkCandidateFactory } from './rich/ui/RichFileLinkCandidateFactory';
+import RichLinkPopover from './rich/ui/RichLinkPopover.vue';
+import type { RichLinkCandidate } from './rich/ui/RichLinkPopoverModel';
+import { RichLocalCollaboration } from './rich/ui/RichLocalCollaboration';
+import { LinkTargetPolicy } from './rich/ui/LinkTargetPolicy';
+import { RichDocumentSession, type RichDocumentSessionCallbacks, type RichEditorUiState, type RichLinkRequest } from './rich/ui/RichDocumentSession';
+import RichSelectionToolbar from './rich/ui/RichSelectionToolbar.vue';
+
+const props=withDefaults(defineProps<{
+  modelValue:string;
+  readOnly:boolean;
+  live?:EditorCollaboration|null;
+  filePath?:string;
+  files?:FilesItem[];
+  onNavigate?:(href:string)=>void;
+  onOpenExternal?:(href:string)=>void;
+}>(),{live:null,filePath:'',files:()=>[]});
+const emit=defineEmits<{ 'update:modelValue':[value:string] }>();
+const canvas=ref<HTMLElement>(),pmHost=ref<HTMLElement>();
+const sourceMode=ref(false),sourceValue=ref(props.modelValue),sourceGeneration=ref(0);
+const sourceEditor=ref<{selectRange(from:number,to:number):void}>();
+const activeBinding=shallowRef<EditorCollaboration|null>(null);
+const blockMenuOpen=ref(false),blockMenuPoint=ref({left:8,top:8});
+const contextMenuOpen=ref(false),contextMenuPoint=ref({left:8,top:8});
+const linkOpen=ref(false),linkPosition=ref({left:8,top:8}),pendingImage=ref(false);
+const documentLineEndings=new DocumentLineEndings(),linkTargets=new LinkTargetPolicy();
+let lineEndingInfo:DocumentLineEndingInfo=documentLineEndings.inspect(props.modelValue);
+const linkRequest=ref<RichLinkRequest>({mode:'create',href:'',label:'',left:8,top:8});
+const uiState=ref<RichEditorUiState>({active:{},styleLabel:'Normal text',selectedText:'',selectionBox:null,blockTop:0,canUndo:false,canRedo:false});
+const candidateFactory=new RichFileLinkCandidateFactory();
+const linkCandidates=computed<readonly RichLinkCandidate[]>(()=>candidateFactory.create(props.filePath,props.files));
+let localCollaboration:RichLocalCollaboration|undefined;
+let session:RichDocumentSession|undefined;
+
+function resolveCollaboration():EditorCollaboration{
+  if(props.live){localCollaboration?.destroy();localCollaboration=undefined;return props.live}
+  if(!localCollaboration)localCollaboration=new RichLocalCollaboration(sourceValue.value);
+  return localCollaboration.binding;
+}
+
+function overlayOffset():{left:number;top:number}{
+  const view=session?.editorView,container=canvas.value;
+  if(!view||!container)return{left:0,top:0};
+  const viewBounds=view.dom.getBoundingClientRect(),containerBounds=container.getBoundingClientRect();
+  return{left:viewBounds.left-containerBounds.left,top:viewBounds.top-containerBounds.top};
+}
+
+function locateOverlay(left:number,top:number,width=300):{left:number;top:number}{
+  const offset=overlayOffset(),bounds=canvas.value?.getBoundingClientRect();
+  const maxLeft=Math.max(8,(bounds?.width??width)-width-8);
+  return{left:Math.max(8,Math.min(maxLeft,left+offset.left)),top:Math.max(8,top+offset.top)};
+}
+
+function onUiState(state:RichEditorUiState):void{
+  const offset=overlayOffset();
+  uiState.value={...state,blockTop:state.blockTop+offset.top,selectionBox:state.selectionBox?locateOverlay(state.selectionBox.left-100,state.selectionBox.top,220):null};
+}
+
+function onLinkRequest(request:RichLinkRequest):void{
+  linkRequest.value=request;
+  linkPosition.value=locateOverlay(request.left,request.top,340);
+  linkOpen.value=true;
+  blockMenuOpen.value=false;
+}
+
+function onInsertImage():void{
+  pendingImage.value=true;
+  onLinkRequest({mode:'create',href:'',label:'',left:8,top:8});
+}
+
+function createSession():void{
+  if(!pmHost.value)return;
+  session?.destroy();
+  const binding=resolveCollaboration();
+  activeBinding.value=binding;
+  const callbacks:RichDocumentSessionCallbacks={
+    onChange(source){const value=localCollaboration?.toSource(source)??documentLineEndings.toSource(source,lineEndingInfo);sourceValue.value=value;emit('update:modelValue',value)},
+    onUiState,
+    onOpenBlockMenu(point){blockMenuPoint.value=locateOverlay(point.left,point.top);blockMenuOpen.value=true;linkOpen.value=false},
+    onCloseBlockMenu(){blockMenuOpen.value=false},
+    onLinkRequest,
+    onInsertImage,
+    onEditSourceRange:editSourceRange,
+  };
+  session=new RichDocumentSession(new RichDocumentEngine(new RichMarkdownSchemaFactory().create()),binding,sourceValue.value,props.readOnly,callbacks);
+  session.mount(pmHost.value);
+}
+
+onMounted(createSession);
+watch(()=>props.modelValue,value=>{if(value!==sourceValue.value)lineEndingInfo=documentLineEndings.inspect(value);sourceValue.value=value;if(!props.live)session?.syncExternalSource(localCollaboration?.toEditor(value)??value)});
+watch(()=>props.live,async()=>{await nextTick();sourceGeneration.value+=1;createSession()});
+watch(()=>props.readOnly,value=>session?.setReadOnly(value));
+watch(()=>props.files,()=>undefined);
+onBeforeUnmount(()=>{session?.destroy();localCollaboration?.destroy()});
+
+function executeCommand(command:RichToolbarCommand):void{
+  if(command==='image'){session?.execute(command);return}
+  session?.execute(command);
+  if(command==='link')blockMenuOpen.value=false;
+}
+
+function insertMenuItem(item:RichBlockMenuItem):void{
+  blockMenuOpen.value=false;
+  session?.execute(item.command);
+}
+
+function openBlockMenuAtHandle():void{
+  blockMenuPoint.value=locateOverlay(8,uiState.value.blockTop+28);
+  blockMenuOpen.value=true;
+  linkOpen.value=false;
+}
+
+function handlePointerDown(event:PointerEvent):void{
+  const target=event.target;
+  if(!(target instanceof HTMLElement))return;
+  if(!target.closest('.rich-link-popover'))linkOpen.value=false;
+  if(!target.closest('.rich-block-menu'))blockMenuOpen.value=false;
+  if(!target.closest('.rich-context-menu'))contextMenuOpen.value=false;
+}
+
+function toggleSource():void{
+  session?.flushDeferredSource();
+  sourceMode.value=!sourceMode.value;
+  closePopups();
+  if(sourceMode.value){sourceGeneration.value+=1;void nextTick(()=>sourceEditor.value?.selectRange(0,0))}
+}
+
+function closePopups():void{blockMenuOpen.value=false;linkOpen.value=false;contextMenuOpen.value=false}
+function closeLink():void{linkOpen.value=false;pendingImage.value=false}
+function updateLinkLabel(label:string):void{linkRequest.value={...linkRequest.value,label}}
+
+function editSourceRange(range:RichSourceRange):void{
+  const currentRange=session?.resolveCurrentSourceRange(range)??range;
+  session?.flushDeferredSource();
+  sourceMode.value=true;
+  sourceGeneration.value+=1;
+  closePopups();
+  void nextTick(()=>sourceEditor.value?.selectRange(currentRange.from,currentRange.to));
+}
+
+function openContextMenu(event:MouseEvent):void{
+  const bounds=canvas.value?.getBoundingClientRect();
+  if(!bounds)return;
+  session?.selectAtCoordinates(event.clientX,event.clientY);
+  const width=180,height=124;
+  contextMenuPoint.value={left:Math.max(8,Math.min(event.clientX-bounds.left,bounds.width-width-8)),top:Math.max(8,Math.min(event.clientY-bounds.top,bounds.height-height-8))};
+  contextMenuOpen.value=true;
+  blockMenuOpen.value=false;
+  linkOpen.value=false;
+}
+
+async function runContextCommand(command:'cut'|'copy'|'paste'):Promise<void>{
+  contextMenuOpen.value=false;
+  const editor=session;
+  if(!editor)return;
+  try{
+    if(command==='paste'){
+      const text=await navigator.clipboard?.readText();
+      if(text!==undefined)editor.pasteText(text);
+      return;
+    }
+    const text=editor.selectedPlainText;
+    if(!text)return;
+    if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(text);
+    else document.execCommand('copy');
+    if(command==='cut')editor.deleteSelection();
+  }catch{
+    if(command==='copy')document.execCommand('copy');
+  }
+}
+
+function applyLink(value:{href:string;label:string}):void{
+  if(pendingImage.value)session?.insertImage(value.href,value.label);
+  else session?.applyLink(value.href,value.label);
+  closeLink();
+}
+
+function removeLink():void{session?.removeLink();closeLink()}
+
+function openLinkedTarget(href:string):void{
+  const target=linkTargets.normalize(href);
+  if(!target){closeLink();return}
+  if(linkTargets.isExternal(target))props.onOpenExternal?.(target);
+  else if(!target.startsWith('#'))props.onNavigate?.(target);
+  closeLink();
+}
+
+function addProperty():void{
+  if(props.readOnly||!session)return;
+  const source=session.currentSource;
+  const eol='\n';
+  const match=/^---\n[\s\S]*?\n---(?:\n|$)/.exec(source);
+  let next:string;
+  if(match){const close=match[0].lastIndexOf(`${eol}---`),from=close+eol.length;next=source.slice(0,from)+`property: value${eol}`+source.slice(from)}
+  else next=`---${eol}property: value${eol}---${eol}${source}`;
+  session.replaceSourceText(next);
+  sourceMode.value=true;
+  sourceGeneration.value+=1;
+}
+
+function revealProperties():void{
+  const range=session?.sourceRangeForNodeType('frontMatter');
+  if(range)editSourceRange(range);
+  else{sourceMode.value=true;sourceGeneration.value+=1;closePopups()}
+}
+
+defineExpose({addProperty,revealProperties});
+</script>
+
+<style scoped>
+.rich-markdown-editor{min-width:0;color:var(--editor-text,var(--text-primary));font-family:var(--font-body,-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif)}
+.rich-agent-banner-slot:empty{display:none}.rich-agent-banner-slot{min-height:0}
+.rich-editor-canvas{position:relative;min-width:0;padding:0 0 20px}
+.rich-prose-host{min-height:420px;outline:none}
+.rich-prose-host :deep(.ProseMirror){min-height:420px;outline:none;caret-color:var(--accent-primary-hover,var(--accent-primary));color:var(--editor-text,var(--text-primary));font:400 15.5px/1.65 var(--font-body,-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif);overflow-wrap:anywhere}
+.rich-prose-host :deep(.ProseMirror p){margin:0 0 12px}.rich-prose-host :deep(.ProseMirror h1){margin:30px 0 10px;font-size:30px;line-height:1.25;letter-spacing:-.01em}.rich-prose-host :deep(.ProseMirror h2){margin:28px 0 8px;font-size:23px;line-height:1.3;letter-spacing:-.01em}.rich-prose-host :deep(.ProseMirror h3){margin:22px 0 6px;font-size:18px;line-height:1.35}.rich-prose-host :deep(.ProseMirror h4),.rich-prose-host :deep(.ProseMirror h5),.rich-prose-host :deep(.ProseMirror h6){margin:18px 0 6px;font-size:15px;line-height:1.4}
+.rich-prose-host :deep(.ProseMirror a){color:var(--text-link,var(--accent-primary-hover));text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--text-link,var(--accent-primary-hover)) 40%,transparent);text-underline-offset:3px;cursor:pointer}.rich-prose-host :deep(.ProseMirror code){padding:1px 5px;border:1px solid var(--editor-line,var(--border-default));border-radius:5px;background:var(--bg-surface-alt);font:400 .86em/1.5 var(--font-mono,ui-monospace,monospace)}.rich-prose-host :deep(.ProseMirror pre){overflow:auto;padding:12px 14px;border:1px solid var(--editor-line,var(--border-default));border-radius:9px;background:var(--bg-surface-alt);font:400 13px/1.55 var(--font-mono,ui-monospace,monospace)}
+.rich-prose-host :deep(.ProseMirror blockquote){margin:16px 0;padding:2px 0 2px 16px;border-left:3px solid var(--border-strong,#cbd5e1);color:var(--editor-muted,var(--text-secondary))}.rich-prose-host :deep(.ProseMirror blockquote p){margin:0}.rich-prose-host :deep(.ProseMirror ul),.rich-prose-host :deep(.ProseMirror ol){margin:0 0 12px;padding-left:24px}.rich-prose-host :deep(.ProseMirror li){margin:3px 0}.rich-prose-host :deep(.ProseMirror li::marker){color:var(--editor-dim,var(--text-muted))}.rich-prose-host :deep(.ProseMirror hr){margin:18px 0;border:0;border-top:1px solid var(--editor-line,var(--border-default))}
+.rich-prose-host :deep(.rich-task-item){display:flex;align-items:flex-start;gap:10px;list-style:none;margin:3px 0}.rich-prose-host :deep(.rich-task-checkbox){display:grid;place-items:center;flex:none;width:17px;height:17px;margin-top:4px;padding:0;border:1.5px solid var(--border-strong,#cbd5e1);border-radius:5px;background:var(--bg-page,#fff);color:#fff;font-size:12px;line-height:1;cursor:pointer}.rich-prose-host :deep(.rich-task-checkbox.checked){border-color:var(--editor-accent,var(--accent-primary));background:var(--editor-accent,var(--accent-primary))}.rich-prose-host :deep(.rich-task-item.done .rich-task-content){color:var(--editor-dim,var(--text-muted));text-decoration:line-through;text-decoration-color:var(--border-strong,#cbd5e1)}.rich-prose-host :deep(.rich-task-content){flex:1;min-width:0}.rich-prose-host :deep(.rich-task-content>p){margin:0}
+.rich-prose-host :deep(.rich-table-wrap){position:relative;overflow-x:auto;margin:14px -26px 18px -14px;padding:56px 26px 26px 14px}.rich-prose-host :deep(.rich-table){width:100%;min-width:480px;border:1px solid var(--editor-line,var(--border-default));border-collapse:separate;border-spacing:0;border-radius:10px;background:var(--bg-page,#fff);font-size:14px}.rich-prose-host :deep(.rich-table th),.rich-prose-host :deep(.rich-table td){position:relative;padding:8px 12px;border-right:1px solid var(--editor-line,var(--border-default));border-bottom:1px solid var(--editor-line,var(--border-default));text-align:left;vertical-align:top;outline:none}.rich-prose-host :deep(.rich-table th){background:var(--bg-surface-alt);color:var(--editor-muted,var(--text-secondary));font-size:12px;font-weight:600}.rich-prose-host :deep(.rich-table tr:last-child td){border-bottom:0}.rich-prose-host :deep(.rich-table th:last-child),.rich-prose-host :deep(.rich-table td:last-child){border-right:0}.rich-prose-host :deep(.rich-table tr:first-child th:first-child){border-top-left-radius:9px}.rich-prose-host :deep(.rich-table tr:first-child th:last-child){border-top-right-radius:9px}.rich-prose-host :deep(.rich-table tr:last-child td:first-child){border-bottom-left-radius:9px}.rich-prose-host :deep(.rich-table tr:last-child td:last-child){border-bottom-right-radius:9px}
+.rich-prose-host :deep(.rich-opaque-chip){display:inline-flex;align-items:center;gap:8px;max-width:100%;margin:4px 0;padding:5px 9px;border:1px solid var(--editor-line,var(--border-default));border-radius:9px;background:var(--editor-card,var(--bg-surface));color:var(--editor-muted,var(--text-secondary));font-size:12px}.rich-prose-host :deep(.rich-opaque-chip button){border:0;border-radius:6px;background:transparent;color:var(--editor-accent,var(--accent-primary));font:600 11.5px var(--font-body,inherit);cursor:pointer}.rich-prose-host :deep(.rich-opaque-chip button:hover){background:var(--editor-accent-soft,var(--bg-info))}
+.rich-prose-host :deep(.rich-opaque-card){display:flex;align-items:center;justify-content:space-between;width:100%;padding:10px 12px}.rich-prose-host :deep(.rich-opaque-label){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rich-context-menu{position:absolute;z-index:38;display:grid;min-width:180px;padding:5px;border:1px solid var(--editor-line,var(--border-default));border-radius:10px;background:var(--editor-card,var(--bg-surface));box-shadow:0 1px 2px color-mix(in srgb,var(--editor-text,var(--text-primary)) 6%,transparent),0 16px 40px color-mix(in srgb,var(--editor-text,var(--text-primary)) 14%,transparent);color:var(--editor-text,var(--text-primary));font:500 12.5px var(--font-body,inherit)}.rich-context-menu button{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:7px 9px;border:0;border-radius:7px;background:transparent;color:inherit;text-align:left;cursor:pointer}.rich-context-menu button:hover:not(:disabled){background:var(--editor-accent-soft,var(--bg-info))}.rich-context-menu button:disabled{opacity:.4;cursor:default}.rich-context-menu kbd{color:var(--editor-dim,var(--text-muted));font:10.5px var(--font-mono,monospace)}
+.rich-prose-host :deep(.ProseMirror-focused){outline:none}
+.rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td){background:var(--bg-surface-alt);color:var(--editor-muted,var(--text-secondary));font-size:12px;font-weight:600}
+.rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td:first-child){border-top-left-radius:9px}
+.rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td:last-child){border-top-right-radius:9px}
+@media(max-width:900px){.rich-editor-canvas{padding:0 0 18px}.rich-prose-host :deep(.rich-table-wrap){margin-right:-12px;margin-left:-12px;padding-right:12px;padding-left:12px}}
+@media(max-width:640px){.rich-prose-host :deep(.rich-table-wrap){margin-right:-20px;margin-left:-20px;padding-right:20px;padding-left:20px}}
+</style>

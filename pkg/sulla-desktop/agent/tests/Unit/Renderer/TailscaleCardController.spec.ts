@@ -6,94 +6,85 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { TailscaleCardController } from '@pkg/components/settings/sections/TailscaleCardController';
-import { TAILSCALE_IPC, type TailnetStatus } from '@pkg/shared/tailscale';
+import { TAILSCALE_IPC, type TailnetApprovalState, type TailnetStatus } from '@pkg/shared/tailscale';
 
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: {} }));
 
-const AUTH_URL = 'https://login.tailscale.com/a/synthetic';
-
-const status = (over: Partial<TailnetStatus> = {}): TailnetStatus => ({
+const status = (approvalState: TailnetApprovalState, over: Partial<TailnetStatus> = {}): TailnetStatus => ({
   mode:              'built-in',
-  enabled:           true,
-  backendState:      'NeedsLogin',
-  loggedIn:          false,
+  enabled:           approvalState !== 'signed_out',
+  backendState:      approvalState === 'approved' ? 'Running' : 'NeedsLogin',
+  loggedIn:          approvalState === 'approved',
   authUrl:           null,
   self:              null,
   tailnetName:       null,
   userLogin:         null,
   httpsCertsEnabled: false,
   version:           '1.106.8',
+  approvalState,
   ...over,
 });
-const OFF = status({ mode: 'off', enabled: false, backendState: 'Stopped' });
-const RUNNING = status({ backendState: 'Running', loggedIn: true });
 
-/** Fake main process: answers invokes and can push status-changed events. */
-function setup() {
+function setup(initial: TailnetStatus) {
   let listener: ((event: unknown, next: TailnetStatus) => void) | undefined;
-  const replies: Record<string, () => unknown> = {
-    [TAILSCALE_IPC.status]:     () => OFF,
-    [TAILSCALE_IPC.setEnabled]: () => status(),
-    [TAILSCALE_IPC.login]:      () => ({ authUrl: AUTH_URL }),
-    [TAILSCALE_IPC.logout]:     () => { listener?.({}, OFF) },
+  const replies: Record<string, (...args: unknown[]) => unknown> = {
+    [TAILSCALE_IPC.status]:     () => initial,
+    [TAILSCALE_IPC.setEnabled]: () => status('waiting_for_cloud'),
   };
   const ipc = {
-    invoke:         vi.fn(async(channel: string) => replies[channel]()),
+    invoke:         vi.fn(async(channel: string, ...args: unknown[]) => replies[channel](...args)),
     on:             vi.fn((_channel: string, next: typeof listener) => { listener = next }),
     removeListener: vi.fn(),
   };
-  const openExternal = vi.fn();
-  const card = new TailscaleCardController({
-    ipc: ipc as never, openExternal, writeClipboard: vi.fn(async() => undefined),
-  });
+  const card = new TailscaleCardController({ ipc: ipc as never });
   const push = (next: TailnetStatus) => listener!({}, next);
 
-  return { card, ipc, openExternal, push, replies };
+  return { card, ipc, push, replies };
 }
 
-// Story: C2/C4 sign in and out of Tailscale from inside Sulla (Settings card, mockup frame 06)
-// Asked by: Jonathon, Dec 30, 2026 (ACCEPTANCE-mac-to-mac.md)
-// Protects: signed out -> signing in with a usable link -> connected -> off; failures show as errors
-describe('TailscaleCardController', () => {
-  it('walks signed-out, signing-in with the login link, connected, then off after sign out', async() => {
-    const { card, ipc, openExternal, push } = setup();
+describe('TailscaleCardController built-in Sulla network states', () => {
+  it('renders each cloud-owned approval state without offering an external login flow', async() => {
+    const { card, ipc, push } = setup(status('signed_out'));
 
     await card.mount();
     expect(card.phase).toBe('signed-out');
+    expect(card.statusLabel).toBe('Not signed in');
 
-    await card.signIn();
-    expect(ipc.invoke).toHaveBeenCalledWith(TAILSCALE_IPC.setEnabled, true);
-    expect(card.phase).toBe('signing-in');
-    expect(card.loginUrl).toBe(AUTH_URL);
-    expect(card.loginQrSvg).toContain('<svg');
-    expect(openExternal).toHaveBeenCalledWith(AUTH_URL);
+    await card.turnOn();
+    expect(card.phase).toBe('waiting-for-cloud');
+    expect(card.statusLabel).toBe('Waiting for Cloud');
+    expect(card.status?.mode).toBe('built-in');
+    expect(card.status?.authUrl).toBeNull();
 
-    // A poll without the URL must not drop the pending sign-in.
-    push(status());
-    expect(card.phase).toBe('signing-in');
-    expect(card.loginUrl).toBe(AUTH_URL);
+    push(status('pending_approval'));
+    expect(card.phase).toBe('pending-approval');
+    expect(card.statusLabel).toBe('Waiting for approval');
 
-    push(RUNNING);
+    push(status('approved'));
     expect(card.phase).toBe('connected');
-    expect(card.loginUrl).toBeNull();
+    expect(card.statusLabel).toBe('Connected');
 
-    await card.signOut();
-    expect(ipc.invoke).toHaveBeenCalledWith(TAILSCALE_IPC.logout);
-    expect(card.phase).toBe('off');
-    expect(card.loginUrl).toBeNull();
+    push(status('denied'));
+    expect(card.phase).toBe('denied');
+    push(status('revoked'));
+    expect(card.phase).toBe('revoked');
+    push(status('signed_out'));
+    expect(card.phase).toBe('signed-out');
+    expect(ipc.invoke).not.toHaveBeenCalledWith(TAILSCALE_IPC.login);
   });
 
-  it('shows an error when sign-in fails or the backend stops', async() => {
-    const { card, push, replies } = setup();
+  it('turns the built-in runtime off and exposes an actionable error when enablement fails', async() => {
+    const { card, ipc, replies } = setup(status('signed_out'));
 
     await card.mount();
+    await card.turnOn();
+    expect(ipc.invoke).toHaveBeenLastCalledWith(TAILSCALE_IPC.setEnabled, true);
+    expect(card.phase).toBe('waiting-for-cloud');
+
     replies[TAILSCALE_IPC.setEnabled] = () => { throw new Error('daemon_failed') };
-    await card.signIn();
+    await card.turnOff();
     expect(card.phase).toBe('error');
     expect(card.busy).toBe(false);
-
-    push(RUNNING);
-    push(status({ backendState: 'Stopped' }));
-    expect(card.phase).toBe('error');
+    expect(card.errorMessage).toContain("couldn't connect");
   });
 });

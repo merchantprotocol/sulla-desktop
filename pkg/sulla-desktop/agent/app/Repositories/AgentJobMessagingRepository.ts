@@ -93,17 +93,26 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
     );
   }
 
-  async queueMessage(target: AgentJobTaskTarget, message: string, messageKind: AgentJobMessageKind = 'orchestrator'): Promise<AgentJobMessage> {
-    const id = crypto.randomUUID();
+  async queueMessage(target: AgentJobTaskTarget, message: string, messageKind: AgentJobMessageKind = 'orchestrator', messageId?: string): Promise<AgentJobMessage> {
+    const id = messageId ?? crypto.randomUUID();
     const rows = await this.connection.select<any>(
       `INSERT INTO agent_job_messages (id, job_id, task_index, message, message_kind)
        VALUES ($1, $2, $3, $4, $5)
-       RETURNING *`,
+       ON CONFLICT (id) DO NOTHING RETURNING *`,
       [id, target.jobId, target.taskIndex, message, messageKind],
     );
-    this.telemetryChanged();
+    if (rows[0]) {
+      this.telemetryChanged();
+      return this.rowToMessage(rows[0]);
+    }
 
-    return this.rowToMessage(rows[0]);
+    const existing = await this.connection.select<any>('SELECT * FROM agent_job_messages WHERE id = $1', [id]);
+    const row = existing[0];
+    if (!row || row.job_id !== target.jobId || Number(row.task_index) !== target.taskIndex || row.message !== message ||
+      (row.message_kind ?? 'orchestrator') !== messageKind) {
+      throw new Error(`Job message id "${ id }" is already bound to different content or a different task.`);
+    }
+    return this.rowToMessage(row);
   }
 
   async pendingMessagesForThread(threadId: string): Promise<AgentJobMessage[]> {
@@ -197,6 +206,42 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
     this.telemetryChanged();
 
     return { target, checkin: this.rowToCheckin(rows[0]), blockersChanged: Boolean(rows[0].blockers_changed) };
+  }
+
+  /** Idempotent remote check-in insertion keyed by authenticated peer and checkinId. */
+  async appendRemoteCheckin(jobId: string, taskIndex: number, peerDeviceId: string, checkinId: string, input: {
+    step: string; summary: string; filesTouched?: string[]; blockers?: string[];
+  }): Promise<AgentJobCheckinReceipt | null> {
+    const rows = await this.connection.select<any>(`
+      WITH target AS MATERIALIZED (
+        SELECT j.job_id, j.status AS job_status, j.parent_channel, j.parent_thread_id, j.parent_job_id,
+               task.ordinality - 1 AS task_index, task.value->>'status' AS task_status,
+               task.value->>'threadId' AS thread_id, task.value->>'label' AS label,
+               task.value->>'agentId' AS agent_id, task.value->>'spawnMode' AS spawn_mode
+          FROM agent_jobs j
+          CROSS JOIN LATERAL jsonb_array_elements(j.tasks) WITH ORDINALITY AS task(value, ordinality)
+         WHERE j.job_id = $1 AND task.ordinality - 1 = $2
+      ), previous AS (
+        SELECT blockers FROM agent_job_checkins WHERE job_id = $1 AND task_index = $2 ORDER BY created_at DESC LIMIT 1
+      ), inserted AS (
+        INSERT INTO agent_job_checkins
+          (job_id, task_index, step, summary, files_touched, blockers, remote_peer_device_id, remote_checkin_id)
+        SELECT $1, $2, $5, $6, $7::jsonb, $8::jsonb, $3, $4
+          FROM target
+         WHERE target.job_status IN ('running', 'parked') AND target.task_status IN ('queued', 'running', 'parked')
+        ON CONFLICT (remote_peer_device_id, remote_checkin_id)
+          WHERE remote_peer_device_id IS NOT NULL AND remote_checkin_id IS NOT NULL DO NOTHING
+        RETURNING *
+      )
+      SELECT inserted.*, target.job_status, target.parent_channel, target.parent_thread_id, target.parent_job_id,
+             target.task_index, target.task_status, target.thread_id, target.label, target.agent_id, target.spawn_mode,
+             NOT EXISTS (SELECT 1 FROM previous WHERE previous.blockers = inserted.blockers) AS blockers_changed
+        FROM inserted CROSS JOIN target
+    `, [jobId, taskIndex, peerDeviceId, checkinId, input.step, input.summary,
+      JSON.stringify(input.filesTouched ?? []), JSON.stringify(input.blockers ?? [])]);
+    if (!rows?.[0]) return null;
+    this.telemetryChanged();
+    return { target: this.rowToTarget(rows[0]), checkin: this.rowToCheckin(rows[0]), blockersChanged: Boolean(rows[0].blockers_changed) };
   }
 
   async checkinsForTask(jobId: string, taskIndex: number): Promise<AgentJobCheckin[]> {

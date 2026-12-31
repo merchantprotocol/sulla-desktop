@@ -1,0 +1,849 @@
+{
+  "fixtures": [
+    {
+      "file": "front-matter.md",
+      "about": "YAML front matter with comments, quotes, lists and block scalars",
+      "kind": "markdown",
+      "features": [
+        "front-matter"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "5da3b49a4c546eceeb047960df26f21a014dfd7c00ff0f44d178163b33e08b13",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "The launch checklist covers the whole week.",
+          "word": "whole",
+          "replacement": "entire"
+        },
+        {
+          "type": "toggleBold",
+          "block": "The launch checklist covers the whole week.",
+          "word": "checklist"
+        }
+      ]
+    },
+    {
+      "file": "crlf-basic.md",
+      "about": "CRLF line endings throughout",
+      "kind": "markdown",
+      "features": [
+        "crlf",
+        "atx-heading",
+        "bullet-dash"
+      ],
+      "eol": "crlf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "44a950919c0a239751d05d0b66eb96ccf9f7c09d9d01cbc6f8ee8c7f32982824",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Windows users write files with carriage returns.\r\nThis paragraph wraps onto a second line.",
+          "word": "second",
+          "replacement": "following"
+        },
+        {
+          "type": "toggleBold",
+          "block": "Windows users write files with carriage returns.\r\nThis paragraph wraps onto a second line.",
+          "word": "paragraph"
+        }
+      ]
+    },
+    {
+      "file": "crlf-front-matter-table.md",
+      "about": "CRLF with front matter and a table",
+      "kind": "markdown",
+      "features": [
+        "crlf",
+        "front-matter",
+        "gfm-table"
+      ],
+      "eol": "crlf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "9400eab591238e4b70b4168b995a441c577162183a1b113d4c9fd4da891794b0",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "The report is due on Friday afternoon.",
+          "word": "Friday",
+          "replacement": "Monday"
+        },
+        {
+          "type": "setTableCell",
+          "block": "| Day | Owner |\r\n| --- | ----- |\r\n| Mon | Ana   |\r\n| Fri | Bo    |",
+          "row": 2,
+          "column": 1,
+          "text": "Cy"
+        }
+      ]
+    },
+    {
+      "file": "mixed-line-endings.md",
+      "about": "CRLF and LF lines in one file",
+      "kind": "markdown",
+      "features": [
+        "mixed-eol"
+      ],
+      "eol": "mixed",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "416d03952bb4683254579590665cc80966af5264439cdc50793364eb362b1a30",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "This file mixes line endings on purpose.",
+          "word": "purpose",
+          "replacement": "request"
+        }
+      ]
+    },
+    {
+      "file": "trailing-whitespace.md",
+      "about": "Trailing spaces and tabs, whitespace-only lines, extra blank lines",
+      "kind": "markdown",
+      "features": [
+        "trailing-whitespace"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "ba1de2735f9d174b05822b53cbd3b60349cd816839222fa7e91e2ec74dd92c47",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Clean paragraph between messy ones.",
+          "word": "messy",
+          "replacement": "untidy"
+        },
+        {
+          "type": "toggleBold",
+          "block": "Clean paragraph between messy ones.",
+          "word": "paragraph"
+        }
+      ]
+    },
+    {
+      "file": "no-final-newline.md",
+      "about": "File ends without a newline",
+      "kind": "markdown",
+      "features": [
+        "no-final-newline"
+      ],
+      "eol": "lf",
+      "finalNewline": false,
+      "bom": false,
+      "sha256": "430f1fec3362d22ab6a07a192ba6c9f5c551934c5febd12f0f4259cfa9451eb5",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "The last paragraph has no newline after it.",
+          "word": "newline",
+          "replacement": "break"
+        },
+        {
+          "type": "toggleBold",
+          "block": "The last paragraph has no newline after it.",
+          "word": "paragraph"
+        }
+      ]
+    },
+    {
+      "file": "tabs-and-spaces.md",
+      "about": "Tab and space indentation side by side",
+      "kind": "markdown",
+      "features": [
+        "tabs",
+        "nested-list"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "973e8ff143b923a5b1574c96fd291185b055e09e3d173b920d663b74550d5935",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Indentation must survive a save.",
+          "word": "survive",
+          "replacement": "outlast"
+        }
+      ]
+    },
+    {
+      "file": "headings-setext-atx.md",
+      "about": "Setext and ATX headings, closing hashes",
+      "kind": "markdown",
+      "features": [
+        "setext-heading",
+        "atx-heading"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "c13be2aa7128fb9e054a31519af930dd302efd9649a0482c2609530eceef58cc",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Body text under the underlined headings.",
+          "word": "underlined",
+          "replacement": "styled"
+        }
+      ]
+    },
+    {
+      "file": "bullet-markers.md",
+      "about": "Star, dash and plus bullets",
+      "kind": "markdown",
+      "features": [
+        "bullet-star",
+        "bullet-dash",
+        "bullet-plus"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "4a43f718afbf8d6647191d74ec67bf03f0a84991127acd1e2a5ca867c6705a22",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Three bullet characters appear in this file.",
+          "word": "Three",
+          "replacement": "Several"
+        },
+        {
+          "type": "toggleBold",
+          "block": "Three bullet characters appear in this file.",
+          "word": "bullet"
+        }
+      ]
+    },
+    {
+      "file": "loose-tight-lists.md",
+      "about": "Tight list, loose list, multi-paragraph items",
+      "kind": "markdown",
+      "features": [
+        "loose-list",
+        "tight-list"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "d3bcee3d7b60edb33e0da06705ac5550bd943a0d20d36157bb46acfffe1685e4",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Loose and tight lists are different things.",
+          "word": "different",
+          "replacement": "distinct"
+        }
+      ]
+    },
+    {
+      "file": "nested-lists.md",
+      "about": "Six levels of mixed nested lists",
+      "kind": "markdown",
+      "features": [
+        "nested-list"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "8fe8917d5c61ee4ea27b034ef0bb5ceb6e6a6deedbb0985a786bfa0376f0a82c",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Nesting goes six levels deep here.",
+          "word": "deep",
+          "replacement": "down"
+        }
+      ]
+    },
+    {
+      "file": "ordered-lists.md",
+      "about": "Ordered lists starting at 7, repeated 1s, parenthesis delimiter",
+      "kind": "markdown",
+      "features": [
+        "ordered-list-odd-start"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "d828b7d313cd73a217c73c3e1b7b38144578c1f0fc6f454d341e16abe51b23d8",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Numbering here starts where the author wanted.",
+          "word": "author",
+          "replacement": "writer"
+        }
+      ]
+    },
+    {
+      "file": "table-aligned.md",
+      "about": "Padded table with left, centre and right alignment",
+      "kind": "markdown",
+      "features": [
+        "gfm-table",
+        "table-aligned"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "582348b1ef3cb90a4ea573117b59c3c533e9e959018e1b32b14a56ad3ae48f0c",
+      "edits": [
+        {
+          "type": "setTableCell",
+          "block": "| Item   | Qty | Price |\n|:-------|:---:|------:|\n| Apples |  4  |  1.20 |\n| Pears  | 12  |  3.05 |",
+          "row": 1,
+          "column": 1,
+          "text": "9"
+        },
+        {
+          "type": "replaceWord",
+          "block": "Totals are reviewed every quarter.",
+          "word": "quarter",
+          "replacement": "month"
+        }
+      ]
+    },
+    {
+      "file": "table-unaligned.md",
+      "about": "Unpadded tables with and without outer pipes",
+      "kind": "markdown",
+      "features": [
+        "gfm-table",
+        "table-unaligned"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "887e769b684b952b06f8eddb38f37c73d3ff08ef10bae40a10a1502eee189f30",
+      "edits": [
+        {
+          "type": "setTableCell",
+          "block": "Name|Role|Since\n---|---|---\nAna|Design|2021\nBo|Engineering|2019",
+          "row": 2,
+          "column": 1,
+          "text": "Support"
+        },
+        {
+          "type": "setTableCell",
+          "block": "| a | b |\n|-|-|\n|1|2|",
+          "row": 1,
+          "column": 0,
+          "text": "7"
+        }
+      ]
+    },
+    {
+      "file": "table-escaped-pipes.md",
+      "about": "Escaped pipes and inline code inside table cells",
+      "kind": "markdown",
+      "features": [
+        "gfm-table",
+        "escaped-pipe",
+        "inline-code-in-cell"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "7e25695b11527488d234e886d3d7c6413b48911a9441f828e6e9ffbf7b334714",
+      "edits": [
+        {
+          "type": "setTableCell",
+          "block": "| Pattern | Meaning |\n| ------- | ------- |\n| a \\| b  | either  |\n| `x \\| y` | code    |\n| **bold** and [link](https://example.com) | marks |",
+          "row": 3,
+          "column": 1,
+          "text": "styles"
+        },
+        {
+          "type": "setTableCell",
+          "block": "| Pattern | Meaning |\n| ------- | ------- |\n| a \\| b  | either  |\n| `x \\| y` | code    |\n| **bold** and [link](https://example.com) | marks |",
+          "row": 2,
+          "column": 1,
+          "text": "pipe"
+        }
+      ]
+    },
+    {
+      "file": "table-extremes.md",
+      "about": "One-column and fifty-column tables",
+      "kind": "markdown",
+      "features": [
+        "gfm-table"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "c4c88290970bfcdfda7f38daf1d8c9bb9340ef4daa41636e15f230604ad7c6d1",
+      "edits": [
+        {
+          "type": "setTableCell",
+          "block": "| only |\n| ---- |\n| one  |",
+          "row": 1,
+          "column": 0,
+          "text": "two"
+        },
+        {
+          "type": "setTableCell",
+          "block": "| c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7 | c8 | c9 | c10 | c11 | c12 | c13 | c14 | c15 | c16 | c17 | c18 | c19 | c20 | c21 | c22 | c23 | c24 | c25 | c26 | c27 | c28 | c29 | c30 | c31 | c32 | c33 | c34 | c35 | c36 | c37 | c38 | c39 | c40 | c41 | c42 | c43 | c44 | c45 | c46 | c47 | c48 | c49 |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 49 |",
+          "row": 1,
+          "column": 25,
+          "text": "mid"
+        }
+      ]
+    },
+    {
+      "file": "task-lists.md",
+      "about": "GFM task lists, upper and lower case checks, nesting",
+      "kind": "markdown",
+      "features": [
+        "task-list"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "2f3e8682acd94fd7b9da42a88b3e88b1efb1c54ff09b863b40b2f5f3034fc411",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Open tasks are listed below for review.",
+          "word": "review",
+          "replacement": "triage"
+        },
+        {
+          "type": "toggleBold",
+          "block": "Open tasks are listed below for review.",
+          "word": "tasks"
+        }
+      ]
+    },
+    {
+      "file": "fenced-code.md",
+      "about": "Backtick and tilde fences with info strings, fence inside fence",
+      "kind": "markdown",
+      "features": [
+        "fence-backtick",
+        "fence-tilde",
+        "info-string"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "b1b129471bf2cb140dfdfb4c9d8e8c891c583998d83378c0be0ae56cb01508dc",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Code blocks keep their fences and info strings.",
+          "word": "fences",
+          "replacement": "markers"
+        }
+      ]
+    },
+    {
+      "file": "indented-code.md",
+      "about": "Four-space and tab indented code blocks",
+      "kind": "markdown",
+      "features": [
+        "indented-code"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "7ad693c86f6da1fa8291420f718cd9a268c1fe20d03004eebbb1c784da8dcf61",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Indented code follows this sentence.",
+          "word": "sentence",
+          "replacement": "line"
+        }
+      ]
+    },
+    {
+      "file": "html-blocks.md",
+      "about": "HTML blocks and inline HTML",
+      "kind": "markdown",
+      "features": [
+        "html-block",
+        "inline-html"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "bddbd346337513280a55c45b165200e74001768f02f7669e0e28beadb06db093",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Only this paragraph is ordinary markdown.",
+          "word": "ordinary",
+          "replacement": "plain"
+        },
+        {
+          "type": "toggleBold",
+          "block": "Only this paragraph is ordinary markdown.",
+          "word": "paragraph"
+        }
+      ]
+    },
+    {
+      "file": "html-comments.md",
+      "about": "Block, inline and multi-line comments",
+      "kind": "markdown",
+      "features": [
+        "html-comment"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "818433f06c3349394c752e90b9263fa92704ebe4f6fad6a33424c9eed0d0deac",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Visible text sits between the comments.",
+          "word": "Visible",
+          "replacement": "Readable"
+        }
+      ]
+    },
+    {
+      "file": "reference-links.md",
+      "about": "Reference-style links and definitions, titles in all quote styles",
+      "kind": "markdown",
+      "features": [
+        "reference-link",
+        "reference-definition"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "48febb8c13f4d6d17cb1dcfd8c3b588cfbf9430ab48816478385327e7cd952fa",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Read the [guide][g] and the [API notes][] before [starting].",
+          "word": "before",
+          "replacement": "ahead of"
+        },
+        {
+          "type": "toggleBold",
+          "block": "Read the [guide][g] and the [API notes][] before [starting].",
+          "word": "Read"
+        }
+      ]
+    },
+    {
+      "file": "autolinks.md",
+      "about": "Angle autolinks, bare URLs, inline links with titles",
+      "kind": "markdown",
+      "features": [
+        "autolink"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "2bad3396a3b7651450bf0f8edf52d14b331468c71732922bea545dec7aa1b561",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Contact details are all placeholders.",
+          "word": "placeholders",
+          "replacement": "examples"
+        }
+      ]
+    },
+    {
+      "file": "footnotes.md",
+      "about": "Footnote references and multi-paragraph definitions",
+      "kind": "markdown",
+      "features": [
+        "footnote"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "34dbea8bac5c4e361067b14efabfeaf8e0261a9852483841a76e21b2e3306690",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Claims here are backed by sources.[^1] Some have named notes.[^note]",
+          "word": "sources",
+          "replacement": "evidence"
+        }
+      ]
+    },
+    {
+      "file": "math.md",
+      "about": "Inline and block math with underscores and asterisks",
+      "kind": "markdown",
+      "features": [
+        "math"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "60d416fa48bd99407e01d3ed48317ab71f93a73c100bc6c8416610d6c532e16d",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Energy is $E = mc^2$ and the rest is prose.",
+          "word": "prose",
+          "replacement": "words"
+        }
+      ]
+    },
+    {
+      "file": "wiki-links-emoji.md",
+      "about": "Wiki-links, embeds, emoji shortcodes, callout",
+      "kind": "markdown",
+      "features": [
+        "wiki-link",
+        "emoji-shortcode"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "02f3c58f042e07c7b2892c822fdd53b1927c4b46f68b0810be0fcda2a28b8c91",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "See [[Project Plan]] and [[notes/today|today]] for context.",
+          "word": "context",
+          "replacement": "background"
+        }
+      ]
+    },
+    {
+      "file": "hard-breaks.md",
+      "about": "Hard breaks: two spaces and backslash",
+      "kind": "markdown",
+      "features": [
+        "hard-break-spaces",
+        "hard-break-backslash"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "5f52fc89ed35bd4e627d4af37a825b7ca770512f4b0d4908d0c9d30899ff8cc8",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "The first line ends with two spaces.  \nThe second ends with a backslash.\\\nThe third is plain.",
+          "word": "plain",
+          "replacement": "ordinary"
+        },
+        {
+          "type": "toggleBold",
+          "block": "The first line ends with two spaces.  \nThe second ends with a backslash.\\\nThe third is plain.",
+          "word": "third"
+        }
+      ]
+    },
+    {
+      "file": "escapes.md",
+      "about": "Escaped characters and entities",
+      "kind": "markdown",
+      "features": [
+        "escapes"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "bbc792a93fabd45e6b6ed2691641811e6639b6d98458bfb5672888e5033baac1",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Literal \\*stars\\*, \\_underscores\\_ and \\# signs stay escaped here.",
+          "word": "here",
+          "replacement": "there"
+        }
+      ]
+    },
+    {
+      "file": "unicode-rtl-emoji.md",
+      "about": "nbsp, combining marks, RTL, CJK, emoji sequences, zero-width joiners",
+      "kind": "markdown",
+      "features": [
+        "nbsp",
+        "rtl",
+        "emoji",
+        "unicode"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "6159369ecb007fc0f3b3020bbae58c740bd889c72f342fd3bb9dfaeaf75ab992",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Accents like caf\u00e9, na\u00efve and Z\u00fcrich are kept.",
+          "word": "kept",
+          "replacement": "preserved"
+        },
+        {
+          "type": "toggleBold",
+          "block": "Accents like caf\u00e9, na\u00efve and Z\u00fcrich are kept.",
+          "word": "Accents"
+        }
+      ]
+    },
+    {
+      "file": "long-lines.md",
+      "about": "Very long single-line paragraph, list item and code line",
+      "kind": "markdown",
+      "features": [
+        "long-line"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "acd5a24494e2cab96a378909ce12a18962ec282c35a49d390a9dbaee5b7b640c",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "A short paragraph follows the very long line.",
+          "word": "short",
+          "replacement": "brief"
+        }
+      ]
+    },
+    {
+      "file": "utf8-bom-crlf.md",
+      "about": "UTF-8 BOM and CRLF, as written by Windows Notepad",
+      "kind": "markdown",
+      "features": [
+        "bom",
+        "crlf"
+      ],
+      "eol": "crlf",
+      "finalNewline": true,
+      "bom": true,
+      "sha256": "3063e7512e9d5250d042ac2d659176d14bd026b6a51b3dc3a5b523dae3e59027",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "This file begins with a byte order mark.",
+          "word": "begins",
+          "replacement": "starts"
+        }
+      ]
+    },
+    {
+      "file": "empty.md",
+      "about": "Zero-byte file",
+      "kind": "markdown",
+      "features": [
+        "empty"
+      ],
+      "eol": "none",
+      "finalNewline": false,
+      "bom": false,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "edits": []
+    },
+    {
+      "file": "onboarding.sulla",
+      "about": ".sulla document with front matter, table, task list, comment and wiki-link",
+      "kind": "sulla",
+      "features": [
+        "sulla",
+        "front-matter",
+        "gfm-table",
+        "task-list"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "a3203abba7bf6e53f45f32976c26d290af3970e96db419a66ad80cdbb7550bc6",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "This document records the onboarding steps.",
+          "word": "onboarding",
+          "replacement": "arrival"
+        },
+        {
+          "type": "toggleBold",
+          "block": "This document records the onboarding steps.",
+          "word": "document"
+        },
+        {
+          "type": "setTableCell",
+          "block": "| Step | Done |\n| ---- | ---- |\n| Read | no   |",
+          "row": 1,
+          "column": 1,
+          "text": "ok"
+        }
+      ]
+    },
+    {
+      "file": "meeting.sulla",
+      "about": ".sulla with CRLF and no final newline",
+      "kind": "sulla",
+      "features": [
+        "sulla",
+        "front-matter",
+        "crlf",
+        "no-final-newline"
+      ],
+      "eol": "crlf",
+      "finalNewline": false,
+      "bom": false,
+      "sha256": "3dc0686659845b0857623108cb45f2a9a28e9a9541dcd660cdafdb41dee2a379",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Second paragraph of a CRLF Sulla document.",
+          "word": "Second",
+          "replacement": "Another"
+        }
+      ]
+    },
+    {
+      "file": "plain.txt",
+      "about": "Plain text containing markdown-looking characters",
+      "kind": "text",
+      "features": [
+        "plain-text",
+        "trailing-whitespace"
+      ],
+      "eol": "lf",
+      "finalNewline": true,
+      "bom": false,
+      "sha256": "d276502ad2d1b12e1ec695511d0c5149a91ed87378845c78286d22604690b668",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Remember to water the plants.\n",
+          "word": "plants",
+          "replacement": "garden"
+        }
+      ]
+    },
+    {
+      "file": "plain-crlf.txt",
+      "about": "CRLF plain text without a final newline",
+      "kind": "text",
+      "features": [
+        "plain-text",
+        "crlf",
+        "no-final-newline"
+      ],
+      "eol": "crlf",
+      "finalNewline": false,
+      "bom": false,
+      "sha256": "c197fc0d2d0770c7de9d6b1bbbc00d959543532178a4dcd41594e2d80e379de5",
+      "edits": [
+        {
+          "type": "replaceWord",
+          "block": "Exported from a Windows machine.",
+          "word": "machine",
+          "replacement": "laptop"
+        }
+      ]
+    }
+  ]
+}

@@ -43,6 +43,16 @@ export interface AgentStateRow extends ResultTracking {
  agentId: string | null;
  /** True when this agent definition's live can_call policy permits delegation. */
  canLaunchAgents?: boolean;
+ /** Paired Mac that executes this mirrored task; omitted for jobs local to this Mac. */
+ device?: { id: string; name: string };
+ /** Last known route to the executor Mac. */
+ linkState?: 'direct' | 'cloud' | 'down';
+ /** Current route round-trip time, when supplied by the link status source. */
+ routeRttMs?: number;
+ /** Authoritative receipt returned by the remote stop handler. */
+ stopReceipt?: { durationMs: number; partial: boolean };
+ /** A stop was sent but the remote Mac has not yet returned its receipt. */
+ stopPending?: boolean;
  /** Product Owner stage recorded when this task was delegated. */
  workflowStep?: import('../productOwnerWorkflow').DelegatedWorkflowStep;
  responseModels?: AgentModelStatusValue[];
