@@ -4,11 +4,11 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { AgentGraphState } from '../nodes/Graph';
+import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
 
 type AgentConfig = AgentGraphState['metadata']['agent'];
 
 interface ToolRegistryPort {
-  getSlimPrimaryLLMTools(): Promise<any[]>;
   getToolNamesForCategory(category: string): string[];
   getToolNames(): string[];
   convertToolToLLM(name: string): Promise<any>;
@@ -26,10 +26,13 @@ export class HeartbeatToolResolver {
   async resolve(agentConfig: AgentConfig): Promise<ResolvedHeartbeatTools> {
     const configuredTools = agentConfig?.tools;
     if (!Array.isArray(configuredTools) || configuredTools.length === 0) {
-      const slimTools = await this.toolRegistry.getSlimPrimaryLLMTools();
+      // Empty means no per-agent restriction: use the standard full chat-agent set.
+      const registered = new Set(this.toolRegistry.getToolNames());
+      const allowedToolNames = FULL_AGENT_TOOL_NAMES.filter(name => registered.has(name));
+      const llmTools = await Promise.all(allowedToolNames.map(name => this.toolRegistry.convertToolToLLM(name)));
       return {
-        allowedToolNames: slimTools.map(tool => tool.function.name),
-        llmTools: slimTools,
+        allowedToolNames,
+        llmTools,
       };
     }
 

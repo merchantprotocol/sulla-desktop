@@ -27,7 +27,6 @@ import path from 'node:path';
 import bundle from './builtin-agents.json';
 import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
 import { AgentModelCategoryPolicy } from '../languagemodels/AgentModelCategoryPolicy';
-import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
 
 import type { AgentCostTier, AgentDefinition, AgentModelSlot, AgentRunLocation, ModelPriorityEntry } from '../database/models/AgentDefinitionModel';
 
@@ -152,7 +151,7 @@ export function getBuiltinAgentSpecs(): BuiltinAgentSpec[] {
       costTier:     'low',
       canCall:      [],
     },
-    tools:   [...FULL_AGENT_TOOL_NAMES],
+    tools:   [],
     skills:  [],
     routines: [],
     config:  { type: 'lead', front_door: false },
