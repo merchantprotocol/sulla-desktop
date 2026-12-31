@@ -82,6 +82,7 @@ import { JobLineageRootChatThreadFinder, TabVisibilityResolver, type TabVisibili
 import { AgentTabForegroundPolicy, type AgentTabForegroundOutcome } from '../../services/AgentTabForegroundPolicy';
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
 import { AgentTaskLastStateSnapshot, AgentTaskWorkspaceInspector } from '../../app/Services/AgentTaskOperationalSnapshot';
+import { AgentCliSelfCheckError } from '../../services/AgentContainerCliSelfCheck';
 import { AgentJobTerminalErrorFormatter } from '../../app/Services/AgentJobTerminalErrorFormatter';
 import { ContainerWorkspaceSeedRequest } from '../../services/ContainerWorkspaceSeedRequest';
 import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
@@ -1584,17 +1585,19 @@ export class SpawnAgentWorker extends BaseTool {
         const terminalError = this.terminalErrors.describe(err);
         const output = stoppedResult?.output ?? terminalError.output;
         const stopped = Boolean(stoppedResult) || taskAbortSignal?.aborted === true;
-        await safeFinishDelegation(delegationId, { outcome: 'failed', detail: `${ stopped ? 'stopped' : 'error' }: ${ output }` });
+        // The container's CLI is broken: the task never ran, and its manager can act on it.
+        const failedStatus = AgentCliSelfCheckError.find(err) ? 'blocked' as const : 'error' as const;
+        await safeFinishDelegation(delegationId, { outcome: 'failed', detail: `${ stopped ? 'stopped' : failedStatus }: ${ output }` });
         if (activityJobId) {
           await updateJobTask(activityJobId, index, {
-            status: stopped ? 'stopped' : 'error', threadId, finishedAt: Date.now(),
+            status: stopped ? 'stopped' : failedStatus, threadId, finishedAt: Date.now(),
             ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef, runLocation === 'container') : {}),
           });
           await emitSubAgentExchange(parentChannel, parentThreadId, {
             direction: 'from_agent',
             agentId:        selector || parentChannel,
             label,
-            summary: stopped ? `${ label } was stopped` : `${ label } failed`,
+            summary: stopped ? `${ label } was stopped` : failedStatus === 'blocked' ? `${ label } is blocked` : `${ label } failed`,
             detail: output,
             status: stopped ? 'stopped' : 'failed',
             jobId: activityJobId,
@@ -1604,7 +1607,7 @@ export class SpawnAgentWorker extends BaseTool {
         }
         taskResult = stoppedResult ?? {
           label,
-          status:   'error',
+          status:   failedStatus,
           output,
           threadId,
           errorClass: terminalError.errorClass,

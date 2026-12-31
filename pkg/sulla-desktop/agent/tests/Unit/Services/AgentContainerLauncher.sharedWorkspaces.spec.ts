@@ -362,6 +362,52 @@ describe('resume rules', () => {
   });
 });
 
+describe('startup CLI self-check', () => {
+  const CHECK = 'sulla files/collections {}';
+
+  // Story: every agent, fresh or resumed, proves its sulla CLI works before its first turn, using the env its own commands get
+  // Asked: 2026-12-30 · Source: Jonathon, agent-container CLI fix brief
+  // Catches: a launch path that skips the check; a single-agent container naming its session folder; a shared session losing its own
+  it.each([
+    ['single, fresh', {}, undefined],
+    ['single, resumed', { recoverExistingWorkspace: true }, undefined],
+    ['shared, fresh', { workspace: sharedDecision }, '/run/secrets/sulla-ws/sulla-wss-job1-0.'],
+    ['shared, resumed', { workspace: sharedDecision, pinnedWorkspaceMode: 'shared', recoverExistingWorkspace: true }, '/run/secrets/sulla-ws/sulla-wss-job1-0.'],
+  ])('%s: runs one check with the right session folder', async(_name, extra, sessionDir) => {
+    const guest = fakeGuest();
+    const { dependencies, prep } = deps({ sharedWorkspaces: fakeSharedPort().port });
+    await withHost(async() => {
+      const lifecycle = await createAgentContainerLifecycle(run(extra), dependencies);
+      try {
+        const checks = prep.probes.filter(a => a.join(' ').endsWith(CHECK));
+        expect(checks).toHaveLength(1);
+        const named = [...checks[0], ...(guest.created() ?? [])].filter(a => a.startsWith('SULLA_AGENT_SESSION_DIR='));
+        if (sessionDir) {
+          expect(named).toHaveLength(1);
+          expect(named[0].startsWith(`SULLA_AGENT_SESSION_DIR=${ sessionDir }`)).toBe(true);
+        } else {
+          expect(named).toEqual([]);
+        }
+      } finally { await lifecycle.close() }
+    });
+  });
+
+  it('a failing CLI stops the launch with its error text and stops the container', async() => {
+    const guest = fakeGuest();
+    const { dependencies, prep } = deps();
+    prep.guestExec = async(args: string[]) => {
+      if (args.join(' ').endsWith(CHECK)) throw Object.assign(new Error('exited 77'), { exitCode: 77, stderr: 'No current lease for this tool session' });
+      return { stdout: '', stderr: '' } as any;
+    };
+    await withHost(async() => {
+      await expect(createAgentContainerLifecycle(run(), dependencies)).rejects.toMatchObject({
+        name: 'AgentCliSelfCheckError', message: expect.stringContaining('No current lease for this tool session'),
+      });
+      expect(guest.guestArgs().some(a => a[0] === 'docker' && a[1] === 'stop')).toBe(true);
+    });
+  });
+});
+
 describe('startup orphan secret sweep', () => {
   // Story: Restarting Sulla clears leftover per-agent secrets but never the secret dirs of a running shared workspace
   // Asked: 2026-12-24 · Source: Coding Manager brief, shared-workspaces S2-b/S2-c (sweep excludes ws-* dirs)

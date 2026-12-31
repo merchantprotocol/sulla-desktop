@@ -15,7 +15,9 @@ import { AgentLifecycleLivenessVerifier, ContainerOwnershipReleasePolicy, type L
 import { CapabilityRevocationDetector, CapabilityRevocationStreamObserver } from './CapabilityRevocationDetector';
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
 import { AgentContainerEventStream, GuestDockerEventSource, type AgentContainerGoneDetail } from './AgentContainerEventStream';
-import type { AgentContainerExecTarget } from './AgentContainerExecTarget';
+import { AgentContainerCliSelfCheck } from './AgentContainerCliSelfCheck';
+import { AgentContainerExecArgs, type AgentContainerExecTarget } from './AgentContainerExecTarget';
+import { AgentSessionDirectory } from './AgentSessionDirectory';
 import { agentExecutionReadiness } from './AgentExecutionReadiness';
 import { AgentRuntimeWorkloads } from './AgentRuntimeWorkloads';
 import { BranchWriterBusyError, SharedWorkspaceSessionBusyError } from './workspaces/SharedWorkspaceErrors';
@@ -1581,7 +1583,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
       const mcpUrl = agentContainerRelayUrl(getMCPServerHost().getVmReachableUrl());
       const ref = crypto.randomUUID();
       const configName = `mcp-${ ref }.json`;
-      const target = `${ this.options.secretMountPath ?? '/run/secrets/sulla-agent' }/${ configName }`;
+      const target = `${ this.options.secretMountPath ?? AgentSessionDirectory.DEFAULT }/${ configName }`;
       const payload = JSON.stringify({
         mcpServers: {
           // Claude expands ${VAR} references in MCP headers at process start.
@@ -2267,14 +2269,14 @@ export async function createAgentContainerLifecycle(
     }
     const binds = isSubconsciousWriter
       ? [
-        `${ secretDir }:/run/secrets/sulla-agent:ro`,
+        `${ secretDir }:${ AgentSessionDirectory.DEFAULT }:ro`,
         providerFiles.bindMount,
         ...(antigravityBinDir ? [`${ antigravityBinDir }:${ ANTIGRAVITY_CONTAINER_BIN_DIR }:ro`] : []),
         ...egress.binds,
         ...cliSettings.binds,
       ]
       : [
-        `${ secretDir }:/run/secrets/sulla-agent:ro`,
+        `${ secretDir }:${ AgentSessionDirectory.DEFAULT }:ro`,
         providerFiles.bindMount,
         `${ memorySeedPath }:/opt/sulla-memory-seed:ro`,
         ...(antigravityBinDir ? [`${ antigravityBinDir }:${ ANTIGRAVITY_CONTAINER_BIN_DIR }:ro`] : []),
@@ -2447,6 +2449,12 @@ export async function createAgentContainerLifecycle(
     }
     firstRunTrace('chat', 'agent container started', { provider: run.provider, ...phaseMs, totalMs: Date.now() - launchStartedAt });
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
+    // Every launch, fresh or resumed: an agent whose every tool call would fail never gets a turn.
+    await phase('cliSelfCheck', () => new AgentContainerCliSelfCheck(preparation.guestExec)
+      .run(new AgentContainerExecArgs().dockerExecArgs(binding), [toolSession!.id], launchSignal)).catch(error => {
+      log.warn(`[AgentContainer] ${ containerName } job ${ run.jobId } task ${ run.taskIndex }: ${ (error as Error)?.message ?? String(error) }`);
+      throw error;
+    });
     const abortGraph = (reason: string) => {
       log.warn(`[AgentContainer] ${ containerName } failed: ${ reason }`);
       const graphAbort = run.state.metadata.options?.abort as { abort?: () => void } | undefined;
