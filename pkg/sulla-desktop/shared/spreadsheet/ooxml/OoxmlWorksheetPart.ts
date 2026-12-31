@@ -174,7 +174,8 @@ export class OoxmlWorksheetPart {
         replacement: rows.sort((left, right) => left.rowIndex - right.rowIndex).map(row => row.xml).join(''),
       });
     }
-    const max = this.maximumAddress(finalCells);
+    // Only cell edits can move the used range; merge, freeze and width-only saves keep <dimension> byte-identical.
+    const max = overrides.size ? this.maximumAddress(finalCells) : null;
 
     if (this.dimensionTag && max) {
       const updated = this.setAttribute(this.dimensionTag, 'ref', `${ this.columnName(0) }1:${ this.columnName(max.col) }${ max.row + 1 }`);
