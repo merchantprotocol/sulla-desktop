@@ -53,48 +53,34 @@ export class TailscaleCliResolver {
 
   async resolve(): Promise<TailscaleCliResolution> {
     const { provider } = this.deps;
-    let providerStatus: TailscaleCliProviderStatus | null = null;
-    const allowLegacyFallback = !provider;
-
-    if (provider?.status) {
-      try {
-        // A configured provider that reports no status means the built-in
-        // runtime is unavailable; never fall back to the system node here.
-        providerStatus = await provider.status();
-      } catch {
-        return { cli: null, providerStatus: null };
+    if (provider) {
+      let providerStatus: TailscaleCliProviderStatus | null = null;
+      if (provider.status) {
+        try {
+          providerStatus = await provider.status();
+        } catch {
+          // The injected provider is authoritative. Its outage must not select a
+          // separate system node or a binary from /Applications.
+          return { cli: null, providerStatus: null };
+        }
       }
+
+      if (providerStatus?.mode === 'off') return { cli: null, providerStatus };
+
+      // Use the provider's selected CLI even when it reports system mode. The
+      // provider owns node selection; only the explicit no-provider legacy path
+      // below is allowed to scan machine-wide binaries.
+      const source = providerStatus?.mode === 'system' ? 'system' : 'built-in';
+      const cli = await this.getValidatedCli(() => provider.cli());
+      return { cli: cli ? { ...cli, source } : null, providerStatus };
     }
 
-    if (providerStatus?.mode === 'built-in') {
-      return { cli: await this.resolveBuiltInCli(), providerStatus };
-    }
-    if (providerStatus?.mode === 'system') {
-      return { cli: await this.resolveSystemCli(), providerStatus };
-    }
-    if (providerStatus?.mode === 'off') {
-      return { cli: null, providerStatus };
-    }
-    if (!allowLegacyFallback) {
-      return { cli: await this.resolveBuiltInCli(), providerStatus };
-    }
-
-    const builtInCli = await this.resolveBuiltInCli();
-    return {
-      cli: builtInCli ?? await this.resolveSystemCli(),
-      providerStatus,
-    };
+    return { cli: await this.resolveSystemCli(), providerStatus: null };
   }
 
   agentFor(url: string): Promise<Agent | null> {
     if (!this.deps.provider?.agentFor) return Promise.resolve(null);
     return this.deps.provider.agentFor(url);
-  }
-
-  private async resolveBuiltInCli(): Promise<ResolvedTailscaleCli | null> {
-    const provider = this.deps.provider;
-    const cli = await this.getValidatedCli(provider ? () => provider.cli() : undefined);
-    return cli ? { ...cli, source: 'built-in' } : null;
   }
 
   private async resolveSystemCli(): Promise<ResolvedTailscaleCli | null> {
