@@ -11,7 +11,7 @@
       <div class="title"><span class="file-glyph" v-html="fileIcon(item.mime)" /><b>{{ name }}</b><span v-if="viewVersion" class="pill idle" :title="viewVersion.id">{{ viewVersionLabel }}</span></div>
       <div class="top-actions">
         <button class="btn ghost ico" type="button" title="Back to files" @click="emit('close')"><span class="bi" v-html="icons.previous" /></button>
-        <button v-if="viewVersion || editorRoutes.supports(item.path)" class="btn" type="button" @click="emit('open')">Open</button>
+        <button v-if="viewVersion || supportsDocumentEditor(item.path) || SpreadsheetFileType.formatForPath(item.path)" class="btn" type="button" @click="emit('open')">Open</button>
         <button class="btn" type="button" v-bind="downloadAttributes" @click="download"><span class="bi" v-html="icons.download" /> Download</button>
         <button v-if="activeLink" class="btn" type="button" @click="copyLink"><span class="bi" v-html="icons.link" /> {{ copied ? 'Copied' : 'Copy link' }}</button>
         <button v-if="trashItem" class="btn" type="button" :disabled="busy" @click="restoreTrash">Restore from Trash</button><button v-if="canCheckout && !item.checkout" class="btn" type="button" :disabled="busy" @click="checkout">Check out</button><button v-if="canPublish && hasPendingDraft" class="btn" type="button" :disabled="busy" @click="publishCurrent">Publish current</button><button class="btn primary" type="button" :disabled="!dataSource.capabilities.publicLinks" @click="emit('share')"><span class="bi" v-html="icons.share" /> Share</button>
@@ -133,14 +133,14 @@ import { computed, onMounted, reactive, ref, watch } from 'vue';
 
 import { FileDetailPreviewRouter } from './FileDetailPreviewRouter';
 import { FileDownloadAction } from './FileDownloadAction';
-import { FilesEditorRouteRegistry } from './FilesEditorRouteRegistry';
+import { supportsDocumentEditor } from './editor/editorTypes';
+import { SpreadsheetFileType } from './SpreadsheetFileType';
 import { filesItemHasActiveProtection } from './types';
 import { renderMarkdown } from '../chat/messages/markdown';
 
 import type { FilesDataSource, FilesDetail, FilesItem, FilesRetentionPolicy, FilesSnapshot, FilesTrashFile, FilesVersion, ShareActivity, ShareLink } from './types';
 
 const props = defineProps<{ item:FilesItem; trashItem?:FilesTrashFile; dataSource:FilesDataSource; collection:FilesSnapshot['collection']; initialTab?:'Details' | 'Versions'; viewVersion?:FilesVersion }>();
-const editorRoutes = new FilesEditorRouteRegistry();
 const emit = defineEmits<{ close:[]; open:[]; share:[]; restored:[]; 'trash-outcome':[message:string]; 'open-linked':[fileId:string, path:string] }>();
 const item = reactive<FilesItem>({ ...props.item });
 const trashItem = ref<FilesTrashFile | undefined>(props.trashItem);

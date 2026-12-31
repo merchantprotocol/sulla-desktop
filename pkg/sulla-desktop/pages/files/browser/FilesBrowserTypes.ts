@@ -37,7 +37,8 @@ export interface DragSnapshotRequest { sourceIdentity:string; generation:number;
 
 export interface CloudFilesCollection { collectionId:string; bytes:number; updatedAt:string }
 
-export interface FilesNamePrompt { title: string; label: string; confirm: string; value: string; allowEmpty: boolean; spreadsheet?:boolean; format?:'csv' | 'xlsx'; resolve: (value:string | null) => void }
+export interface FilesNamePrompt { title: string; label: string; confirm: string; value: string; allowEmpty: boolean; resolve: (value:string | null) => void }
+export type FilesNamePromptState = FilesNamePrompt & { spreadsheet?:true; format?:'csv' | 'xlsx' };
 
 export interface FilesShareTarget { id:string; name:string; folder:boolean; path:string; collectionId:string; orgId?:string; ownerUserId?:string; assetKind?:'file' | 'capture' | 'artifact' }
 

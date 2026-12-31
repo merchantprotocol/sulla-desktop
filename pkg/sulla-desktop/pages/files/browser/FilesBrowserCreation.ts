@@ -5,12 +5,13 @@
 
 import { nextTick, ref } from 'vue';
 
-import { FilesEditorRouteRegistry } from '../FilesEditorRouteRegistry';
+import { supportsDocumentEditor } from '../editor/editorTypes';
+import { SpreadsheetFileType } from '../SpreadsheetFileType';
 import { FilesDropTargets } from './FilesDropTargets';
 import { FilesNameRules } from './FilesNameRules';
 
 import type { FilesBrowserController } from './FilesBrowserController';
-import type { FilesMenuPoint, FilesNamePrompt } from './FilesBrowserTypes';
+import type { FilesMenuPoint, FilesNamePromptState } from './FilesBrowserTypes';
 
 /** The New menu, the name dialog and creating folders and files in the open (or a given) folder. */
 export class FilesBrowserCreation {
@@ -18,15 +19,15 @@ export class FilesBrowserCreation {
     { label: 'Sulla Document', name: 'Untitled.sulla' },
     { label: 'Markdown file', name: 'Untitled.md' },
     { label: 'Text file', name: 'Untitled.txt' },
-    { label: 'Spreadsheet', name: 'Untitled spreadsheet' },
+    { label: 'Spreadsheet (CSV)', name: 'Untitled.csv' },
+    { label: 'Spreadsheet (CSV/Excel)…', name: 'Untitled spreadsheet' },
     { label: 'Other file…', name: 'untitled' },
   ];
 
   /** Electron has no window.prompt (it returns null at once), so names are asked for in this dialog. */
-  readonly namePrompt = ref<FilesNamePrompt | null>(null);
+  readonly namePrompt = ref<FilesNamePromptState | null>(null);
   readonly nameDialog = ref<HTMLDialogElement | null>(null);
   readonly nameInput = ref<HTMLInputElement | null>(null);
-  readonly editorRoutes = new FilesEditorRouteRegistry();
   readonly newMenu = ref<FilesMenuPoint | null>(null);
   readonly newMenuButton = ref<HTMLButtonElement | null>(null);
   readonly newActionMenu = ref<HTMLElement | null>(null);
@@ -75,7 +76,7 @@ export class FilesBrowserCreation {
     const path = FilesDropTargets.joinPath(folder, name);
     const created = await this.browser.refresher.runMutation(() => state.props.dataSource.createFile!(path));
     // Like Google Drive: a new document opens straight into the editor.
-    const file = created && this.editorRoutes.supports(path) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
+    const file = created && (supportsDocumentEditor(path) || SpreadsheetFileType.formatForPath(path)) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
 
     if (file) state.emit('open-editor', file, state.snapshot.value?.collection.id);
   };
@@ -100,7 +101,7 @@ export class FilesBrowserCreation {
     if (!FilesNameRules.isSingleSegment(name)) { state.operationError.value = FilesNameRules.FILE_INVALID; return }
     const path = FilesDropTargets.joinPath(folder, `${name}.${prompt.format}`);
     const created = await this.browser.refresher.runMutation(() => source.createFile!(path));
-    const file = created && this.editorRoutes.supports(path) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
+    const file = created && SpreadsheetFileType.formatForPath(path) ? this.browser.location.activeFiles.value.find(item => item.path === path) : undefined;
     if (file) state.emit('open-editor', file, state.snapshot.value?.collection.id);
   };
 

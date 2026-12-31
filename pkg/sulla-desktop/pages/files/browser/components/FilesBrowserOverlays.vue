@@ -17,7 +17,7 @@
         <iframe v-else-if="quickLookUrl && quickLookEntry.mime === 'application/pdf'" :src="quickLookUrl" :title="quickLookEntry.name" sandbox="" />
         <div v-else class="quick-look-fallback"><span class="fi" :class="quickLookEntry.kindClass" v-html="quickLookEntry.icon" /><p v-if="quickLookError" role="alert">Preview could not load: {{ quickLookError }}</p><p v-else>Preview isn’t available for this item.</p></div>
         <footer><b>{{ quickLookEntry.name }}</b><span>{{ formatBytes(quickLookEntry.size) }} · {{ formatDate(quickLookEntry.updatedAt, true) }}</span></footer>
-        <button v-if="editorRoutes.supports(quickLookEntry.path)" class="btn sm quick-look-open" type="button" @click="openQuickLookSelection">Open</button>
+        <button v-if="supportsDocumentEditor(quickLookEntry.path) || SpreadsheetFileType.formatForPath(quickLookEntry.path)" class="btn sm quick-look-open" type="button" @click="openQuickLookSelection">Open</button>
       </div>
       <button class="quick-look-nav next" type="button" aria-label="Next item" :disabled="quickLookIndex >= quickLookEntries.length - 1" @click="stepQuickLook(1)">›</button>
     </div>
@@ -103,11 +103,11 @@
 import { computed } from 'vue';
 
 import ShareSheet from '../../ShareSheet.vue';
-import { FilesEditorRouteRegistry } from '../../FilesEditorRouteRegistry';
+import { supportsDocumentEditor } from '../../editor/editorTypes';
+import { SpreadsheetFileType } from '../../SpreadsheetFileType';
 import { injectFilesBrowser } from '../useFilesBrowser';
 
 const browser = injectFilesBrowser();
-const editorRoutes = new FilesEditorRouteRegistry();
 const { icons } = browser;
 const dataSource = computed(() => browser.props.dataSource);
 const { busy, shareTarget } = browser.state;
