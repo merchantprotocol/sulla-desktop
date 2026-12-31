@@ -43,6 +43,7 @@ export class LoopbackMacLink implements MacLink {
   private attach(other: LoopbackMacLink): void {
     const peer: LinkPeer = {
       deviceId: other.deviceId, name: other.name, platform: 'darwin', keyFingerprint: `fp-${ other.deviceId }`,
+      trustSource: 'code', grants: { inbound: true, outbound: true },
       tailnetLogin: 'owner@example.com', pairedAt: Date.now(), online: true, route: 'direct', lastSeenAt: Date.now(),
     };
     this.remotes.set(other.deviceId, { link: other, peer });

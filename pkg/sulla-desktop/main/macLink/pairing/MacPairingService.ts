@@ -20,12 +20,15 @@ import type { TailnetProvider } from './TailnetProvider';
 import type { TailnetProviderStatus } from './TailnetProvider';
 import { MacLinkTailnetForward } from './MacLinkTailnetForward';
 import { TailnetSocketAgent } from '../link/TailnetSocketAgent';
+import { PeerKeyFingerprint } from './PeerKeyFingerprint';
 
 export interface PeerView {
   deviceId: string;
   name: string;
   platform: 'darwin' | 'win32' | 'linux';
   pairedAt: number;
+  trustSource: PairedPeerRecord['trustSource'];
+  grants: PairedPeerRecord['grants'];
   online: boolean;
   route: LinkRoute;
   lastSeenAt: number;
@@ -94,6 +97,7 @@ export class MacPairingService {
     private readonly hostName: () => string = os.hostname,
     private readonly platform: NodeJS.Platform = process.platform,
     tailnetForward?: MacLinkTailnetForward,
+    private readonly fingerprints: PeerKeyFingerprint = new PeerKeyFingerprint(),
   ) {
     this.tailnetForward = tailnetForward ?? new MacLinkTailnetForward(tailnet);
   }
@@ -492,6 +496,8 @@ export class MacPairingService {
       name: record.name,
       platform: record.platform,
       pairedAt: record.pairedAt,
+      trustSource: record.trustSource,
+      grants: { ...record.grants },
       online: live?.online ?? false,
       route: live?.route ?? 'offline',
       lastSeenAt: live?.lastSeenAt ?? 0,
@@ -500,16 +506,17 @@ export class MacPairingService {
   }
 
   private record(peer: PairRequest | PairResponse, tailnetLogin: string | null, epoch?: string, addresses?: string[], pairingRoute: 'tailnet' | 'lan' = 'lan'): PairedPeerRecord {
-    const key = Buffer.from(peer.publicKey, 'base64');
     return {
       deviceId: peer.deviceId,
       name: this.cleanName(peer.name),
       platform: peer.platform,
       publicKey: peer.publicKey,
-      keyFingerprint: crypto.createHash('sha256').update(key).digest('hex'),
+      keyFingerprint: this.fingerprints.compute(peer.publicKey),
       tailnetLogin: tailnetLogin?.trim().toLowerCase() ?? null,
       pairingRoute,
       dnsName: peer.dnsName.trim().toLowerCase().replace(/\.$/, ''),
+      trustSource: 'code',
+      grants: { inbound: true, outbound: true },
       httpsPort: peer.httpsPort,
       addresses: this.normalizeAddresses(addresses ?? peer.addresses),
       pairedAt: Date.now(),
