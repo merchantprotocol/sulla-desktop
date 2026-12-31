@@ -8,6 +8,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { SullaNetdControlClient, type SullaNetdState } from './SullaNetdControlClient';
+import { allowlistedDaemonEnv } from './TailscaleProcess';
 
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 
@@ -116,7 +117,7 @@ export class SullaNetdProcess {
     const child = this.spawn(binaryPath, ['-config', this.configPath], {
       stdio: 'ignore',
       windowsHide: true,
-      env: { ...process.env },
+      env: allowlistedDaemonEnv(),
     });
     this.child = child;
     child.once('exit', () => {

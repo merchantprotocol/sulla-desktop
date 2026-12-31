@@ -25,6 +25,18 @@ export interface CommandExecutor {
 
 export type ExecFileCall = typeof nodeExecFile;
 
+const DAEMON_ENV_ALLOWLIST = ['HOME', 'USER', 'LOGNAME', 'TMPDIR', 'PATH', 'TS_PANIC_IF_HIT_MAIN_CONTROL'] as const;
+
+/** Builds a minimal non-secret environment for bundled network child daemons. */
+export function allowlistedDaemonEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const environment: NodeJS.ProcessEnv = {};
+  for (const name of DAEMON_ENV_ALLOWLIST) {
+    const value = process.env[name];
+    if (value !== undefined) environment[name] = value;
+  }
+  return { ...environment, ...extra };
+}
+
 /** Executes a command without a shell and caps both runtime and captured output. */
 export class NodeCommandExecutor implements CommandExecutor {
   constructor(private readonly execFile: ExecFileCall = nodeExecFile) {}
@@ -343,11 +355,10 @@ export class BuiltInTailscaled {
   }
 
   private childEnvironment(): NodeJS.ProcessEnv {
-    return {
-      ...process.env,
+    return allowlistedDaemonEnv({
       TS_LOGS_DIR: this.logsDirectory,
       TS_NO_LOGS_NO_SUPPORT: 'true',
-    };
+    });
   }
 
   private readProcessCommand(pid: number): Promise<string | null> {
