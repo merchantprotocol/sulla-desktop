@@ -1008,7 +1008,8 @@ function onGridWheel(event:WheelEvent):void {
 
 .spreadsheet-database-overlay {
   position:absolute;
-  z-index:6;
+  /* Univer sets an inline z-index of 8 on its canvas layer; the typed table must paint and take clicks above it, below the Univer header (20) and menus (30+). */
+  z-index:12;
   inset:0;
   overflow:hidden;
   background:var(--bg-surface);
