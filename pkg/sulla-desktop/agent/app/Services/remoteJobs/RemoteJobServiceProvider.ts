@@ -14,8 +14,7 @@ import { RemoteCompletionForwarder } from './RemoteCompletionForwarder';
 import { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
 import { RemoteJobExecutor } from './RemoteJobExecutor';
 import { RemoteJobExecutorRepository, type RemoteJobExecutorRepositoryPort } from './RemoteJobExecutorRepository';
-import { RemoteJobInbox } from './RemoteJobInbox';
-import { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
+import type { RemoteJobInboxProcessor } from './RemoteJobInboxProcessor';
 import { RemoteJobPeerLifecycleObserver } from './RemoteJobPeerLifecycleObserver';
 import { RemoteJobStateForwarder } from './RemoteJobStateForwarder';
 import { RemoteJobStopHandler } from './RemoteJobStopHandler';
@@ -26,6 +25,7 @@ export interface RemoteJobServiceDependencies {
   jobs: Pick<AgentJobService, 'createJob' | 'getJob' | 'stopJobTask' | 'stopJobCascade' | 'markTaskCompletionDelivered'>;
   links?: Pick<AgentJobRemoteLinkRepository, 'create' | 'findByRequest' | 'findByLocalTask' | 'listForPeer' | 'setLinkState'>;
   executorRepository?: RemoteJobExecutorRepositoryPort;
+  processor: RemoteJobInboxProcessor;
   states: Pick<AgentStateService, 'onJobChange'>;
   wrapUp: Pick<JobWrapUpService, 'request'>;
   delivery: Pick<JobCompletionDelivery, 'registerRemoteParentRouter'>;
@@ -37,14 +37,13 @@ export interface RemoteJobServiceDependencies {
   now?: () => number;
 }
 
-/** Production composition root for the executor inbox, state/check-in/completion forwards and revoke stops. */
+/** Executor-side composition root attached to the single shared jobs inbox/processor. */
 export class RemoteJobServiceProvider {
   readonly links: Pick<AgentJobRemoteLinkRepository, 'create' | 'findByRequest' | 'findByLocalTask' | 'listForPeer' | 'setLinkState'>;
   readonly sender: RemoteJobEnvelopeSender;
   readonly executor: RemoteJobExecutor;
   readonly remoteCompletions: RemoteParentCompletionRouter;
   private readonly processor: RemoteJobInboxProcessor;
-  private readonly inbox: RemoteJobInbox;
   private readonly states: RemoteJobStateForwarder;
   private readonly peers: RemoteJobPeerLifecycleObserver;
   private readonly link: MacLink | (() => MacLink);
@@ -59,6 +58,7 @@ export class RemoteJobServiceProvider {
     this.links = dependencies.links ?? new AgentJobRemoteLinkRepository();
     const executorRepository = dependencies.executorRepository ?? new RemoteJobExecutorRepository();
     this.executorRepository = executorRepository;
+    this.processor = dependencies.processor;
     this.sender = new RemoteJobEnvelopeSender(link);
     const stops = new RemoteJobStopHandler(
       dependencies.jobs,
@@ -87,8 +87,6 @@ export class RemoteJobServiceProvider {
       markTaskCompletionDelivered: (jobId, taskIndex) => dependencies.jobs.markTaskCompletionDelivered(jobId, taskIndex),
     }, undefined, now);
     this.remoteCompletions = new RemoteParentCompletionRouter(completionForwarder);
-    this.processor = new RemoteJobInboxProcessor();
-    this.inbox = new RemoteJobInbox(undefined, link, now);
     this.states = new RemoteJobStateForwarder(this.links, this.sender, undefined, now);
     this.peers = new RemoteJobPeerLifecycleObserver(this.links, stops, link);
   }
@@ -106,14 +104,11 @@ export class RemoteJobServiceProvider {
     this.executor.start(this.processor);
     this.states.start(this.dependencies.states);
     this.peers.start();
-    this.inbox.start(this.processor);
     this.started = true;
   }
 
   stop(): void {
     if (!this.started) return;
-    this.inbox.stop();
-    this.processor.stop();
     this.executor.stop();
     this.states.stop();
     this.peers.stop();
