@@ -112,7 +112,11 @@ export interface AgentJobTask extends ResultTracking {
   modelDecision?: import('../../languagemodels/modelPrecedence').ModelDecision;
   /** Route-independent exact override marker, including Grok's approved subscription identity. */
   modelOverride?: { provider: string; model: string; connections?: Record<string, string> };
-  runLocation?: 'vm' | 'container';
+  runLocation?: 'vm' | 'container' | 'remote';
+  /** Durable mirror marker. Remote tasks are never claimed by local runner recovery. */
+  remote?: { deviceId: string; requestId: string; remoteJobId?: string; remoteTaskIndex?: number; runLocation?: 'vm' | 'container' };
+  lifecycleStatus?: string;
+  stateReason?: string;
   /** Per-launch "Run sandboxed" override; undefined defers to the agent definition. */
   sandboxed?: boolean;
   /** Per-launch shared-workspace repo (canonical owner/name). */
@@ -186,6 +190,8 @@ export interface AgentJobTask extends ResultTracking {
   /** Set once a no_progress_park raised its one manager blocker; cleared when fresh input resumes the task. */
   noProgressBlockerPostedAt?: number;
   wakeAt?: number;
+  /** Last executor heartbeat/progress time, including remote ephemeral ticks. */
+  lastActivityAt?: number;
   /** Monotonic execution generation; legacy tasks are generation 1. */
   generation?: number;
   /** Number of manager-requested reopen claims. */
