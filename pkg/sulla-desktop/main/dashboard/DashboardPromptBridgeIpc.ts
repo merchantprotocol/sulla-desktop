@@ -11,6 +11,8 @@ import type { DashboardPromptBridgeGuard, DashboardPromptBridgeHostContext } fro
 export interface DashboardPromptBridgeIpcDependencies {
   /** True when the sender belongs to a trusted Desktop app window or isolated tab view. */
   isAppWindow(sender: WebContents): boolean;
+  /** True when the sender is an agent-owned Files surface hidden from the user. */
+  isHiddenSurface?(sender: WebContents): boolean;
   /** Resolve the owning shell BrowserWindow for either a tab WebContentsView or the shell itself. */
   resolveOwnerWindow(sender: WebContents): BrowserWindow | null;
   /** Attach a listener to all existing and future WebContents. */
@@ -53,6 +55,10 @@ export class DashboardPromptBridgeIpc implements IpcController {
     this.ipc.handle(
       'dashboard-action:send-prompt',
       (event: IpcMainInvokeEvent, payload: unknown, rawHostContext?: unknown): DashboardPromptBridgeResponse => {
+        if (this.isHiddenSurface(event.sender)) {
+          this.logWarning('[DashboardPromptBridgeIpc] dashboard-action:send-prompt rejected: hidden-surface');
+          return { ok: false, reason: 'hidden-surface' };
+        }
         if (!this.isTrustedAppSender(event)) {
           this.logWarning('[DashboardPromptBridgeIpc] dashboard-action:send-prompt rejected: untrusted-sender');
           return { ok: false, reason: 'untrusted-sender' };
@@ -109,9 +115,13 @@ export class DashboardPromptBridgeIpc implements IpcController {
 
   private isTrustedAppSender(event: IpcMainInvokeEvent): boolean {
     const sender = event?.sender;
-    if (!sender || !this.deps.isAppWindow(sender)) return false;
+    if (!sender || this.isHiddenSurface(sender) || !this.deps.isAppWindow(sender)) return false;
     if (event.senderFrame !== sender.mainFrame) return false;
     const frameUrl = event.senderFrame?.url || '';
     return /^(app:|file:)/i.test(frameUrl);
+  }
+
+  private isHiddenSurface(sender: WebContents): boolean {
+    return this.deps.isHiddenSurface?.(sender) === true;
   }
 }

@@ -64,6 +64,7 @@ import { listDockerLinks } from '@pkg/main/dockerLinks';
 import Logging from '@pkg/utils/logging';
 import { safeSend } from '@pkg/utils/safeSend';
 import { ConversationHistoryReader } from '@pkg/agent/services/ConversationHistoryReader';
+import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
 import type { IpcMainRegistrar, IpcRegistrar } from './IpcController';
 
@@ -187,6 +188,7 @@ export class MainIpcControllersProvider {
     const dashboardPromptBridgeGuard = new DashboardPromptBridgeGuard();
     this.dashboardPromptBridge = new DashboardPromptBridgeIpc(raw, dashboardPromptBridgeGuard, {
       isAppWindow:        sender => !!agentWindowFromSender(sender),
+      isHiddenSurface:    sender => InternalTabViewManager.getInstance().isAgentFilesSurface(sender),
       resolveOwnerWindow: sender => agentWindowFromSender(sender),
       attachWebContents:  attach => {
         for (const wc of webContents.getAllWebContents()) attach(wc);
