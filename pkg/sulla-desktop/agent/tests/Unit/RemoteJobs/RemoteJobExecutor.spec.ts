@@ -197,6 +197,25 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
     expect(stored.get('exec-1').tasks[0].agentId).toBe('sulla-desktop');
   });
 
+  // Story: The iMac never starts a second Heartbeat for a paired Mac
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC8
+  // Catches: the default-agent fallback also letting a named Heartbeat through
+  it('still refuses a named Heartbeat when the default agent has no stored definition', async() => {
+    await boot(undefined, async slug => slug === 'sulla-desktop' ? null : { slug, enabled: true, status: 'production' });
+    await deliver(parent, 'job.spawn', {
+      v: 1,
+      requestId: 'req-heartbeat',
+      parent: { deviceId: 'P', jobId: 'parent-job', taskIndex: 0, threadId: 'thread-p', depth: 0 },
+      task: { taskIndex: 0, prompt: 'synthetic task', agentId: 'heartbeat' },
+    }, { id: 'spawn-P-req-heartbeat' });
+    await drained();
+
+    await vi.waitFor(() => expect(replies('job.rejected')).toHaveLength(1));
+    expect(replies('job.rejected')[0].body).toMatchObject({ requestId: 'req-heartbeat', code: 'heartbeat_singleton' });
+    expect(launched).toEqual([]);
+    expect(stored.size).toBe(0);
+  });
+
   // Story: A stop pressed before the iMac has accepted the job is still honoured
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC11
   // Catches: a late spawn starting an agent Jonathon already stopped
