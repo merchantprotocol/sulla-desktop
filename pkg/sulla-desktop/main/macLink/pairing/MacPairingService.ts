@@ -129,6 +129,11 @@ export class MacPairingService {
     await this.reconcileMacLinkListener();
   }
 
+  /** Reconciles Serve and listener state after the selected tailnet changes. */
+  refreshTailnetState(): Promise<void> {
+    return this.reconcileMacLinkListener();
+  }
+
   private async reconcileMacLinkListener(): Promise<void> {
     const hasActivePairing = this.auth.hasActiveMacPairing();
     const hasPairedPeer = this.directory.list().some(peer => peer.revokedAt === undefined);

@@ -5,6 +5,8 @@
 
 import net from 'node:net';
 import type { Agent } from 'node:http';
+import type { TailnetPeer as SullaTailnetPeer, TailnetStatus as SullaTailnetStatus } from '@pkg/shared/tailscale';
+import type { TailnetRouteProvider } from '../link/TailnetAgentRegistry';
 
 import type { TailscaleServeService } from '../../remoteWeb/TailscaleServeService';
 
@@ -38,33 +40,30 @@ export interface TailnetProvider {
 }
 
 export interface SullaTailscaleApi {
-  status(): Promise<Record<string, any>>;
-  peers(): Promise<Array<Record<string, any>>>;
+  status(): Promise<SullaTailnetStatus>;
+  peers(): Promise<SullaTailnetPeer[]>;
   dial(host: string, port: number, options?: { timeoutMs?: number }): Promise<net.Socket>;
-  agentFor(url: string): Agent;
-  dispatcherFor?(url: string): unknown;
+  agentFor(url: string): Promise<Agent>;
 }
 
-/** Adapter for the v1.4 userspace API; Epic C registers SullaTailscale.instance() at startup. */
-export class SullaTailscaleProvider implements TailnetProvider {
-  constructor(private readonly api: SullaTailscaleApi) {}
+/** Adapter for Sulla's selected built-in/system node; each operation resolves the live facade. */
+export class SullaTailscaleProvider implements TailnetProvider, TailnetRouteProvider {
+  constructor(private readonly resolveApi: () => SullaTailscaleApi) {}
 
   async status(): Promise<TailnetProviderStatus> {
     try {
-      const status = await this.api.status();
-      const mode = status.mode === 'system' || status.mode === 'built-in' ? status.mode : 'off';
-      const state: TailnetState = mode === 'off'
+      const status = await this.resolveApi().status();
+      const state: TailnetState = status.mode === 'off'
         ? 'not-running'
-        : status.loggedIn && status.backendState === 'Running' ? 'ok'
-          : status.backendState === 'NeedsLogin' ? 'logged-out' : 'not-running';
-      const self = status.self && typeof status.self === 'object' ? status.self : {};
+        : status.backendState === 'NeedsLogin' || !status.loggedIn ? 'logged-out'
+          : status.backendState === 'Running' ? 'ok' : 'not-running';
       return {
-        mode,
+        mode: status.mode,
         state,
         ...(typeof status.userLogin === 'string' && status.userLogin.trim() ? { selfLogin: status.userLogin.trim().toLowerCase() } : {}),
-        ...(typeof self.dnsName === 'string' && self.dnsName.trim() ? { selfDnsName: self.dnsName.trim().toLowerCase().replace(/\.$/, '') } : {}),
-        selfAddresses: Array.isArray(self.ips) ? self.ips.filter((value: unknown): value is string => typeof value === 'string' && !!value.trim()) : [],
-        ...(state === 'not-running' ? { message: `Tailscale is ${String(status.backendState ?? status.mode ?? 'not running').toLowerCase()}.` } : {}),
+        ...(status.self?.dnsName ? { selfDnsName: status.self.dnsName.trim().toLowerCase().replace(/\.$/, '') } : {}),
+        selfAddresses: status.self?.ips ?? [],
+        ...(state === 'not-running' ? { message: `Tailscale is ${String(status.backendState ?? status.mode).toLowerCase()}.` } : {}),
       };
     } catch (error) {
       return { mode: 'off', state: 'not-running', selfAddresses: [], message: error instanceof Error ? error.message : 'Tailscale is not running.' };
@@ -72,16 +71,15 @@ export class SullaTailscaleProvider implements TailnetProvider {
   }
 
   async peers(): Promise<TailnetPeer[]> {
-    const peers = await this.api.peers();
+    const peers = await this.resolveApi().peers();
     return peers.flatMap(peer => {
       if (typeof peer.dnsName !== 'string' || !peer.dnsName.trim()) return [];
-      const addresses = [peer.dnsName, ...(Array.isArray(peer.ips) ? peer.ips : [])]
-        .filter((value): value is string => typeof value === 'string' && !!value.trim());
+      const dnsName = peer.dnsName.trim().toLowerCase().replace(/\.$/, '');
       return [{
-        name: typeof peer.hostName === 'string' && peer.hostName.trim() ? peer.hostName.trim() : peer.dnsName,
-        dnsName: peer.dnsName.trim().toLowerCase().replace(/\.$/, ''),
+        name: typeof peer.hostName === 'string' && peer.hostName.trim() ? peer.hostName.trim() : dnsName,
+        dnsName,
         os: typeof peer.os === 'string' ? peer.os : '',
-        addresses,
+        addresses: [dnsName, ...(Array.isArray(peer.ips) ? peer.ips : [])].filter((value): value is string => typeof value === 'string' && !!value.trim()),
         online: peer.online === true,
         ...(typeof peer.userLogin === 'string' && peer.userLogin.trim() ? { userLogin: peer.userLogin.trim().toLowerCase() } : {}),
         ...(typeof peer.isSulla === 'boolean' ? { isSulla: peer.isSulla } : {}),
@@ -90,22 +88,39 @@ export class SullaTailscaleProvider implements TailnetProvider {
   }
 
   dial(host: string, port: number, options: { timeoutMs?: number } = {}): Promise<net.Socket> {
-    return this.api.dial(host, port, options);
+    return this.resolveApi().dial(host, port, options);
   }
 
-  async agentFor(url: string): Promise<Agent> { return this.api.agentFor(url) }
+  agentFor(url: string): Promise<Agent> { return this.resolveApi().agentFor(url) }
 }
 
 /** A mutable registry is the DI seam used by Epic C to register its built-in node at startup. */
 export class TailnetProviderRegistry {
   private provider: TailnetProvider | null = null;
+  private readonly listeners = new Set<() => void>();
 
   register(provider: TailnetProvider): () => void {
     this.provider = provider;
-    return () => { if (this.provider === provider) this.provider = null };
+    this.notifyChanged();
+    return () => {
+      if (this.provider !== provider) return;
+      this.provider = null;
+      this.notifyChanged();
+    };
   }
 
   current(): TailnetProvider | null { return this.provider }
+
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  notifyChanged(): void {
+    for (const listener of [...this.listeners]) {
+      try { listener() } catch { /* A route observer cannot interrupt provider changes. */ }
+    }
+  }
 }
 
 export class TailnetUnavailableError extends Error {
