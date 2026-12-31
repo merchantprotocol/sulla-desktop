@@ -3,18 +3,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { ipcMain, net, powerMonitor } from 'electron';
+import { app, ipcMain, net, powerMonitor } from 'electron';
 import path from 'node:path';
 
 import { NetworkResumeMonitor, type NetworkResumePowerSource, type NetworkStatusSource } from '../../cloud/networkResumeMonitor';
+import { desktopDeviceIdentity } from '../../cloud/device/DesktopDeviceIdentity';
+import { signDeviceMessageExact } from '../../cloud/deviceKey';
 import { MacLinkRegistry } from '../MacLinkRegistry';
+import { MAC_LINK_SIGNATURE_PURPOSE } from '../MacLinkContract';
 import type { PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
+import { MacLinkServices } from '../pairing/MacLinkServices';
 import { DirectLinkRoute, type LinkReconnectSignals } from './DirectLinkRoute';
 import { CloudRelayLinkRouteAdapter } from './CloudRelayLinkRouteAdapter';
 import { LinkJournal } from './LinkJournal';
+import { LinkTranscriptProofService } from './LinkTranscriptProofService';
 import { MacLinkStatsIpcController, type MacLinkIpcMain } from './MacLinkStatsIpcController';
 import { RealMacLink } from './RealMacLink';
-import type { LinkRoute } from './LinkRoute';
+import { MAC_LINK_SOCKET_PATH, type LinkRoute, type MacLinkEndpointHost } from './LinkRoute';
 import { SystemLinkClock } from './LinkClock';
 import type { TailnetProviderRegistry } from './TailnetAgentRegistry';
 
@@ -26,6 +31,8 @@ export interface MacLinkServiceDependencies {
   localDevice: LocalMacDeviceIdProvider;
   userDataPath: string;
   ipcMain?: MacLinkIpcMain;
+  /** Dedicated S1 LAN/tailnet listener; the PWA/Remote Access server is not a link host. */
+  endpointHost?: MacLinkEndpointHost;
   /** Resolved once for each direct dial so built-in/system Tailscale mode switches are observed. */
   tailnetProviders?: TailnetProviderRegistry;
   /** Other transports; the landed S5 Cloud route is wired by this provider. */
@@ -90,6 +97,7 @@ export class MacLinkServiceProvider {
   private directRoute?: DirectLinkRoute;
   private statsIpc?: MacLinkStatsIpcController;
   private reconnectSignals?: LinkReconnectSignals & { shutdown?: () => void };
+  private unmountLinkEndpoint?: () => void;
   private startupRequested = false;
   private starting?: Promise<RealMacLink | undefined>;
 
@@ -109,6 +117,22 @@ export class MacLinkServiceProvider {
     return this.starting;
   }
 
+  /** Configure from the pairing composition root once its durable services are installed. */
+  async configureFromInstalledServices(): Promise<RealMacLink | undefined> {
+    const services = MacLinkServices.current();
+    if (!services) return undefined;
+    const endpointHost = (services as MacLinkServices & { macLinkEndpointHost?: MacLinkEndpointHost }).macLinkEndpointHost;
+    await this.configure({
+      peerDirectory: services.directory,
+      peerAuthenticator: services.authenticator,
+      localDevice: { deviceId: async() => (await desktopDeviceIdentity().deviceId()).value },
+      userDataPath: app.getPath('userData'),
+      tailnetProviders: services.tailnetProviderRegistry,
+      endpointHost,
+    });
+    return this.startConfigured();
+  }
+
   async stop(): Promise<void> {
     if (this.starting) await this.starting.catch(() => undefined);
     const link = this.link;
@@ -117,6 +141,8 @@ export class MacLinkServiceProvider {
     this.statsIpc = undefined;
     this.directRoute?.shutdown();
     this.directRoute = undefined;
+    this.unmountLinkEndpoint?.();
+    this.unmountLinkEndpoint = undefined;
     MacLinkRegistry.installUpgradeEndpoint(undefined);
     this.reconnectSignals?.shutdown?.();
     this.reconnectSignals = undefined;
@@ -128,19 +154,24 @@ export class MacLinkServiceProvider {
     const clock = new SystemLinkClock();
     const journal = new LinkJournal(path.join(dependencies.userDataPath, 'mac-link', 'link.journal'));
     await journal.initialize();
+    const proofProvider = new LinkTranscriptProofService(dependencies.peerDirectory, {
+      sign: parts => signDeviceMessageExact(MAC_LINK_SIGNATURE_PURPOSE, [...parts]),
+    });
     const reconnectSignals = dependencies.reconnectSignals ?? new ElectronLinkReconnectSignals();
     const direct = new DirectLinkRoute(
       dependencies.peerDirectory,
-      dependencies.peerAuthenticator,
       () => localId,
+      () => journal.incarnationId,
+      proofProvider,
       clock,
       reconnectSignals,
       dependencies.tailnetProviders,
     );
     const cloud = new CloudRelayLinkRouteAdapter(
       dependencies.peerDirectory,
-      dependencies.peerAuthenticator,
       () => localId,
+      () => journal.incarnationId,
+      proofProvider,
       clock,
     );
     const link = new RealMacLink(
@@ -156,6 +187,7 @@ export class MacLinkServiceProvider {
     this.reconnectSignals = reconnectSignals as LinkReconnectSignals & { shutdown?: () => void };
     MacLinkRegistry.install(link);
     MacLinkRegistry.installUpgradeEndpoint(direct);
+    this.unmountLinkEndpoint = dependencies.endpointHost?.mount(MAC_LINK_SOCKET_PATH, direct);
     this.statsIpc = new MacLinkStatsIpcController(dependencies.ipcMain ?? ipcMain, link);
     this.statsIpc.register();
     return link;

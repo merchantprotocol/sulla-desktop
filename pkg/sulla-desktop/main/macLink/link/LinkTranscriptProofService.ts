@@ -67,8 +67,8 @@ export class LinkTranscriptProofService implements LinkTranscriptProofProvider {
   }
 
   private transcriptParts(transcript: LinkHandshakeTranscript): ReadonlyArray<string | number> {
-    return [transcript.role, transcript.initiatorId, transcript.responderId, transcript.initiatorNonce,
-      transcript.responderNonce, transcript.route, transcript.epoch];
+    return [transcript.purpose, transcript.role, transcript.initiatorId, transcript.responderId, transcript.initiatorNonce,
+      transcript.responderNonce, transcript.initiatorIncarnation, transcript.responderIncarnation, transcript.route, transcript.epoch];
   }
 
   private acceptTransport(

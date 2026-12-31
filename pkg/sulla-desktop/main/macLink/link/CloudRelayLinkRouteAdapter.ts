@@ -4,10 +4,10 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { LinkPeer, PeerDeviceId } from '../MacLinkContract';
-import type { PairedPeerRecord, PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
+import type { PairedPeerRecord, PeerDirectory } from '../PeerDirectory';
 import { CloudRelayLinkRoute } from '../cloudRoute/CloudRelayLinkRoute';
 import { SystemLinkClock, type LinkClock } from './LinkClock';
-import { LinkHandshakeSession } from './LinkHandshakeSession';
+import { LinkHandshakeSession, type LinkTranscriptProofProvider } from './LinkHandshakeSession';
 import { LinkWireFrameValidator } from './LinkWireFrameValidator';
 import type { LinkRoute, LinkRouteFrameEvent, LinkRouteStateEvent, LinkWireFrame } from './LinkRoute';
 
@@ -18,6 +18,7 @@ type CloudRouteFactory = (peerId: PeerDeviceId) => CloudRelayLinkRoute;
 interface PeerConnection {
   peer: PairedPeerRecord;
   route: CloudRelayLinkRoute;
+  direction: 'inbound' | 'outbound';
   handshake?: LinkHandshakeSession;
   transportUp: boolean;
   authenticated: boolean;
@@ -43,8 +44,9 @@ export class CloudRelayLinkRouteAdapter implements LinkRoute {
 
   constructor(
     private readonly directory: PeerDirectory,
-    private readonly authenticator: PeerAuthenticator,
     private readonly localDeviceId: () => PeerDeviceId,
+    private readonly localIncarnation: () => string,
+    private readonly proofProvider: LinkTranscriptProofProvider,
     private readonly clock: LinkClock = new SystemLinkClock(),
     private readonly createRoute: CloudRouteFactory = () => new CloudRelayLinkRoute(directory),
   ) {}
@@ -60,6 +62,9 @@ export class CloudRelayLinkRouteAdapter implements LinkRoute {
     const connection: PeerConnection = {
       peer,
       route: this.createRoute(peer.deviceId),
+      // Every Cloud endpoint dials the relay, but only one paired Mac
+      // initiates the route-independent proof so both peers share one session.
+      direction: this.localDeviceId() < peer.deviceId ? 'outbound' : 'inbound',
       transportUp: false,
       authenticated: false,
       connecting: true,
@@ -125,18 +130,19 @@ export class CloudRelayLinkRouteAdapter implements LinkRoute {
     connection.handshake?.close();
     connection.handshake = new LinkHandshakeSession({
       route: 'cloud',
-      direction: 'outbound',
+      direction: connection.direction,
       expectedPeer: connection.peer,
       requestTailnetLogin: null,
       transport: 'cloud',
       sourceAddress: '',
       localDeviceId: this.localDeviceId,
+      localIncarnation: this.localIncarnation,
       directory: this.directory,
-      authenticator: this.authenticator,
+      proofProvider: this.proofProvider,
       clock: this.clock,
       timeoutMs: 15_000,
       send: frame => connection.route.send(frame as unknown as Record<string, unknown>),
-      ready: (peerId, epoch) => {
+      ready: (peerId, epoch, remoteIncarnation) => {
         const paired = this.directory.get(peerId);
         if (connection.closed || peerId !== connection.peer.deviceId || epoch !== connection.peer.epoch ||
             !paired || paired.revokedAt || paired.epoch !== epoch) return this.fail(connection);
@@ -144,7 +150,7 @@ export class CloudRelayLinkRouteAdapter implements LinkRoute {
         connection.attempts = 0;
         if (connection.retryTimer !== undefined) this.clock.clearTimeout(connection.retryTimer);
         connection.retryTimer = undefined;
-        this.emitState({ peerId, connected: true, lastSeenAt: this.clock.now(), rttMs: connection.rttMs });
+        this.emitState({ peerId, connected: true, lastSeenAt: this.clock.now(), rttMs: connection.rttMs, incarnation: remoteIncarnation });
       },
       failed: () => this.fail(connection),
     });
@@ -184,7 +190,8 @@ export class CloudRelayLinkRouteAdapter implements LinkRoute {
   private startHandshake(connection: PeerConnection): void {
     if (!connection.transportUp || connection.authenticated || connection.handshakeStarted || !connection.handshake || connection.closed) return;
     connection.handshakeStarted = true;
-    connection.handshake.beginOutbound();
+    if (connection.direction === 'outbound') connection.handshake.beginOutbound();
+    else connection.handshake.beginInbound();
   }
 
   private async receive(connection: PeerConnection, frame: unknown): Promise<void> {

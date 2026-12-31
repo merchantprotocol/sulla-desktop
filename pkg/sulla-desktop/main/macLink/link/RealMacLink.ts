@@ -324,6 +324,11 @@ export class RealMacLink implements MacLink {
 
   private async onRouteState(route: LinkRoute, event: LinkRouteStateEvent): Promise<void> {
     if (!this.peersById.has(event.peerId) || this.revoking.has(event.peerId) || this.revoked.has(event.peerId)) return;
+    if (event.connected && event.incarnation) {
+      const previousIncarnation = this.journal.peerIncarnation(event.peerId);
+      const changed = await this.journal.observePeerIncarnation(event.peerId, event.incarnation);
+      if (changed && previousIncarnation) this.clearPeerTimers(event.peerId);
+    }
     const states = this.connected.get(event.peerId) ?? new Map<LinkRoute, boolean>();
     states.set(route, event.connected);
     this.connected.set(event.peerId, states);
@@ -408,7 +413,9 @@ export class RealMacLink implements MacLink {
           signature: frame.signature,
           route: route.kind,
           epoch: frame.epoch,
-          tailnetLogin: (route.kind === 'direct' ? (paired.tailnetLogin ?? null) : null) as Parameters<PeerAuthenticator['verify']>[0]['tailnetLogin'],
+          tailnetLogin: route.kind === 'direct' && paired.pairingRoute === 'tailnet' ? paired.tailnetLogin : null,
+          transport: route.kind === 'cloud' ? 'lan' : paired.pairingRoute === 'tailnet' ? 'serve' : 'lan',
+          sourceAddress: event.sourceAddress ?? '',
         });
       } catch { return }
       if (!verified || verified.deviceId !== peerId || verified.epoch !== paired.epoch) return;
@@ -667,6 +674,10 @@ export class RealMacLink implements MacLink {
 
   private scheduleRetransmit(peerId: PeerDeviceId, channel: LinkChannel, epoch: string, urgent: boolean, route: LinkRoute): void {
     const key = this.laneKey(peerId, channel, epoch, urgent);
+    const flight = this.inFlight.get(key);
+    // Anchor the timer to the oldest in-flight envelope. New sends must not
+    // indefinitely postpone a retry on a busy lane.
+    if (flight?.route === route && this.retransmitTimers.has(key)) return;
     const previous = this.retransmitTimers.get(key);
     if (previous !== undefined) this.clock.clearTimeout(previous);
     const rtt = this.peersById.get(peerId)?.rttMs ?? MIN_RETRANSMIT_MS / 2;
@@ -801,6 +812,9 @@ export class RealMacLink implements MacLink {
   }
 
   private sendFrame(peerId: PeerDeviceId, frame: LinkWireFrame): boolean {
+    const paired = this.directory.get(peerId);
+    if (this.closed || this.revoking.has(peerId) || this.revoked.has(peerId) || !paired || paired.revokedAt ||
+        this.peerEpochs.get(peerId) !== paired.epoch) return false;
     const route = this.selectedRoute(peerId);
     return route ? route.send(peerId, frame) : false;
   }

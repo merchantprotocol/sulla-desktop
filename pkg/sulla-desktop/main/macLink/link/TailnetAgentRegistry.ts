@@ -7,14 +7,14 @@ import type { Agent } from 'node:http';
 
 /** Minimum outbound API used by the direct route; implementation belongs to pairing/Tailscale composition. */
 export interface TailnetRouteProvider {
-  status(): Promise<{ state: 'ok' | 'not-installed' | 'not-running' | 'logged-out' }>;
-  /** `undefined` means system Tailscale uses ordinary OS routing; built-in mode returns its proxy agent. */
-  agentFor(url: string): Agent | undefined;
+  status(): Promise<{ mode: 'system' | 'built-in' | 'off'; state: 'ok' | 'not-installed' | 'not-running' | 'logged-out' }>;
+  /** System mode uses the host route; built-in userspace mode must provide its proxy agent. */
+  agentFor(url: string): Promise<Agent | undefined> | Agent | undefined;
 }
 
 /** Resolved for each dial so mode changes and provider replacement take effect immediately. */
 export interface TailnetProviderRegistry {
-  current(): TailnetRouteProvider | undefined;
+  current(): TailnetRouteProvider | null | undefined;
   /** Optional registry notification for mode, status, and peer changes. */
   onChange?(listener: () => void): () => void;
 }

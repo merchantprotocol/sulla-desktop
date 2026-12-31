@@ -22,6 +22,8 @@ export interface LinkHandshakeTranscript {
   responderId: PeerDeviceId;
   initiatorNonce: string;
   responderNonce: string;
+  initiatorIncarnation: string;
+  responderIncarnation: string;
   route: AuthenticatedLinkRoute;
   epoch: string;
 }
@@ -49,14 +51,15 @@ export interface LinkTranscriptProofProvider {
 }
 
 export type LinkHandshakeFrame =
-  | { kind: 'hello'; deviceId: PeerDeviceId; nonce: string; route: AuthenticatedLinkRoute; epoch: string; purpose: string }
+  | { kind: 'hello'; deviceId: PeerDeviceId; nonce: string; incarnation: string; route: AuthenticatedLinkRoute; epoch: string; purpose: string }
   | {
     kind: 'challenge'; deviceId: PeerDeviceId; initiatorId: PeerDeviceId; responderId: PeerDeviceId;
-    initiatorNonce: string; responderNonce: string; route: AuthenticatedLinkRoute; epoch: string; purpose: string;
+    initiatorNonce: string; responderNonce: string; initiatorIncarnation: string; responderIncarnation: string;
+    route: AuthenticatedLinkRoute; epoch: string; purpose: string;
   }
   | {
     kind: 'proof'; deviceId: PeerDeviceId; role: LinkHandshakeRole; initiatorId: PeerDeviceId; responderId: PeerDeviceId;
-    initiatorNonce: string; responderNonce: string; signature: string;
+    initiatorNonce: string; responderNonce: string; initiatorIncarnation: string; responderIncarnation: string; signature: string;
     route: AuthenticatedLinkRoute; epoch: string; purpose: string;
   };
 
@@ -69,12 +72,13 @@ export interface LinkHandshakeSessionOptions {
   transport: LinkTransportKind;
   sourceAddress: string;
   localDeviceId: () => PeerDeviceId;
+  localIncarnation: () => string;
   directory: PeerDirectory;
   proofProvider: LinkTranscriptProofProvider;
   clock: LinkClock;
   timeoutMs: number;
   send: (frame: LinkHandshakeFrame) => void | Promise<void>;
-  ready: (peerId: PeerDeviceId, epoch: string) => void;
+  ready: (peerId: PeerDeviceId, epoch: string, remoteIncarnation: string) => void;
   failed: (reason: string) => void;
 }
 
@@ -85,6 +89,8 @@ export class LinkHandshakeSession {
   private responderId?: PeerDeviceId;
   private initiatorNonce?: string;
   private responderNonce?: string;
+  private initiatorIncarnation?: string;
+  private responderIncarnation?: string;
   private remoteEpoch?: string;
   private authenticated = false;
   private failedState = false;
@@ -106,11 +112,13 @@ export class LinkHandshakeSession {
     this.initiatorId = this.options.localDeviceId();
     this.responderId = expected.deviceId;
     this.remoteEpoch = expected.epoch;
+    this.initiatorIncarnation = this.options.localIncarnation();
     this.initiatorNonce = this.options.proofProvider.createChallenge();
     void this.send({
       kind: 'hello',
       deviceId: this.initiatorId,
       nonce: this.initiatorNonce,
+      incarnation: this.initiatorIncarnation,
       route: this.options.route,
       epoch: expected.epoch,
       purpose: MAC_LINK_SIGNATURE_PURPOSE,
@@ -168,6 +176,8 @@ export class LinkHandshakeSession {
     this.initiatorId = hello.deviceId;
     this.responderId = localId;
     this.initiatorNonce = hello.nonce;
+    this.initiatorIncarnation = hello.incarnation;
+    this.responderIncarnation = this.options.localIncarnation();
     this.responderNonce = this.options.proofProvider.createChallenge();
     this.remoteEpoch = record.epoch;
     await this.send({
@@ -177,6 +187,8 @@ export class LinkHandshakeSession {
       responderId: localId,
       initiatorNonce: hello.nonce,
       responderNonce: this.responderNonce,
+      initiatorIncarnation: this.initiatorIncarnation,
+      responderIncarnation: this.responderIncarnation,
       route: this.options.route,
       epoch: record.epoch,
       purpose: MAC_LINK_SIGNATURE_PURPOSE,
@@ -189,9 +201,12 @@ export class LinkHandshakeSession {
     if (this.options.direction !== 'outbound' || this.authenticated || !expected || !this.validChallenge(challenge) ||
         challenge.initiatorId !== localId || challenge.responderId !== expected.deviceId ||
         challenge.deviceId !== expected.deviceId || challenge.initiatorNonce !== this.initiatorNonce ||
+        challenge.initiatorIncarnation !== this.initiatorIncarnation ||
         challenge.epoch !== expected.epoch) return this.fail('Invalid responder challenge');
 
     this.responderNonce = challenge.responderNonce;
+    this.initiatorIncarnation = challenge.initiatorIncarnation;
+    this.responderIncarnation = challenge.responderIncarnation;
     const transcript = this.transcript('initiator');
     let signature: string;
     try {
@@ -252,7 +267,7 @@ export class LinkHandshakeSession {
 
     this.authenticated = true;
     this.options.clock.clearTimeout(this.timeout);
-    this.options.ready(peerId, epoch);
+    this.options.ready(peerId, epoch, this.options.direction === 'inbound' ? this.initiatorIncarnation! : this.responderIncarnation!);
   }
 
   private proofFrame(role: LinkHandshakeRole, signature: string): LinkHandshakeFrame {
@@ -264,6 +279,8 @@ export class LinkHandshakeSession {
       responderId: this.responderId!,
       initiatorNonce: this.initiatorNonce!,
       responderNonce: this.responderNonce!,
+      initiatorIncarnation: this.initiatorIncarnation!,
+      responderIncarnation: this.responderIncarnation!,
       signature,
       route: this.options.route,
       epoch: this.remoteEpoch!,
@@ -279,19 +296,22 @@ export class LinkHandshakeSession {
       responderId: this.responderId!,
       initiatorNonce: this.initiatorNonce!,
       responderNonce: this.responderNonce!,
+      initiatorIncarnation: this.initiatorIncarnation!,
+      responderIncarnation: this.responderIncarnation!,
       route: this.options.route,
       epoch: this.remoteEpoch!,
     };
   }
 
   private validHello(value: LinkHandshakeFrame & { kind: 'hello' }): boolean {
-    return value?.kind === 'hello' && this.validId(value.deviceId) && this.validNonce(value.nonce) &&
+    return value?.kind === 'hello' && this.validId(value.deviceId) && this.validNonce(value.nonce) && this.validIncarnation(value.incarnation) &&
       value.route === this.options.route && this.validEpoch(value.epoch) && value.purpose === MAC_LINK_SIGNATURE_PURPOSE;
   }
 
   private validChallenge(value: LinkHandshakeFrame & { kind: 'challenge' }): boolean {
     return value?.kind === 'challenge' && this.validId(value.deviceId) && this.validId(value.initiatorId) &&
       this.validId(value.responderId) && this.validNonce(value.initiatorNonce) && this.validNonce(value.responderNonce) &&
+      this.validIncarnation(value.initiatorIncarnation) && this.validIncarnation(value.responderIncarnation) &&
       value.route === this.options.route && this.validEpoch(value.epoch) && value.purpose === MAC_LINK_SIGNATURE_PURPOSE;
   }
 
@@ -299,6 +319,7 @@ export class LinkHandshakeSession {
     return value?.kind === 'proof' && this.validId(value.deviceId) && (value.role === 'initiator' || value.role === 'responder') &&
       value.initiatorId === this.initiatorId && value.responderId === this.responderId &&
       value.initiatorNonce === this.initiatorNonce && value.responderNonce === this.responderNonce &&
+      value.initiatorIncarnation === this.initiatorIncarnation && value.responderIncarnation === this.responderIncarnation &&
       value.route === this.options.route && value.epoch === this.remoteEpoch &&
       value.purpose === MAC_LINK_SIGNATURE_PURPOSE && typeof value.signature === 'string' && value.signature.length > 0;
   }
@@ -306,6 +327,7 @@ export class LinkHandshakeSession {
   private validId(value: unknown): value is PeerDeviceId { return typeof value === 'string' && value.length > 0 && value.length <= 256 }
   private validNonce(value: unknown): value is string { return typeof value === 'string' && value.length >= 16 && value.length <= 512 }
   private validEpoch(value: unknown): value is string { return typeof value === 'string' && value.length > 0 && value.length <= 512 }
+  private validIncarnation(value: unknown): value is string { return typeof value === 'string' && value.length > 0 && value.length <= 256 }
 
   private armTimeout(): void {
     if (this.failedState || this.authenticated || this.timeout !== undefined) return;

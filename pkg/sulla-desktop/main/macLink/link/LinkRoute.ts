@@ -9,6 +9,8 @@ import type { WebSocket } from 'ws';
 import type { LinkChannel, LinkEnvelope, LinkEphemeralFrame, PeerDeviceId } from '../MacLinkContract';
 import type { PairedPeerRecord } from '../PeerDirectory';
 
+export const MAC_LINK_SOCKET_PATH = '/api/remote/v1/link';
+
 /** JSON frames shared by DirectLinkRoute and CloudLinkRoute implementations. */
 export type LinkWireFrame =
   | { kind: 'env'; senderIncarnation: string; envelope: LinkEnvelope }
@@ -41,6 +43,8 @@ export type LinkWireFrame =
 export interface LinkRouteFrameEvent {
   peerId: PeerDeviceId;
   frame: LinkWireFrame;
+  /** Network source observed by DirectLinkRoute; absent for Cloud transports. */
+  sourceAddress?: string;
 }
 
 export interface LinkRouteStateEvent {
@@ -48,6 +52,8 @@ export interface LinkRouteStateEvent {
   connected: boolean;
   lastSeenAt?: number;
   rttMs?: number;
+  /** Incarnation authenticated in the link handshake; a changed value fences stale sequence state. */
+  incarnation?: string;
 }
 
 /**
@@ -78,4 +84,9 @@ export interface LinkRoute {
  */
 export interface LinkUpgradeEndpoint {
   handleConnection(request: IncomingMessage, socket: WebSocket): void;
+}
+
+/** Host seam for the dedicated LAN/tailnet Mac listener; never mount on the PWA server. */
+export interface MacLinkEndpointHost {
+  mount(path: typeof MAC_LINK_SOCKET_PATH, endpoint: LinkUpgradeEndpoint): () => void;
 }

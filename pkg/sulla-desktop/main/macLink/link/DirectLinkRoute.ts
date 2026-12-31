@@ -7,20 +7,19 @@ import type { IncomingMessage } from 'node:http';
 import { WebSocket } from 'ws';
 
 import type { PeerDeviceId } from '../MacLinkContract';
-import type { PairedPeerRecord, PeerAuthenticator, PeerDirectory } from '../PeerDirectory';
+import type { PairedPeerRecord, PeerDirectory } from '../PeerDirectory';
 import { SystemLinkClock, type LinkClock } from './LinkClock';
-import { LinkHandshakeSession, type LinkTransportKind } from './LinkHandshakeSession';
+import { LinkHandshakeSession, type LinkTranscriptProofProvider, type LinkTransportKind } from './LinkHandshakeSession';
 import { LinkWireFrameValidator } from './LinkWireFrameValidator';
-import type { LinkRoute, LinkRouteFrameEvent, LinkRouteStateEvent, LinkUpgradeEndpoint, LinkWireFrame } from './LinkRoute';
+import { MAC_LINK_SOCKET_PATH, type LinkRoute, type LinkRouteFrameEvent, type LinkRouteStateEvent, type LinkUpgradeEndpoint, type LinkWireFrame } from './LinkRoute';
 import type { TailnetProviderRegistry } from './TailnetAgentRegistry';
 
-const LINK_PATH = '/api/remote/v1/link';
 const CONNECT_TIMEOUT_MS = 5_000;
 const INITIAL_RETRY_MS = 2_000;
 const MAX_RETRY_MS = 30_000;
 const MAX_FRAME_BYTES = 600 * 1024;
 type Direction = 'inbound' | 'outbound';
-interface SessionReady { peerId: PeerDeviceId; epoch: string }
+interface SessionReady { peerId: PeerDeviceId; epoch: string; remoteIncarnation: string }
 interface PeerWithAddresses extends PairedPeerRecord { addresses?: string[] }
 
 interface DirectEndpoint {
@@ -53,8 +52,9 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
 
   constructor(
     private readonly directory: PeerDirectory,
-    private readonly authenticator: PeerAuthenticator,
     private readonly localDeviceId: () => PeerDeviceId,
+    private readonly localIncarnation: () => string,
+    private readonly proofProvider: LinkTranscriptProofProvider,
     private readonly clock: LinkClock = new SystemLinkClock(),
     reconnectSignals?: LinkReconnectSignals,
     private readonly tailnetProviders?: TailnetProviderRegistry,
@@ -111,7 +111,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     return () => this.states.delete(listener);
   }
 
-  /** Called only by RemoteAccessServer after its existing noServer upgrade accepts this exact path. */
+  /** Called only by the dedicated Mac LAN/tailnet listener after Host and browser-header checks. */
   handleConnection(request: IncomingMessage, socket: WebSocket): void {
     const login = this.header(request.headers['tailscale-user-login']);
     const transport: LinkTransportKind = login ? 'serve' : 'lan';
@@ -123,11 +123,12 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       transport,
       request.socket.remoteAddress ?? '',
       this.localDeviceId,
+      this.localIncarnation,
       this.directory,
-      this.authenticator,
+      this.proofProvider,
       this.clock,
       (session, ready) => this.installSession(session, 'inbound', ready),
-      (peerId, frame) => this.emitFrame(peerId, frame),
+      (peerId, frame) => this.emitFrame(peerId, frame, request.socket.remoteAddress ?? ''),
       peerId => this.sessionClosed(socket, peerId, 'inbound'),
     );
   }
@@ -191,7 +192,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       // A tailnet URL must only be opened through the injected Tailscale
       // provider. In userspace mode a plain WebSocket silently targets the
       // host network instead of the tailnet (and must never be attempted).
-      if (endpoint.tailnet && !agent) return this.dialCandidate(peer, endpoints, index + 1);
+      if (endpoint.tailnet && agent === null) return this.dialCandidate(peer, endpoints, index + 1);
       const url = new URL(endpoint.url);
       const hostHeader = endpoint.tailnet && this.isTailnetIp(endpoint.host) && peer.dnsName
         ? `${ peer.dnsName }:${ endpoint.port }`
@@ -215,11 +216,12 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       transport,
       endpoint.host,
       this.localDeviceId,
+      this.localIncarnation,
       this.directory,
-      this.authenticator,
+      this.proofProvider,
       this.clock,
       (session, ready) => this.installSession(session, 'outbound', ready),
-      (peerId, frame) => this.emitFrame(peerId, frame),
+      (peerId, frame) => this.emitFrame(peerId, frame, endpoint.host),
       peerId => this.sessionClosed(socket, peerId, 'outbound', peer, endpoints, index),
     );
     this.sessions.set(peer.deviceId, session);
@@ -247,7 +249,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     const retry = this.reconnectTimers.get(peerId);
     if (retry) this.clock.clearTimeout(retry);
     this.reconnectTimers.delete(peerId);
-    this.emitState({ peerId, connected: true, lastSeenAt: this.clock.now() });
+    this.emitState({ peerId, connected: true, lastSeenAt: this.clock.now(), incarnation: ready.remoteIncarnation });
   }
 
   private sessionClosed(
@@ -274,9 +276,9 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     if (record) this.scheduleDial(record, false);
   }
 
-  private emitFrame(peerId: PeerDeviceId, frame: LinkWireFrame): void {
+  private emitFrame(peerId: PeerDeviceId, frame: LinkWireFrame, sourceAddress?: string): void {
     for (const listener of this.frames) {
-      try { listener({ peerId, frame }) } catch { /* A consumer cannot interrupt the transport. */ }
+      try { listener({ peerId, frame, ...(sourceAddress ? { sourceAddress } : {}) }) } catch { /* A consumer cannot interrupt the transport. */ }
     }
   }
 
@@ -314,7 +316,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
         if (tailnet && parsed.protocol !== 'https:') continue;
         parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
         parsed.port = String(port);
-        parsed.pathname = LINK_PATH;
+        parsed.pathname = MAC_LINK_SOCKET_PATH;
         results.push({ url: parsed.toString(), tailnet, host, port });
       } catch { /* Ignore malformed or unsafe peer addresses and try the next paired address. */ }
     }
@@ -322,15 +324,19 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
   }
 
   /** Resolve on every dial; a disabled built-in provider must never fall through to normal networking. */
-  private async tailnetAgent(endpoint: DirectEndpoint): Promise<import('node:http').Agent | null> {
+  private async tailnetAgent(endpoint: DirectEndpoint): Promise<import('node:http').Agent | null | undefined> {
     const provider = this.tailnetProviders?.current();
     if (!provider) return null;
     const agentUrl = new URL(endpoint.url);
     agentUrl.protocol = 'https:';
     try {
       const status = await provider.status();
-      if (status.state !== 'ok') return null;
-      return provider.agentFor(agentUrl.toString()) ?? null;
+      if (status.state !== 'ok' || status.mode === 'off') return null;
+      const agent = await provider.agentFor(agentUrl.toString());
+      // Only system mode may intentionally return no agent. Built-in userspace
+      // networking must never fall through to the host's ordinary socket path.
+      if (status.mode === 'built-in' && !agent) return null;
+      return agent;
     }
     catch (error) {
       const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
@@ -374,8 +380,9 @@ class LinkSocketSession {
     transport: LinkTransportKind,
     sourceAddress: string,
     localDeviceId: () => PeerDeviceId,
+    localIncarnation: () => string,
     directory: PeerDirectory,
-    authenticator: PeerAuthenticator,
+    proofProvider: LinkTranscriptProofProvider,
     clock: LinkClock,
     private readonly ready: (linkSession: LinkSocketSession, session: SessionReady) => void,
     private readonly frame: (peerId: PeerDeviceId, frame: LinkWireFrame) => void,
@@ -389,12 +396,13 @@ class LinkSocketSession {
       transport,
       sourceAddress,
       localDeviceId,
+      localIncarnation,
       directory,
-      authenticator,
+      proofProvider,
       clock,
       timeoutMs: CONNECT_TIMEOUT_MS,
       send: value => this.socket.send(JSON.stringify(value)),
-      ready: (peerId, epoch) => this.ready(this, { peerId, epoch }),
+      ready: (peerId, epoch, remoteIncarnation) => this.ready(this, { peerId, epoch, remoteIncarnation }),
       failed: reason => this.fail(reason),
     });
     if (socket.readyState === WebSocket.OPEN) this.handshake.beginInbound();
