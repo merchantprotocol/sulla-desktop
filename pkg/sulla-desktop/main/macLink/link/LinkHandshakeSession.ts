@@ -8,47 +8,18 @@ import {
   type LinkRoute as LinkRouteKind,
   type PeerDeviceId,
 } from '../MacLinkContract';
-import type { PairedPeerRecord, PeerDirectory } from '../PeerDirectory';
+import type { PairedPeerRecord, PeerAuthenticator, PeerDirectory, PeerLinkTranscript } from '../PeerDirectory';
 import type { LinkClock } from './LinkClock';
 
 export type AuthenticatedLinkRoute = Exclude<LinkRouteKind, 'offline'>;
 export type LinkHandshakeRole = 'initiator' | 'responder';
 export type LinkTransportKind = 'serve' | 'lan' | 'cloud';
-
-export interface LinkHandshakeTranscript {
-  purpose: typeof MAC_LINK_SIGNATURE_PURPOSE;
-  role: LinkHandshakeRole;
-  initiatorId: PeerDeviceId;
-  responderId: PeerDeviceId;
-  initiatorNonce: string;
-  responderNonce: string;
-  initiatorIncarnation: string;
-  responderIncarnation: string;
-  route: AuthenticatedLinkRoute;
-  epoch: string;
-}
+export type LinkHandshakeTranscript = PeerLinkTranscript;
 
 /**
  * Device-key proof service for the route-independent handshake transcript.
  */
-export interface LinkTranscriptProofProvider {
-  createChallenge(): string;
-  proveTranscript(input: {
-    transcript: LinkHandshakeTranscript;
-    localDeviceId: PeerDeviceId;
-    peerDeviceId: PeerDeviceId;
-  }): Promise<string>;
-  verifyTranscript(input: {
-    transcript: LinkHandshakeTranscript;
-    challengeNonce: string;
-    deviceId: PeerDeviceId;
-    localDeviceId: PeerDeviceId;
-    signature: string;
-    tailnetLogin: string | null;
-    transport: LinkTransportKind;
-    sourceAddress: string;
-  }): Promise<PairedPeerRecord | null>;
-}
+export type LinkTranscriptProofProvider = Pick<PeerAuthenticator, 'createChallenge' | 'proveTranscript' | 'verifyTranscript'>;
 
 export type LinkHandshakeFrame =
   | { kind: 'hello'; deviceId: PeerDeviceId; nonce: string; incarnation: string; route: AuthenticatedLinkRoute; epoch: string; purpose: string }
@@ -210,11 +181,7 @@ export class LinkHandshakeSession {
     const transcript = this.transcript('initiator');
     let signature: string;
     try {
-      signature = await this.options.proofProvider.proveTranscript({
-        transcript,
-        localDeviceId: localId,
-        peerDeviceId: expected.deviceId,
-      });
+      signature = await this.options.proofProvider.proveTranscript(transcript);
     } catch { return this.fail('Unable to sign initiator transcript proof') }
     if (this.failedState) return;
     await this.send(this.proofFrame('initiator', signature));
@@ -234,16 +201,15 @@ export class LinkHandshakeSession {
     const transcript = this.transcript(proof.role);
     let verified: PairedPeerRecord | null;
     try {
-      verified = await this.options.proofProvider.verifyTranscript({
+      verified = await this.options.proofProvider.verifyTranscript(
         transcript,
-        challengeNonce: this.options.direction === 'inbound' ? responderNonce : initiatorNonce,
-        deviceId: peerId,
-        localDeviceId: this.options.localDeviceId(),
-        signature: proof.signature,
-        tailnetLogin: this.options.direction === 'inbound' ? (this.options.requestTailnetLogin ?? null) : null,
-        transport: this.options.transport,
-        sourceAddress: this.options.sourceAddress,
-      });
+        proof.signature,
+        {
+          tailnetLogin: this.options.direction === 'inbound' ? (this.options.requestTailnetLogin ?? null) : null,
+          transport: this.options.transport,
+          sourceAddress: this.options.sourceAddress,
+        },
+      );
     } catch { return this.fail('Peer transcript could not be verified') }
     if (this.failedState) return;
     if (!verified || verified.deviceId !== peerId || verified.epoch !== epoch || verified.revokedAt) {
@@ -254,11 +220,7 @@ export class LinkHandshakeSession {
       // The responder signs only after the initiator proof has verified.
       let signature: string;
       try {
-        signature = await this.options.proofProvider.proveTranscript({
-          transcript: this.transcript('responder'),
-          localDeviceId: this.options.localDeviceId(),
-          peerDeviceId: peerId,
-        });
+        signature = await this.options.proofProvider.proveTranscript(this.transcript('responder'));
       } catch { return this.fail('Unable to sign responder transcript proof') }
       if (this.failedState) return;
       await this.send(this.proofFrame('responder', signature));
@@ -296,8 +258,6 @@ export class LinkHandshakeSession {
       responderId: this.responderId!,
       initiatorNonce: this.initiatorNonce!,
       responderNonce: this.responderNonce!,
-      initiatorIncarnation: this.initiatorIncarnation!,
-      responderIncarnation: this.responderIncarnation!,
       route: this.options.route,
       epoch: this.remoteEpoch!,
     };

@@ -8,35 +8,47 @@ import type { Duplex } from 'node:stream';
 
 import { WebSocketServer } from 'ws';
 
+import type { RemoteAccessCoordinator } from '../../remoteWeb/RemoteAccessCoordinator';
 import type { RemoteAccessMacLinkUpgradeHandler } from '../../remoteWeb/RemoteAccessServer';
 import { MAC_LINK_SOCKET_PATH, type LinkUpgradeEndpoint, type MacLinkEndpointHost } from './LinkRoute';
 
-/** Where the dedicated Mac listener accepts a raw upgrade handler (the Remote Access coordinator). */
-export interface MacLinkUpgradeHandlerSink {
-  setMacLinkUpgradeHandler(handler: RemoteAccessMacLinkUpgradeHandler | null): void;
-}
-
-/**
- * Mounts the link's WebSocket endpoint on the dedicated LAN/tailnet Mac listener
- * (never the PWA server). Upgrades are completed here and handed to the link
- * endpoint, which runs its own paired-device-key handshake before any frame.
- */
+/** Mounts only on the restricted LAN/tailnet listener managed by pairing. */
 export class RemoteAccessMacLinkEndpointHost implements MacLinkEndpointHost {
-  private static readonly MAX_FRAME_BYTES = 600 * 1024;
+  private mounted?: { endpoint: LinkUpgradeEndpoint; webSocketServer: WebSocketServer };
 
-  constructor(private readonly sink: MacLinkUpgradeHandlerSink) {}
+  constructor(private readonly coordinator: Pick<RemoteAccessCoordinator, 'setMacLinkUpgradeHandler'>) {}
 
   mount(path: typeof MAC_LINK_SOCKET_PATH, endpoint: LinkUpgradeEndpoint): () => void {
-    if (path !== MAC_LINK_SOCKET_PATH) throw new Error(`Unsupported MacLink socket path ${ path }`);
-    const wss = new WebSocketServer({ noServer: true, maxPayload: RemoteAccessMacLinkEndpointHost.MAX_FRAME_BYTES, perMessageDeflate: false });
-    const handler: RemoteAccessMacLinkUpgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-      wss.handleUpgrade(req, socket, head, ws => endpoint.handleConnection(req, ws));
+    if (path !== MAC_LINK_SOCKET_PATH) throw new Error('Unsupported MacLink endpoint path');
+    this.unmount();
+
+    const webSocketServer = new WebSocketServer({ noServer: true, maxPayload: 600 * 1024 });
+    const upgrade: RemoteAccessMacLinkUpgradeHandler = (request, socket, head) => {
+      if (!this.acceptUpgrade(request, socket, path)) return;
+      webSocketServer.handleUpgrade(request, socket, head, webSocket => endpoint.handleConnection(request, webSocket));
     };
-    this.sink.setMacLinkUpgradeHandler(handler);
+    this.mounted = { endpoint, webSocketServer };
+    this.coordinator.setMacLinkUpgradeHandler(upgrade);
     return () => {
-      this.sink.setMacLinkUpgradeHandler(null);
-      for (const client of wss.clients) client.terminate();
-      wss.close();
+      if (this.mounted?.endpoint === endpoint) this.unmount();
     };
+  }
+
+  private acceptUpgrade(request: IncomingMessage, socket: Duplex, path: string): boolean {
+    const requestPath = (request.url ?? '').split('?')[0];
+    const hasBrowserOrigin = Object.prototype.hasOwnProperty.call(request.headers, 'origin');
+    const hasCookie = Object.prototype.hasOwnProperty.call(request.headers, 'cookie');
+    if (requestPath === path && !hasBrowserOrigin && !hasCookie) return true;
+    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return false;
+  }
+
+  private unmount(): void {
+    const mounted = this.mounted;
+    if (!mounted) return;
+    this.mounted = undefined;
+    this.coordinator.setMacLinkUpgradeHandler(null);
+    mounted.webSocketServer.close(() => undefined);
   }
 }
