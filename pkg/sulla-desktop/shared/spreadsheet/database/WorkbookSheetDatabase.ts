@@ -736,7 +736,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
     if (!table || !column) return this.refused('The link column no longer exists');
     if (column.options.linkBacklink) return this.setBacklinks(table, column, rowId, toRowIds, actor);
-    const nextIds = [...new Set(toRowIds)];
+    const nextIds = [...new Set(toRowIds.filter(id => id.trim().length > 0))];
     const existingIndex = this.schemaValue.links.findIndex(link => link.columnId === columnId && link.fromRowId === rowId);
     const oldIds = existingIndex < 0 ? [] : this.schemaValue.links[existingIndex]?.toRowIds ?? [];
 
@@ -777,7 +777,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const oldLinks = this.schemaValue.links.filter(link => link.columnId === ownerColumn.id);
     const oldBySource = new Map(oldLinks.map(link => [link.fromRowId, [...link.toRowIds]]));
     const nextBySource = new Map(oldBySource);
-    const desiredSources = new Set(sourceRowIds);
+    const desiredSources = new Set(sourceRowIds.filter(id => id.trim().length > 0));
 
     for (const [sourceRowId, targetRowIds] of nextBySource) {
       if (desiredSources.has(sourceRowId) || !targetRowIds.includes(rowId)) continue;
