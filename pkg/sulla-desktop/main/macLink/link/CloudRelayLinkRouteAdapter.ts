@@ -30,6 +30,7 @@ interface PeerConnection {
   frameUnsubscribe?: () => void;
   stateUnsubscribe?: () => void;
   rttMs?: number;
+  receiveTail: Promise<void>;
 }
 
 /** Adapts S5's one-peer Cloud transport to LinkRoute and applies the same paired-key handshake as direct. */
@@ -71,9 +72,12 @@ export class CloudRelayLinkRouteAdapter implements LinkRoute {
       handshakeStarted: false,
       closed: false,
       attempts: 0,
+      receiveTail: Promise.resolve(),
     };
     this.peers.set(peer.deviceId, connection);
-    connection.frameUnsubscribe = connection.route.onFrame(frame => { void this.receive(connection, frame).catch(() => this.fail(connection)) });
+    connection.frameUnsubscribe = connection.route.onFrame(frame => {
+      connection.receiveTail = connection.receiveTail.then(() => this.receive(connection, frame)).catch(() => this.fail(connection));
+    });
     connection.stateUnsubscribe = connection.route.onState(state => this.onTransportState(connection, state));
     await this.connect(connection);
   }

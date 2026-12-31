@@ -13,6 +13,7 @@ export class LinkWireFrameValidator {
     if (frame.kind === 'env') {
       const envelope = frame.envelope as Record<string, unknown> | null;
       return typeof frame.senderIncarnation === 'string' && frame.senderIncarnation.length > 0 && frame.senderIncarnation.length <= 256 &&
+        (frame.expiresAt === undefined || (typeof frame.expiresAt === 'number' && Number.isFinite(frame.expiresAt))) &&
         !!envelope && typeof envelope === 'object' && typeof envelope.id === 'string' &&
         typeof envelope.channel === 'string' && typeof envelope.type === 'string' &&
         Number.isSafeInteger(envelope.seq) && Number(envelope.seq) > 0 &&
@@ -54,12 +55,15 @@ export class LinkWireFrameValidator {
     }
     if (frame.kind === 'ping' || frame.kind === 'pong') return typeof frame.id === 'string' && typeof frame.sentAt === 'number';
     if (frame.kind === 'resume') {
-      if (typeof frame.incarnation !== 'string' || !frame.incarnation || frame.incarnation.length > 256 ||
+      if (typeof frame.id !== 'string' || !frame.id || frame.id.length > 128 ||
+          (frame.replyTo !== undefined && (typeof frame.replyTo !== 'string' || !frame.replyTo || frame.replyTo.length > 128)) ||
+          typeof frame.incarnation !== 'string' || !frame.incarnation || frame.incarnation.length > 256 ||
           !frame.stored || typeof frame.stored !== 'object' || Array.isArray(frame.stored)) return false;
       const stored = this.validWatermarks(frame.stored);
+      const storedAhead = frame.storedAhead === undefined || this.validStoredAhead(frame.storedAhead);
       const consumed = frame.consumed === undefined || this.validWatermarks(frame.consumed);
       const deadLetters = frame.deadLetters === undefined || this.validDeadLetters(frame.deadLetters);
-      return stored && consumed && deadLetters;
+      return stored && storedAhead && consumed && deadLetters;
     }
     return false;
   }
@@ -67,6 +71,22 @@ export class LinkWireFrameValidator {
   private validWatermarks(value: unknown): value is Record<string, number> {
     return !!value && typeof value === 'object' && !Array.isArray(value) &&
       Object.values(value as Record<string, unknown>).every(item => Number.isSafeInteger(item) && Number(item) >= 0);
+  }
+
+  private validStoredAhead(value: unknown): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    return Object.values(value as Record<string, unknown>).every(ranges => {
+      if (!Array.isArray(ranges) || ranges.length > 8_192) return false;
+      let previousEnd = 0;
+      for (const value of ranges) {
+        if (!value || typeof value !== 'object') return false;
+        const range = value as Record<string, unknown>;
+        if (typeof range.from !== 'number' || typeof range.to !== 'number' || !Number.isSafeInteger(range.from) ||
+            !Number.isSafeInteger(range.to) || range.from < 1 || range.to < range.from || range.from <= previousEnd) return false;
+        previousEnd = range.to;
+      }
+      return true;
+    });
   }
 
   private validDeadLetters(value: unknown): boolean {

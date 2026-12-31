@@ -13,7 +13,7 @@ export const MAC_LINK_SOCKET_PATH = '/api/remote/v1/link';
 
 /** JSON frames shared by DirectLinkRoute and CloudLinkRoute implementations. */
 export type LinkWireFrame =
-  | { kind: 'env'; senderIncarnation: string; envelope: LinkEnvelope }
+  | { kind: 'env'; senderIncarnation: string; expiresAt?: number; envelope: LinkEnvelope }
   | { kind: 'ack'; channel: LinkChannel; epoch: string; urgent?: boolean; seq: number; id: string }
   | { kind: 'done'; id: string; channel: LinkChannel; epoch: string; urgent?: boolean; seq: number; deadLetter?: string }
   /** Revocation exchange; only the final proof is accepted after the route-independent key handshake. */
@@ -24,18 +24,24 @@ export type LinkWireFrame =
   | { kind: 'ping'; id: string; sentAt: number }
   | { kind: 'pong'; id: string; sentAt: number }
   /**
-   * Resume reports highest contiguous durably-stored and handler-processed
-   * sequence per (epoch, channel, lane). The consumed watermark repairs lost
-   * `done` frames; dead-letter sequence/error entries distinguish poison items.
+   * Resume is request/response (`id` / `replyTo`) and reports highest contiguous
+   * durably-stored and handler-processed sequence per (epoch, channel, lane).
+   * `storedAhead` preserves out-of-order stored rows so TTL never expires one;
+   * the consumed watermark repairs lost `done` frames and deadLetters distinguish poison items.
    * Keys in all three maps are JSON tuples `[epoch, senderIncarnation, urgent, channel]`; use
    * `LinkJournal.resumeKey()` when constructing them. `urgent` is false for
    * the normal lane and true for its independent stop/cancel lane.
    */
   | {
     kind: 'resume';
+    /** Request id; responses echo it in replyTo. */
+    id: string;
+    replyTo?: string;
     /** Durable incarnation of the sender; a mismatch fences stale lane state. */
     incarnation: string;
     stored: Record<string, number>;
+    /** Out-of-order but durably stored sequence ranges; TTL must not expire these envelopes. */
+    storedAhead?: Record<string, Array<{ from: number; to: number }>>;
     consumed?: Record<string, number>;
     deadLetters?: Record<string, Array<{ seq: number; error: string }>>;
   };

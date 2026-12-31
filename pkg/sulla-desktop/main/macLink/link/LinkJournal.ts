@@ -456,6 +456,27 @@ export class LinkJournal {
     return stored;
   }
 
+  /** Out-of-order inbox rows beyond each contiguous stored watermark, compressed into ranges. */
+  storedAhead(peerId: PeerDeviceId): Record<string, Array<{ from: number; to: number }>> {
+    const ahead: Record<string, Array<{ from: number; to: number }>> = {};
+    const prefix = `${ peerId }\u0000`;
+    for (const [key, seqIds] of this.incomingSeqIds) {
+      if (!key.startsWith(prefix)) continue;
+      let contiguous = this.consumedWatermarks.get(key) ?? 0;
+      while (seqIds.has(contiguous + 1)) contiguous += 1;
+      const sequences = [...seqIds.keys()].filter(seq => seq > contiguous).sort((a, b) => a - b);
+      if (!sequences.length) continue;
+      const ranges: Array<{ from: number; to: number }> = [];
+      for (const seq of sequences) {
+        const last = ranges[ranges.length - 1];
+        if (last && seq === last.to + 1) last.to = seq;
+        else ranges.push({ from: seq, to: seq });
+      }
+      ahead[key.slice(prefix.length)] = ranges;
+    }
+    return ahead;
+  }
+
   async dropPeer(peerId: PeerDeviceId): Promise<void> {
     await this.serialize(async() => {
       this.requireInitialized();
