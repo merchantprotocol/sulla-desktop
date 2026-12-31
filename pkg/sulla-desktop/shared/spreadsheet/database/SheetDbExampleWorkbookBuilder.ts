@@ -150,7 +150,7 @@ export class SheetDbExampleWorkbookBuilder {
   }
 
   private headerEdits(sheetId: string, names: string[]): SpreadsheetEdit[] {
-    return names.map((name, col) => ({ op: 'set-cell', sheetId, address: { row: 0, col }, input: name }));
+    return names.map((name, col) => ({ op: 'set-cell-value', sheetId, address: { row: 0, col }, value: { kind: 'text', text: name } }));
   }
 
   private table(schema: SheetDbSchema, sheetId: string) {

@@ -26,6 +26,12 @@ export class WorkbookSheetDatabaseOpener implements SheetDatabaseOpener {
 
     return new WorkbookSheetDatabase(document, this.valueCodec, this.idFactory, this.activityFactory);
   }
+
+  replay(document: SpreadsheetDocument, operations: readonly SheetDbOperation[], actor: SheetDbActor): { database: SheetDatabase; results: SheetDbResult[] } {
+    const database = this.open(document);
+
+    return { database, results: database.apply(operations, actor) };
+  }
 }
 
 class CsvSheetDatabase implements SheetDatabase {

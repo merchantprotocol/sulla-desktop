@@ -6,6 +6,7 @@
 import type { CellAddress, CellValue, SpreadsheetDocument, SpreadsheetEdit } from '../SpreadsheetContracts';
 import {
   SHEET_DB_ROW_ID_HEADER,
+  SHEET_DB_LINK_COMPANION_PREFIX,
   type SheetDatabase, type SheetDbActor, type SheetDbActivityEntry, type SheetDbBackLink,
   type SheetDbCellValue, type SheetDbColumn, type SheetDbColumnOptions, type SheetDbFilter,
   type SheetDbListOptions, type SheetDbOperation, type SheetDbResult, type SheetDbRow,
@@ -51,6 +52,8 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     this.activityStore = new SheetDbActivityStore(document);
     this.schemaValue = this.schemaStore.read();
     this.activityValue = this.activityStore.read();
+    this.reconcileColumnMappings();
+    this.loadLinkCompanionCache();
   }
 
   schema(): SheetDbSchema {
@@ -165,9 +168,14 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const activityBefore = this.clone(this.activityValue);
     this.transactionEdits = [];
     this.transactionActivity = [];
-    const maintenanceError = this.applyEdits(this.assignMissingRowIds());
+    const repairs = this.assignMissingRowIds(actor);
+    const maintenanceError = this.applyEdits(repairs.edits);
 
     if (maintenanceError) return this.rollback(savepoint, schemaBefore, activityBefore, operations, maintenanceError);
+    this.transactionActivity.push(...repairs.activity);
+    const companionError = this.ensureLinkCompanionColumns();
+
+    if (companionError) return this.rollback(savepoint, schemaBefore, activityBefore, operations, companionError);
     const brokenLinks = this.repairLinks(actor);
 
     if (!brokenLinks.ok) return this.rollback(savepoint, schemaBefore, activityBefore, operations, brokenLinks.reason);
@@ -187,7 +195,8 @@ export class WorkbookSheetDatabase implements SheetDatabase {
         results.push({ ...run.result, activity: this.transactionActivity.slice(eventStart) });
       }
       this.activityValue = [...this.activityValue, ...this.transactionActivity].slice(-SheetDbActivityStore.limit);
-      const schemaEdits = this.schemaStore.planWrite(this.schemaValue);
+      // Link ids are authoritative in same-row companion cells; schema.links is only a read cache.
+      const schemaEdits = this.schemaStore.planWrite({ ...this.schemaValue, links: [] });
       const activityEdits = this.activityStore.planWrite(this.activityValue, activityBefore, schemaEdits);
       const persistenceError = this.applyEdits([...schemaEdits, ...activityEdits]);
 
@@ -217,6 +226,10 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     this.transactionEdits.push(...edits);
 
     return null;
+  }
+
+  private textEdit(sheetId: string, address: CellAddress, text: string): SpreadsheetEdit {
+    return { op: 'set-cell-value', sheetId, address, value: text ? { kind: 'text', text } : { kind: 'empty' } };
   }
 
   private rollback(
@@ -331,10 +344,10 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const name = existingName || `Column ${ col + 1 }`;
 
       columns.push({ id: this.idFactory.create('col'), name, type: 'text', options: {}, ...(columns.length === 0 ? { primary: true } : {}) });
-      if (!existingName) edits.push({ op: 'set-cell', sheetId, address: { row: headerRow, col }, input: name });
+      if (!existingName) edits.push(this.textEdit(sheetId, { row: headerRow, col }, name));
     }
     const rowIdCol = Math.max(sheet.colCount, lastHeader + 1);
-    edits.push({ op: 'set-cell', sheetId, address: { row: headerRow, col: rowIdCol }, input: SHEET_DB_ROW_ID_HEADER });
+    edits.push(this.textEdit(sheetId, { row: headerRow, col: rowIdCol }, SHEET_DB_ROW_ID_HEADER));
     edits.push({ op: 'set-col-hidden', sheetId, col: rowIdCol, hidden: true });
     const table: SheetDbTable = { sheetId, headerRow, columns };
     const seen = new Set<string>();
@@ -345,7 +358,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
       if (!rowId || seen.has(rowId)) rowId = this.idFactory.create('row');
       seen.add(rowId);
-      edits.push({ op: 'set-cell', sheetId, address: { row, col: rowIdCol }, input: rowId });
+      edits.push(this.textEdit(sheetId, { row, col: rowIdCol }, rowId));
     }
     const error = this.applyEdits(edits);
 
@@ -376,7 +389,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
     if (physical < 0) return this.refused('The hidden row-id column is missing; apply any table edit to repair it first');
     edits.push({ op: 'insert-cols', sheetId, index: at, count: 1 });
-    edits.push({ op: 'set-cell', sheetId, address: { row: table.headerRow, col: at }, input: column.name });
+    edits.push(this.textEdit(sheetId, { row: table.headerRow, col: at }, column.name));
     const error = this.applyEdits(edits);
 
     if (error) return this.refused(error);
@@ -391,6 +404,9 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const pairError = this.insertPairedColumn(target, paired);
 
       if (pairError) return this.refused(pairError);
+      const companionError = this.ensureLinkCompanionColumn(table, column);
+
+      if (companionError) return this.refused(companionError);
     }
     const formattingError = this.formatColumn(table, column);
 
@@ -412,6 +428,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const beforeType = column.type;
     const beforePairId = column.options.linkPairColumnId;
     const beforeTargetId = column.options.linkTargetSheetId;
+    const beforeStatusOptions = beforeType === 'status' ? column.options.statusOptions ?? [] : [];
     const next: SheetDbColumn = { ...column, ...this.clone(patch), id: column.id, options: { ...column.options, ...(patch.options ?? {}) } };
     next.options.linkPairColumnId = beforePairId;
     next.options.linkBacklink = column.options.linkBacklink;
@@ -425,18 +442,38 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       if (!target || target.sheetId === sheetId) return this.refused('Link columns must target another database table in this workbook');
     }
     if (next.type === 'rollup' && !this.validRollup(table, next)) return this.refused('Rollups must refer to a link and an existing target column');
-    const index = table.columns.indexOf(column);
+    const index = this.columnIndex(table, column);
+    if (index < 0) return this.refused(`Column ${ column.name } is unmapped in the workbook`);
     const rowIdIndex = this.rowIndex(table);
+    const statusRenames: Array<{ rowId: string; before: string; after: string }> = [];
 
     for (const [rowId, physicalRow] of rowIdIndex) {
       if (next.type === 'link') continue;
-      const value = this.valueCodec.read(next, this.document.readCell(sheetId, { row: physicalRow, col: index }));
+      const existingCell = this.document.readCell(sheetId, { row: physicalRow, col: index });
+      let validationCell = existingCell;
+
+      if (beforeType === 'status' && next.type === 'status' && existingCell.formula === undefined && existingCell.value.kind === 'text') {
+        const oldOption = beforeStatusOptions.find(item => item.label.toLocaleLowerCase('en-US') === existingCell.value.text.trim().toLocaleLowerCase('en-US'));
+        const newOption = oldOption && next.options.statusOptions?.find(item => item.id === oldOption.id);
+
+        if (oldOption && newOption && oldOption.label !== newOption.label) {
+          validationCell = { ...existingCell, value: { kind: 'text', text: newOption.label } };
+          statusRenames.push({ rowId, before: oldOption.label, after: newOption.label });
+        }
+      }
+      const value = this.valueCodec.read(next, validationCell);
 
       if (value.type === 'invalid') return this.refused(`Existing row ${ rowId } cannot be converted: ${ value.reason }`);
     }
     const edits: SpreadsheetEdit[] = [];
 
-    if (column.name !== next.name) edits.push({ op: 'set-cell', sheetId, address: { row: table.headerRow, col: index }, input: next.name });
+    for (const rename of statusRenames) {
+      const physicalRow = rowIdIndex.get(rename.rowId);
+
+      if (physicalRow !== undefined) edits.push(this.textEdit(sheetId, { row: physicalRow, col: index }, rename.after));
+    }
+
+    if (column.name !== next.name) edits.push(this.textEdit(sheetId, { row: table.headerRow, col: index }, next.name));
     const replacesLinkData = next.type === 'link' && (beforeType !== 'link' || beforeTargetId !== next.options.linkTargetSheetId);
 
     if (replacesLinkData) for (const row of rowIdIndex.values()) {
@@ -445,7 +482,13 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const error = this.applyEdits(edits);
 
     if (error) return this.refused(error);
+    if (beforeType === 'link' && (next.type !== 'link' || beforeTargetId !== next.options.linkTargetSheetId)) {
+      const companionRemovalError = this.removeLinkCompanionColumn(table, column);
+
+      if (companionRemovalError) return this.refused(companionRemovalError);
+    }
     Object.assign(column, next);
+    if (next.type !== 'link') delete column.options.linkCompanionColumnId;
     if (next.primary) for (const other of table.columns) if (other.id !== column.id) other.primary = false;
     if (beforeType === 'link' && (next.type !== 'link' || beforeTargetId !== next.options.linkTargetSheetId)) {
       this.schemaValue.links = this.schemaValue.links.filter(link => link.columnId !== column.id);
@@ -467,6 +510,9 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
         if (pairError) return this.refused(pairError);
       }
+      const companionError = this.ensureLinkCompanionColumn(table, column);
+
+      if (companionError) return this.refused(companionError);
     }
     const formattingError = this.formatColumn(table, column);
 
@@ -474,9 +520,12 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const displayError = this.refreshPrimaryDisplays(sheetId, actor);
 
     if (displayError) return this.refused(displayError);
-    const entry = this.activityFactory.create(actor, sheetId, '', 'schema', { columnId, before: beforeName, after: `update-column:${ next.name }` });
+    const entries = statusRenames.map(rename => this.activityFactory.create(actor, sheetId, rename.rowId, 'update', {
+      columnId, before: rename.before, after: rename.after,
+    }));
+    entries.push(this.activityFactory.create(actor, sheetId, '', 'schema', { columnId, before: beforeName, after: `update-column:${ next.name }` }));
 
-    return this.changed([entry]);
+    return this.changed(entries);
   }
 
   private deleteColumn(sheetId: string, columnId: string, actor: SheetDbActor): OperationRun {
@@ -488,8 +537,15 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const paired = column.options.linkPairColumnId;
     const linkedSource = this.schemaValue.tables.flatMap(item => item.columns).find(item => item.type === 'link' && item.options.linkPairColumnId === columnId);
     const edits: SpreadsheetEdit[] = [];
-    const colIndex = table.columns.indexOf(column);
+    const colIndex = this.columnIndex(table, column);
 
+    if (colIndex < 0) return this.refused(`Column ${ column.name } is unmapped in the workbook`);
+
+    if (column.type === 'link') {
+      const companionRemovalError = this.removeLinkCompanionColumn(table, column);
+
+      if (companionRemovalError) return this.refused(companionRemovalError);
+    }
     edits.push({ op: 'delete-cols', sheetId, index: colIndex, count: 1 });
     const error = this.applyEdits(edits);
 
@@ -530,7 +586,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const indexes = this.rowIndex(table);
     const row = Math.max(table.headerRow, ...indexes.values()) + 1;
     const rowId = this.idFactory.create('row');
-    const edits: SpreadsheetEdit[] = [{ op: 'set-cell', sheetId, address: { row, col: rowIdCol }, input: rowId }];
+    const edits: SpreadsheetEdit[] = [this.textEdit(sheetId, { row, col: rowIdCol }, rowId)];
 
     for (const item of planned.values) {
       if (item.column.type === 'link') continue;
@@ -539,7 +595,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const error = this.applyEdits(edits);
 
     if (error) return this.refused(error);
-    const entry = this.activityFactory.create(actor, sheetId, rowId, 'add-row', { after: JSON.stringify(values) });
+    const entry = this.activityFactory.create(actor, sheetId, rowId, 'add-row', { after: JSON.stringify(values), requestId });
 
     this.transactionActivity.push(entry);
     const entries: SheetDbActivityEntry[] = [entry];
@@ -639,7 +695,13 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       if (owner && ownerColumn && target && paired && removed.fromRowId === rowId && removed.toRowId !== rowId) {
         this.refreshOneBackLinkDisplay(target, paired, ownerColumn, removed.toRowId, edits);
       }
-      else if (owner && ownerColumn && removed.fromRowId !== rowId) this.refreshOneLinkDisplay(owner, ownerColumn, removed.fromRowId, edits);
+      else if (owner && ownerColumn && removed.fromRowId !== rowId) {
+        const ids = this.schemaValue.links.find(link => link.columnId === ownerColumn.id && link.fromRowId === removed.fromRowId)?.toRowIds ?? [];
+        const companionError = this.writeLinkCompanion(owner, ownerColumn, removed.fromRowId, ids, edits);
+
+        if (companionError) return this.refused(companionError);
+        this.refreshOneLinkDisplay(owner, ownerColumn, removed.fromRowId, edits);
+      }
     }
     for (let col = 0; col < sheet.colCount; col++) edits.push({ op: 'set-cell-value', sheetId, address: { row, col }, value: { kind: 'empty' } });
 
@@ -681,6 +743,9 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     }
     else if (existingIndex >= 0) this.schemaValue.links.splice(existingIndex, 1);
     const edits: SpreadsheetEdit[] = [];
+    const companionError = this.writeLinkCompanion(table, column, rowId, nextIds, edits);
+
+    if (companionError) return this.refused(companionError);
     this.refreshOneLinkDisplay(table, column, rowId, edits);
     const target = this.table(column.options.linkTargetSheetId ?? '');
     const paired = target?.columns.find(item => item.id === column.options.linkPairColumnId);
@@ -742,6 +807,11 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       ...[...nextBySource.entries()].map(([fromRowId, toRowIds]) => ({ columnId: ownerColumn.id, fromRowId, toRowIds })),
     ];
     const edits: SpreadsheetEdit[] = [];
+    for (const sourceRowId of changedSources) {
+      const companionError = this.writeLinkCompanion(owner, ownerColumn, sourceRowId, nextBySource.get(sourceRowId) ?? [], edits);
+
+      if (companionError) return this.refused(companionError);
+    }
     const displayError = this.refreshAllLinkDisplays(edits, actor);
     const error = displayError ?? this.applyEdits(edits);
 
@@ -805,8 +875,9 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     return this.changed([entry]);
   }
 
-  private assignMissingRowIds(): SpreadsheetEdit[] {
+  private assignMissingRowIds(actor: SheetDbActor): { edits: SpreadsheetEdit[]; activity: SheetDbActivityEntry[] } {
     const edits: SpreadsheetEdit[] = [];
+    const activity: SheetDbActivityEntry[] = [];
 
     for (const table of this.schemaValue.tables) {
       const sheet = this.sheet(table.sheetId);
@@ -817,24 +888,24 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
       if (rowIdCol < 0) {
         rowIdCol = Math.max(sheet.colCount, table.columns.length);
-        edits.push({ op: 'set-cell', sheetId: table.sheetId, address: { row: table.headerRow, col: rowIdCol }, input: SHEET_DB_ROW_ID_HEADER });
+        edits.push(this.textEdit(table.sheetId, { row: table.headerRow, col: rowIdCol }, SHEET_DB_ROW_ID_HEADER));
         edits.push({ op: 'set-col-hidden', sheetId: table.sheetId, col: rowIdCol, hidden: true });
       }
       else if (rowIdCol < sheet.colCount - 1) {
         const oldColumn = rowIdCol;
 
         rowIdCol = sheet.colCount;
-        edits.push({ op: 'set-cell', sheetId: table.sheetId, address: { row: table.headerRow, col: oldColumn }, input: '' });
+        edits.push(this.textEdit(table.sheetId, { row: table.headerRow, col: oldColumn }, ''));
         edits.push({ op: 'set-col-hidden', sheetId: table.sheetId, col: oldColumn, hidden: false });
-        edits.push({ op: 'set-cell', sheetId: table.sheetId, address: { row: table.headerRow, col: rowIdCol }, input: SHEET_DB_ROW_ID_HEADER });
+        edits.push(this.textEdit(table.sheetId, { row: table.headerRow, col: rowIdCol }, SHEET_DB_ROW_ID_HEADER));
         edits.push({ op: 'set-col-hidden', sheetId: table.sheetId, col: rowIdCol, hidden: true });
         for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
           const existing = this.cellText(this.document.readCell(table.sheetId, { row, col: oldColumn }).value).trim();
 
           if (!existing) continue;
           movedIds.set(row, existing);
-          edits.push({ op: 'set-cell', sheetId: table.sheetId, address: { row, col: rowIdCol }, input: existing });
-          edits.push({ op: 'set-cell', sheetId: table.sheetId, address: { row, col: oldColumn }, input: '' });
+          edits.push(this.textEdit(table.sheetId, { row, col: rowIdCol }, existing));
+          edits.push(this.textEdit(table.sheetId, { row, col: oldColumn }, ''));
         }
       }
       else edits.push({ op: 'set-col-hidden', sheetId: table.sheetId, col: rowIdCol, hidden: true });
@@ -850,11 +921,14 @@ export class WorkbookSheetDatabase implements SheetDatabase {
         seen.add(id);
         const current = moved ?? this.cellText(this.document.readCell(table.sheetId, { row, col: rowIdCol }).value).trim();
 
-        if (current !== id) edits.push({ op: 'set-cell', sheetId: table.sheetId, address: { row, col: rowIdCol }, input: id });
+        if (current !== id) {
+          edits.push(this.textEdit(table.sheetId, { row, col: rowIdCol }, id));
+          activity.push(this.activityFactory.create(actor, table.sheetId, id, 'update', { before: current, after: id }));
+        }
       }
     }
 
-    return edits;
+    return { edits, activity };
   }
 
   private repairLinks(actor: SheetDbActor): { ok: true } | { ok: false; reason: string } {
@@ -878,8 +952,23 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       for (const toRowId of link.toRowIds) if (!valid.includes(toRowId)) removed.push({ sheetId: owner.sheetId, columnId: link.columnId, fromRowId: link.fromRowId, toRowId });
       if (valid.length) next.push({ ...link, toRowIds: valid });
     }
+    const changedRows = new Set(removed.map(item => `${ item.columnId }\u0000${ item.fromRowId }`));
+
     if (removed.length) this.schemaValue.links = next;
     const edits: SpreadsheetEdit[] = [];
+
+    for (const key of changedRows) {
+      const [columnId, fromRowId] = key.split('\u0000');
+      const owner = this.columnTable(columnId ?? '');
+      const column = owner?.columns.find(candidate => candidate.id === columnId);
+
+      if (!owner || !column || !this.rowIndex(owner).has(fromRowId ?? '')) continue;
+      const ids = this.schemaValue.links.find(link => link.columnId === columnId && link.fromRowId === fromRowId)?.toRowIds ?? [];
+      const companionError = this.writeLinkCompanion(owner, column, fromRowId ?? '', ids, edits);
+
+      if (companionError) return { ok: false, reason: companionError };
+      this.refreshOneLinkDisplay(owner, column, fromRowId ?? '', edits);
+    }
 
     for (const item of removed) {
       const owner = this.columnTable(item.columnId);
@@ -918,7 +1007,9 @@ export class WorkbookSheetDatabase implements SheetDatabase {
           const targetColumn = target?.columns.find(item => item.id === column.options.rollupTargetColumnId);
 
           if (!linkColumn || !target || !targetColumn) continue;
-          const colIndex = table.columns.indexOf(column);
+          const colIndex = this.columnIndex(table, column);
+
+          if (colIndex < 0) continue;
 
           for (const [rowId, physicalRow] of rows) {
             const aggregate = this.aggregateRollup(rowId, linkColumn, target, targetColumn, column.options.rollupAggregate ?? 'count');
@@ -965,7 +1056,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const row = index.get(id);
 
       return row === undefined ? { type: 'empty' } as SheetDbCellValue
-        : this.valueCodec.read(targetColumn, this.document.readCell(target.sheetId, { row, col: target.columns.indexOf(targetColumn) }));
+        : this.valueCodec.read(targetColumn, this.document.readCell(target.sheetId, { row, col: this.columnIndex(target, targetColumn) }));
     }).filter(value => value.type !== 'empty' && value.type !== 'invalid');
 
     if (aggregate === 'count') return linked.filter(id => index.has(id)).length;
@@ -1074,12 +1165,14 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const row = this.rowIndex(table).get(rowId);
 
     if (row === undefined) return;
-    const col = table.columns.indexOf(column);
+    const col = this.columnIndex(table, column);
+
+    if (col < 0) return;
     const text = labels.join(', ');
     const current = this.cellText(this.document.readCell(table.sheetId, { row, col }).value);
 
     if (current !== text) {
-      edits.push({ op: 'set-cell', sheetId: table.sheetId, address: { row, col }, input: text });
+      edits.push(this.textEdit(table.sheetId, { row, col }, text));
       if (actor) this.transactionActivity.push(this.activityFactory.create(actor, table.sheetId, rowId, 'update', { columnId: column.id, before: current, after: text }));
     }
   }
@@ -1092,7 +1185,9 @@ export class WorkbookSheetDatabase implements SheetDatabase {
   }
 
   private primaryLabels(table: SheetDbTable, rowIds: readonly string[]): string[] {
-    return rowIds.map(id => this.primaryText(table, id)).filter((value): value is string => !!value);
+    const rows = this.rowIndex(table);
+
+    return rowIds.map(id => rows.has(id) ? this.primaryText(table, id) : 'missing');
   }
 
   private primaryText(table: SheetDbTable, rowId: string): string {
@@ -1105,7 +1200,10 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const primary = table.columns.find(column => column.primary) ?? table.columns.find(column => column.type === 'text') ?? table.columns[0];
 
     if (!primary) return rowId;
-    const value = this.document.readCell(table.sheetId, { row, col: table.columns.indexOf(primary) }).value;
+    const primaryIndex = this.columnIndex(table, primary);
+
+    if (primaryIndex < 0) return rowId;
+    const value = this.document.readCell(table.sheetId, { row, col: primaryIndex }).value;
     const text = this.cellText(value).trim();
 
     const output = text || rowId;
@@ -1124,7 +1222,13 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const row = physicalRow ?? this.rowIndex(table).get(rowId);
 
     if (row === undefined) return { type: 'empty' };
-    if (column.type !== 'link') return this.valueCodec.read(column, this.document.readCell(table.sheetId, { row, col: table.columns.indexOf(column) }));
+    if (column.unmapped) return { type: 'invalid', raw: { kind: 'empty' }, reason: `Column ${ column.name } is unmapped in the workbook` };
+    if (column.type !== 'link') {
+      const columnIndex = this.columnIndex(table, column);
+
+      return columnIndex < 0 ? { type: 'invalid', raw: { kind: 'empty' }, reason: `Column ${ column.name } is unmapped in the workbook` }
+        : this.valueCodec.read(column, this.document.readCell(table.sheetId, { row, col: columnIndex }));
+    }
     if (column.options.linkBacklink && column.options.linkPairColumnId) {
       const owner = this.columnTable(column.options.linkPairColumnId);
       const rowIds = this.reverseLinkCache?.get(`${ column.id }\u0000${ rowId }`) ?? [];
@@ -1158,7 +1262,9 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const column = table.columns.find(item => item.id === columnId);
 
       if (!column) return { ok: false, reason: `Column ${ columnId } no longer exists` };
-      const col = table.columns.indexOf(column);
+      const col = this.columnIndex(table, column);
+
+      if (col < 0) return { ok: false, reason: `Column ${ column.name } is unmapped in the workbook` };
 
       if (column.type === 'link') {
         if (!allowLinks) return { ok: false, reason: 'Link columns must be changed with set-links' };
@@ -1176,11 +1282,9 @@ export class WorkbookSheetDatabase implements SheetDatabase {
   }
 
   private cellEdits(sheetId: string, row: number, col: number, value: CellValue, column: SheetDbColumn): SpreadsheetEdit[] {
-    const edits: SpreadsheetEdit[] = [{ op: 'set-cell-value', sheetId, address: { row, col }, value }];
-    const style = this.valueCodec.numberFormat(column);
+    const numberFormat = this.valueCodec.numberFormat(column)?.numberFormat;
 
-    if (style) edits.push({ op: 'set-style', sheetId, range: { start: { row, col }, end: { row, col } }, style });
-    return edits;
+    return [{ op: 'set-cell-value', sheetId, address: { row, col }, value, ...(numberFormat ? { numberFormat } : {}) }];
   }
 
   private formatColumn(table: SheetDbTable, column: SheetDbColumn): string | null {
@@ -1188,7 +1292,9 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const sheet = this.sheet(table.sheetId);
 
     if (!style || !sheet || sheet.rowCount <= table.headerRow + 1) return null;
-    const col = table.columns.indexOf(column);
+    const col = this.columnIndex(table, column);
+
+    if (col < 0) return `Column ${ column.name } is unmapped in the workbook`;
 
     return this.applyEdits([{
       op: 'set-style', sheetId: table.sheetId,
@@ -1235,7 +1341,8 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const table = this.table(grant.sheetId);
 
     if (!table) return { ok: false, reason: 'A page grant must refer to a database table' };
-    if (!grant.id?.trim() || !grant.pagePath?.trim() || !['read', 'read-add', 'read-write'].includes(grant.access)) return { ok: false, reason: 'Page grant id, path, or access is invalid' };
+    if (!grant.id?.trim() || !grant.pageFileId?.trim() || !grant.pagePath?.trim()
+      || !['read', 'read-add', 'read-write'].includes(grant.access)) return { ok: false, reason: 'Page grant id, file id, path, or access is invalid' };
     const columnIds = new Set(table.columns.map(column => column.id));
 
     if (!Array.isArray(grant.columnIds) || grant.columnIds.some(id => !columnIds.has(id))) return { ok: false, reason: 'A page grant cannot expose a missing or hidden column' };
@@ -1272,16 +1379,205 @@ export class WorkbookSheetDatabase implements SheetDatabase {
   }
 
   private rowIdColumn(table: SheetDbTable): number {
+    return this.headerColumn(table, SHEET_DB_ROW_ID_HEADER);
+  }
+
+  private headerColumn(table: SheetDbTable, headerName: string): number {
     const sheet = this.sheet(table.sheetId);
 
     if (!sheet) return -1;
-    const max = Math.max(sheet.colCount, table.columns.length + 1);
 
-    for (let col = 0; col < max; col++) {
-      if (this.cellText(this.document.readCell(table.sheetId, { row: table.headerRow, col }).value).trim() === SHEET_DB_ROW_ID_HEADER) return col;
+    for (let col = 0; col < Math.max(sheet.colCount, table.columns.length + 1); col++) {
+      if (this.cellText(this.document.readCell(table.sheetId, { row: table.headerRow, col }).value).trim() === headerName) return col;
     }
 
     return -1;
+  }
+
+  private columnIndex(table: SheetDbTable, column: SheetDbColumn): number {
+    if (column.unmapped) return -1;
+    const byName = this.headerColumn(table, column.name);
+
+    if (byName >= 0) {
+      column.lastKnownIndex = byName;
+      return byName;
+    }
+    const fallback = column.lastKnownIndex;
+    const sheet = this.sheet(table.sheetId);
+
+    if (fallback !== undefined && sheet && fallback >= 0 && fallback < sheet.colCount && this.columnCompatible(table, column, fallback)) {
+      column.lastKnownIndex = fallback;
+      column.unmapped = false;
+      const actualName = this.cellText(this.document.readCell(table.sheetId, { row: table.headerRow, col: fallback }).value).trim();
+
+      if (actualName) column.name = actualName;
+      return fallback;
+    }
+    if (fallback === undefined) return table.columns.indexOf(column);
+    column.unmapped = true;
+    return -1;
+  }
+
+  private reconcileColumnMappings(): void {
+    for (const table of this.schemaValue.tables) {
+      const sheet = this.sheet(table.sheetId);
+
+      if (!sheet) {
+        for (const column of table.columns) column.unmapped = true;
+        continue;
+      }
+      const available = new Map<string, number[]>();
+
+      for (let col = 0; col < sheet.colCount; col++) {
+        const name = this.cellText(this.document.readCell(table.sheetId, { row: table.headerRow, col }).value).trim();
+
+        if (!name || name === SHEET_DB_ROW_ID_HEADER || name.startsWith(SHEET_DB_LINK_COMPANION_PREFIX)) continue;
+        const key = name.toLocaleLowerCase('en-US');
+        const positions = available.get(key) ?? [];
+
+        positions.push(col);
+        available.set(key, positions);
+      }
+      const used = new Set<number>();
+
+      for (const column of table.columns) {
+        const candidates = available.get(column.name.toLocaleLowerCase('en-US')) ?? [];
+        const byName = candidates.find(index => !used.has(index));
+        const fallback = column.lastKnownIndex;
+        const byPosition = byName === undefined && fallback !== undefined && fallback >= 0 && fallback < sheet.colCount
+          && !used.has(fallback) && this.columnCompatible(table, column, fallback) ? fallback : undefined;
+        const index = byName ?? byPosition;
+
+        if (index === undefined) {
+          column.unmapped = true;
+          continue;
+        }
+        column.lastKnownIndex = index;
+        column.unmapped = false;
+        used.add(index);
+        if (byName === undefined) {
+          const actualName = this.cellText(this.document.readCell(table.sheetId, { row: table.headerRow, col: index }).value).trim();
+
+          if (actualName) column.name = actualName;
+        }
+      }
+    }
+  }
+
+  private columnCompatible(table: SheetDbTable, column: SheetDbColumn, physicalIndex: number): boolean {
+    if (column.type === 'link') return true;
+    const sheet = this.sheet(table.sheetId);
+
+    if (!sheet) return false;
+    for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
+      if (this.valueCodec.read(column, this.document.readCell(table.sheetId, { row, col: physicalIndex })).type === 'invalid') return false;
+    }
+    return true;
+  }
+
+  private linkCompanionHeader(column: SheetDbColumn): string {
+    return column.options.linkCompanionColumnId ?? `${ SHEET_DB_LINK_COMPANION_PREFIX }${ column.id }`;
+  }
+
+  private linkCompanionColumn(table: SheetDbTable, column: SheetDbColumn): number {
+    return this.headerColumn(table, this.linkCompanionHeader(column));
+  }
+
+  private ensureLinkCompanionColumns(): string | null {
+    for (const table of this.schemaValue.tables) {
+      for (const column of table.columns) {
+        if (column.type !== 'link' || column.options.linkBacklink) continue;
+        const error = this.ensureLinkCompanionColumn(table, column);
+
+        if (error) return error;
+      }
+    }
+
+    return null;
+  }
+
+  private ensureLinkCompanionColumn(table: SheetDbTable, column: SheetDbColumn): string | null {
+    const header = this.linkCompanionHeader(column);
+    let index = this.linkCompanionColumn(table, column);
+    const sheet = this.sheet(table.sheetId);
+
+    if (!sheet) return 'The source sheet for a link companion column no longer exists';
+    if (index < 0) {
+      const rowIdIndex = this.rowIdColumn(table);
+
+      if (rowIdIndex < 0) return 'The source table is missing its hidden row-id column';
+      const error = this.applyEdits([
+        { op: 'insert-cols', sheetId: table.sheetId, index: rowIdIndex, count: 1 },
+        this.textEdit(table.sheetId, { row: table.headerRow, col: rowIdIndex }, header),
+        { op: 'set-col-hidden', sheetId: table.sheetId, col: rowIdIndex, hidden: true },
+      ]);
+
+      if (error) return error;
+      index = rowIdIndex;
+    }
+    else {
+      const error = this.applyEdits([{ op: 'set-col-hidden', sheetId: table.sheetId, col: index, hidden: true }]);
+
+      if (error) return error;
+    }
+    column.options.linkCompanionColumnId = header;
+    const rows = this.rowIndex(table);
+    const edits: SpreadsheetEdit[] = [];
+
+    for (const [rowId, row] of rows) {
+      const ids = this.schemaValue.links.find(link => link.columnId === column.id && link.fromRowId === rowId)?.toRowIds ?? [];
+      const text = ids.join(',');
+      const current = this.cellText(this.document.readCell(table.sheetId, { row, col: index }).value);
+
+      if (current !== text) edits.push(this.textEdit(table.sheetId, { row, col: index }, text));
+    }
+
+    return this.applyEdits(edits);
+  }
+
+  private writeLinkCompanion(table: SheetDbTable, column: SheetDbColumn, rowId: string, rowIds: readonly string[], edits: SpreadsheetEdit[]): string | null {
+    const row = this.rowIndex(table).get(rowId);
+    const index = this.linkCompanionColumn(table, column);
+
+    if (row === undefined) return null;
+    if (index < 0) return `The hidden link id companion for ${ column.name } is missing`;
+    const text = rowIds.join(',');
+    const current = this.cellText(this.document.readCell(table.sheetId, { row, col: index }).value);
+
+    if (current !== text) edits.push(this.textEdit(table.sheetId, { row, col: index }, text));
+    return null;
+  }
+
+  private removeLinkCompanionColumn(table: SheetDbTable, column: SheetDbColumn): string | null {
+    const index = this.linkCompanionColumn(table, column);
+
+    if (index < 0) return null;
+    return this.applyEdits([{ op: 'delete-cols', sheetId: table.sheetId, index, count: 1 }]);
+  }
+
+  private loadLinkCompanionCache(): void {
+    const replaced = new Set<string>();
+    const loaded: SheetDbSchema['links'] = [];
+
+    for (const table of this.schemaValue.tables) {
+      const rowIds = this.scanRowIndex(table);
+
+      for (const column of table.columns) {
+        if (column.type !== 'link' || column.options.linkBacklink) continue;
+        const companionIndex = this.linkCompanionColumn(table, column);
+
+        if (companionIndex < 0) continue;
+        column.options.linkCompanionColumnId = this.linkCompanionHeader(column);
+        replaced.add(column.id);
+        for (const [rowId, row] of rowIds) {
+          const raw = this.cellText(this.document.readCell(table.sheetId, { row, col: companionIndex }).value).trim();
+          const toRowIds = [...new Set(raw.split(',').map(id => id.trim()).filter(Boolean))];
+
+          if (toRowIds.length) loaded.push({ columnId: column.id, fromRowId: rowId, toRowIds });
+        }
+      }
+    }
+    if (replaced.size) this.schemaValue.links = [...this.schemaValue.links.filter(link => !replaced.has(link.columnId)), ...loaded];
   }
 
   private rowIndex(table: SheetDbTable): Map<string, number> {
@@ -1300,7 +1596,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
       const id = this.cellText(this.document.readCell(table.sheetId, { row, col: idColumn }).value).trim();
 
-      if (id) output.set(id, row);
+      if (id && !output.has(id)) output.set(id, row);
     }
 
     return output;
@@ -1355,7 +1651,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const index = table.columns.length;
     const error = this.applyEdits([
       { op: 'insert-cols', sheetId: table.sheetId, index, count: 1 },
-      { op: 'set-cell', sheetId: table.sheetId, address: { row: table.headerRow, col: index }, input: column.name },
+      this.textEdit(table.sheetId, { row: table.headerRow, col: index }, column.name),
     ]);
 
     if (error) return error;

@@ -28,6 +28,7 @@ import type { CellValue, SpreadsheetDocument, SpreadsheetEdit } from '../Spreads
 export const SHEET_DB_SCHEMA_SHEET = '_sulla_db';
 export const SHEET_DB_ACTIVITY_SHEET = '_sulla_activity';
 export const SHEET_DB_ROW_ID_HEADER = '_sulla_row_id';
+export const SHEET_DB_LINK_COMPANION_PREFIX = '_sulla_link:';
 export const SHEET_DB_JSON_CHUNK = 30000;
 export const SHEET_DB_SCHEMA_VERSION = 1;
 
@@ -230,4 +231,6 @@ export interface SheetDatabase {
 
 export interface SheetDatabaseOpener {
   open(document: SpreadsheetDocument): SheetDatabase;
+  /** Reapply stable row/column-id operations after the caller reopens a newer Files version. */
+  replay?(document: SpreadsheetDocument, operations: readonly SheetDbOperation[], actor: SheetDbActor): { database: SheetDatabase; results: SheetDbResult[] };
 }

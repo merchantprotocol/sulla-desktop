@@ -9,7 +9,7 @@ import {
   type SheetDbActor, type SheetDbActivityEntry, type SheetDbSchema,
 } from './SheetDatabaseContracts';
 
-const ACTIVITY_HEADERS = ['at', 'actorKind', 'actorId', 'actorName', 'sheetId', 'rowId', 'action', 'columnId', 'before', 'after', 'versionId'];
+const ACTIVITY_HEADERS = ['at', 'actorKind', 'actorId', 'actorName', 'sheetId', 'rowId', 'action', 'columnId', 'before', 'after', 'versionId', 'requestId'];
 
 /** Stable-enough workbook ids without depending on Node or a process-wide singleton. */
 export class SheetDbIdFactory {
@@ -66,7 +66,7 @@ export class SheetDbSchemaStore {
       const current = existing ? this.document.readCell(existing.id, { row, col: 0 }).value : { kind: 'empty' as const };
       const currentText = current.kind === 'text' ? current.text : current.kind === 'number' ? String(current.value) : '';
 
-      if (currentText !== chunk) edits.push({ op: 'set-cell', sheetId: ensure.sheetId, address: { row, col: 0 }, input: chunk });
+      if (currentText !== chunk) edits.push({ op: 'set-cell-value', sheetId: ensure.sheetId, address: { row, col: 0 }, value: chunk ? { kind: 'text', text: chunk } : { kind: 'empty' } });
     }
 
     return edits;
@@ -77,7 +77,7 @@ export class SheetDbSchemaStore {
 
     if (existing) return {
       sheetId: existing.id,
-      edits: existing.visibility === 'veryHidden' ? [] : [{ op: 'set-sheet-state', sheetId: existing.id, state: 'veryHidden' }],
+      edits: existing.visibility === 'veryHidden' ? [] : [{ op: 'set-sheet-visibility', sheetId: existing.id, visibility: 'veryHidden' }],
     };
     const planned = pending.find((edit): edit is Extract<SpreadsheetEdit, { op: 'add-sheet' }> => edit.op === 'add-sheet' && edit.name === name);
 
@@ -88,7 +88,7 @@ export class SheetDbSchemaStore {
       sheetId,
       edits: [
         { op: 'add-sheet', name, index: this.document.sheets.length + pending.filter(edit => edit.op === 'add-sheet').length, sheetId },
-        { op: 'set-sheet-state', sheetId, state: 'veryHidden' },
+        { op: 'set-sheet-visibility', sheetId, visibility: 'veryHidden' },
       ],
     };
   }
@@ -103,7 +103,16 @@ export class SheetDbSchemaStore {
   private chunks(value: string, size: number): string[] {
     const output: string[] = [];
 
-    for (let index = 0; index < value.length; index += size) output.push(value.slice(index, index + size));
+    for (let index = 0; index < value.length;) {
+      let end = Math.min(value.length, index + size);
+      const last = value.charCodeAt(end - 1);
+      const next = value.charCodeAt(end);
+
+      if (end < value.length && last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) end--;
+      if (end === index) end = Math.min(value.length, index + 2);
+      output.push(value.slice(index, end));
+      index = end;
+    }
     return output.length ? output : [''];
   }
 
@@ -144,6 +153,7 @@ export class SheetDbSchemaStore {
       && (options.linkTargetSheetId === undefined || typeof options.linkTargetSheetId === 'string')
       && (options.linkPairColumnId === undefined || typeof options.linkPairColumnId === 'string')
       && (options.linkBacklink === undefined || typeof options.linkBacklink === 'boolean')
+      && (options.linkCompanionColumnId === undefined || typeof options.linkCompanionColumnId === 'string')
       && (options.allowMultiple === undefined || typeof options.allowMultiple === 'boolean')
       && (options.rollupLinkColumnId === undefined || typeof options.rollupLinkColumnId === 'string')
       && (options.rollupTargetColumnId === undefined || typeof options.rollupTargetColumnId === 'string')
@@ -161,7 +171,8 @@ export class SheetDbSchemaStore {
   }
 
   private isGrant(value: unknown): boolean {
-    return this.isRecord(value) && typeof value.id === 'string' && typeof value.pagePath === 'string' && typeof value.sheetId === 'string'
+    return this.isRecord(value) && typeof value.id === 'string' && typeof value.pageFileId === 'string'
+      && typeof value.pagePath === 'string' && typeof value.sheetId === 'string'
       && ['read', 'read-add', 'read-write'].includes(String(value.access)) && Array.isArray(value.columnIds) && value.columnIds.every(id => typeof id === 'string')
       && (value.filters === undefined || (Array.isArray(value.filters) && value.filters.every(filter => this.isFilter(filter))))
       && (value.publicLink === undefined || (this.isRecord(value.publicLink) && typeof value.publicLink.enabled === 'boolean'
@@ -203,6 +214,7 @@ export class SheetDbActivityStore {
         at: fields[0], actor: { kind: actorKind, id: fields[2], name: fields[3] }, sheetId: fields[4], rowId: fields[5], action,
         ...(fields[7] ? { columnId: fields[7] } : {}), ...(fields[8] ? { before: fields[8] } : {}),
         ...(fields[9] ? { after: fields[9] } : {}), ...(fields[10] ? { versionId: fields[10] } : {}),
+        ...(fields[11] ? { requestId: fields[11] } : {}),
       });
     }
 
@@ -222,17 +234,17 @@ export class SheetDbActivityStore {
     const rows = canAppend ? clipped.slice(start) : clipped;
 
     if (!hasHeader) {
-      for (const [col, header] of ACTIVITY_HEADERS.entries()) edits.push({ op: 'set-cell', sheetId, address: { row: 0, col }, input: header });
+      for (const [col, header] of ACTIVITY_HEADERS.entries()) edits.push({ op: 'set-cell-value', sheetId, address: { row: 0, col }, value: { kind: 'text', text: header } });
     }
     for (const [offset, entry] of rows.entries()) {
       const values = this.entryValues(entry);
       const row = start + offset + 1;
 
-      for (const [col, value] of values.entries()) edits.push({ op: 'set-cell', sheetId, address: { row, col }, input: value });
+      for (const [col, value] of values.entries()) edits.push({ op: 'set-cell-value', sheetId, address: { row, col }, value: value ? { kind: 'text', text: value } : { kind: 'empty' } });
     }
     if (!canAppend && existing) {
       for (let row = clipped.length + 1; row < existing.rowCount; row++) {
-        for (let col = 0; col < ACTIVITY_HEADERS.length; col++) edits.push({ op: 'set-cell', sheetId, address: { row, col }, input: '' });
+        for (let col = 0; col < ACTIVITY_HEADERS.length; col++) edits.push({ op: 'set-cell-value', sheetId, address: { row, col }, value: { kind: 'empty' } });
       }
     }
 
@@ -244,7 +256,7 @@ export class SheetDbActivityStore {
 
     if (existing) return {
       sheetId: existing.id,
-      edits: existing.visibility === 'veryHidden' ? [] : [{ op: 'set-sheet-state', sheetId: existing.id, state: 'veryHidden' }],
+      edits: existing.visibility === 'veryHidden' ? [] : [{ op: 'set-sheet-visibility', sheetId: existing.id, visibility: 'veryHidden' }],
     };
     const planned = pending.find((edit): edit is Extract<SpreadsheetEdit, { op: 'add-sheet' }> => edit.op === 'add-sheet' && edit.name === SHEET_DB_ACTIVITY_SHEET);
 
@@ -256,14 +268,14 @@ export class SheetDbActivityStore {
       sheetId,
       edits: [
         { op: 'add-sheet', name: SHEET_DB_ACTIVITY_SHEET, index: this.document.sheets.length + pending.filter(edit => edit.op === 'add-sheet').length, sheetId },
-        { op: 'set-sheet-state', sheetId, state: 'veryHidden' },
+        { op: 'set-sheet-visibility', sheetId, visibility: 'veryHidden' },
       ],
     };
   }
 
   private entryValues(entry: SheetDbActivityEntry): string[] {
     return [entry.at, entry.actor.kind, entry.actor.id, entry.actor.name, entry.sheetId, entry.rowId, entry.action,
-      entry.columnId ?? '', this.truncate(entry.before ?? ''), this.truncate(entry.after ?? ''), entry.versionId ?? ''];
+      entry.columnId ?? '', this.truncate(entry.before ?? ''), this.truncate(entry.after ?? ''), entry.versionId ?? '', entry.requestId ?? ''];
   }
 
   private text(sheetId: string, row: number, col: number): string {
@@ -283,7 +295,7 @@ export class SheetDbActivityStore {
 export class SheetDbActivityEntryFactory {
   constructor(private readonly now: () => Date = () => new Date()) {}
 
-  create(actor: SheetDbActor, sheetId: string, rowId: string, action: SheetDbActivityEntry['action'], options: Partial<Pick<SheetDbActivityEntry, 'columnId' | 'before' | 'after' | 'versionId'>> = {}): SheetDbActivityEntry {
+  create(actor: SheetDbActor, sheetId: string, rowId: string, action: SheetDbActivityEntry['action'], options: Partial<Pick<SheetDbActivityEntry, 'columnId' | 'before' | 'after' | 'versionId' | 'requestId'>> = {}): SheetDbActivityEntry {
     const truncate = (value: string | undefined): string | undefined => value === undefined ? undefined : value.length > 500 ? `${ value.slice(0, 497) }...` : value;
 
     return {
@@ -292,6 +304,7 @@ export class SheetDbActivityEntryFactory {
       ...(truncate(options.before) === undefined ? {} : { before: truncate(options.before) }),
       ...(truncate(options.after) === undefined ? {} : { after: truncate(options.after) }),
       ...(options.versionId ? { versionId: options.versionId } : {}),
+      ...(options.requestId ? { requestId: options.requestId } : {}),
     };
   }
 }

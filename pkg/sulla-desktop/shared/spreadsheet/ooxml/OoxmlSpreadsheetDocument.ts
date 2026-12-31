@@ -271,12 +271,23 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       };
       const key = sheet.part.cellKey(edit.address);
       const base = sheet.part.cells.get(sheet.part.ref(edit.address))?.cell;
+      let changed = false;
 
-      if (this.sameCell(next, current)) return { changed: false };
-      if (this.sameCell(next, base)) sheet.overrides.delete(key);
-      else sheet.overrides.set(key, next);
+      if (!this.sameCell(next, current)) {
+        if (this.sameCell(next, base)) sheet.overrides.delete(key);
+        else sheet.overrides.set(key, next);
+        changed = true;
+      }
+      if (edit.numberFormat !== undefined) {
+        const styled = this.setStyle(state, sheet, {
+          op: 'set-style', sheetId: edit.sheetId, range: { start: edit.address, end: edit.address }, style: { numberFormat: edit.numberFormat },
+        });
 
-      return { changed: true };
+        if (styled.blocked) return styled;
+        changed = changed || styled.changed;
+      }
+
+      return { changed };
     }
     if (edit.op === 'set-cell-result') {
       if (!this.validAddress(edit.address)) return this.block(edit, 'Cell address is outside Excel worksheet limits');
@@ -308,11 +319,13 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
       return { changed: true };
     }
-    if (edit.op === 'set-sheet-state') {
-      if (!['visible', 'hidden', 'veryHidden'].includes(edit.state)) return this.block(edit, 'Sheet visibility must be visible, hidden, or veryHidden', sheet.info.name);
-      if (sheet.info.visibility === edit.state) return { changed: false };
-      sheet.info.visibility = edit.state;
-      sheet.info.hidden = edit.state !== 'visible';
+    if (edit.op === 'set-sheet-visibility' || edit.op === 'set-sheet-state') {
+      const visibility = edit.op === 'set-sheet-visibility' ? edit.visibility : edit.state;
+
+      if (!['visible', 'hidden', 'veryHidden'].includes(visibility)) return this.block(edit, 'Sheet visibility must be visible, hidden, or veryHidden', sheet.info.name);
+      if (sheet.info.visibility === visibility) return { changed: false };
+      sheet.info.visibility = visibility;
+      sheet.info.hidden = visibility !== 'visible';
       state.workbookChanged = true;
 
       return { changed: true };
