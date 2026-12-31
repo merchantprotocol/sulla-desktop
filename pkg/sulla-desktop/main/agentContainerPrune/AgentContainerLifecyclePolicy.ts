@@ -4,6 +4,7 @@
 
 import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
 import { AgentContainerParkedJobRule } from './AgentContainerParkedJobRule';
+import { AgentTaskTerminalStatusRule } from './AgentTaskTerminalStatusRule';
 import {
   DEFAULT_AGENT_CONTAINER_LOW_DISK_GRACE_MS,
   DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS,
@@ -28,8 +29,9 @@ const PROTECTED_CONTAINER_NAMES = [
  * Pure C2'/C4'/C8 timing policy. It only decides WHEN a stopped delegated
  * container may be removed: only when the durable job AND task are terminal,
  * after their configured grace (6 h normally, 1 h under disk pressure). A
- * confirmed missing job row counts only after the idle retention. Parked, waiting, running,
- * queued, blocked, lost, unknown and restart-resumable jobs are always kept.
+ * returned-blocked task is terminal only when its job is terminal and gets the
+ * recovery grace. A confirmed missing job row counts only after idle retention.
+ * Parked/waiting work and every nonterminal or unknown job/task remain kept.
  * Unsafe Git work is backed up by the remover before deletion.
  * Top-level chat containers follow assessChat. Running containers, unknown
  * state and containers with no persistence hash (not wake-serialisable) are
@@ -41,6 +43,7 @@ export class AgentContainerLifecyclePolicy {
   constructor(
     private readonly settings: AgentContainerLifecycleSettings,
     private readonly parkedRule = new AgentContainerParkedJobRule(),
+    private readonly terminalStatusRule = new AgentTaskTerminalStatusRule(),
   ) {}
 
   assess(
@@ -121,12 +124,13 @@ export class AgentContainerLifecyclePolicy {
   }
 
   /**
-   * Removal requires both durable statuses to be terminal. Under pressure the
-   * configured pressure grace is a shorter minimum, never an immediate bypass.
+   * Removal requires a terminal job and terminal task. Returned-blocked tasks
+   * are terminal only with a terminal job and always use recovery grace. Under
+   * pressure the configured pressure grace is a shorter minimum, never a bypass.
    */
   private timerRetentionMs(state: AgentContainerLifecycleState, evidence: AgentContainerPruneEvidence | undefined, mode: AgentContainerLifecycleMode): number {
     if (evidence?.status !== 'found') return this.settings.idleRetentionMs;
-    const completed = state === 'finished' && evidence.jobStatus === 'completed' && evidence.taskStatus === 'completed';
+    const completed = state === 'finished' && this.terminalStatusRule.isCompleted(evidence.jobStatus, evidence.taskStatus);
     const grace = completed ? this.settings.terminalGraceMs : this.settings.recoveryGraceMs;
     const regular = grace ?? (completed ? DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS : DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS);
     return mode === 'low-disk' ? Math.min(regular, this.settings.lowDiskGraceMs ?? DEFAULT_AGENT_CONTAINER_LOW_DISK_GRACE_MS) : regular;
@@ -144,11 +148,11 @@ export class AgentContainerLifecyclePolicy {
     if (evidence.status === 'missing-job') return 'finished';
     if (this.parkedRule.isParked(evidence)) return { keep: 'job-parked' };
     const { jobStatus, taskStatus } = evidence;
-    if (!['completed', 'stopped', 'failed', 'cancelled', 'canceled'].includes(jobStatus)) return { keep: 'job-not-terminal' };
-    if (!['completed', 'stopped', 'error', 'failed', 'cancelled', 'canceled'].includes(taskStatus)) return { keep: 'task-not-terminal' };
-    if (['failed', 'error', 'cancelled', 'canceled'].includes(jobStatus) || ['error', 'failed', 'cancelled', 'canceled'].includes(taskStatus)) return 'failed';
-    if (jobStatus === 'stopped' || taskStatus === 'stopped') return 'stopped';
-    if (jobStatus === 'completed' && taskStatus === 'completed') return 'finished';
+    if (!this.terminalStatusRule.isTerminalJobStatus(jobStatus)) return { keep: 'job-not-terminal' };
+    if (!this.terminalStatusRule.isTerminalTaskStatus(jobStatus, taskStatus)) return { keep: 'task-not-terminal' };
+    if (this.terminalStatusRule.isFailed(jobStatus, taskStatus)) return 'failed';
+    if (this.terminalStatusRule.isStopped(jobStatus, taskStatus)) return 'stopped';
+    if (this.terminalStatusRule.isCompleted(jobStatus, taskStatus) || this.terminalStatusRule.isReturnedBlocked(jobStatus, taskStatus)) return 'finished';
 
     return { keep: 'task-not-terminal' };
   }

@@ -6,6 +6,7 @@ import type { AgentContainerRecoveryBackupPort } from './AgentContainerRemover';
 import type { AgentContainerInventoryItem, AgentContainerRecoveryBackupFailureCode } from './AgentContainerPruneTypes';
 import type { GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 import type { StoppedAgentContainerGitStatePort } from './StoppedAgentContainerGitStateProbe';
+import { DEFAULT_AGENT_CONTAINER_RECOVERY_BACKUP_ROOT } from './AgentContainerPruneConfig';
 
 export const RECOVERY_BACKUP_FAILURE_MARKER = 'SULLA_BACKUP_FAILURE=';
 
@@ -41,7 +42,7 @@ export interface AgentContainerRecoveryBackupOptions {
 
 const DEFAULT_OPTIONS: AgentContainerRecoveryBackupOptions = {
   dataVolume:            '/mnt/data',
-  backupRoot:            '/mnt/data/sulla-agent-recovery-backups',
+  backupRoot:            DEFAULT_AGENT_CONTAINER_RECOVERY_BACKUP_ROOT,
   timeoutMs:             5 * 60_000,
   guestReserveMs:        30_000,
   maxCopyBytes:          1024 ** 3,
@@ -139,12 +140,47 @@ export class AgentContainerRecoveryBackup implements AgentContainerRecoveryBacku
   }
 
   private static readonly DISCARD_SCRIPT = String.raw`
-import json, os, shutil, sys
+import json, os, re, shutil, stat, sys
 request = json.loads(sys.stdin.read() or "{}")
 volume, root, path = str(request.get("dataVolume") or ""), str(request.get("backupRoot") or ""), str(request.get("path") or "")
 name = os.path.basename(path)
-if not volume.startswith("/") or not root.startswith(volume.rstrip("/") + "/") or os.path.dirname(path) != root \
-        or name in ("", ".", "..") or name.startswith(".") or os.path.realpath(root) != root or os.path.islink(path) or not os.path.isdir(path):
+def verified_backup(directory, name):
+    if not re.fullmatch(r".+-[a-f0-9]{12}-[0-9]{1,12}", name):
+        return False
+    manifest_path = os.path.join(directory, "manifest.json")
+    try:
+        manifest_info = os.lstat(manifest_path)
+        if not stat.S_ISREG(manifest_info.st_mode):
+            return False
+        with open(manifest_path, "r", encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("containerId"), str) or not re.fullmatch(r"[a-f0-9]{12,64}", manifest["containerId"]):
+            return False
+        if not isinstance(manifest.get("createdAt"), int) or manifest["createdAt"] <= 0 or not isinstance(manifest.get("repositories"), list) or not manifest["repositories"]:
+            return False
+        for index, repository in enumerate(manifest["repositories"], 1):
+            if not isinstance(repository, dict):
+                return False
+            expected = {"bundle": "repo-" + str(index).zfill(2) + ".bundle", "trackedPatch": "repo-" + str(index).zfill(2) + "-tracked.patch", "dirtyFiles": "repo-" + str(index).zfill(2) + "-dirty.tar.gz"}
+            for key, filename in expected.items():
+                digest_key = {"bundle": "bundleSha256", "trackedPatch": "trackedPatchSha256", "dirtyFiles": "dirtyFilesSha256"}[key]
+                if repository.get(key) != filename or not re.fullmatch(r"[a-f0-9]{64}", str(repository.get(digest_key) or "")):
+                    return False
+                item_info = os.lstat(os.path.join(directory, filename))
+                if not stat.S_ISREG(item_info.st_mode):
+                    return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+try:
+    root_info = os.lstat(root)
+except OSError:
+    root_info = None
+if not volume.startswith("/") or not root.startswith(volume.rstrip("/") + "/") or os.path.normpath(root) != root or os.path.dirname(path) != root \
+        or name in ("", ".", "..") or "/" in name or name.startswith(".") or root_info is None or not stat.S_ISDIR(root_info.st_mode) \
+        or os.path.realpath(root) != root or os.path.islink(path) or not os.path.isdir(path) or os.path.realpath(path) != path \
+        or os.path.commonpath([root, path]) != root or not verified_backup(path, name):
     print("refused")
 else:
     shutil.rmtree(path)

@@ -27,8 +27,8 @@ export interface AgentContainerLifecycleSettings {
    */
   terminalGraceMs?: number;
   /**
-   * How long a container of a terminal failed/stopped task stays after it exits.
-   * Blocked/lost and all other nonterminal states are kept indefinitely. Absent = 6 h.
+   * How long a container of a terminal failed/stopped/returned-blocked task stays after it exits.
+   * Blocked tasks with a nonterminal job, lost tasks, and all other nonterminal states are kept. Absent = 6 h.
    */
   recoveryGraceMs?: number;
   /** Under disk pressure, terminal containers must still have been stopped for this long. */
