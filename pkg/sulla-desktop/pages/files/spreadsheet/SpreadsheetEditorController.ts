@@ -10,12 +10,14 @@ import { SpreadsheetCodecRegistry } from './SpreadsheetCodecRegistry';
 import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFactory';
 
 import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch, SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import { SpreadsheetChartModelBuilder, type SpreadsheetChartType, type SpreadsheetChartViewModel } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
 import type { WorkspaceDocumentFile } from '@pkg/shared/workspaceTabRequest';
 
 export interface SpreadsheetEditorSnapshot {
   loading:boolean;
   fileName:string;
   sheets:readonly SheetSummary[];
+  charts:readonly SpreadsheetChartViewModel[];
   activeSheetId:string;
   save:SpreadsheetSaveSnapshot;
   error:string;
@@ -35,6 +37,7 @@ export class SpreadsheetEditorController {
     loading:true,
     fileName:'',
     sheets:[],
+    charts:[],
     activeSheetId:'',
     save:{ status:'saved', label:'Saved', versionId:'' },
     error:'',
@@ -76,6 +79,7 @@ export class SpreadsheetEditorController {
         loading:false,
         fileName:file.name,
         sheets:this.document.sheets,
+        charts:this.chartViews(),
         activeSheetId:firstSheet?.id ?? '',
         error:'',
       });
@@ -118,6 +122,12 @@ export class SpreadsheetEditorController {
     if (!this.grid || this.disposed) return false;
 
     return this.grid.applyFreeze(rows, cols);
+  }
+
+  createChart(type:SpreadsheetChartType, title:string):boolean {
+    if (!this.grid || this.disposed) return false;
+
+    return this.grid.createChart(type, title);
   }
 
   async saveNow():Promise<boolean> {
@@ -163,6 +173,8 @@ export class SpreadsheetEditorController {
       return false;
     }
 
+    this.publish({ charts:this.chartViews() });
+
     const saved = this.document.save();
 
     if (!saved.ok) {
@@ -173,7 +185,9 @@ export class SpreadsheetEditorController {
     if (saved.unchanged) return true;
 
     try {
-      this.scheduler.schedule(saved.bytes, 'Edited spreadsheet cells');
+      const label = edits.some(edit => edit.op === 'add-chart') ? 'Inserted spreadsheet chart' : 'Edited spreadsheet cells';
+
+      this.scheduler.schedule(saved.bytes, label);
       this.unsavedSaveFailure = false;
       this.publish({ error:'', notice:'' });
       return true;
@@ -226,5 +240,17 @@ export class SpreadsheetEditorController {
 
   private errorMessage(error:unknown):string {
     return error instanceof Error ? error.message : String(error);
+  }
+
+  private chartViews():readonly SpreadsheetChartViewModel[] {
+    if (!this.document) return [];
+
+    try {
+      return new SpreadsheetChartModelBuilder(this.document).viewModels(this.document.charts ?? []);
+    }
+    catch (error) {
+      this.publish({ error:this.errorMessage(error) });
+      return [];
+    }
   }
 }

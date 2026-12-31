@@ -5,6 +5,7 @@
 
 import type { SpreadsheetEdit, SpreadsheetSaveResult } from '../SpreadsheetContracts';
 import { OoxmlWorkbookIndex } from './OoxmlWorkbookIndex';
+import { OoxmlChartPackage } from './OoxmlChartPackage';
 import { OoxmlZipWriter } from './OoxmlZipWriter';
 import type { OoxmlDocumentState } from './OoxmlSpreadsheetDocument';
 
@@ -17,13 +18,14 @@ export class OoxmlSpreadsheetPackageSaver {
     private readonly zip: OoxmlZipWriter,
     private readonly baseState: OoxmlDocumentState,
     bytes: Uint8Array,
+    private readonly chartPackage: OoxmlChartPackage,
   ) {
     this.originalBytes = new Uint8Array(bytes);
   }
 
   save(state: OoxmlDocumentState, edits: readonly SpreadsheetEdit[]): SpreadsheetSaveResult {
     if (!edits.length) return { ok: true, bytes: new Uint8Array(this.originalBytes), unchanged: true };
-    const changed = new Map<string, Uint8Array>();
+    let changed = new Map<string, Uint8Array>();
     const removed = new Set<string>();
     const currentIds = new Set(state.sheets.map(sheet => sheet.info.id));
 
@@ -59,9 +61,19 @@ export class OoxmlSpreadsheetPackageSaver {
         if (!this.sameBytes(contentTypes, this.index.parts.contentTypesBytes)) changed.set(this.index.parts.contentTypesName, contentTypes);
       }
     }
-    if (!changed.size && !removed.size) return { ok: true, bytes: new Uint8Array(this.originalBytes), unchanged: true };
-
     try {
+      if (state.addedCharts.length) {
+        try {
+          changed = this.chartPackage.writeNewCharts(state.addedCharts, state.sheets.map(sheet => sheet.info), changed);
+        }
+        catch (error) {
+          const edit = [...edits].reverse().find(item => item.op === 'add-chart') ?? edits[edits.length - 1];
+
+          return { ok: false, blocked: [{ edit, reason: error instanceof Error ? error.message : 'Unable to safely write the chart package' }] };
+        }
+      }
+      if (!changed.size && !removed.size) return { ok: true, bytes: new Uint8Array(this.originalBytes), unchanged: true };
+
       return { ok: true, bytes: this.zip.write(changed, removed), unchanged: false };
     } catch (error) {
       const edit = edits[edits.length - 1];
