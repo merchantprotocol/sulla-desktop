@@ -234,15 +234,31 @@ describe('built-in daemon lifecycle and sign-out safety (C1, C3, C4)', () => {
   // Asked: 2026-12-30 · Source: Epic C brief C1; final review F1
   // Catches: looking anywhere but the packaged resources layout, so the built-in node never starts
   it('locates the bundled binaries in the packaged app layout', async() => {
-    const resourcesPath = '/Applications/Sulla Desktop.app/Contents/Resources';
+    // Laid out the way electron-builder ships extraResources inside the .app.
+    const resourcesPath = path.join(root, 'Sulla Desktop.app', 'Contents', 'Resources');
     const directory = path.join(resourcesPath, 'resources', 'darwin', 'tailscale');
-    const shipped = [path.join(directory, 'tailscale'), path.join(directory, 'tailscaled')];
-    const locator = new TailscaleBinaryLocator({
-      platform: 'darwin', arch: 'arm64', resourcesPath, appPath: '/nonexistent', pathExists: async candidate => shipped.includes(candidate),
-    });
+    const shipped = { cli: path.join(directory, 'tailscale'), daemon: path.join(directory, 'tailscaled') };
 
-    await expect(locator.bundled()).resolves.toEqual({ cli: shipped[0], daemon: shipped[1] });
-    expect(locator.bundledDaemonPath()).toBe(shipped[1]);
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(shipped.cli, 'synthetic', { mode: 0o755 });
+    await fs.writeFile(shipped.daemon, 'synthetic', { mode: 0o755 });
+
+    const original = Object.getOwnPropertyDescriptor(process, 'resourcesPath');
+
+    Object.defineProperty(process, 'resourcesPath', { value: resourcesPath, configurable: true });
+    try {
+      // The app resolves its resources folder at load time, so load it as the packaged app would.
+      vi.resetModules();
+      const { TailscaleBinaryLocator: PackagedLocator } = await import('@pkg/main/tailscale/TailscaleBinaryLocator');
+      const locator = new PackagedLocator({ platform: 'darwin', appPath: '/nonexistent' });
+
+      await expect(locator.bundled()).resolves.toEqual(shipped);
+      expect(locator.bundledDaemonPath()).toBe(shipped.daemon);
+    } finally {
+      if (original) Object.defineProperty(process, 'resourcesPath', original);
+      else delete (process as { resourcesPath?: string }).resourcesPath;
+      vi.resetModules();
+    }
   });
 
   // Story: Only one private daemon ever exists
