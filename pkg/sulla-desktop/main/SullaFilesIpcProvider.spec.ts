@@ -75,6 +75,10 @@ const PROXIED_CHANNELS = [
   'sulla-files:record-unlock',
   'sulla-files:disposal-review',
   'sulla-files:shares',
+  // Spreadsheet grid editor (Epic B): binary saves and journal watches.
+  'sulla-files:spreadsheet-save-bytes',
+  'sulla-files:spreadsheet-watch-start',
+  'sulla-files:spreadsheet-watch-stop',
   'sulla-files:share',
   'sulla-files:unshare',
   'sulla-files:file-shares',
