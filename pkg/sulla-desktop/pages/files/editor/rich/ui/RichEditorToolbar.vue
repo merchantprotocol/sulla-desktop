@@ -7,10 +7,10 @@
 <template>
   <div class="rich-toolbar-scroll">
     <div class="rich-toolbar" role="toolbar" aria-label="Formatting">
-      <button class="rich-tool" type="button" title="Undo · ⌘Z" aria-label="Undo" :disabled="disabled || sourceMode || !canUndo" @mousedown.prevent @click="emit('command','undo')">
+      <button class="rich-tool" type="button" title="Undo · ⌘Z" aria-label="Undo" :disabled="disabled || !canUndo" @mousedown.prevent @click="emit('command','undo')">
         <svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-2"/></svg>
       </button>
-      <button class="rich-tool" type="button" title="Redo · ⇧⌘Z" aria-label="Redo" :disabled="disabled || sourceMode || !canRedo" @mousedown.prevent @click="emit('command','redo')">
+      <button class="rich-tool" type="button" title="Redo · ⇧⌘Z" aria-label="Redo" :disabled="disabled || !canRedo" @mousedown.prevent @click="emit('command','redo')">
         <svg viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h2"/></svg>
       </button>
 

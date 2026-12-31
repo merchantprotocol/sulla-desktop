@@ -6,7 +6,7 @@
 import type { Component } from 'vue';
 
 import { documentEditorExtensions, documentEditorTypeIdForPath, type DocumentEditorTypeId } from './editorTypes';
-import MarkdownEditingArea from './MarkdownEditingArea.vue';
+import RichMarkdownEditingArea from './RichMarkdownEditingArea.vue';
 import TextEditingArea from './TextEditingArea.vue';
 import HtmlEditingArea from './HtmlEditingArea.vue';
 import CodeEditingArea from './CodeEditingArea.vue';
@@ -37,7 +37,7 @@ function parseMarkdown(content:string):ParsedDocument {
 }
 
 const types:DocumentEditorType[] = [
-  { id: 'markdown', label: 'Markdown', extensions: [...documentEditorExtensions.markdown], component: MarkdownEditingArea, parse: parseMarkdown, serialize: document => document.content },
+  { id: 'markdown', label: 'Markdown', extensions: [...documentEditorExtensions.markdown], component: RichMarkdownEditingArea, parse: parseMarkdown, serialize: document => document.content },
   { id: 'text', label: 'Text', extensions: [...documentEditorExtensions.text], component: TextEditingArea, parse: identity, serialize: document => document.content },
   { id: 'html', label: 'HTML', extensions: [...documentEditorExtensions.html], component: HtmlEditingArea, parse: identity, serialize: document => document.content },
   { id: 'code', label: 'Code', extensions: [...documentEditorExtensions.code], component: CodeEditingArea, parse: identity, serialize: document => document.content },

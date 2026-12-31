@@ -20,8 +20,9 @@ export class RichTaskItemNodeView implements NodeView {
     node:ProseMirrorNode,
     private readonly view:EditorView,
     private readonly getPosition:NodePosition,
-    private readonly readOnly:boolean,
+    private readOnly:boolean,
     private readonly markDirty:DirtyMarker,
+    private readonly onDestroy:()=>void=()=>undefined,
   ){
     this.node=node;
     this.dom=document.createElement('li');
@@ -46,12 +47,15 @@ export class RichTaskItemNodeView implements NodeView {
     return true;
   }
 
+  setReadOnly(readOnly:boolean):void{this.readOnly=readOnly;this.checkbox.disabled=readOnly}
+
   stopEvent(event:Event):boolean{return this.checkbox.contains(event.target as Node)}
   ignoreMutation(mutation:MutationRecord):boolean{return this.checkbox.contains(mutation.target as Node)}
 
   destroy():void{
     this.checkbox.removeEventListener('mousedown',this.preventSelectionChange);
     this.checkbox.removeEventListener('click',this.toggle);
+    this.onDestroy();
   }
 
   private isChecked(node=this.node):boolean{

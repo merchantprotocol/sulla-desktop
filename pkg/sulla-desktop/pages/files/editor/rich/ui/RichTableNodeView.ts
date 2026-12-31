@@ -30,8 +30,9 @@ export class RichTableNodeView implements NodeView {
     node:ProseMirrorNode,
     private readonly view:EditorView,
     private readonly getPosition:TablePosition,
-    private readonly readOnly:boolean,
+    private readOnly:boolean,
     private readonly markDirty:DirtyMarker,
+    private readonly onDestroy:()=>void=()=>undefined,
   ){
     this.currentNode=node;
     this.dom=document.createElement('div');
@@ -56,6 +57,13 @@ export class RichTableNodeView implements NodeView {
     return true;
   }
 
+  setReadOnly(readOnly:boolean):void{
+    if(this.readOnly===readOnly)return;
+    this.readOnly=readOnly;
+    if(readOnly){this.controlsApp?.unmount();this.controlsApp=undefined}
+    else this.mountControls();
+  }
+
   stopEvent(event:Event):boolean{return this.controlsHost.contains(event.target as Node)}
   ignoreMutation(mutation:MutationRecord):boolean{return this.controlsHost.contains(mutation.target as Node)}
 
@@ -63,6 +71,7 @@ export class RichTableNodeView implements NodeView {
     this.dom.removeEventListener('focusin',this.handleFocusIn);
     this.controlsApp?.unmount();
     this.controlsApp=undefined;
+    this.onDestroy();
   }
 
   private readonly handleFocusIn=(event:FocusEvent):void=>{

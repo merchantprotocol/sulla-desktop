@@ -230,6 +230,10 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/agent/tools/browser/BrowserTabForegroundPolicy.spec.ts',
     'pkg/sulla-desktop/agent/tools/browser/tab.parallel.spec.ts',
     'pkg/sulla-desktop/agent/tools/browser/background_browse.access.spec.ts',
+    // Epic A S2 rich-editor command/filtering regressions.
+    'pkg/sulla-desktop/pages/files/editor/rich/ui/RichBlockMenuModel.spec.ts',
+    'pkg/sulla-desktop/pages/files/editor/rich/ui/RichLinkPopoverModel.spec.ts',
+    'pkg/sulla-desktop/pages/files/editor/rich/ui/RichPastePolicy.spec.ts',
   ];
 }
 
