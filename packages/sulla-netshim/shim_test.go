@@ -118,3 +118,36 @@ func TestStartAllowsEmptyInitialAccessToken(t *testing.T) {
 		t.Fatalf("Stop after empty-token Start failed: %v", err)
 	}
 }
+
+// risk: sign-in — netd must be able to start before its scoped Cloud credential is available.
+func TestStartWithEmptyAccessTokenAllowsDeferredUpdateAuth(t *testing.T) {
+	shim, err := Start(Config{
+		StateDir:    t.TempDir(),
+		CloudURL:    "https://127.0.0.1:9",
+		DeviceID:    "device-deferred-auth",
+		AccessToken: "",
+		Proof:       testDeviceProof,
+	})
+	if err != nil {
+		t.Fatalf("Start with an empty access token: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := shim.Stop(); err != nil {
+			t.Errorf("stop shim: %v", err)
+		}
+	})
+	if _, err := shim.cloud.credentialsSnapshot(); err == nil {
+		t.Fatal("Cloud credentials unexpectedly configured before deferred UpdateAuth")
+	}
+
+	if err := shim.UpdateAuth("synthetic-runtime-token", "device-deferred-auth", testDeviceProof); err != nil {
+		t.Fatalf("deferred UpdateAuth: %v", err)
+	}
+	credentials, err := shim.cloud.credentialsSnapshot()
+	if err != nil {
+		t.Fatalf("read installed Cloud credentials: %v", err)
+	}
+	if credentials.token != "synthetic-runtime-token" || credentials.deviceID != "device-deferred-auth" || credentials.proof == nil {
+		t.Fatalf("installed Cloud credentials = %#v, want the deferred device token and proof", credentials)
+	}
+}

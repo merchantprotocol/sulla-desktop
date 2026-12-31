@@ -138,6 +138,22 @@ describe('RemoteAccessAuth & QrSvgEncoder', () => {
     }, { requireOrigin: true }).ok).toBe(false);
   });
 
+  // risk: permissions — legacy Tailscale-operated DNS must not bypass the Sulla-owned origin allowlist.
+  it('rejects legacy *.ts.net hosts and origins after Sulla network DNS is configured', async() => {
+    const auth = new RemoteAccessAuth(new MemoryAuthStorage());
+    await auth.initialize();
+    auth.setTailscaleContext('seths-mac.acct-test.n.sulladesktop.com', 'acct-test@sulla');
+
+    expect(auth.verifyHostAndOrigin({
+      host: 'seths-mac.tail1234.ts.net:8443',
+      origin: 'https://seths-mac.tail1234.ts.net:8443',
+    }, { requireOrigin: true }).ok).toBe(false);
+    expect(auth.verifyHostAndOrigin({
+      host: 'seths-mac.acct-test.n.sulladesktop.com:8443',
+      origin: 'https://seths-mac.tail1234.ts.net:8443',
+    }, { requireOrigin: true }).ok).toBe(false);
+  });
+
   // risk: permissions — a leaked pairing code must not grant lasting access
   it('makes pairing codes single-use and rejects them after 10 minutes', async() => {
     let nowMs = Date.parse('2026-12-16T12:00:00.000Z');
