@@ -5,7 +5,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import { MacLinkPort } from './MacLinkPort';
 import { JobAbortScope } from '../JobAbortScope';
 import type { AgentJobRemoteLinkStore } from '../../Repositories/AgentJobRemoteLinkRepository';
 import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
@@ -19,7 +19,7 @@ export class RemoteMirrorAbortScope extends JobAbortScope {
     private readonly localJobId: string,
     private readonly localTaskIndex: number,
     private readonly links: Pick<AgentJobRemoteLinkStore, 'findByLocalTask' | 'recordStopSent'>,
-    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance(),
+    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkPort.instance(),
     private readonly codec: RemoteJobPayloadCodec = new RemoteJobPayloadCodec(),
     private readonly now: () => number = Date.now,
     private readonly createId: () => string = randomUUID,

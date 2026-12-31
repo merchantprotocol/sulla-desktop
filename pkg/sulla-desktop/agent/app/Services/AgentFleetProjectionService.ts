@@ -6,7 +6,7 @@ import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
 import type { AgentJobCheckin, AgentJobTaskTelemetry } from '../../database/models/AgentJobMessagingModel';
 import type { ConversationTitleRepository } from '../Repositories/ConversationTitleRepository';
 import type { AgentJobReviewItem } from '../Repositories/AgentJobReviewItemRepository';
-import type { AgentJobRemoteLink } from './remoteJobs/AgentJobRemoteLinkRepository';
+import type { AgentJobRemoteLink } from '../Repositories/AgentJobRemoteLinkRepository';
 import type { AgentStateService } from './AgentStateService';
 import { AgentLineageIndex } from './AgentLineageIndex';
 import type { FleetJobView, FleetReviewItemView, FleetTaskView } from './AgentFleetTypes';

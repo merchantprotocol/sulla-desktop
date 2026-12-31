@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { MacLink, MacLinkEvent } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
-import type { AgentJobRemoteLinkRepository, RemoteJobLinkState } from './AgentJobRemoteLinkRepository';
+import { MacLinkPort } from './MacLinkPort';
+import type { AgentJobRemoteLinkRepository, RemoteJobLinkState } from '../../Repositories/AgentJobRemoteLinkRepository';
 import type { RemoteJobStopHandler } from './RemoteJobStopHandler';
 
 /** Mirrors authenticated link liveness into job links and stops remote-owned work on revocation. */
@@ -15,7 +15,7 @@ export class RemoteJobPeerLifecycleObserver {
   constructor(
     private readonly links: Pick<AgentJobRemoteLinkRepository, 'setLinkState'>,
     private readonly stops: Pick<RemoteJobStopHandler, 'peerRevoked' | 'revokeStaleBindings'>,
-    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance(),
+    private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkPort.instance(),
   ) {}
 
   start(): void {

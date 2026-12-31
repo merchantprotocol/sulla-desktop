@@ -23,6 +23,7 @@ import { AgentRuntimeLiveness } from '@pkg/agent/app/Services/AgentRuntimeLivene
 import { AgentStateProjector } from '@pkg/agent/app/Services/AgentStateProjector';
 import { AgentJobRemoteLinkReader } from '@pkg/agent/app/Repositories/AgentJobRemoteLinkReader';
 import { MacLinkRegistry } from './macLink/MacLinkRegistry';
+import { MacLinkPort } from '@pkg/agent/app/Services/remoteJobs/MacLinkPort';
 import { NativeSubagentActivity } from '@pkg/agent/app/Services/NativeSubagentActivityRegistry';
 import { AgentLaunchCapabilityLookup } from '@pkg/agent/services/AgentLaunchCapabilityLookup';
 import { agentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
@@ -58,6 +59,8 @@ import {
   validateAgentEditorPatch,
 } from './agentEditorContract';
 import type { AgentDefinitionPatch } from '@pkg/agent/database/models/AgentDefinitionModel';
+
+MacLinkPort.register(() => MacLinkRegistry.instance());
 
 // ── Response shape ───────────────────────────────────────────────────────────
 

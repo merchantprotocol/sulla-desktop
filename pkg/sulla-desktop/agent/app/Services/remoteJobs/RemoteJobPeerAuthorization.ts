@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { LinkEnvelope, MacLink } from '../../../../main/macLink/MacLinkContract';
-import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import { MacLinkPort } from './MacLinkPort';
 
 /** Pair generation proof captured only after the authenticated link accepted an envelope. */
 export interface RemoteJobPeerBinding {
@@ -16,7 +16,7 @@ export interface RemoteJobPeerBinding {
 
 /** Revalidates durable jobs-channel work against the peer currently pinned by MacLink. */
 export class RemoteJobPeerAuthorization {
-  constructor(private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkRegistry.instance()) {}
+  constructor(private readonly linkSource: MacLink | (() => MacLink) = () => MacLinkPort.instance()) {}
 
   capture(envelope: LinkEnvelope): RemoteJobPeerBinding | undefined {
     const peer = this.link().peer(envelope.from);
