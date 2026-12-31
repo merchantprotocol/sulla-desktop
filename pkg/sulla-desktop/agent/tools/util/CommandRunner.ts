@@ -7,7 +7,8 @@ import { spawn } from 'child_process';
 import { randomUUID } from 'node:crypto';
 
 import { AgentContainerExecArgs } from '../../services/AgentContainerExecTarget';
-import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
+import { agentContainerRuntimeRegistry, currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
+import { AgentContainerClaudeCliShim } from '../../services/AgentContainerClaudeCliShim';
 
 import paths from '@pkg/utils/paths';
 
@@ -187,8 +188,15 @@ export async function runCommand(
     const rawScript = args.length === 0
       ? commandWord
       : [commandWord, ...args.map(arg => quoteShellArg(arg))].join(' ');
+    const secretMountPath = runtime.exec?.env.SULLA_AGENT_SESSION_DIR ?? AgentContainerClaudeCliShim.SESSION_MOUNT_PATH;
+    const bridgeEndpoint = agentContainerRuntimeRegistry.providerBridgeEndpoint(runtime);
+    const shellEnvironment = [
+      `export PATH=${ quoteShellArg(secretMountPath) }:"$PATH"`,
+      ...(bridgeEndpoint ? [`export ${ AgentContainerClaudeCliShim.BRIDGE_URL_ENV }=${ quoteShellArg(bridgeEndpoint) }`] : []),
+    ].join('; ');
     // A shared-workspace session runs in its own worktree with its own HOME; a sandboxed binding is `-i <podId>` as before.
-    const script = options.cwd ? `cd -- ${ quoteShellArg(options.cwd) } && ${ rawScript }` : rawScript;
+    const commandScript = options.cwd ? `cd -- ${ quoteShellArg(options.cwd) } && ${ rawScript }` : rawScript;
+    const script = `${ shellEnvironment }; ${ commandScript }`;
     let onTerminate: (() => Promise<void>) | undefined;
     let containerScript = script;
     if (options.terminateContainerCommandOnAbort) {

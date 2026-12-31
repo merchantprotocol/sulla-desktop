@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import type { ToolExecutionContext } from '../tools/executionContext';
 import type { ToolExecutionTarget } from '../tools/executionTargets';
 import type { BaseThreadState } from '../nodes/Graph';
+import type { ProviderBridgeLeasePool } from './ProviderBridgeLeasePool';
 import { AgentDefinitionToolPolicy } from './AgentDefinitionToolPolicy';
 import { agentContainerOwnershipGuard } from './AgentContainerOwnership';
 
@@ -69,12 +70,38 @@ export class AgentContainerRuntimeRegistry {
   private readonly invalidationListeners = new WeakMap<AgentContainerRuntimeBinding, Set<() => void>>();
   // Keep signing authority out of serializable runtime bindings and snapshots.
   private readonly leases = new WeakMap<AgentContainerRuntimeBinding, ContainerSessionLeases>();
+  private readonly providerBridgePools = new WeakMap<AgentContainerRuntimeBinding, ProviderBridgeLeasePool>();
+  private readonly providerBridgeEndpoints = new WeakMap<AgentContainerRuntimeBinding, string>();
   // Bindings rebuilt from Docker inventory after a restart. They never get a
   // signing issuer: the capability live set starts empty, so any token signed
   // for them could never verify. Their calls only pass the caller-expiry check.
   private readonly recovered = new WeakSet<AgentContainerRuntimeBinding>();
   sessionLeases(binding: AgentContainerRuntimeBinding) {
     return this.leases.get(binding);
+  }
+
+  /** Attach one job's lease pool after startup; the pool remains outside serializable runtime bindings. */
+  registerProviderBridgePool(binding: AgentContainerRuntimeBinding, pool: ProviderBridgeLeasePool, endpoint: string): () => void {
+    const owned = this.launchedBindings.get(binding);
+    if (!owned || this.bindings.get(binding.podId) !== owned) throw new Error('Cannot register a bridge pool for an inactive container');
+    this.providerBridgePools.set(binding, pool);
+    this.providerBridgePools.set(owned, pool);
+    this.providerBridgeEndpoints.set(binding, endpoint);
+    this.providerBridgeEndpoints.set(owned, endpoint);
+    return () => {
+      if (this.providerBridgePools.get(binding) === pool) this.providerBridgePools.delete(binding);
+      if (this.providerBridgePools.get(owned) === pool) this.providerBridgePools.delete(owned);
+      if (this.providerBridgeEndpoints.get(binding) === endpoint) this.providerBridgeEndpoints.delete(binding);
+      if (this.providerBridgeEndpoints.get(owned) === endpoint) this.providerBridgeEndpoints.delete(owned);
+    };
+  }
+
+  providerBridgePool(binding: AgentContainerRuntimeBinding): ProviderBridgeLeasePool | undefined {
+    return this.providerBridgePools.get(binding);
+  }
+
+  providerBridgeEndpoint(binding: AgentContainerRuntimeBinding): string | undefined {
+    return this.providerBridgeEndpoints.get(binding);
   }
 
   /** A displaced binding can still have an issuer until its cleanup runs. It no longer owns this pod. */
@@ -146,7 +173,11 @@ export class AgentContainerRuntimeRegistry {
   register(binding: AgentContainerRuntimeBinding, leases?: ContainerSessionLeases): () => void {
     const owned = { ...binding, origin: 'desktop' as const };
     const previous = this.bindings.get(owned.podId);
-    if (previous) this.invalidate(previous);
+    if (previous) {
+      this.providerBridgePools.delete(previous);
+      this.providerBridgeEndpoints.delete(previous);
+      this.invalidate(previous);
+    }
     this.bindings.set(owned.podId, owned);
     this.launchedBindings.set(binding, owned);
     // The launcher enters its own object; dispatch enters the registered copy. Both resolve the same leases.
@@ -154,6 +185,8 @@ export class AgentContainerRuntimeRegistry {
     return () => {
       this.launchedBindings.delete(binding);
       this.leases.delete(binding); this.leases.delete(owned);
+      this.providerBridgePools.delete(binding); this.providerBridgePools.delete(owned);
+      this.providerBridgeEndpoints.delete(binding); this.providerBridgeEndpoints.delete(owned);
       if (this.bindings.get(owned.podId) === owned) {
         this.bindings.delete(owned.podId);
         this.invalidate(owned);

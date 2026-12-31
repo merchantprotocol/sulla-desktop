@@ -51,8 +51,9 @@ describe('CommandRunner explicit runtime VM target', () => {
     ));
 
     expect(result).toMatchObject({ exitCode: 0, stdout: 'runtime output' });
+    // The script first puts the container's own `claude` launcher on PATH (#4839), then runs the command as given.
     expect(runtime.arguments).toEqual([
-      'exec', '--', 'docker', 'exec', '-i', 'agent-pod-17', '/bin/bash', '-lc', 'printf container-target',
+      'exec', '--', 'docker', 'exec', '-i', 'agent-pod-17', '/bin/bash', '-lc', expect.stringMatching(/; printf container-target$/),
     ]);
   });
 
