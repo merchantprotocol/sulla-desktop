@@ -131,7 +131,8 @@ describe.skipIf(!core.built)('Sheet database at 10,000 rows (break-it)', () => {
   beforeAll(() => {
     // An imported 10,000-row sheet: plain cells first (as from Excel), then made a typed table.
     workbook = BrightlineJobsWorkbook.imported(core, ROWS);
-  }, 60_000);
+    // Slow on busy runners; the 500 ms budget below times only the query, not this build.
+  }, 180_000);
 
   // Catches: an O(n^2) filter that freezes the board on a real business's sheet
   it('filters 10,000 rows in under 500 ms', () => {

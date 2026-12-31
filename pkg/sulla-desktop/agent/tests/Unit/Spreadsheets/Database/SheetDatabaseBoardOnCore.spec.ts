@@ -130,5 +130,6 @@ describe.skipIf(!core.built || !views.built)('Board and saved views on the real 
 
     expect(snapshot.lanes.map(lane => lane.rows.length)).toEqual([3333, 3334, 0]);
     expect(elapsed).toBeLessThan(500);
-  }, 60_000);
+    // Building 10,000 rows through the real codec is slow on busy runners; only the load above is timed.
+  }, 180_000);
 });
