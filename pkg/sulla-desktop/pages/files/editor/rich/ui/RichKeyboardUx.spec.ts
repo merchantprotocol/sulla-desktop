@@ -10,9 +10,13 @@
 // asserts on the Markdown a save writes. Where structure matters, the saved Markdown is re-opened
 // with the editor's own parser, because a save that reloads as a different document is data loss.
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { mount, type VueWrapper } from '@vue/test-utils';
+import { TextSelection } from 'prosemirror-state';
+import { EditorView } from 'prosemirror-view';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { RichEditorTestHarness } from './RichEditorTestHarness';
+import RichMarkdownEditingArea from '../../RichMarkdownEditingArea.vue';
+import { JsdomLayoutShim, RichEditorTestHarness } from './RichEditorTestHarness';
 
 class KeyboardUxSuite {
   private readonly open:RichEditorTestHarness[] = [];
@@ -557,5 +561,133 @@ describe('D17 · Long documents', () => {
     editor.type('X');
 
     expect(editor.saved).toBe('Inserted above\n\nTop\n\nTarget Xword here\n');
+  });
+});
+
+/**
+ * Mounts the real RichMarkdownEditingArea the way DocumentEditorShell does when it shows the
+ * leading H1 as the paper title (.has-markdown-heading) and captures its EditorView.
+ */
+class TitledEditingAreaFixture {
+  readonly shell = document.createElement('main');
+  private readonly layout = new JsdomLayoutShim();
+  private wrapper?:VueWrapper;
+  private captured?:EditorView;
+
+  constructor(titled:boolean) {
+    if (titled) this.shell.classList.add('paper-sheet', 'has-markdown-heading');
+  }
+
+  mount(source:string):this {
+    this.layout.install();
+    document.body.append(this.shell);
+    const original = EditorView.prototype.setProps;
+    const fixture = this;
+    const spy = vi.spyOn(EditorView.prototype, 'setProps').mockImplementation(function(this:EditorView, props) {
+      fixture.captured = this;
+      return original.call(this, props);
+    });
+    this.wrapper = mount(RichMarkdownEditingArea, { attachTo:this.shell, props:{ modelValue:source, readOnly:false } });
+    spy.mockRestore();
+    if (!this.captured) throw new Error('RichMarkdownEditingArea did not create an editor view');
+    return this;
+  }
+
+  get view():EditorView { return this.captured!; }
+
+  caretAtStartOf(text:string):void {
+    let found = -1;
+    this.view.state.doc.descendants((node, position) => {
+      if (found < 0 && node.isText && node.text?.includes(text)) found = position + node.text.indexOf(text);
+      return found < 0;
+    });
+    if (found < 0) throw new Error(`Text not found in editor: ${ JSON.stringify(text) }`);
+    this.view.dispatch(this.view.state.tr.setSelection(TextSelection.create(this.view.state.doc, found)));
+  }
+
+  press(key:string):boolean {
+    const event = new KeyboardEvent('keydown', { key, code:key, bubbles:true, cancelable:true });
+    this.view.dom.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+
+  blocks():string[] {
+    const blocks:string[] = [];
+    this.view.state.doc.forEach(node => {
+      if (node.attrs.trailingPlaceholder !== true) blocks.push(`${ node.type.name }:${ node.textContent }`);
+    });
+    return blocks;
+  }
+
+  destroy():void {
+    this.wrapper?.unmount();
+    this.shell.remove();
+    this.layout.restore();
+  }
+}
+
+describe('Hidden document title · the shell shows the leading H1 as the title, so keys never enter it', () => {
+  const fixtures:TitledEditingAreaFixture[] = [];
+  const area = (titled:boolean, source:string) => {
+    const fixture = new TitledEditingAreaFixture(titled).mount(source);
+    fixtures.push(fixture);
+    return fixture;
+  };
+  afterEach(() => fixtures.splice(0).forEach(fixture => fixture.destroy()));
+
+  // risk: data integrity — Backspace at the start of the first body paragraph must not merge body text into the hidden title.
+  it('Backspace at the start of the first paragraph does not merge it into the hidden H1', () => {
+    const editor = area(true, '# Plan\n\nFirst line\n\nSecond line\n');
+    editor.caretAtStartOf('First line');
+
+    editor.press('Backspace');
+
+    expect(editor.blocks()).toEqual(['heading:Plan', 'paragraph:First line', 'paragraph:Second line']);
+    expect(editor.view.state.selection.$from.parent.textContent).toBe('First line');
+  });
+
+  // risk: data integrity — ArrowLeft at the start of the first paragraph must not park the caret inside the invisible title.
+  it('ArrowLeft at the start of the first paragraph keeps the caret out of the hidden H1', () => {
+    const editor = area(true, '# Plan\n\nFirst line\n');
+    editor.caretAtStartOf('First line');
+
+    expect(editor.press('ArrowLeft')).toBe(true);
+    expect(editor.view.state.selection.$from.parent.type.name).toBe('paragraph');
+  });
+
+  // risk: data integrity — the guard must only apply to the first paragraph; Backspace still joins later paragraphs.
+  it('Backspace still joins the second paragraph into the first', () => {
+    const editor = area(true, '# Plan\n\nFirst line\n\nSecond line\n');
+    editor.caretAtStartOf('Second line');
+
+    editor.press('Backspace');
+
+    expect(editor.blocks()).toEqual(['heading:Plan', 'paragraph:First lineSecond line']);
+  });
+
+  // risk: data integrity — without the paper title (no .has-markdown-heading) the H1 is visible and Backspace joins normally.
+  it('outside a titled paper Backspace joins the paragraph into the visible H1 as usual', () => {
+    const editor = area(false, '# Plan\n\nFirst line\n');
+    editor.caretAtStartOf('First line');
+
+    editor.press('Backspace');
+
+    expect(editor.blocks()).toEqual(['heading:PlanFirst line']);
+  });
+});
+
+describe('Front matter · hidden in the editor but kept byte-exact', () => {
+  // risk: data integrity — hidden front matter must still be saved exactly as written when the body is edited.
+  it('renders front matter as a hidden, non-editable block and saves it unchanged after a body edit', () => {
+    const source = '---\ntitle: Plan\ntags: [a, b]\n---\n\nBody text\n';
+    const editor = suite.editor(source);
+
+    const hidden = editor.host.querySelector('.rich-front-matter-hidden') as HTMLElement | null;
+    expect(hidden?.getAttribute('aria-hidden')).toBe('true');
+    expect(hidden?.contentEditable).toBe('false');
+    editor.caretAt('Body text');
+    editor.type('!');
+
+    expect(editor.saved).toBe('---\ntitle: Plan\ntags: [a, b]\n---\n\nBody text!\n');
   });
 });

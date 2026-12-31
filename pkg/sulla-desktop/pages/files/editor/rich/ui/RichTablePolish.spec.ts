@@ -281,6 +281,17 @@ describe('Ordered list markers stay byte-exact (review fix on epic #5015)', () =
     expect(editor.saved.startsWith('003. one\n004. two\n')).toBe(true);
   });
 
+  // risk: data integrity — Enter at the end of a zero-padded list writes the new marker with the same padding ("006.", not "6.").
+  it('Enter at the end of a zero-padded "003." list writes the new item as "006."', () => {
+    const editor = suite.editor('003. one\n004. two\n005. three\n');
+    editor.caretAt('three');
+
+    editor.press('Enter');
+    editor.type('four');
+
+    expect(editor.saved).toBe('003. one\n004. two\n005. three\n006. four\n');
+  });
+
   // risk: data integrity — a correctly numbered list still renumbers after an item is added.
   it('adding an item to a correctly numbered list numbers it next', () => {
     const editor = suite.editor('1. one\n2. two\n');
