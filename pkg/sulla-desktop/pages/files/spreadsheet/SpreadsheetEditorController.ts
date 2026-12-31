@@ -209,6 +209,14 @@ export class SpreadsheetEditorController {
     return this.replayEditHistory('redo');
   }
 
+  hasUncommittedEdit():boolean {
+    return this.grid?.hasUncommittedEdit() ?? false;
+  }
+
+  clearSelectedCells():boolean {
+    return this.grid?.clearSelectedCells() ?? false;
+  }
+
   applyStyle(style:SpreadsheetStylePatch):boolean {
     if (!this.grid || this.disposed) return false;
 

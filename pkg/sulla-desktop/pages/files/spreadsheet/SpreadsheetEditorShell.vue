@@ -381,14 +381,21 @@ function insertChart():void {
 }
 
 function onKeydown(event:KeyboardEvent):void {
-  if (!(event.metaKey || event.ctrlKey)) {
+  const target = event.target as HTMLElement | null;
+  const key = event.key.toLocaleLowerCase('en-US');
+
+  if (key === 'backspace' || key === 'delete') {
+    if (event.metaKey || event.ctrlKey || event.altKey || controller.hasUncommittedEdit()) return;
+    const spreadsheetTarget = target?.closest('.spreadsheet-editor-shell, [data-u-comp="editor"]');
+
+    if (!spreadsheetTarget || target?.closest('input, textarea, select')) return;
+    if (controller.clearSelectedCells()) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
     return;
   }
-  const target = event.target as HTMLElement | null;
-
-  // Let the cell editor and formula bar use their native text-field undo stack.
-  if (target?.closest('.spreadsheet-editor-shell') && target.matches('input, textarea, select, [contenteditable="true"]')) return;
-  const key = event.key.toLocaleLowerCase('en-US');
+  if (!(event.metaKey || event.ctrlKey)) return;
 
   if (key === 's') {
     event.preventDefault();
@@ -396,6 +403,8 @@ function onKeydown(event:KeyboardEvent):void {
     saveNow();
     return;
   }
+  // While an actual cell/formula-bar edit is active, keep the text editor's native history.
+  if (controller.hasUncommittedEdit()) return;
   if (key === 'z') {
     event.preventDefault();
     event.stopPropagation();

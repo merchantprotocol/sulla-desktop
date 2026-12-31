@@ -38,6 +38,7 @@ export interface SpreadsheetGridViewportSnapshot {
 
 /** Owns one Univer grid and projects cell edits into the byte-preserving document. */
 export class SpreadsheetUniverSession {
+  private static readonly MAX_CLEAR_CELL_COUNT = 250_000;
   private readonly univer:ReturnType<typeof createUniver>['univer'];
   private readonly univerAPI:ReturnType<typeof createUniver>['univerAPI'];
   private readonly workbook:UniverWorkbook;
@@ -88,9 +89,7 @@ export class SpreadsheetUniverSession {
   }
 
   hasUncommittedEdit():boolean {
-    const active = this.container.ownerDocument.activeElement;
-
-    return Boolean(active && this.container.contains(active) && active.matches('input, textarea, [contenteditable="true"]'));
+    return Boolean(this.univerAPI.getActiveWorkbook()?.isCellEditing?.());
   }
 
   captureViewport():SpreadsheetGridViewportSnapshot {
@@ -166,6 +165,53 @@ export class SpreadsheetUniverSession {
       this.reportError(this.errorMessage(error));
       return false;
     }
+  }
+
+  clearSelectedCells():boolean {
+    if (this.disposed) return false;
+    const sheet = this.workbook.getActiveSheet();
+    const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+    const bounds = selected?.getRange();
+
+    if (!bounds) return false;
+    const rowCount = bounds.endRow - bounds.startRow + 1;
+    const columnCount = bounds.endColumn - bounds.startColumn + 1;
+
+    if (rowCount * columnCount > SpreadsheetUniverSession.MAX_CLEAR_CELL_COUNT) {
+      this.reportError('The selected range is too large to clear safely. Select up to 250,000 cells at a time.');
+      return true;
+    }
+    const sheetId = sheet.getSheetId();
+    const edits:SpreadsheetEdit[] = [];
+
+    for (let row = bounds.startRow; row <= bounds.endRow; row++) {
+      for (let col = bounds.startColumn; col <= bounds.endColumn; col++) {
+        const address = { row, col };
+        const current = this.document.readCell(sheetId, address);
+
+        if (current.value.kind !== 'empty' || current.formula !== undefined) edits.push({ op:'set-cell', sheetId, address, input:'' });
+      }
+    }
+    if (!edits.length) return true;
+    if (!this.applyEdits(edits)) return true;
+
+    try {
+      const values = this.adapter.rangeData(sheetId, {
+        start:{ row:bounds.startRow, col:bounds.startColumn },
+        end:{ row:bounds.endRow, col:bounds.endColumn },
+      });
+
+      this.restoring = true;
+      sheet.getRange(bounds.startRow, bounds.startColumn, rowCount, columnCount).setValues(values);
+    }
+    catch (error) {
+      this.reportError(`Cells were cleared, but the grid could not refresh: ${ this.errorMessage(error) }`);
+      this.refreshGrid(sheetId);
+    }
+    finally {
+      this.restoring = false;
+    }
+    return true;
   }
 
   applyColumnWidth(width:number):boolean {
@@ -510,9 +556,17 @@ export class SpreadsheetUniverSession {
 
   private onSheetValueChanged(event:ISheetValueChangedEventParams):void {
     if (this.disposed || this.restoring || event.payload.id !== SheetValueChangeType.SET_RANGE_VALUES) return;
-    const sheetId = event.payload.params.subUnitId;
-
     if (event.payload.params.unitId !== this.workbook.getId()) return;
+
+    // Univer may finish inferring a number format after emitting the value event. Read its final
+    // live style in the next microtask so percentages, currencies, and dates join the saved edit.
+    queueMicrotask(() => this.persistSheetValueChange(event));
+  }
+
+  private persistSheetValueChange(event:ISheetValueChangedEventParams):void {
+    if (this.disposed || this.restoring || event.payload.id !== SheetValueChangeType.SET_RANGE_VALUES) return;
+    if (event.payload.params.unitId !== this.workbook.getId()) return;
+    const sheetId = event.payload.params.subUnitId;
     const sheet = this.workbook.getSheetBySheetId(sheetId);
     const edits = this.adapter.editsFrom(event, (row, col) => sheet?.getRange(row, col).getCellStyleData()?.n?.pattern);
 
