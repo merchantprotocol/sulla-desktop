@@ -559,7 +559,7 @@ export class RemoteAccessAuth {
     }
     let prior = this.macPairingFailures.get(source);
     if (prior && prior.lockedUntil > now) return 'locked';
-    if (prior && prior.lockedUntil <= now) {
+    if (prior && prior.lockedUntil > 0 && prior.lockedUntil <= now) {
       this.macPairingFailures.delete(source);
       prior = undefined;
     }

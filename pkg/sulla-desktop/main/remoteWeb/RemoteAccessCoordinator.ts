@@ -267,6 +267,7 @@ export class RemoteAccessCoordinator {
     this.tabs.dispose();
     this.chat.dispose();
     await this.server.stop();
+    await this.server.stopMacPairingListener();
   }
 
   notifyClientsChanged(): void {

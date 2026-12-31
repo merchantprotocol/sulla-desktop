@@ -202,6 +202,7 @@ export class RemoteAccessRoutes {
       if (!this.allowMacPairRequest(req)) { res.status(429).json({ ok: false, error: 'Too many requests' }); return; }
       const services = MacLinkServices.current();
       if (!services) { res.status(503).json({ ok: false, error: 'Mac pairing is not initialized on this Mac.' }); return; }
+      res.once('finish', () => { void services.pairing.stopPairingListenerIfInactive() });
       try {
         const accepted = await services.pairing.acceptUnpair(req.body, this.trustedMacPairingHeaders(req), req.socket.remoteAddress ?? 'unknown-address');
         res.status(accepted ? 200 : 403).json({ ok: accepted });

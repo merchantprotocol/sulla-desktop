@@ -213,7 +213,6 @@ export class RemoteAccessServer {
   }
 
   async stop(): Promise<void> {
-    await this.stopMacPairingListener();
     this.unsubTabs?.();
     this.unsubTabs = null;
     this.unsubChat?.();

@@ -53,6 +53,7 @@ export class MacPairingServiceProvider {
     );
 
     MacLinkServices.install(new MacLinkServices(directory, authenticator, pairing, tailnetProvider, tailnetRegistry));
+    void pairing.initialize().catch(error => console.error('[MacPairingService] Could not restore the restricted LAN listener.', error));
     new MacPairingIpcController(directory, pairing).register();
   }
 }
