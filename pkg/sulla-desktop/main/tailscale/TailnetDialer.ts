@@ -241,6 +241,12 @@ export class TailnetDialer {
   private isTailnetHost(host: string): boolean {
     const normalized = host.toLowerCase().replace(/\.$/, '');
     if (normalized.endsWith('.ts.net')) return true;
+    const configuredDomain = (process.env.SULLA_NET_DNS_DOMAIN || 'n.sulladesktop.com').toLowerCase().replace(/^\.+|\.+$/g, '');
+    if (configuredDomain && normalized.endsWith(`.${ configuredDomain }`)) {
+      const prefix = normalized.slice(0, -(configuredDomain.length + 1));
+      const labels = prefix.split('.');
+      if (labels.length === 2 && labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return true;
+    }
     if (net.isIP(normalized) !== 4) return false;
     const [first, second] = normalized.split('.').map(Number);
     return first === 100 && second >= 64 && second <= 127;

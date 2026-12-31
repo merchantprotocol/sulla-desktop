@@ -343,13 +343,11 @@ export class BuiltInTailscaled {
   }
 
   private childEnvironment(): NodeJS.ProcessEnv {
-    const environment: NodeJS.ProcessEnv = {};
-    for (const name of ['HOME', 'USER', 'LOGNAME', 'TMPDIR', 'PATH'] as const) {
-      const value = process.env[name];
-      if (value !== undefined) environment[name] = value;
-    }
-    environment.TS_LOGS_DIR = this.logsDirectory;
-    return environment;
+    return {
+      ...process.env,
+      TS_LOGS_DIR: this.logsDirectory,
+      TS_NO_LOGS_NO_SUPPORT: 'true',
+    };
   }
 
   private readProcessCommand(pid: number): Promise<string | null> {
