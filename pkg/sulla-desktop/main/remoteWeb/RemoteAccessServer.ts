@@ -406,11 +406,12 @@ export class RemoteAccessServer {
     for (const values of Object.values(os.networkInterfaces())) {
       for (const value of values ?? []) {
         if (value.internal) continue;
-        if (value.family === 'IPv6' || value.family === 6) {
+        const family = String(value.family);
+        if (family === 'IPv6' || family === '6') {
           if (includeTailnetInterfaces && value.address.toLowerCase().startsWith('fd7a:115c:a1e0:')) addresses.add(value.address);
           continue;
         }
-        if (value.family !== 'IPv4' && value.family !== 4) continue;
+        if (family !== 'IPv4' && family !== '4') continue;
         const octets = value.address.split('.').map(Number);
         const privateAddress = octets.length === 4 && (octets[0] === 10
           || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)

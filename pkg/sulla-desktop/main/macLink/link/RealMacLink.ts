@@ -940,7 +940,7 @@ export class RealMacLink implements MacLink {
       name: record.name,
       platform: record.platform,
       keyFingerprint: record.keyFingerprint,
-      tailnetLogin: record.tailnetLogin,
+      tailnetLogin: record.tailnetLogin ?? '',
       pairedAt: record.pairedAt,
       online,
       route,

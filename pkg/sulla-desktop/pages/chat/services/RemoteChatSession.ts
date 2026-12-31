@@ -624,9 +624,10 @@ export class RemoteChatSession {
       const lastSeenAt = typeof entry.lastSeenAt === 'number' && Number.isFinite(entry.lastSeenAt) ? entry.lastSeenAt : 0;
       const rttMs = typeof entry.rttMs === 'number' && Number.isFinite(entry.rttMs) ? entry.rttMs : undefined;
       this.macLinkDeviceIds.add(id);
-      return [{ id, name: typeof entry.name === 'string' && entry.name.trim() ? entry.name : 'Mac', models,
+      const peer: RemoteDevice = { id, name: typeof entry.name === 'string' && entry.name.trim() ? entry.name : 'Mac', models,
         route: route ?? (online ? 'direct' : 'offline'), online, lastSeenAt, ...(rttMs !== undefined ? { rttMs } : {}),
-        source: 'mac-link' as const, ...(threads.length ? { threads } : {}) }];
+        source: 'mac-link', ...(threads.length ? { threads } : {}) };
+      return [peer];
     });
     for (const id of this.inventoryCache.readMacLinkPeerIds()) this.macLinkDeviceIds.add(id);
     for (const peer of peers) this.macLinkDeviceIds.add(peer.id);

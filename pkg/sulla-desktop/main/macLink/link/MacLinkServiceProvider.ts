@@ -47,8 +47,14 @@ class ElectronLinkReconnectSignals implements LinkReconnectSignals {
 
   constructor() {
     const power: NetworkResumePowerSource = {
-      on: (event, listener) => { powerMonitor.on(event, listener) },
-      removeListener: (event, listener) => { powerMonitor.removeListener(event, listener) },
+      on: (event, listener) => {
+        if (event === 'resume') powerMonitor.on('resume', listener);
+        else powerMonitor.on('unlock-screen', listener);
+      },
+      removeListener: (event, listener) => {
+        if (event === 'resume') powerMonitor.removeListener('resume', listener);
+        else powerMonitor.removeListener('unlock-screen', listener);
+      },
     };
     const status: NetworkStatusSource = { isOnline: () => net.isOnline() };
     this.network = new NetworkResumeMonitor({ power, net: status });

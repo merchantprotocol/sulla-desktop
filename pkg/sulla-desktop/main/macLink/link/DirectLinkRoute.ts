@@ -21,7 +21,7 @@ const MAX_RETRY_MS = 30_000;
 const MAX_FRAME_BYTES = 600 * 1024;
 type Direction = 'inbound' | 'outbound';
 interface SessionReady { peerId: PeerDeviceId; epoch: string; remoteIncarnation: string }
-interface PeerWithAddresses extends PairedPeerRecord { addresses?: string[] }
+type PeerWithAddresses = Omit<PairedPeerRecord, 'addresses'> & { addresses?: string[] };
 
 interface DirectEndpoint {
   url: string;
@@ -212,7 +212,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     const transport: LinkTransportKind = endpoint.tailnet ? 'serve' : 'lan';
     let tailnetConnection: { socket: import('node:net').Socket; identity: TailnetIdentityResolution } | undefined;
     try {
-      tailnetConnection = endpoint.tailnet ? await this.tailnetTransport(peer, endpoint) : undefined;
+      tailnetConnection = endpoint.tailnet ? (await this.tailnetTransport(peer, endpoint)) ?? undefined : undefined;
       if (endpoint.tailnet && !tailnetConnection) return this.dialCandidate(peer, endpoints, index + 1);
       if (!this.desiredPeers.has(peer.deviceId) || this.localDeviceId() >= peer.deviceId) {
         tailnetConnection?.socket.destroy();
