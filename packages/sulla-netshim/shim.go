@@ -85,7 +85,7 @@ func Start(cfg Config) (*Shim, error) {
 	derp.setPacketSender(relay)
 	derp.OnSnapshot(initial)
 	shim.serveDone = control.serve(listener)
-	if cfg.DeviceID != "" || cfg.AccessToken != "" || cfg.Proof != nil {
+	if strings.TrimSpace(cfg.AccessToken) != "" {
 		if err := shim.UpdateAuth(cfg.AccessToken, cfg.DeviceID, cfg.Proof); err != nil {
 			_ = shim.Stop()
 			return nil, err

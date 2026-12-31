@@ -8,6 +8,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { SullaNetdControlClient, type SullaNetdState } from './SullaNetdControlClient';
+import { allowlistedDaemonEnv } from './TailscaleProcess';
 
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 
@@ -56,7 +57,7 @@ export class SullaNetdProcess {
     this.socketPath = path.join(this.stateDirectory, 'netd.sock');
     this.proofSocketPath = path.join(this.stateDirectory, 'proof.sock');
     this.spawn = deps.spawn ?? ((binary, args, options) => nodeSpawn(binary, args, options));
-    this.makeDirectory = deps.makeDirectory ?? ((candidate) => fs.mkdir(candidate, { recursive: true, mode: 0o700 }));
+    this.makeDirectory = deps.makeDirectory ?? (async(candidate) => { await fs.mkdir(candidate, { recursive: true, mode: 0o700 }) });
     this.chmod = deps.chmod ?? ((candidate, mode) => fs.chmod(candidate, mode));
     this.writeFile = deps.writeFile ?? ((candidate, contents, options) => fs.writeFile(candidate, contents, options));
     this.lstat = deps.lstat ?? (candidate => fs.lstat(candidate));
@@ -116,7 +117,7 @@ export class SullaNetdProcess {
     const child = this.spawn(binaryPath, ['-config', this.configPath], {
       stdio: 'ignore',
       windowsHide: true,
-      env: { ...process.env },
+      env: allowlistedDaemonEnv(),
     });
     this.child = child;
     child.once('exit', () => {
