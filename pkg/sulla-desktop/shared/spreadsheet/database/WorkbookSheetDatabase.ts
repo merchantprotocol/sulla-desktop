@@ -1721,8 +1721,8 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const logicalIndex = table.columns.indexOf(column);
     const physicalIndex = this.columnIndex(table, column);
 
-    if (logicalIndex < 0 || physicalIndex < 0) return;
-    const error = this.applyEdits([{ op: 'delete-cols', sheetId: table.sheetId, index: physicalIndex, count: 1 }]);
+    if (logicalIndex < 0) return;
+    const error = physicalIndex < 0 ? null : this.applyEdits([{ op: 'delete-cols', sheetId: table.sheetId, index: physicalIndex, count: 1 }]);
 
     if (error) throw new Error(error);
     table.columns.splice(logicalIndex, 1);
