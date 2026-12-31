@@ -41,12 +41,9 @@ class MemoryLeaseStore implements HeartbeatRunLeaseStore {
 }
 
 function wakeService(): HeartbeatService {
-  const deps = [{ buildEnv: () => ({}) }, { read: vi.fn(async() => ({ providerId: null, weeklyWindow: null, fiveHourWindow: null, dataState: 'missing', budgetPace: null })) },
-    { readDecision: vi.fn(async() => null), readState: vi.fn(async() => ({ providerId: null })), save: vi.fn(async() => undefined) },
-    { decide: vi.fn(() => ({ mode: 'normal', reason: 'fixture', intervalMinutes: 15, workSize: 1, dataState: 'missing', nextDueAt: '2026-12-23T20:15:00.000Z', decidedAt: '2026-12-23T20:00:00.000Z' })) }] as const;
   const lease = new HeartbeatRunLease(new MemoryLeaseStore(), 1, 60_000, 3_600_000, 3_600_000, 30_000);
   const inbox = { peekBatch: async() => [{ id: 'entry-1' }], ack } as any;
-  return new HeartbeatService(deps[0] as any, deps[1] as any, deps[2] as any, deps[3] as any, lease, inbox, { render: () => '' } as any);
+  return new HeartbeatService({ buildEnv: () => ({}) } as any, lease, inbox, { render: () => '' } as any);
 }
 
 function nodeWithReply(chat: () => Promise<any>): HeartbeatNode {
