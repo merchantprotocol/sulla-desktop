@@ -31,6 +31,7 @@ export class OoxmlSpreadsheetPackageSaver {
     let changed = new Map<string, Uint8Array>();
     const removed = new Set<string>();
     const currentIds = new Set(state.sheets.map(sheet => sheet.info.id));
+    const includeStyles = Boolean(state.styles?.changed && !this.index.parts.stylesName);
 
     try {
       for (const sheet of state.sheets) {
@@ -52,11 +53,11 @@ export class OoxmlSpreadsheetPackageSaver {
         const stylesName = this.index.parts.stylesName ?? 'xl/styles.xml';
 
         changed.set(stylesName, state.styles.write());
-        if (!this.index.parts.stylesName) {
+        if (includeStyles) {
           const sheets = state.sheets.map(sheet => sheet.info);
 
-          changed.set(this.index.parts.relationshipsName, this.index.writeRelationships(sheets, true));
-          changed.set(this.index.parts.contentTypesName, this.index.writeContentTypes(sheets, true));
+          changed.set(this.index.parts.relationshipsName, this.index.writeRelationships(sheets, includeStyles));
+          changed.set(this.index.parts.contentTypesName, this.index.writeContentTypes(sheets, includeStyles));
         }
       }
       for (const initial of this.baseState.sheets) {
@@ -72,8 +73,8 @@ export class OoxmlSpreadsheetPackageSaver {
 
         if (!this.sameBytes(workbook, this.index.parts.workbookBytes)) changed.set(this.index.parts.workbookName, workbook);
         if (state.structureChanged) {
-          const relationships = this.index.writeRelationships(infos);
-          const contentTypes = this.index.writeContentTypes(infos);
+          const relationships = this.index.writeRelationships(infos, includeStyles);
+          const contentTypes = this.index.writeContentTypes(infos, includeStyles);
 
           if (!this.sameBytes(relationships, this.index.parts.relationshipsBytes)) changed.set(this.index.parts.relationshipsName, relationships);
           if (!this.sameBytes(contentTypes, this.index.parts.contentTypesBytes)) changed.set(this.index.parts.contentTypesName, contentTypes);

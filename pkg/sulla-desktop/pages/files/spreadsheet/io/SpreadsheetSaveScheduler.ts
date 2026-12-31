@@ -11,6 +11,8 @@ export interface SpreadsheetSaveSnapshot {
   status:SpreadsheetSaveStatus;
   label:'Saving…' | 'Saved' | 'Conflict' | 'Not saved';
   versionId:string;
+  /** Highest scheduled save generation confirmed by Files, even if a newer save is pending. */
+  savedGeneration?:number;
   conflict?:{ currentVersion:string | null };
   error?:unknown;
 }
@@ -18,6 +20,7 @@ export interface SpreadsheetSaveSnapshot {
 interface PendingSpreadsheetSave {
   bytes:Uint8Array;
   message:string;
+  generation:number;
 }
 
 /** Debounces grid changes into versioned binary uploads and leaves conflicts for explicit user rebase. */
@@ -28,6 +31,8 @@ export class SpreadsheetSaveScheduler {
   private readonly listeners = new Set<(snapshot:SpreadsheetSaveSnapshot) => void>();
   private statusValue:SpreadsheetSaveStatus = 'saved';
   private currentVersionId:string;
+  private nextGeneration = 0;
+  private savedGenerationValue = 0;
   private conflictValue:{ currentVersion:string | null } | undefined;
   private errorValue:unknown;
   private disposed = false;
@@ -49,6 +54,7 @@ export class SpreadsheetSaveScheduler {
       status:this.statusValue,
       label:this.statusValue === 'saving' ? 'Saving…' : this.statusValue === 'saved' ? 'Saved' : this.statusValue === 'conflict' ? 'Conflict' : 'Not saved',
       versionId:this.currentVersionId,
+      savedGeneration:this.savedGenerationValue,
       ...(this.conflictValue ? { conflict:this.conflictValue } : {}),
       ...(this.errorValue !== undefined ? { error:this.errorValue } : {}),
     };
@@ -62,10 +68,11 @@ export class SpreadsheetSaveScheduler {
   }
 
   /** Keep only the newest byte snapshot in a debounce window, while retaining a useful batch description. */
-  schedule(bytes:Uint8Array, description:string):void {
+  schedule(bytes:Uint8Array, description:string):number {
     this.requireActive();
     const message = this.normalizeDescription(description);
-    const next = { bytes:this.copyBytes(bytes), message };
+    const generation = ++this.nextGeneration;
+    const next = { bytes:this.copyBytes(bytes), message, generation };
     this.pending = this.pending ? this.merge(this.pending, next) : next;
     if (!this.conflictValue) {
       this.setStatus('saving');
@@ -75,6 +82,7 @@ export class SpreadsheetSaveScheduler {
         void this.flush().catch(() => undefined);
       }, this.debounceMs);
     }
+    return generation;
   }
 
   /** Flushes immediately; the grid's Cmd-S handler should call this method. */
@@ -110,7 +118,11 @@ export class SpreadsheetSaveScheduler {
     if (!this.conflictValue) throw new Error('Spreadsheet autosave has no conflict to rebase.');
     if (this.inFlight) throw new Error('Wait for the spreadsheet save to finish before rebasing.');
     if (typeof baseVersionId !== 'string' || !baseVersionId.trim()) throw new Error('Spreadsheet rebase requires the current Files version.');
-    const next = { bytes:this.copyBytes(bytes), message:this.normalizeDescription(description) };
+    const next = {
+      bytes:this.copyBytes(bytes),
+      message:this.normalizeDescription(description),
+      generation:this.pending?.generation ?? this.nextGeneration,
+    };
     this.currentVersionId = baseVersionId;
     this.conflictValue = undefined;
     this.pending = next;
@@ -141,6 +153,7 @@ export class SpreadsheetSaveScheduler {
         return result;
       }
       this.currentVersionId = result.version;
+      this.savedGenerationValue = Math.max(this.savedGenerationValue, pending.generation);
       this.setStatus(this.pending ? 'saving' : 'saved');
       return result;
     } catch (error) {
@@ -158,6 +171,7 @@ export class SpreadsheetSaveScheduler {
     return {
       bytes:newer.bytes,
       message:message.length <= 200 ? message : 'Multiple spreadsheet edits',
+      generation:newer.generation,
     };
   }
 
