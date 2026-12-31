@@ -175,7 +175,8 @@ export class SullaFilesIpcProvider {
   private guardSurfaceChannels(registrar:SullaFilesIpcRegistrar):SullaFilesIpcRegistrar {
     return {
       handle: (channel, listener) => registrar.handle(channel, (event, ...args) => {
-        if (isAgentFilesSurfaceSender(event.sender) && !AgentFilesSurfaceChannelPolicy.allows(channel)) {
+        if (isAgentFilesSurfaceSender(event.sender)
+          && (event.senderFrame !== event.sender.mainFrame || !AgentFilesSurfaceChannelPolicy.allows(channel))) {
           throw new Error('This IPC channel is not available on the hidden Files surface.');
         }
         return listener(event, ...args);
