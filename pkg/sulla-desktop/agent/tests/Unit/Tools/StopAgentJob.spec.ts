@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { LoopbackMacLink } from '../../../../main/macLink/LoopbackMacLink';
 import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import { MacLinkPort } from '../../../app/Services/remoteJobs/MacLinkPort';
 import { stopAgentJob } from '../../../tools/agents/stop_agent_job';
 
 const fakes = vi.hoisted(() => ({
@@ -84,6 +85,7 @@ describe('stopAgentJob when paired-Mac jobs cannot start', () => {
     const imac = new LoopbackMacLink('mac-imac', 'iMac');
     LoopbackMacLink.connect(local, imac);
     MacLinkRegistry.install(local);
+    MacLinkPort.register(() => MacLinkRegistry.instance());
     const atImac: any[] = [];
     imac.handle('jobs', async envelope => { atImac.push(envelope) });
     job('local-job');

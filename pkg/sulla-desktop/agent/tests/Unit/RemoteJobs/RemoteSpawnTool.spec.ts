@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LoopbackMacLink } from '../../../../main/macLink/LoopbackMacLink';
 import type { LinkEnvelope } from '../../../../main/macLink/MacLinkContract';
 import { MacLinkRegistry } from '../../../../main/macLink/MacLinkRegistry';
+import { MacLinkPort } from '../../../app/Services/remoteJobs/MacLinkPort';
 
 import { agentToolManifests } from '@pkg/agent/tools/agents/manifests';
 import { ListDevicesWorker } from '@pkg/agent/tools/agents/list_devices';
@@ -40,6 +41,7 @@ function world() {
   const imac = new LoopbackMacLink('mac-imac', 'iMac');
   LoopbackMacLink.connect(local, imac);
   MacLinkRegistry.install(local);
+  MacLinkPort.register(() => MacLinkRegistry.instance());
   const atImac: LinkEnvelope<any>[] = [];
   imac.handle('jobs', envelope => { atImac.push(envelope) });
 

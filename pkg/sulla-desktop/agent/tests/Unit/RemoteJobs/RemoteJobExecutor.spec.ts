@@ -11,7 +11,7 @@ import { RemoteCheckinForwarder } from '../../../app/Services/remoteJobs/RemoteC
 import { RemoteJobInbox } from '../../../app/Services/remoteJobs/RemoteJobInbox';
 import { RemoteJobInboxProcessor } from '../../../app/Services/remoteJobs/RemoteJobInboxProcessor';
 import { RemoteJobInboxRepository } from '../../../app/Services/remoteJobs/RemoteJobInboxRepository';
-import { RemoteJobExecutorRepository } from '../../../app/Services/remoteJobs/RemoteJobExecutorRepository';
+import { RemoteJobExecutorRepository } from '../../../app/Repositories/RemoteJobExecutorRepository';
 import { RemoteJobServiceProvider } from '../../../app/Services/remoteJobs/RemoteJobServiceProvider';
 import { LoopbackMacLink } from '../../../../main/macLink/LoopbackMacLink';
 import { TestDatabase } from '../../Support/TestDatabase';
