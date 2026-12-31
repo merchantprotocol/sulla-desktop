@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { deflateRawSync } from 'fflate';
+import { deflateSync } from 'fflate';
 import { OoxmlCrc32 } from './OoxmlCrc32';
 
 /** Creates a small ZIP package for new, empty workbooks. */
@@ -18,7 +18,7 @@ export class OoxmlZipPackageFactory {
 
     for (const [name, data] of parts) {
       const filename = new TextEncoder().encode(name);
-      const compressed = deflateRawSync(data);
+      const compressed = deflateSync(data);
       const checksum = this.checksum.calculate(data);
       const localHeader = new Uint8Array(30 + filename.length);
       const localView = new DataView(localHeader.buffer);

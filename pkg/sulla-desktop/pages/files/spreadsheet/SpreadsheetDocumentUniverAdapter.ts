@@ -6,13 +6,13 @@
 import {
   BooleanNumber, BorderStyleTypes, CellValueType, HorizontalAlign, VerticalAlign, WorksheetHiddenState, WrapStrategy,
   type ICellData, type IWorkbookData, type IWorksheetData,
-} from '@univerjs/presets';
+} from '@univerjs/core';
 
 import type {
   CellRange, CellValue, SpreadsheetCell, SpreadsheetCellStyle, SpreadsheetDocument, SpreadsheetEdit,
   SpreadsheetStylePatch, SheetSummary,
 } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
-import type { ISheetValueChangedEventParams } from '@univerjs/preset-sheets-core';
+import type { ISheetValueChangedEventParams } from '@univerjs/sheets/lib/types/facade/f-event';
 
 /** Converts the byte-preserving spreadsheet document into a UI-only Univer snapshot and edit stream. */
 export class SpreadsheetDocumentUniverAdapter {

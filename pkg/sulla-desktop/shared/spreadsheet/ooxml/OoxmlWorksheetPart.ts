@@ -96,7 +96,7 @@ export class OoxmlWorksheetPart {
         continue;
       }
       const address = node?.address ?? this.addressFromKey(key);
-      const replacement = this.serializeCell(value, address, node);
+      const replacement = this.serializeCell(value, address, node ?? null);
 
       if (node) patches.push({ start: node.start, end: node.end, replacement });
       else {
@@ -192,7 +192,7 @@ export class OoxmlWorksheetPart {
 
   private parse(): void {
     const tokenizer = new StreamingXmlTokenizer(this.xml);
-    let currentRow: { index: number; start: number; closeStart: number; end: number } | null = null;
+    let currentRow: OoxmlRowNode | null = null;
     let currentColumn: { token: XmlToken; min: number; max: number; width?: number } | null = null;
     let inCols = false;
     let currentCell: MutableCell | null = null;
