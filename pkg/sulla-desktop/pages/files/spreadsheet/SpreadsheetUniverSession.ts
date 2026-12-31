@@ -26,6 +26,7 @@ import type { CellRange, SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStyleP
 import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
 
 type UniverWorkbook = ReturnType<ReturnType<typeof createUniver>['univerAPI']['createWorkbook']>;
+interface UniverMergedRangeHandle { getRange():{ startRow:number; startColumn:number; endRow:number; endColumn:number } }
 
 export interface SpreadsheetGridViewportSnapshot {
   activeSheetId:string;
@@ -254,7 +255,7 @@ export class SpreadsheetUniverSession {
     const edit = this.sortFilter.createSortEdit(this.adapterDocument(), sheet.getSheetId(), sortColumn, direction);
 
     if (!edit) return true;
-    if (sheet.getMergedRanges().some(merged => this.rangesIntersect(merged.getRange(), edit.range))) {
+    if ((sheet.getMergedRanges() as UniverMergedRangeHandle[]).some((merged:UniverMergedRangeHandle) => this.rangesIntersect(merged.getRange(), edit.range))) {
       this.reportError('Sorting rows that intersect a merged cell is blocked. Unmerge the cells before sorting.');
       return false;
     }
@@ -515,8 +516,8 @@ export class SpreadsheetUniverSession {
 
       if (!sheet) continue;
       const sheetId = summary.id;
-      const current = this.document.getMergedRanges?.(sheetId) ?? [];
-      const actual = sheet.getMergedRanges().map(range => {
+      const current:readonly CellRange[] = this.document.getMergedRanges?.(sheetId) ?? [];
+      const actual:CellRange[] = (sheet.getMergedRanges() as UniverMergedRangeHandle[]).map((range:UniverMergedRangeHandle):CellRange => {
         const bounds = range.getRange();
 
         return {
@@ -526,10 +527,10 @@ export class SpreadsheetUniverSession {
       });
 
       edits.push(
-        ...current.filter(range => !actual.some(candidate => this.sameRange(range, candidate)))
-          .map(range => ({ op:'unmerge' as const, sheetId, range })),
-        ...actual.filter(range => !current.some(candidate => this.sameRange(range, candidate)))
-          .map(range => ({ op:'merge' as const, sheetId, range })),
+        ...current.filter((range:CellRange) => !actual.some((candidate:CellRange) => this.sameRange(range, candidate)))
+          .map((range:CellRange) => ({ op:'unmerge' as const, sheetId, range })),
+        ...actual.filter((range:CellRange) => !current.some((candidate:CellRange) => this.sameRange(range, candidate)))
+          .map((range:CellRange) => ({ op:'merge' as const, sheetId, range })),
       );
     }
 
