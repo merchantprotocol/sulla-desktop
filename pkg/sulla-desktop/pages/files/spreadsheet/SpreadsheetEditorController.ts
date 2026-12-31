@@ -32,6 +32,8 @@ export class SpreadsheetEditorController {
   private watch:SpreadsheetFileWatchHandle | undefined;
   private grid:ReturnType<SpreadsheetUniverSessionFactory['create']> | undefined;
   private unsavedSaveFailure = false;
+  private rollbackFailed = false;
+  private lastSavedEditCount = 0;
   private disposed = false;
   private stateValue:SpreadsheetEditorSnapshot = {
     loading:true,
@@ -71,8 +73,11 @@ export class SpreadsheetEditorController {
 
       if (!opened.ok) throw new Error(opened.refusal.message);
       this.document = opened.document;
+      this.unsavedSaveFailure = false;
+      this.rollbackFailed = false;
+      this.lastSavedEditCount = 0;
       this.scheduler = this.saveSchedulerFactory.create(this.gateway, fileRef, file.version);
-      this.saveSubscription = this.scheduler.subscribe(save => this.publish({ save }));
+      this.saveSubscription = this.scheduler.subscribe(save => this.onSaveSnapshot(save));
       const firstSheet = this.document.sheets.find(sheet => !sheet.hidden) ?? this.document.sheets[0];
 
       this.publish({
@@ -132,7 +137,7 @@ export class SpreadsheetEditorController {
 
   async saveNow():Promise<boolean> {
     if (!this.scheduler || this.disposed) return true;
-    this.publish({ error:'' });
+    if (!this.unsavedSaveFailure) this.publish({ error:'' });
 
     try {
       const result = await this.scheduler.flush();
@@ -144,7 +149,9 @@ export class SpreadsheetEditorController {
       return !this.unsavedSaveFailure && this.scheduler.snapshot.status === 'saved';
     }
     catch (error) {
-      this.publish({ error:this.errorMessage(error) });
+      const message = this.errorMessage(error);
+
+      this.publish({ save:this.scheduler.snapshot, error:message });
       return false;
     }
   }
@@ -156,17 +163,34 @@ export class SpreadsheetEditorController {
   }
 
   async flushAndDispose():Promise<void> {
-    try {
-      await this.saveNow();
-    }
-    finally {
-      this.dispose();
-    }
+    if (await this.saveNow()) this.dispose();
   }
 
   private applyGridEdits(edits:readonly SpreadsheetEdit[]):boolean {
     if (!this.document || !this.scheduler || this.disposed) return false;
-    const blocked = this.document.apply(edits);
+    if (this.rollbackFailed) {
+      this.publish({ error:'The previous edit could not be rolled back safely. Reload this spreadsheet before editing again.' });
+      return false;
+    }
+
+    let editStates:readonly { edit:SpreadsheetEdit; before:unknown }[];
+
+    try {
+      editStates = edits.map(edit => ({ edit, before:this.editState(edit) }));
+    }
+    catch (error) {
+      this.publish({ error:this.errorMessage(error) });
+      return false;
+    }
+
+    let blocked:ReturnType<SpreadsheetDocument['apply']>;
+
+    try {
+      blocked = this.document.apply(edits);
+    }
+    catch (error) {
+      return this.rollbackUnsavedEdits(error);
+    }
 
     if (blocked.length) {
       this.publish({ error:blocked.map(issue => issue.reason).join(' ') });
@@ -175,28 +199,121 @@ export class SpreadsheetEditorController {
 
     this.publish({ charts:this.chartViews() });
 
-    const saved = this.document.save();
+    let saved:ReturnType<SpreadsheetDocument['save']>;
+
+    try {
+      saved = this.document.save();
+    }
+    catch (error) {
+      return this.rollbackUnsavedEdits(error);
+    }
 
     if (!saved.ok) {
-      this.unsavedSaveFailure = true;
-      this.publish({ error:saved.blocked.map(issue => issue.reason).join(' ') || 'The spreadsheet cannot be saved safely.' });
-      return true;
+      return this.rollbackUnsavedEdits(saved.blocked.map(issue => issue.reason).join(' ') || 'The spreadsheet cannot be saved safely.');
     }
     if (saved.unchanged) return true;
+
+    let appliedEditCount:number;
+
+    try {
+      appliedEditCount = editStates.filter(({ edit, before }) => this.editChanged(edit, before)).length;
+    }
+    catch (error) {
+      return this.rollbackUnsavedEdits(error);
+    }
 
     try {
       const label = edits.some(edit => edit.op === 'add-chart') ? 'Inserted spreadsheet chart' : 'Edited spreadsheet cells';
 
       this.scheduler.schedule(saved.bytes, label);
       this.unsavedSaveFailure = false;
-      this.publish({ error:'', notice:'' });
+      this.rollbackFailed = false;
+      this.lastSavedEditCount += appliedEditCount;
+      this.publish({ save:this.scheduler.snapshot, error:'', notice:'' });
       return true;
     }
     catch (error) {
-      this.unsavedSaveFailure = true;
-      this.publish({ error:this.errorMessage(error) });
-      return true;
+      return this.rollbackUnsavedEdits(error);
     }
+  }
+
+  private onSaveSnapshot(save:SpreadsheetSaveSnapshot):void {
+    if (!this.unsavedSaveFailure) {
+      this.publish({ save });
+      return;
+    }
+
+    this.publish({
+      save:{ ...save, status:'error', label:'Not saved', error:this.stateValue.save.error ?? 'The spreadsheet edit was not saved.' },
+    });
+  }
+
+  private editState(edit:SpreadsheetEdit):unknown {
+    if (!this.document) throw new Error('The spreadsheet document is unavailable.');
+
+    if (edit.op === 'set-cell') return this.document.readCell(edit.sheetId, edit.address);
+    if (edit.op === 'set-style') {
+      return this.document.readRange(edit.sheetId, edit.range).map(row => row.map(cell => cell.style ?? null));
+    }
+    if (edit.op === 'set-col-width') {
+      const widths = this.document.getColumnWidths?.(edit.sheetId);
+
+      if (!widths) throw new Error('This spreadsheet cannot safely track column-width edits for rollback.');
+      return widths.find(item => item.col === edit.col)?.width;
+    }
+    if (edit.op === 'set-freeze') {
+      const sheet = this.document.sheets.find(item => item.id === edit.sheetId);
+
+      if (!sheet) throw new Error('The target spreadsheet sheet is unavailable.');
+      return sheet.frozen ?? { rows:0, cols:0 };
+    }
+    if (edit.op === 'add-chart') {
+      const charts = this.document.charts;
+
+      if (!charts) throw new Error('This spreadsheet cannot safely track chart edits for rollback.');
+      return charts.map(chart => chart.id);
+    }
+
+    throw new Error(`The ${ edit.op } edit cannot be safely tracked for rollback.`);
+  }
+
+  private editChanged(edit:SpreadsheetEdit, before:unknown):boolean {
+    return JSON.stringify(before) !== JSON.stringify(this.editState(edit));
+  }
+
+  private rollbackUnsavedEdits(error:unknown):false {
+    const message = this.errorMessage(error);
+    const document = this.document;
+
+    if (!document?.revertTo) {
+      return this.markSaveFailure(`${ message } The spreadsheet codec cannot roll back this edit safely; reload before trying again.`, true);
+    }
+
+    try {
+      document.revertTo(this.lastSavedEditCount);
+      this.rollbackFailed = false;
+      this.markSaveFailure(message);
+      this.publish({ charts:this.chartViews() });
+    }
+    catch (rollbackError) {
+      return this.markSaveFailure(
+        `${ message } The edit could not be rolled back safely: ${ this.errorMessage(rollbackError) }. Reload this spreadsheet before editing again.`,
+        true,
+      );
+    }
+
+    return false;
+  }
+
+  private markSaveFailure(message:string, rollbackFailed = false):false {
+    this.unsavedSaveFailure = true;
+    this.rollbackFailed = rollbackFailed;
+    this.publish({
+      save:{ ...this.stateValue.save, status:'error', label:'Not saved', error:message },
+      error:message,
+      notice:'',
+    });
+    return false;
   }
 
   private fileReference():SpreadsheetFileRef {
