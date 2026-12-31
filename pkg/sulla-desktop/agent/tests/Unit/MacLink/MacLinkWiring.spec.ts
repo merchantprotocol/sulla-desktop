@@ -50,7 +50,10 @@ vi.mock('@pkg/main/cloud/remoteChat/RemoteChatViewer', () => ({
   },
 }));
 vi.mock('@pkg/main/cloud/device/DesktopDeviceIdentity', () => ({ desktopDeviceIdentity: () => ({ deviceId: async() => ({ value: 'mac' }) }) }));
-vi.mock('@pkg/main/deviceIdentity', () => ({ getDesktopDeviceId: async() => 'mac' }));
+vi.mock('@pkg/main/deviceIdentity', () => ({
+  getDesktopDeviceId:       async() => 'mac',
+  getDesktopDeviceMetadata: async() => ({ deviceId: 'mac', deviceName: 'mac', platform: 'darwin' }),
+}));
 vi.mock('@pkg/main/cloud/deviceKey', () => ({
   getDevicePublicKey:     async() => Buffer.alloc(32, 2).toString('base64'),
   signDeviceMessageExact: async() => Buffer.alloc(64, 3).toString('base64'),
@@ -102,8 +105,8 @@ describe('Mac-to-Mac startup wiring', () => {
 
   // Story 5: Once the app has started, the paired iMac can chat with this Mac without anyone opening the composer
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md brief, AC1 and AC11
-  // Catches: startup leaving the stub link in place, the relay not trusting paired Macs, or no chat host until a window asks
-  it('installs the real link, authorizes paired Macs and starts the chat host', async() => {
+  // Catches: startup leaving the stub link in place, or no chat host until a window asks (relay trust: MacLinkRelayBinding.spec)
+  it('installs the real link and starts the chat host', async() => {
     const { macPairingProvider } = await import('@pkg/main/macLink/pairing/MacPairingServiceProvider');
     const { initRemoteChatViewerIpc } = await import('@pkg/main/cloud/remoteChat/ipc');
     const { ApplicationServiceRegistrations } = await import('@pkg/main/startup/ApplicationServiceRegistrations');
@@ -118,7 +121,6 @@ describe('Mac-to-Mac startup wiring', () => {
     expect(link).not.toBeInstanceOf(LoopbackMacLink);
     expect(link.localDeviceId()).toBe('mac');
     expect(link.peer('imac')).toBeDefined();
-    expect(app.relay.pairedPeerAuthorized('imac')).toBe(true);
     expect(() => link.handle('chat', () => undefined), 'no chat host is handling messages').toThrow(/already registered/);
     const { macLinkServiceProvider } = await import('@pkg/main/macLink/link/MacLinkServiceProvider');
     await macLinkServiceProvider.stop();
