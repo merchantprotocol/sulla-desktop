@@ -12,11 +12,13 @@ export interface RecordedRequest { method: string; path: string; query: URLSearc
 /**
  * Stands in for the Sulla Files HTTP API the agent spreadsheet tools call
  * (metadata, versioned download, compare-and-swap upload). Only the network hop is faked:
- * versions, CAS refusals and create-only semantics behave like the real service.
+ * versions, CAS refusals, no-base uploads (saved on the head) and create-only behave like the real
+ * service (FileContentWriteRoutes).
  */
 export class InMemorySpreadsheetFiles {
   readonly requests: RecordedRequest[] = [];
   private readonly files = new Map<string, StoredFile>();
+  private readonly folders = new Set<string>();
   private sequence = 0;
 
   add(path: string, bytes: Uint8Array, options: { collectionId?: string; mime?: string; id?: string } = {}): StoredFile {
@@ -32,6 +34,10 @@ export class InMemorySpreadsheetFiles {
     this.files.set(id, file);
 
     return file;
+  }
+
+  addFolder(path: string): void {
+    this.folders.add(this.normalize(path));
   }
 
   get(fileId: string): StoredFile {
@@ -114,13 +120,17 @@ export class InMemorySpreadsheetFiles {
     if (expected !== undefined && Number(expected) !== bytes.byteLength) throw new FilesHttpError(400, 'byte count mismatch');
     const createOnly = query.get('ifNoneMatch') === '*' || headers['if-none-match'] === '*' || query.get('createOnly') === 'true';
 
+    if (createOnly && this.folders.has(this.normalize(path))) {
+      throw new FilesHttpError(409, 'A file or folder already exists at this Files path.', 'FILE_ALREADY_EXISTS');
+    }
     if (existing && createOnly) {
       throw new FilesHttpError(409, `${ path } already exists`, 'ALREADY_EXISTS', existing.versions.at(-1)!.id);
     }
     if (existing) {
       const current = existing.versions.at(-1)!.id;
 
-      if (baseVersionId !== current) throw new FilesHttpError(409, 'version conflict', 'VERSION_CONFLICT', current);
+      // Like the real route: no base saves a new version on the head; a stale base is refused.
+      if (baseVersionId !== null && baseVersionId !== current) throw new FilesHttpError(409, 'version conflict', 'VERSION_CONFLICT', current);
       const version = { id: `${ existing.id }-v${ existing.versions.length + 1 }`, bytes, message: query.get('message') ?? '' };
 
       existing.versions.push(version);

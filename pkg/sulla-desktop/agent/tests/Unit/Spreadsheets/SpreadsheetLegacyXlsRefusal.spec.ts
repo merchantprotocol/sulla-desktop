@@ -16,6 +16,7 @@ import { describe, expect, it } from 'vitest';
 
 import { SpreadsheetA1RangeParser } from '../../../tools/files/spreadsheet/SpreadsheetA1RangeParser';
 import { SpreadsheetAgentService, type SpreadsheetFilesPort } from '../../../tools/files/spreadsheet/SpreadsheetAgentService';
+import { UniverSpreadsheetFormulaEvaluator } from '../../../tools/files/spreadsheet/UniverSpreadsheetFormulaEvaluator';
 import { SpreadsheetCodecRegistry } from '../../../../pages/files/spreadsheet/SpreadsheetCodecRegistry';
 import { SpreadsheetEditorController, type SpreadsheetEditorSnapshot } from '../../../../pages/files/spreadsheet/SpreadsheetEditorController';
 import { SpreadsheetFileGateway, type SpreadsheetFileIoPort } from '../../../../pages/files/spreadsheet/io/SpreadsheetFileGateway';
@@ -35,6 +36,7 @@ class AgentToolBench {
     this.files.port as unknown as SpreadsheetFilesPort,
     new SpreadsheetCodecRegistry([new CsvSpreadsheetCodec(), new OoxmlSpreadsheetCodec()]),
     new SpreadsheetA1RangeParser(),
+    new UniverSpreadsheetFormulaEvaluator(),
   );
 
   /** Stores the file under an id shaped like the real Files ids, so a leak is detectable. */

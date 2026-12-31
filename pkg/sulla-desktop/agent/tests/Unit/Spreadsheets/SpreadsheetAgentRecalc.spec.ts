@@ -16,6 +16,7 @@ import { describe, expect, it } from 'vitest';
 
 import { SpreadsheetA1RangeParser } from '../../../tools/files/spreadsheet/SpreadsheetA1RangeParser';
 import { SpreadsheetAgentService, type SpreadsheetFilesPort } from '../../../tools/files/spreadsheet/SpreadsheetAgentService';
+import { UniverSpreadsheetFormulaEvaluator } from '../../../tools/files/spreadsheet/UniverSpreadsheetFormulaEvaluator';
 import { SpreadsheetCodecRegistry } from '../../../../pages/files/spreadsheet/SpreadsheetCodecRegistry';
 import { CsvSpreadsheetCodec } from '../../../../shared/spreadsheet/csv/CsvSpreadsheetCodec';
 import { OoxmlSpreadsheetCodec } from '../../../../shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
@@ -35,6 +36,7 @@ class BudgetWorkbench {
     this.files.port as unknown as SpreadsheetFilesPort,
     new SpreadsheetCodecRegistry([new CsvSpreadsheetCodec(), new OoxmlSpreadsheetCodec()]),
     new SpreadsheetA1RangeParser(),
+    new UniverSpreadsheetFormulaEvaluator(),
   );
 
   readonly file = this.files.add('Budgets/simple-monthly-budget.xlsx', budgetBytes());
@@ -123,13 +125,28 @@ describe('D1 · an agent edit recalculates dependent formulas', () => {
     await bench.write('C5', [[3500]]);
     const saved = bench.savedBytes();
 
-    // The sheet (new input + new cached values) and workbook.xml (calcPr) may change; Excel
-    // rebuilds calcChain.xml, so it may be rewritten or dropped. Everything else is untouched:
-    // image, chart, tables, customXml, doc props, styles, shared strings, theme.
+    // The sheet (new input + new cached values) and workbook.xml (calcPr) may change. Excel rebuilds
+    // calcChain.xml, so it may be rewritten or dropped, and dropping it removes its [Content_Types]
+    // override and workbook relationship. Everything else is untouched: image, chart, tables,
+    // customXml, doc props, styles, shared strings, theme.
     comparator.compare(original, saved).assertOnlyAllowed({
-      mayChange: [SHEET, 'xl/workbook.xml', 'xl/calcChain.xml'],
+      mayChange: [SHEET, 'xl/workbook.xml', 'xl/calcChain.xml', '[Content_Types].xml', 'xl/_rels/workbook.xml.rels'],
       mayRemove: ['xl/calcChain.xml'],
     });
+    const before = comparator.parts(original);
+    const after = comparator.parts(saved);
+    const withoutCalcChain = (xml: string) => xml.replace(/<(?:Override|Relationship)\b[^>]*calcChain[^>]*\/>/gu, '');
+
+    for (const part of ['[Content_Types].xml', 'xl/_rels/workbook.xml.rels']) {
+      const was = before.get(part)!.toString('utf8');
+      const now = after.get(part)!.toString('utf8');
+
+      // Only the calcChain entry may go, and only when calcChain.xml itself was dropped.
+      if (was !== now) {
+        expect(after.has('xl/calcChain.xml'), part).toBe(false);
+        expect(withoutCalcChain(now), part).toBe(withoutCalcChain(was));
+      }
+    }
     expect(comparator.changedElements(original, saved, 'xl/workbook.xml').filter(name => name !== 'calcPr')).toEqual([]);
     // Only the input and the formula cells that depend on it changed in the sheet.
     const changed = comparator.changedCells(original, saved, SHEET);
@@ -189,5 +206,83 @@ describe('D1 · an agent edit recalculates dependent formulas', () => {
 
     expect(refused).toEqual(expect.objectContaining({ status: 'conflict', code: 'VERSION_CONFLICT' }));
     expect(bench.numbers(await bench.read('C5:E9').then(rows => [[rows[0][0]], [rows[4][2]]]))).toEqual([[3500], [4750]]);
+  });
+  // risk: data accuracy — an error result is reported as that error, not as a stale or empty value
+  it('an agent-written =1/0 reads back as the #DIV/0! error', async() => {
+    const bench = new BudgetWorkbench();
+
+    await bench.write('J6', [['=1/0']]);
+    const [[cell]] = await bench.read('J6');
+
+    expect(cell.formula).toBe('=1/0');
+    expect(cell.value).toEqual(expect.objectContaining({ kind: 'error', code: '#DIV/0!' }));
+  });
+
+  // risk: data accuracy — a formula Sulla can't compute must drop its old cached value and say so
+  it('a formula that cannot be computed clears its stale cached value and is marked unevaluated', async() => {
+    const bench = new BudgetWorkbench();
+
+    await bench.write('J7', [['=C5*2']]);
+    expect(bench.numbers(await bench.read('J7'))).toEqual([[5000]]);
+    await bench.write('J7', [['=NOSUCHFUNCTION(C5)']]);
+    const [[cell]] = await bench.read('J7');
+
+    expect(cell.formula).toBe('=NOSUCHFUNCTION(C5)');
+    expect(cell.unevaluated).toBe(true);
+    expect(cell.value).not.toEqual(expect.objectContaining({ kind: 'number', value: 5000 }));
+    expect(comparator.cells(bench.savedBytes(), SHEET).get('J7')?.value ?? null).not.toBe('n:5000');
+  });
+});
+
+/** A two-sheet workbook built with the real codec: Inputs!A1 feeds Inputs!A2, which feeds Report!B2. */
+class CrossSheetWorkbench {
+  readonly files = new InMemorySpreadsheetFiles();
+  readonly service = new SpreadsheetAgentService(
+    this.files.port as unknown as SpreadsheetFilesPort,
+    new SpreadsheetCodecRegistry([new CsvSpreadsheetCodec(), new OoxmlSpreadsheetCodec()]),
+    new SpreadsheetA1RangeParser(),
+    new UniverSpreadsheetFormulaEvaluator(),
+  );
+
+  readonly file = this.files.add('Budgets/cross-sheet.xlsx', this.build());
+
+  private build(): Uint8Array {
+    const codec = new OoxmlSpreadsheetCodec();
+    const opened = codec.open(codec.create('xlsx'), 'cross-sheet.xlsx');
+
+    if (!opened.ok) throw new Error(opened.refusal.message);
+    const document = opened.document;
+    const inputs = document.sheets[0].id;
+
+    expect(document.apply([{ op: 'rename-sheet', sheetId: inputs, name: 'Inputs' }, { op: 'add-sheet', name: 'Report', index: 1 }])).toEqual([]);
+    const report = document.sheets[1].id;
+
+    expect(document.apply([
+      { op: 'set-cell', sheetId: inputs, address: { row: 0, col: 0 }, input: '10' },
+      { op: 'set-cell', sheetId: inputs, address: { row: 1, col: 0 }, input: '=A1*2' },
+      { op: 'set-cell', sheetId: report, address: { row: 0, col: 1 }, input: 'Total' },
+      { op: 'set-cell', sheetId: report, address: { row: 1, col: 1 }, input: '=Inputs!A2+1' },
+    ])).toEqual([]);
+    const saved = document.save();
+
+    if (!saved.ok) throw new Error('fixture save blocked');
+
+    return saved.bytes;
+  }
+
+  async read(sheet: string, range: string): Promise<ReadCell[][]> {
+    return (await this.service.readRange(this.file.id, {}, sheet, range)).values as ReadCell[][];
+  }
+}
+
+describe('D1 · recalculation follows dependencies across sheets', () => {
+  // risk: data accuracy — a report sheet two hops away from the edited input must update
+  it('editing Inputs!A1 updates Inputs!A2 and the transitive Report!B2 on the other sheet', async() => {
+    const bench = new CrossSheetWorkbench();
+    const written = await bench.service.writeRange(bench.file.id, {}, bench.files.current(bench.file.id).id, 'Inputs', 'A1', [[20]]);
+
+    expect(written.status).toBe('saved');
+    expect((await bench.read('Inputs', 'A2'))[0][0].value).toEqual(expect.objectContaining({ kind: 'number', value: 40 }));
+    expect((await bench.read('Report', 'B2'))[0][0].value).toEqual(expect.objectContaining({ kind: 'number', value: 41 }));
   });
 });
