@@ -4,6 +4,8 @@
 
 import type { AgentJobCheckinReceipt, AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
 import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingModel';
+import { RemoteCheckinForwarder } from '../app/Services/remoteJobs/RemoteCheckinForwarder';
+import { RemoteParentThreadId } from '../app/Services/remoteJobs/RemoteParentThreadId';
 
 export interface ProgressParentTaskReader {
   taskForThread(threadId: string): Promise<AgentJobTaskTarget | null>;
@@ -17,15 +19,21 @@ export type ParentCheckinAlert = 'not_needed' | 'checkin_only' | 'sent' | 'faile
 
 /** Wakes a delegated parent about a newly changed blocker without creating a decision or inbox card. */
 export class ReportProgressParentNotifier {
+  private readonly remoteParents = new RemoteParentThreadId();
+
   constructor(
     private readonly tasks: ProgressParentTaskReader = new RuntimeProgressParentTaskReader(),
     private readonly messages: ProgressParentMessageSender = new RuntimeProgressParentMessageSender(),
+    private readonly remoteCheckins: RemoteCheckinForwarder = new RemoteCheckinForwarder(),
   ) {}
 
   async notify(receipt: AgentJobCheckinReceipt): Promise<ParentCheckinAlert> {
-    if (!receipt.blockersChanged || receipt.checkin.blockers.length === 0) return 'not_needed';
     const parentThreadId = receipt.target.parentThreadId;
     if (!parentThreadId) return 'checkin_only';
+    if (this.remoteParents.isRemote(parentThreadId)) {
+      return await this.remoteCheckins.forward(receipt) ? 'sent' : 'failed';
+    }
+    if (!receipt.blockersChanged || receipt.checkin.blockers.length === 0) return 'not_needed';
     try {
       const parent = await this.tasks.taskForThread(parentThreadId);
       if (!parent) return 'checkin_only';

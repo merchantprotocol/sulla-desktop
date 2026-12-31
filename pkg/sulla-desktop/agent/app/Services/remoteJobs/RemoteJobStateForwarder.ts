@@ -1,0 +1,88 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import type { AgentJob } from '../../../tools/agents/jobRegistry';
+import type { AgentStateService } from '../AgentStateService';
+import type { AgentJobRemoteLinkRepository } from './AgentJobRemoteLinkRepository';
+import { RemoteJobEnvelopeId } from './RemoteJobEnvelopeId';
+import type { RemoteJobEnvelopeSender } from './RemoteJobEnvelopeSender';
+import { RemoteParentThreadId } from './RemoteParentThreadId';
+
+/** Observes durable executor-job transitions and mirrors state/stop receipts to the remote parent. */
+export class RemoteJobStateForwarder {
+  private unsubscribe?: () => void;
+  private readonly parents = new RemoteParentThreadId();
+
+  constructor(
+    private readonly links: Pick<AgentJobRemoteLinkRepository, 'findByLocalTask'>,
+    private readonly sender: RemoteJobEnvelopeSender,
+    private readonly ids: RemoteJobEnvelopeId = new RemoteJobEnvelopeId(),
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  start(states: Pick<AgentStateService, 'onJobChange'>): void {
+    if (this.unsubscribe) return;
+    this.unsubscribe = states.onJobChange((previous, next) => {
+      void this.forward(previous, next).catch(error => console.warn('[RemoteJobStateForwarder] transition send failed:', error));
+    });
+  }
+
+  stop(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+  }
+
+  async forward(previous: AgentJob, next: AgentJob): Promise<void> {
+    const parent = this.parents.parse(next.parentThreadId);
+    if (next.parentChannel !== 'remote' || !parent) return;
+    for (let taskIndex = 0; taskIndex < next.tasks.length; taskIndex++) {
+      const task = next.tasks[taskIndex];
+      const oldTask = previous.tasks[taskIndex];
+      if (oldTask?.status === task.status && previous.status === next.status) continue;
+      const link = await this.links.findByLocalTask(next.jobId, taskIndex);
+      if (!link || link.role !== 'executor' || link.peerDeviceId !== parent.deviceId) continue;
+      const at = new Date(this.now()).toISOString();
+      const stateId = this.ids.create(`${ next.jobId }:${ taskIndex }:state:${ task.status }:${ next.status }:${ at }`);
+      try {
+        await this.sender.send(link.peerDeviceId, 'job.state', {
+          v: 1,
+          remoteJobId: next.jobId,
+          taskIndex,
+          status: task.status,
+          lifecycleStatus: next.status,
+          ...(task.wakeAt !== undefined ? { wakeAt: new Date(task.wakeAt).toISOString() } : {}),
+          ...(task.waitReason ? { waitReason: task.waitReason } : {}),
+          ...((task as AgentJob['tasks'][number] & { stateReason?: string }).stateReason ? { stateReason: (task as AgentJob['tasks'][number] & { stateReason?: string }).stateReason } : {}),
+          at,
+        }, { id: stateId });
+      } catch (error) {
+        console.warn(`[RemoteJobStateForwarder] job.state send failed for ${ next.jobId }#${ taskIndex }:`, error);
+      }
+      if (task.status === 'stopped' && oldTask?.status !== 'stopped') {
+        await this.sendStopReceipt(next, taskIndex, task.stoppedBy, link.peerDeviceId);
+      }
+    }
+  }
+
+  private async sendStopReceipt(job: AgentJob, taskIndex: number, stoppedBy: AgentJob['stoppedBy'] | AgentJob['tasks'][number]['stoppedBy'], peerDeviceId: string): Promise<void> {
+    const component = stoppedBy && typeof stoppedBy === 'object' && 'system' in stoppedBy ? stoppedBy.system : '';
+    // Revocation closes the link before local stop completes; there is no authorized route for a receipt.
+    if (component === 'peer-revoked') return;
+    if (component.startsWith('remote-job-stop:')) return;
+    const wrapUp = component.startsWith('remote-wrap-up:');
+    const stoppedAt = job.tasks[taskIndex].finishedAt ?? this.now();
+    const receivedAt = this.now();
+    const requestStopId = wrapUp ? component.split(':').slice(2).join(':') : undefined;
+    const stopId = requestStopId || this.ids.create(`local-stop:${ job.jobId }:${ taskIndex }:${ stoppedAt }`);
+    await this.sender.send(peerDeviceId, 'job.stopped', {
+      v: 1,
+      stopId,
+      remoteJobId: job.jobId,
+      taskIndex,
+      receivedAt: new Date(receivedAt).toISOString(),
+      stoppedAt: new Date(stoppedAt).toISOString(),
+      partial: job.tasks[taskIndex].returnedAt !== undefined || job.tasks[taskIndex].result !== undefined || Boolean(job.tasks[taskIndex].completion),
+    }, { id: this.ids.create(`${ job.jobId }:${ taskIndex }:stopped:${ stopId }`), urgent: true });
+  }
+}
