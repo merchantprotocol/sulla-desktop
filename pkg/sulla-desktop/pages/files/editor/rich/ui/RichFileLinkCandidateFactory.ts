@@ -11,7 +11,7 @@ export class RichFileLinkCandidateFactory {
   create(currentPath:string,files:readonly FilesItem[]):RichLinkCandidate[]{
     return files
       .filter(file=>!file.deletedAt&&file.path!==currentPath)
-      .map(file=>({kind:'file',title:this.fileName(file.path),path:file.path,href:this.relativeTarget(currentPath,file.path)}))
+      .map(file=>({kind:'file' as const,title:this.fileName(file.path),path:file.path,href:this.relativeTarget(currentPath,file.path)}))
       .sort((left,right)=>left.title.localeCompare(right.title));
   }
 

@@ -11,7 +11,7 @@ export interface AstPosition {
 export interface MarkdownAstNode {
   type: string;
   position?: AstPosition;
-  children?: AstNode[];
+  children?: MarkdownAstNode[];
   value?: string;
   depth?: number;
   ordered?: boolean;
