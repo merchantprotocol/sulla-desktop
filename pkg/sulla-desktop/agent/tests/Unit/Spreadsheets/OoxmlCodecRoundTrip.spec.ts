@@ -127,7 +127,7 @@ describe.skipIf(!codecs.built)('OOXML codec', () => {
     const before = read(file);
     const document = open(before);
     const results: SpreadsheetEdit[] = document.sheets.filter(s => !s.readOnly).flatMap(s =>
-      [...comparator.cells(before, sheetPart(before, s.name))].filter(([, cell]) => cell.formula !== undefined).map(([ref]) => {
+      [...comparator.cells(before, sheetPart(before, s.name))].filter(([, cell]) => cell.formula !== null).map(([ref]) => {
         const [, letters, digits] = /^([A-Z]+)(\d+)$/.exec(ref)!;
         const col = [...letters].reduce((total, letter) => total * 26 + letter.charCodeAt(0) - 64, 0) - 1;
         const address = { row: Number(digits) - 1, col };
