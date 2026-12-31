@@ -15,6 +15,7 @@ import { DesktopRelayTerminalDelivery } from './DesktopRelayTerminalDelivery';
 import { DesktopRelayTransport } from './DesktopRelayTransport';
 import { DesktopRelayTurnScribe } from './DesktopRelayTurnScribe';
 import type { PeerDirectory } from '@pkg/main/macLink/PeerDirectory';
+import { MacLinkChatDispatchRepository } from '@pkg/main/macLink/chat/Repositories/MacLinkChatDispatchRepository';
 
 /**
  * Desktop relay client: connects to the Cloudflare Worker `/relay/:room`
@@ -50,8 +51,10 @@ export class DesktopRelayClient {
     const scribe = new DesktopRelayTurnScribe(ports.history, log);
     const deviceId = () => ports.session.deviceId();
     if (ports.terminal) terminal = new DesktopRelayTerminalDelivery(ports.terminal, ports.chat, this.transport, timers, ports.scopedText);
-    const bridge = new DesktopRelayAgentBridge(ports.agent, this.outbox, scribe, ports.chat, deviceId, log, terminal);
-    this.handlers = new DesktopRelayRequestHandlers(this.transport, deviceId, this.outbox, bridge, scribe, ports.agent, ports.chat, log, peerDirectory);
+    const pairedDispatches = new MacLinkChatDispatchRepository();
+    const bridge = new DesktopRelayAgentBridge(ports.agent, this.outbox, scribe, ports.chat, deviceId, log, terminal, pairedDispatches);
+    this.handlers = new DesktopRelayRequestHandlers(this.transport, deviceId, this.outbox, bridge, scribe, ports.agent, ports.chat, log,
+      peerDirectory, pairedDispatches);
     this.router = new DesktopRelayInboundMessageRouter({
       deviceId,
       surfaceSignInCode: payload => ports.signIn.surface(payload),
@@ -132,6 +135,12 @@ export class DesktopRelayClient {
   pairedPeerChatContext(peerDeviceId: string) { return this.handlers.pairedPeerChatContext(peerDeviceId) }
 
   pairedPeerChatInventory(peerDeviceId: string) { return this.handlers.pairedPeerChatInventory(peerDeviceId) }
+
+  pairedPeerAuthorized(peerDeviceId: string): boolean { return this.handlers.pairedPeerAuthorized(peerDeviceId) }
+
+  pairedPeerKnown(peerDeviceId: string): boolean { return this.handlers.pairedPeerKnown(peerDeviceId) }
+
+  pairedPeerRevokedOrUnconfigured(peerDeviceId: string): boolean { return this.handlers.pairedPeerRevokedOrUnconfigured(peerDeviceId) }
 
   handlePairedPeerCommand(peerDeviceId: string, message: RelayIncomingFrame, reply: RelayFrameSink): Promise<void> {
     return this.handlers.handlePairedPeerCommand(peerDeviceId, message, reply);

@@ -8,7 +8,8 @@ import type { DesktopRelayClient } from '@pkg/main/cloud/relay/DesktopRelayClien
 import type { RelayIncomingFrame } from '@pkg/main/cloud/relay/DesktopRelayPorts';
 
 import { MacLinkChatEgressGuard } from './MacLinkChatEgressGuard';
-import type { MacLinkChatHistoryRepository } from './MacLinkChatHistoryRepository';
+import { MacLinkChatHistoryRedactor } from './MacLinkChatHistoryRedactor';
+import type { MacLinkChatHistoryRepository } from './Repositories/MacLinkChatHistoryRepository';
 import type { MacLinkChatViewer } from '@pkg/main/cloud/remoteChat/MacLinkChatViewer';
 
 type Frame = Record<string, unknown>;
@@ -19,7 +20,6 @@ export class MacLinkChatHost {
   private readonly routesByPeer = new Map<PeerDeviceId, Set<string>>();
   private readonly inboundStreamOffsets = new Map<string, number>();
   private readonly outboundStreamOffsets = new Map<string, number>();
-  private readonly guard = new MacLinkChatEgressGuard();
   private stopHandler?: () => void;
   private stopEphemeral?: () => void;
   private stopEvents?: () => void;
@@ -29,6 +29,8 @@ export class MacLinkChatHost {
     private readonly relay: DesktopRelayClient,
     private readonly history: MacLinkChatHistoryRepository,
     private readonly viewer: MacLinkChatViewer,
+    private readonly guard: MacLinkChatEgressGuard,
+    private readonly redactor: MacLinkChatHistoryRedactor,
     private readonly debug: (line: string) => void = () => undefined,
   ) {}
 
@@ -75,7 +77,7 @@ export class MacLinkChatHost {
       routes.add(conversationId);
       this.routesByPeer.set(peerId, routes);
     }
-    await this.relay.handlePairedPeerCommand(peerId, message, frame => { void this.sendFrame(peerId, frame) });
+    await this.relay.handlePairedPeerCommand(peerId, message, frame => this.sendFrame(peerId, frame));
     if (envelope.type === 'chat.unsubscribe' && conversationId) this.routesByPeer.get(peerId)?.delete(conversationId);
   }
 
@@ -84,7 +86,7 @@ export class MacLinkChatHost {
     const body = frame.body;
     const streamId = typeof body.streamId === 'string' ? body.streamId : '';
     const offset = Number(body.offset);
-    if (!streamId || !Number.isSafeInteger(offset) || offset < 1 || !this.isRecord(body.frame)) return;
+    if (!streamId || !Number.isSafeInteger(offset) || offset < 1 || typeof body.delta !== 'string') return;
     const key = `${ frame.from }:${ streamId }`;
     if (offset <= (this.inboundStreamOffsets.get(key) ?? 0)) return;
     this.inboundStreamOffsets.set(key, offset);
@@ -133,8 +135,10 @@ export class MacLinkChatHost {
     const context = await this.relay.pairedPeerChatContext(peerId);
     if (!context) return this.sendHistoryError(peerId, requestId, 403);
     const page = await this.history.page({ ...context, conversationId }, cursor, ids, body.reconcileOnly === true).catch(() => undefined);
-    if (!page) return this.sendHistoryError(peerId, requestId, 403);
-    await this.sendDurable(peerId, 'chat.history.page', { requestId, page });
+    const redacted = page ? this.redactor.historyPage(page) : undefined;
+    const safePage = redacted ? this.guard.historyPage(redacted) : undefined;
+    if (!safePage) return this.sendHistoryError(peerId, requestId, 403);
+    await this.sendDurable(peerId, 'chat.history.page', { requestId, page: safePage });
   }
 
   private async sendHistoryError(peerId: PeerDeviceId, requestId: string, status: number): Promise<void> {
@@ -142,7 +146,8 @@ export class MacLinkChatHost {
   }
 
   private async sendFrame(peerId: PeerDeviceId, value: Frame): Promise<void> {
-    const frame = this.guard.frame(value);
+    const redacted = this.redactor.frame(value);
+    const frame = redacted ? this.guard.frame(redacted) : undefined;
     if (!frame) return;
     if (frame.type === 'chunk' || frame.type === 'activity') {
       const streamId = typeof frame.clientRunId === 'string' ? frame.clientRunId : '';
@@ -150,7 +155,10 @@ export class MacLinkChatHost {
       const key = `${ peerId }:${ streamId }`;
       const offset = (this.outboundStreamOffsets.get(key) ?? 0) + 1;
       this.outboundStreamOffsets.set(key, offset);
-      const sent = this.link.sendEphemeral(peerId, 'chat', frame.type === 'chunk' ? 'chat.chunk' : 'chat.activity', { streamId, offset, frame });
+      const delta = frame.type === 'chunk' && typeof frame.delta === 'string' ? frame.delta
+        : frame.type === 'activity' && typeof frame.message === 'string' ? frame.message : undefined;
+      if (delta === undefined) return;
+      const sent = this.link.sendEphemeral(peerId, 'chat', frame.type === 'chunk' ? 'chat.chunk' : 'chat.activity', { streamId, offset, delta });
       if (!sent) this.debug('MacLink chat ephemeral frame was not delivered');
       return;
     }

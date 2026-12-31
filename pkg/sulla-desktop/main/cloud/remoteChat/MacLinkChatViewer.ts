@@ -19,6 +19,7 @@ export class MacLinkChatViewer {
   private readonly threadPeers = new Map<string, PeerDeviceId>();
   private readonly pendingHistory = new Map<string, PendingHistory>();
   private readonly streamOffsets = new Map<string, number>();
+  private readonly runThreads = new Map<string, string>();
 
   constructor(
     private readonly link: MacLink,
@@ -30,7 +31,7 @@ export class MacLinkChatViewer {
 
   canRoute(frame: Frame): boolean {
     const target = typeof frame.targetDeviceId === 'string' ? frame.targetDeviceId : '';
-    return frame.route === 'mac-link' || (!!target && !!this.link.peer(target));
+    return !!target && !!this.link.peer(target);
   }
 
   async send(frame: Frame): Promise<boolean> {
@@ -48,9 +49,13 @@ export class MacLinkChatViewer {
       const command = this.guard.chatCommand(frame, target);
       if (!command) return false;
       const runId = String(command.userMessageId);
+      this.runThreads.set(`${ target }:${ runId }`, conversationId);
       this.metrics.sent(runId);
       const sent = await this.sendDurable(target, 'chat.command', command, runId, true);
-      if (!sent) this.metrics.complete(runId);
+      if (!sent) {
+        this.metrics.complete(runId);
+        this.runThreads.delete(`${ target }:${ runId }`);
+      }
       return sent;
     }
     case 'relay_subscribe':
@@ -64,7 +69,8 @@ export class MacLinkChatViewer {
     case 'cancel': {
       if (typeof frame.clientRunId !== 'string') return false;
       this.metrics.stopRequested(frame.clientRunId);
-      const sent = await this.sendDurable(target, 'chat.cancel', { conversationId, targetDeviceId: target, clientRunId: frame.clientRunId }, undefined, true, true);
+      const sent = await this.sendDurable(target, 'chat.cancel', { conversationId, targetDeviceId: target, clientRunId: frame.clientRunId },
+        `cancel:${ conversationId }:${ frame.clientRunId }`, false, true);
       if (!sent) this.metrics.complete(frame.clientRunId);
       return sent;
     }
@@ -112,6 +118,9 @@ export class MacLinkChatViewer {
     if (type === 'chat.frame' && this.isRecord(body)) {
       const frame = this.guard.frame(body.frame);
       if (!frame) return;
+      if (frame.type === 'relay_subscribed' && typeof frame.conversationId === 'string' && typeof frame.clientRunId === 'string') {
+        this.runThreads.set(`${ peerId }:${ frame.clientRunId }`, frame.conversationId);
+      }
       this.recordMetric(frame);
       this.clearStream(frame, peerId);
       this.emit({ ...frame, deviceId: peerId, transport: 'mac-link' });
@@ -120,11 +129,18 @@ export class MacLinkChatViewer {
     if ((type === 'chat.chunk' || type === 'chat.activity') && this.isRecord(body)) {
       const streamId = typeof body.streamId === 'string' ? body.streamId : '';
       const offset = Number(body.offset);
-      const frame = this.guard.frame(body.frame);
-      if (!streamId || !Number.isSafeInteger(offset) || offset < 1 || !frame) return;
+      const delta = typeof body.delta === 'string' ? this.guard.sanitizeText(body.delta) : undefined;
+      if (!streamId || !Number.isSafeInteger(offset) || offset < 1 || delta === undefined) return;
       const key = `${ peerId }:${ streamId }`;
-      if (offset <= (this.streamOffsets.get(key) ?? 0)) return;
+      const previous = this.streamOffsets.get(key) ?? 0;
+      if (offset <= previous) return;
       this.streamOffsets.set(key, offset);
+      const conversationId = this.runThreads.get(key);
+      if (!conversationId) return;
+      if (offset !== previous + 1) this.emit({ type: 'relay_history_changed', conversationId, deviceId: peerId, transport: 'mac-link' });
+      const frame = type === 'chat.chunk'
+        ? { type: 'chunk', conversationId, clientRunId: streamId, delta }
+        : { type: 'activity', conversationId, clientRunId: streamId, message: delta };
       this.recordMetric(frame);
       this.emit({ ...frame, deviceId: peerId, transport: 'mac-link' });
     }
@@ -152,7 +168,9 @@ export class MacLinkChatViewer {
 
   private clearStream(frame: Frame, peerId: PeerDeviceId): void {
     if (!['done', 'stopped', 'error'].includes(String(frame.type)) || typeof frame.clientRunId !== 'string') return;
-    this.streamOffsets.delete(`${ peerId }:${ frame.clientRunId }`);
+    const key = `${ peerId }:${ frame.clientRunId }`;
+    this.streamOffsets.delete(key);
+    this.runThreads.delete(key);
   }
 
   private isHistoryPage(value: unknown): value is HistoryPage {

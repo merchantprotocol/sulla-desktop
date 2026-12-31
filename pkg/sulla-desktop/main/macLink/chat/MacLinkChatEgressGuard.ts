@@ -98,14 +98,43 @@ export class MacLinkChatEgressGuard {
     }
   }
 
+  historyPage(value: unknown): { messages: Frame[]; removedMessageIds?: string[]; nextCursor: string; hasMore: boolean } | undefined {
+    if (!this.isRecord(value) || !Array.isArray(value.messages) || typeof value.nextCursor !== 'string'
+        || value.nextCursor.length > 2048 || typeof value.hasMore !== 'boolean') return undefined;
+    const messages = value.messages.slice(0, 100).flatMap(raw => {
+      if (!this.isRecord(raw) || !this.safeId(raw.id) || typeof raw.content !== 'string'
+          || (raw.role !== 'user' && raw.role !== 'assistant' && raw.role !== 'tool')) return [];
+      const content = raw.role === 'tool' ? this.allowlistedToolCard(raw.content) : this.sanitizeText(raw.content);
+      if (!content) return [];
+      return [{ id: raw.id, role: raw.role, content,
+        ...(typeof raw.status === 'string' ? { status: raw.status.slice(0, 64) } : {}),
+        ...(typeof raw.created_at === 'string' ? { created_at: raw.created_at } : {}),
+        ...(typeof raw.updated_at === 'string' ? { updated_at: raw.updated_at } : {}) }];
+    });
+    const removedMessageIds = Array.isArray(value.removedMessageIds)
+      ? [...new Set(value.removedMessageIds.filter((id): id is string => this.safeId(id)))].slice(0, 96)
+      : undefined;
+    return { messages, ...(removedMessageIds ? { removedMessageIds } : {}), nextCursor: value.nextCursor, hasMore: value.hasMore };
+  }
+
   allowlistedToolCard(value: unknown): string | undefined {
     if (typeof value !== 'string') return undefined;
     try {
       const card = JSON.parse(value)?.sullaCard;
-      if (card?.version !== 1 || card.kind !== 'run_outcome'
-          || !this.safeId(card.runId)
-          || !['completed', 'failed', 'stopped'].includes(card.outcome)) return undefined;
-      return JSON.stringify({ sullaCard: { version: 1, kind: 'run_outcome', runId: card.runId, outcome: card.outcome } });
+      if (card?.version !== 1) return undefined;
+      if (card.kind === 'run_outcome' && this.safeId(card.runId)
+          && ['completed', 'failed', 'stopped'].includes(card.outcome)) {
+        return JSON.stringify({ sullaCard: { version: 1, kind: 'run_outcome', runId: card.runId, outcome: card.outcome } });
+      }
+      if (card.kind === 'remote_tool_card'
+          && ['tool_question', 'tool_approval', 'citation', 'file_patch', 'proactive', 'workflow_document', 'sub_agent_activity', 'html', 'tool'].includes(card.cardKind)
+          && typeof card.title === 'string' && card.title.length <= 256
+          && typeof card.summary === 'string' && card.summary.length <= 4000
+          && (card.status === undefined || ['running', 'success', 'failed'].includes(card.status))) {
+        return JSON.stringify({ sullaCard: { version: 1, kind: 'remote_tool_card', cardKind: card.cardKind,
+          title: this.sanitizeText(card.title), summary: this.sanitizeText(card.summary), ...(card.status ? { status: card.status } : {}) } });
+      }
+      return undefined;
     } catch { return undefined }
   }
 

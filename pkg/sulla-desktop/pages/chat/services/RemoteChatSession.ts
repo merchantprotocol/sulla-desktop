@@ -187,7 +187,10 @@ export class RemoteChatSession {
     const seen = new Set<string>();
     const merged: { id: string; name: string; keyTag?: string }[] = [];
     const persisted = scope ? this.inventoryCache.read(scope) : [];
-    for (const device of [...this.pickerDevices.value, ...this.macLinkPeers, ...persisted]) {
+    for (const device of [...this.macLinkPeers, ...this.pickerDevices.value, ...persisted]) {
+      const isMacLink = 'source' in device && device.source === 'mac-link';
+      if (this.macLinkDeviceIds.has(device.id) && !isMacLink
+          && !this.macLinkPeers.some(peer => peer.id === device.id)) continue;
       if (seen.has(device.id)) continue;
       seen.add(device.id);
       merged.push({ id: device.id, name: device.name, keyTag: device.keyTag });
@@ -196,18 +199,17 @@ export class RemoteChatSession {
   }
 
   private applyInventory(offline: unknown = [], timedOut = false): void {
-    const pairedIds = new Set(this.macLinkPeers.map(device => device.id));
     const directRows = new Map(this.inventoryRows.filter(device => device.source === 'mac-link').map(device => [device.id, device]));
-    const cloudRows = this.inventoryRows.filter(device => !pairedIds.has(device.id) && device.source !== 'mac-link');
+    const cloudRows = this.inventoryRows.filter(device => !this.macLinkDeviceIds.has(device.id) && device.source !== 'mac-link');
     const current = new Set(cloudRows.map(device => device.id));
     if (timedOut) {
       const linkOffline = this.macLinkPeers.filter(device => device.online === false || device.route === 'offline')
         .map(device => ({ ...device, models: [] }));
-      this.offlineDevices.value = [...this.offlineDevices.value.filter(device => !current.has(device.id) && !pairedIds.has(device.id)), ...linkOffline];
+      this.offlineDevices.value = [...this.offlineDevices.value.filter(device => !current.has(device.id) && !this.macLinkDeviceIds.has(device.id)), ...linkOffline];
     } else {
       const pool = this.mergedKnownDevices(this.scope);
       const cloudOffline = Array.isArray(offline)
-        ? pool.filter(device => !pairedIds.has(device.id) && !current.has(device.id) && offline.includes(device.id))
+        ? pool.filter(device => !this.macLinkDeviceIds.has(device.id) && !current.has(device.id) && offline.includes(device.id))
           .map(({ id, name, keyTag }) => ({ id, name, keyTag, models: [], source: 'cloud' as const, route: 'offline' as const }))
         : [];
       const linkOffline = this.macLinkPeers.filter(device => device.online === false || device.route === 'offline')
@@ -267,7 +269,8 @@ export class RemoteChatSession {
 
   private redactUnavailableSelection(): void {
     const selected = this.selected.value;
-    if (selected && !this.pickerDevices.value.some(device => device.id === selected.id)) {
+    if (selected && !this.pickerDevices.value.some(device => device.id === selected.id)
+        && !this.macLinkPeers.some(device => device.id === selected.id)) {
       // Keep the draft in remote mode; never silently route it to This device.
       this.selected.value = { id: selected.id, name: 'Device', models: [] };
       this.model.value = undefined;

@@ -17,8 +17,11 @@ export function initRemoteChatViewerIpc(): void {
       if (!window.isDestroyed() && /^(file:|app:)/.test(window.getURL())) window.send('remote-chat:frame', frame);
     }
   };
-  const cloud = new RemoteChatViewer(frame => emit({ ...frame, transport: 'cloud' }));
-  const viewer = new RemoteChatTransportRouter(cloud, emit);
+  let viewer!: RemoteChatTransportRouter;
+  const cloud = new RemoteChatViewer(frame => {
+    viewer.emitCloudFrame(frame);
+  });
+  viewer = new RemoteChatTransportRouter(cloud, emit);
   ipcMain.handle('remote-chat:connect', async (event) => {
     if (!trusted(event)) return null;
     if (!windows.has(event.sender)) {

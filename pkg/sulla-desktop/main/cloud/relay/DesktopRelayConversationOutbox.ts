@@ -129,6 +129,8 @@ export class DesktopRelayConversationOutbox {
     this.secureRoutes.delete(conversationId);
   }
 
+  hasSecureRoute(conversationId: string): boolean { return this.secureRoutes.has(conversationId) }
+
   /** Record a run id in submission order. */
   registerRun(conversationId: string, runId: string, scope?: ScopedRelayRunBinding): void {
     if (scope) this.scopedRuns.set(conversationId, { id: runId, scope });

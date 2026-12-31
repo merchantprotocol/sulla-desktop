@@ -6,6 +6,7 @@
 import type { RemoteChatViewer } from './RemoteChatViewer';
 import { MacLinkRegistry } from '@pkg/main/macLink/MacLinkRegistry';
 import { MacLinkChatEgressGuard } from '@pkg/main/macLink/chat/MacLinkChatEgressGuard';
+import { MacLinkChatHistoryRedactor } from '@pkg/main/macLink/chat/MacLinkChatHistoryRedactor';
 import { MacLinkChatHistoryRepository } from '@pkg/main/macLink/chat/Repositories/MacLinkChatHistoryRepository';
 import { MacLinkChatHost } from '@pkg/main/macLink/chat/MacLinkChatHost';
 import { MacLinkChatMetrics } from '@pkg/main/macLink/chat/MacLinkChatMetrics';
@@ -22,14 +23,17 @@ export class RemoteChatTransportRouter {
   private readonly macViewer: MacLinkChatViewer;
   private readonly host: MacLinkChatHost;
   private readonly link = MacLinkRegistry.instance();
+  private readonly relay = getDesktopRelayClient();
   private lastCloudScope?: Scope;
 
-  constructor(private readonly cloud: RemoteChatViewer, emit: (frame: Frame) => void) {
+  constructor(private readonly cloud: RemoteChatViewer, private readonly emit: (frame: Frame) => void) {
     const metrics = new MacLinkChatMetrics(() => Date.now(), line => Logging.background.debug(line));
     const guard = new MacLinkChatEgressGuard();
+    const redactor = new MacLinkChatHistoryRedactor(guard);
     this.macViewer = new MacLinkChatViewer(this.link, emit, guard, metrics, line => Logging.background.debug(line));
-    this.host = new MacLinkChatHost(this.link, getDesktopRelayClient(),
-      new MacLinkChatHistoryRepository(undefined, guard), this.macViewer, line => Logging.background.debug(line));
+    this.host = new MacLinkChatHost(this.link, this.relay,
+      new MacLinkChatHistoryRepository(undefined, guard, redactor), this.macViewer, guard, redactor,
+      line => Logging.background.debug(line));
     this.host.start();
   }
 
@@ -47,7 +51,24 @@ export class RemoteChatTransportRouter {
   }
 
   send(frame: Frame): Promise<boolean> {
-    return this.macViewer.canRoute(frame) ? this.macViewer.send(frame) : this.cloud.send(frame);
+    const target = typeof frame.targetDeviceId === 'string' ? frame.targetDeviceId : '';
+    const linkPeer = !!target && !!this.link.peer(target);
+    if (frame.route === 'mac-link' || linkPeer) {
+      if (!target || !linkPeer || !this.relay.pairedPeerAuthorized(target)) return Promise.resolve(false);
+      return this.macViewer.send(frame);
+    }
+    if (target && this.relay.pairedPeerRevokedOrUnconfigured(target)) return Promise.resolve(false);
+    return this.cloud.send(frame);
+  }
+
+  /** Cloud inventory can list same-account Macs; only non-paired, non-revoked devices reach the capsule. */
+  emitCloudFrame(frame: Frame): void {
+    if (frame.type === 'relay_inventory_device' && this.isRecord(frame.device)
+        && typeof frame.device.id === 'string' && !this.allowCloudInventoryDevice(frame.device.id)) return;
+    if (frame.type === 'relay_inventory_complete' && Array.isArray(frame.offline)) {
+      frame = { ...frame, offline: frame.offline.filter((id): id is string => typeof id === 'string' && this.allowCloudInventoryDevice(id)) };
+    }
+    this.emit({ ...frame, transport: 'cloud' });
   }
 
   history(thread: unknown, cursor: unknown, ids: unknown, reconcileOnly: unknown): Promise<HistoryReply> {
@@ -65,4 +86,11 @@ export class RemoteChatTransportRouter {
     this.cloud.reset(invalidate);
     if (invalidate) this.lastCloudScope = undefined;
   }
+
+  private allowCloudInventoryDevice(deviceId: string): boolean {
+    return !this.link.peer(deviceId) && !this.relay.pairedPeerKnown(deviceId)
+      && !this.relay.pairedPeerRevokedOrUnconfigured(deviceId);
+  }
+
+  private isRecord(value: unknown): value is Frame { return !!value && typeof value === 'object' && !Array.isArray(value) }
 }

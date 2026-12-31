@@ -25,12 +25,22 @@ export class RemoteChatHistory {
     if (!/^(?:relay_outcome_[a-f0-9]{64}|msg_[a-f0-9]{32})$/.test(id)) return undefined;
     try {
       const card = JSON.parse(content)?.sullaCard;
-      if (card?.version !== 1 || card.kind !== 'run_outcome'
-          || typeof card.runId !== 'string' || !/^[A-Za-z0-9_.:-]{1,200}$/.test(card.runId)
-          || !['completed', 'failed', 'stopped'].includes(card.outcome)) return undefined;
-      const outcome = card.outcome as 'completed' | 'failed' | 'stopped';
-      return { id: asMessageId(id), kind: 'notice', createdAt, title: 'Remote run outcome',
-        text: `Run ${ outcome }`, remoteRunOutcome: { runId: card.runId, outcome } };
+      if (card?.version !== 1) return undefined;
+      if (card.kind === 'run_outcome' && typeof card.runId === 'string'
+          && /^[A-Za-z0-9_.:-]{1,200}$/.test(card.runId)
+          && ['completed', 'failed', 'stopped'].includes(card.outcome)) {
+        const outcome = card.outcome as 'completed' | 'failed' | 'stopped';
+        return { id: asMessageId(id), kind: 'notice', createdAt, title: 'Remote run outcome',
+          text: `Run ${ outcome }`, remoteRunOutcome: { runId: card.runId, outcome } };
+      }
+      const allowedKinds = ['tool_question', 'tool_approval', 'citation', 'file_patch', 'proactive', 'workflow_document', 'sub_agent_activity', 'html', 'tool'];
+      if (card.kind !== 'remote_tool_card' || !allowedKinds.includes(card.cardKind)
+          || typeof card.title !== 'string' || card.title.length > 256
+          || typeof card.summary !== 'string' || card.summary.length > 4000
+          || (card.status !== undefined && !['running', 'success', 'failed'].includes(card.status))) return undefined;
+      const status = card.status as 'running' | 'success' | 'failed' | undefined;
+      return { id: asMessageId(id), kind: 'notice', createdAt, title: card.title, text: card.summary,
+        remoteToolCard: { cardKind: card.cardKind, title: card.title, summary: card.summary, ...(status ? { status } : {}) } };
     } catch { return undefined }
   }
 

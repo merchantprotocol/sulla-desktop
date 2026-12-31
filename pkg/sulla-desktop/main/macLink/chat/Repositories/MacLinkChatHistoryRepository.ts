@@ -6,6 +6,7 @@
 import { postgresClient, type PostgresClient } from '@pkg/agent/database/PostgresClient';
 
 import { MacLinkChatEgressGuard } from '../MacLinkChatEgressGuard';
+import { MacLinkChatHistoryRedactor } from '../MacLinkChatHistoryRedactor';
 
 export type MacLinkChatHistoryRow = {
   id: string;
@@ -38,6 +39,7 @@ export class MacLinkChatHistoryRepository {
   constructor(
     private readonly database: Database = postgresClient,
     private readonly guard: MacLinkChatEgressGuard = new MacLinkChatEgressGuard(),
+    private readonly redactor: MacLinkChatHistoryRedactor = new MacLinkChatHistoryRedactor(guard),
   ) {}
 
   async page(scope: HistoryScope, cursor: string, knownIds: readonly string[], reconcileOnly: boolean): Promise<MacLinkChatHistoryPage | undefined> {
@@ -128,7 +130,7 @@ export class MacLinkChatHistoryRepository {
     const createdAt = this.iso(row.created_at);
     const updatedAt = this.iso(row.updated_at);
     if (row.role === 'tool') {
-      const card = this.guard.allowlistedToolCard(row.content);
+      const card = this.redactor.toolCardContent(row.content);
       if (!card) return undefined;
       return { id: row.id, content: card, role: 'tool', status: row.status, created_at: createdAt, updated_at: updatedAt };
     }
