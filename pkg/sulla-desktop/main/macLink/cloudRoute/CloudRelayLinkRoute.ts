@@ -79,7 +79,8 @@ export class CloudRelayLinkRoute implements LinkRoute {
       this.peerClientId = clientIdFromPublicKey(record.publicKey);
       const pinnedKey = record.publicKey;
       this.directoryUnsubscribe = this.directory.onChange(records => {
-        const current = records.find(candidate => candidate.deviceId === this.peerDeviceId);
+        const current = records.find(candidate => candidate.deviceId === this.peerDeviceId && !candidate.revokedAt)
+          ?? records.find(candidate => candidate.deviceId === this.peerDeviceId);
         if (!current || current.revokedAt || current.publicKey !== pinnedKey) {
           this.disconnectTransport();
           this.setState({ state: 'down', reason: 'peer_revoked_or_repaired' });

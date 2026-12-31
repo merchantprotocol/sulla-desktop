@@ -11,6 +11,20 @@
 
 import type { LinkRoute, PeerDeviceId } from './MacLinkContract';
 
+export type PeerTrustSource = 'lan-accepted' | 'sulla-account' | 'code';
+
+/** Directional permissions from this Mac's point of view. */
+export interface PeerGrantDirections {
+  readonly useThisMac: boolean;
+  readonly thisMacCanUse: boolean;
+}
+
+/** Internal provenance used to remove one trust source without erasing another source's grants. */
+export interface PeerGrantSources {
+  useThisMac: PeerTrustSource[];
+  thisMacCanUse: PeerTrustSource[];
+}
+
 export interface PairedPeerRecord {
   deviceId: PeerDeviceId;
   name: string;
@@ -24,6 +38,16 @@ export interface PairedPeerRecord {
   pairingRoute: 'tailnet' | 'lan';
   /** Peer name retained for display and legacy migration; direct routing uses addresses only. */
   dnsName: string;
+  /** How this Mac first established trust in the peer. */
+  trustSource: PeerTrustSource;
+  /** All current trust reasons, retained so revoking one source doesn't erase another. */
+  trustSources: PeerTrustSource[];
+  /** Permissions from this Mac's point of view. */
+  grants: PeerGrantDirections;
+  /** Which trust source independently authorizes each direction. */
+  grantSources: PeerGrantSources;
+  /** True until this peer is confirmed to belong to this Sulla account. */
+  isOtherAccount: boolean;
   /** Legacy remote-access port metadata, not used by MacLink direct routing. */
   httpsPort: number;
   /** Authenticated direct endpoints: tailnet IPs or home-LAN addresses over plain HTTP/WebSocket. */
@@ -62,7 +86,9 @@ export interface PeerDirectory {
   /** Non-revoked peers. */
   list(): PairedPeerRecord[];
   get(deviceId: PeerDeviceId): PairedPeerRecord | undefined;
-  /** Fires after any add, update or revoke, synchronously after the change is persisted. */
+  /** Finds a current or tombstoned record by name for signed key-mismatch checks. */
+  findByName?(name: string): PairedPeerRecord | undefined;
+  /** Fires after any add, update or revoke, with active records and revocation tombstones. */
   onChange(listener: (peers: PairedPeerRecord[]) => void): () => void;
   /** v1.1: persist a newly paired peer (pairing calls this; re-pairing a revoked id replaces it with a new epoch). */
   add(record: PairedPeerRecord): Promise<void>;
@@ -70,7 +96,7 @@ export interface PeerDirectory {
   /** v1.1: the peer told us (signed unpair or refused handshake) that it revoked us. */
   markRevokedByPeer(deviceId: PeerDeviceId): Promise<void>;
   /** Update mutable fields learnt later (name, dnsName, httpsPort). */
-  update(deviceId: PeerDeviceId, patch: Partial<Pick<PairedPeerRecord, 'name' | 'dnsName' | 'httpsPort' | 'addresses'>>): Promise<void>;
+  update(deviceId: PeerDeviceId, patch: Partial<Pick<PairedPeerRecord, 'name' | 'dnsName' | 'httpsPort' | 'addresses' | 'trustSource' | 'trustSources' | 'grants' | 'grantSources' | 'isOtherAccount' | 'epoch'>>): Promise<void>;
 }
 
 /** Proves this Mac's identity to a peer and checks a peer's proof, for every route handshake. */

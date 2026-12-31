@@ -42,6 +42,7 @@ export interface RemoteAccessRoutesDeps {
  */
 export class RemoteAccessRoutes {
   private readonly macPairRateBuckets = new Map<string, { startedAt: number; count: number }>();
+  private readonly macAccessRateBuckets = new Map<string, { startedAt: number; count: number }>();
 
   constructor(
     private readonly deps: RemoteAccessRoutesDeps,
@@ -224,6 +225,41 @@ export class RemoteAccessRoutes {
       try {
         const accepted = await services.pairing.acceptUnpair(req.body, this.trustedMacPairingHeaders(req), req.socket.remoteAddress ?? 'unknown-address');
         res.status(accepted ? 200 : 403).json({ ok: accepted });
+      } catch {
+        res.status(403).json({ ok: false });
+      }
+    });
+
+    app.get('/api/remote/v1/mac-access/challenge', async(req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!this.allowMacAccessRequest(req, 10)) { res.status(429).json({ ok: false, message: 'Too many Mac access challenges. Wait and retry.' }); return; }
+      const access = MacLinkServices.current()?.access;
+      if (!access) { res.status(503).json({ ok: false, message: 'Mac access is not initialized on this Mac.' }); return; }
+      const challenge = await access.challenge(req.socket.remoteAddress ?? 'unknown-address');
+      if (!challenge) { res.status(429).json({ ok: false, message: 'Mac access is unavailable from this network address.' }); return; }
+      res.json({ ok: true, ...challenge });
+    });
+
+    app.post('/api/remote/v1/mac-access/request', async(req: Request, res: Response) => {
+      if (!this.allowMacAccessRequest(req, 10)) { res.status(429).json({ ok: false, reason: 'rate-limited', message: 'Too many Mac access requests. Wait and retry.' }); return; }
+      const access = MacLinkServices.current()?.access;
+      if (!access) { res.status(503).json({ ok: false, reason: 'error', message: 'Mac access is not initialized on this Mac.' }); return; }
+      try {
+        const result = await access.acceptRequest(req.body, req.socket.remoteAddress ?? 'unknown-address');
+        const status = result.ok ? 200 : result.reason === 'rate-limited' ? 429 : result.reason === 'key-mismatch' ? 409 : result.reason === 'rejected' ? 403 : 400;
+        res.status(status).json(result);
+      } catch (error) {
+        res.status(500).json({ ok: false, reason: 'error', message: error instanceof Error ? error.message : 'Mac access request failed.' });
+      }
+    });
+
+    app.post('/api/remote/v1/mac-access/status', async(req: Request, res: Response) => {
+      if (!this.allowMacAccessRequest(req, 25)) { res.status(429).json({ ok: false, message: 'Too many Mac access status checks.' }); return; }
+      const access = MacLinkServices.current()?.access;
+      if (!access) { res.status(503).json({ ok: false, message: 'Mac access is not initialized on this Mac.' }); return; }
+      try {
+        const result = await access.status(req.body, req.socket.remoteAddress ?? 'unknown-address');
+        res.status(result.ok ? 200 : 403).json(result);
       } catch {
         res.status(403).json({ ok: false });
       }
@@ -455,6 +491,24 @@ export class RemoteAccessRoutes {
       for (const [bucketKey, bucket] of this.macPairRateBuckets) if (now - bucket.startedAt >= 60_000) this.macPairRateBuckets.delete(bucketKey);
     }
     this.macPairRateBuckets.set(key, { startedAt: now, count: 1 });
+    return true;
+  }
+
+  private allowMacAccessRequest(req: Request, limit: number): boolean {
+    const address = req.socket.remoteAddress ?? 'unknown-address';
+    const now = Date.now();
+    const existing = this.macAccessRateBuckets.get(address);
+    if (existing && now - existing.startedAt < 60_000) {
+      if (existing.count >= limit) return false;
+      existing.count++;
+      return true;
+    }
+    this.macAccessRateBuckets.delete(address);
+    if (this.macAccessRateBuckets.size >= 512) {
+      for (const [key, bucket] of this.macAccessRateBuckets) if (now - bucket.startedAt >= 60_000) this.macAccessRateBuckets.delete(key);
+    }
+    if (this.macAccessRateBuckets.size >= 512) return false;
+    this.macAccessRateBuckets.set(address, { startedAt: now, count: 1 });
     return true;
   }
 
