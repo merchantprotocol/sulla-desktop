@@ -135,6 +135,31 @@ export interface RemoteChatMessage {
   card?:             Record<string, unknown>;
 }
 
+export interface RemoteChatDoneEvent {
+  type:           'chat.done';
+  runId?:         string;
+  messageId?:     string;
+  conversationId: string;
+  threadId:       string;
+  content:        string;
+}
+
+export interface RemoteChatErrorEvent {
+  type:           'chat.error';
+  runId?:         string;
+  messageId?:     string;
+  conversationId: string;
+  threadId:       string;
+  code:           string;
+  message:        string;
+}
+
+export interface RemoteCloudDeviceInfo {
+  deviceId:   string | null;
+  deviceName: string;
+  reason:     'not_signed_in' | 'cloud_status_unavailable' | null;
+}
+
 export interface RemotePendingDecision {
   id:                     string;
   kind:                   'approval' | 'question';

@@ -251,11 +251,22 @@ export class ThreadSyncController {
       if (isMatch) this.onRender();
       return;
     }
-    if (event.type === 'chat.done' || event.type === 'chat.stopped') {
+    if (event.type === 'chat.done' || event.type === 'chat.stopped' || event.type === 'chat.error') {
       const isMatch = this.matchesActiveThread(event.threadId);
       const key = isMatch ? (this.state.selectedThreadId || event.threadId) : event.threadId;
       if (isMatch) this.liveEventVersion++;
-      const pendingStream = String(this.state.streamingByThread.get(key) || event.content || '').trim();
+      const failed = event.type === 'chat.error';
+      const pendingStream = failed ? '' : String(this.state.streamingByThread.get(key) || event.content || '').trim();
+      if (failed) {
+        const errorId = event.messageId || event.runId || `rlive_error_${ Date.now() }`;
+        const list = this.state.messagesByThread.get(key) || [];
+        if (!list.some(message => message.id === errorId)) {
+          this.state.messagesByThread.set(key, [
+            ...list,
+            { id: errorId, role: 'system', kind: 'error', content: event.message || 'The run failed.', createdAt: Date.now() },
+          ]);
+        }
+      }
       if (pendingStream) {
         const list = this.state.messagesByThread.get(key) || [];
         const alreadyPresent = list.slice(-10).some(m => m.role === 'assistant' && String(m.content || '').trim() === pendingStream);

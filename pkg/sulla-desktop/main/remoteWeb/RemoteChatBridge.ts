@@ -9,6 +9,8 @@ import { EventEmitter } from 'node:events';
 import { stripProtocolTags } from '@pkg/agent/utils/stripProtocolTags';
 import type {
   RemoteChatMessage,
+  RemoteChatDoneEvent,
+  RemoteChatErrorEvent,
   RemoteChatTabSummary,
   RemotePendingDecision,
 } from '@pkg/shared/remoteAccess';
@@ -50,7 +52,7 @@ export interface RemoteDecisionBroker {
   resolve(input: {
     id:             string;
     conversationId: string;
-    action:         'approved' | 'denied' | 'answered';
+    action:         'approved' | 'denied' | 'answered' | 'deferred';
     answers?:       Array<{ question?: string; selected: string[] }>;
   }): Promise<{ accepted: boolean; reason?: string }>;
 }
@@ -69,13 +71,19 @@ export type RemoteChatEvent =
   | { type: 'chat.activity'; threadId: string; message: string }
   | { type: 'chat.message'; threadId: string; message: RemoteChatMessage }
   | { type: 'chat.tool'; threadId: string; toolName: string; status: 'running' | 'success' | 'failed'; error?: string }
-  | { type: 'chat.done'; threadId: string; content: string }
-  | { type: 'chat.stopped'; threadId: string }
+  | RemoteChatDoneEvent
+  | RemoteChatErrorEvent
   | { type: 'chat.status'; threadId: string; statusReport: string }
   | { type: 'decision.pending'; decision: RemotePendingDecision }
   | { type: 'decision.resolved'; id: string; conversationId: string };
 
 const MAX_LIVE_MESSAGES_PER_THREAD = 120;
+
+interface AcceptedRemoteRun {
+  runId:          string;
+  messageId:      string;
+  conversationId: string;
+}
 
 /**
  * Bridges remote PWA clients to Sulla's local `sulla-desktop` agent channel,
@@ -89,6 +97,7 @@ export class RemoteChatBridge {
   private readonly lastFinalByThread = new Map<string, string>();
   private readonly statusReportByThread = new Map<string, string>();
   private readonly liveBufferByThread = new Map<string, RemoteChatMessage[]>();
+  private readonly acceptedRunsByThread = new Map<string, Map<string, AcceptedRemoteRun>>();
   private readonly enricher: RemoteThreadStateEnricher;
 
   constructor(
@@ -207,20 +216,33 @@ export class RemoteChatBridge {
     this.sleepHold.acquire(`remote-web:${ threadId }`);
     this.emit({ type: 'chat.message', threadId, message: userMessage });
 
-    this.channel().send(DESKTOP_CHAT_CHANNEL, {
-      type: isInject ? 'inject_message' : 'user_message',
-      data: {
-        content:  text,
-        threadId,
-        metadata: {
-          source:      'remote-web',
-          inputSource: 'keyboard',
+    const run: AcceptedRemoteRun = { runId: messageId, messageId, conversationId: threadId };
+    const threadRuns = this.acceptedRunsByThread.get(threadId) ?? new Map<string, AcceptedRemoteRun>();
+    threadRuns.set(run.runId, run);
+    this.acceptedRunsByThread.set(threadId, threadRuns);
+    try {
+      this.channel().send(DESKTOP_CHAT_CHANNEL, {
+        type: isInject ? 'inject_message' : 'user_message',
+        data: {
+          content:  text,
           threadId,
-          ...(input.agentId ? { agentId: input.agentId } : {}),
+          metadata: {
+            source:      'remote-web',
+            inputSource: 'keyboard',
+            threadId,
+            ...(input.agentId ? { agentId: input.agentId } : {}),
+          },
         },
-      },
-      timestamp: Date.now(),
-    });
+        timestamp: Date.now(),
+      });
+    } catch (error) {
+      threadRuns.delete(run.runId);
+      if (threadRuns.size === 0) {
+        this.acceptedRunsByThread.delete(threadId);
+        this.clearRun(threadId);
+      }
+      throw error;
+    }
 
     return { messageId, threadId, injected: isInject };
   }
@@ -235,8 +257,8 @@ export class RemoteChatBridge {
       data:      { threadId: canonical },
       timestamp: Date.now(),
     });
+    this.finishAcceptedRuns(canonical, 'aborted', 'Run was stopped by the remote client.');
     this.clearRun(canonical);
-    this.emit({ type: 'chat.stopped', threadId: canonical });
   }
 
   async listPendingDecisions(): Promise<RemotePendingDecision[]> {
@@ -295,7 +317,7 @@ export class RemoteChatBridge {
   async resolveDecision(input: {
     id:             string;
     conversationId: string;
-    action:         'approved' | 'denied' | 'answered';
+    action:         'approved' | 'denied' | 'answered' | 'deferred';
     answers?:       Array<{ question?: string; selected: string[] }>;
   }): Promise<{ accepted: boolean; reason?: string }> {
     const result = await this.decisions.resolve(input);
@@ -333,14 +355,34 @@ export class RemoteChatBridge {
       return;
     }
 
+    if (msg.type === 'assistant_message' && data.kind === 'error') {
+      this.finishAcceptedRuns(threadId, 'error', this.messageText(data.content) || 'The run failed.', 'run_failed');
+      this.clearRun(threadId);
+      return;
+    }
+
+    if (msg.type === 'transfer_data' && data.content === 'graph_execution_aborted') {
+      const reason = this.messageText(data.stopReason);
+      const message = reason === 'stopped' ? 'Run was stopped.' : reason === 'interrupted' ? 'Run was interrupted.' : reason || 'The run was aborted.';
+      this.finishAcceptedRuns(threadId, 'aborted', message, 'aborted');
+      this.clearRun(threadId);
+      return;
+    }
+
     if (msg.type === 'transfer_data' && data.content === 'graph_execution_complete') {
       const trailing = this.streamByThread.get(threadId) ?? '';
       const finalText = this.lastFinalByThread.get(threadId) ?? trailing;
+      const stopReason = typeof data.stopReason === 'string' ? data.stopReason : '';
+      if (stopReason === 'error') {
+        this.finishAcceptedRuns(threadId, 'error', 'The run failed before it could complete.', 'run_failed');
+        this.clearRun(threadId);
+        return;
+      }
       if (trailing && trailing.trim() && trailing.trim() !== this.lastFinalByThread.get(threadId)?.trim()) {
         this.commitAssistantMessage(threadId, trailing);
       }
+      this.finishAcceptedRuns(threadId, 'done', finalText);
       this.clearRun(threadId);
-      this.emit({ type: 'chat.done', threadId, content: finalText });
       return;
     }
 
@@ -427,6 +469,37 @@ export class RemoteChatBridge {
     this.streamByThread.delete(threadId);
     this.lastFinalByThread.delete(threadId);
     this.sleepHold.release(`remote-web:${ threadId }`);
+  }
+
+  private finishAcceptedRuns(threadId: string, outcome: 'done' | 'error' | 'aborted', value: string, code = outcome): void {
+    const runs = this.acceptedRunsByThread.get(threadId);
+    if (!runs?.size) {
+      if (outcome === 'done') {
+        this.emit({ type: 'chat.done', conversationId: threadId, threadId, content: value });
+      } else {
+        this.emit({ type: 'chat.error', conversationId: threadId, threadId, code, message: value });
+      }
+      return;
+    }
+    this.acceptedRunsByThread.delete(threadId);
+    for (const run of runs.values()) {
+      if (outcome === 'done') {
+        this.emit({ type: 'chat.done', ...run, threadId, content: value });
+      } else {
+        this.pushLiveMessage(threadId, {
+          id:        run.messageId,
+          role:      'system',
+          kind:      'error',
+          content:   value,
+          createdAt: Date.now(),
+        });
+        this.emit({ type: 'chat.error', ...run, threadId, code, message: value });
+      }
+    }
+  }
+
+  private messageText(value: unknown): string {
+    return typeof value === 'string' ? stripProtocolTags(value).trim() : '';
   }
 
   private pushLiveMessage(threadId: string, msg: RemoteChatMessage): void {
