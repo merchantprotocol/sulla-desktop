@@ -129,6 +129,21 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
     expect(content.body).toBe('edited live');
   });
 
+  // risk: data integrity — a byte-identical save must not create a version or audit event.
+  it('returns unchanged for identical editor bytes without adding a version or audit entry', async() => {
+    const id = await fixture.createFile('live/unchanged-editor.md');
+    const before = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [id])).rows[0];
+    const content = (await fixture.request(`/v1/fuse/files/${ id }/content`)).body as string;
+    const versionsBefore = (await fixture.pool.query('SELECT count(*)::int AS n FROM file_versions WHERE file_id=$1', [id])).rows[0].n;
+    const auditsBefore = (await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='version-checked-save'", [id])).rows[0].n;
+    const saved = await fixture.request(`/v1/files/${ id }/content`, 'PUT', { body: { baseVersionId: before.current_version_id, content } });
+
+    expect(saved).toMatchObject({ status: 200, body: { status: 'unchanged', fileId: id, versionId: before.current_version_id, content } });
+    expect((await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [id])).rows[0].current_version_id).toBe(before.current_version_id);
+    expect((await fixture.pool.query('SELECT count(*)::int AS n FROM file_versions WHERE file_id=$1', [id])).rows[0].n).toBe(versionsBefore);
+    expect((await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='version-checked-save'", [id])).rows[0].n).toBe(auditsBefore);
+  });
+
   // risk: data integrity — agent, FUSE, and restore writers must publish their identity and exact head transition to an open editor.
   it('emits writer identity and before/after heads for agent, FUSE, and restore writes while the document is open', async() => {
     const path = 'live/writer-events.md';
