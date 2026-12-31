@@ -10,6 +10,10 @@ import type { SheetDatabase, SheetDatabaseOpener } from '@pkg/shared/spreadsheet
 export class SheetDatabaseOpenerRegistry {
   constructor(private readonly opener?: SheetDatabaseOpener) {}
 
+  tryOpen(document: SpreadsheetDocument): SheetDatabase | undefined {
+    return this.opener?.open(document);
+  }
+
   open(document: SpreadsheetDocument): SheetDatabase {
     if (!this.opener) {
       throw new Error('Sheet database core is not wired into the agent spreadsheet tools yet.');
