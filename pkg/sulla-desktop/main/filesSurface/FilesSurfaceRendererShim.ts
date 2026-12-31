@@ -12,7 +12,8 @@ export class FilesSurfaceRendererShim {
     await contents.executeJavaScript(`(${ this.installInPage.toString() })()`);
   }
 
-  private installInPage(): void {
+  /** Must stay a function expression: its source is injected into the page, and method syntax would not parse there. */
+  private readonly installInPage = function(): void {
     type ClipboardRecord = Record<string, string>;
     type SurfaceState = { version: number; confirmDefault: boolean; dialogs: Array<{ type: string; message: string; result?: boolean | null; at: number }>; clipboard: ClipboardRecord };
     const root = window as Window & { __sullaFilesSurfaceState?: SurfaceState };
@@ -93,5 +94,5 @@ export class FilesSurfaceRendererShim {
       }
       return event.defaultPrevented || transfer.types.length > 0;
     };
-  }
+  };
 }
