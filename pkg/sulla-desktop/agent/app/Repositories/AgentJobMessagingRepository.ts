@@ -93,17 +93,26 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
     );
   }
 
-  async queueMessage(target: AgentJobTaskTarget, message: string, messageKind: AgentJobMessageKind = 'orchestrator'): Promise<AgentJobMessage> {
-    const id = crypto.randomUUID();
+  async queueMessage(target: AgentJobTaskTarget, message: string, messageKind: AgentJobMessageKind = 'orchestrator', messageId?: string): Promise<AgentJobMessage> {
+    const id = messageId ?? crypto.randomUUID();
     const rows = await this.connection.select<any>(
       `INSERT INTO agent_job_messages (id, job_id, task_index, message, message_kind)
        VALUES ($1, $2, $3, $4, $5)
-       RETURNING *`,
+       ON CONFLICT (id) DO NOTHING RETURNING *`,
       [id, target.jobId, target.taskIndex, message, messageKind],
     );
-    this.telemetryChanged();
+    if (rows[0]) {
+      this.telemetryChanged();
+      return this.rowToMessage(rows[0]);
+    }
 
-    return this.rowToMessage(rows[0]);
+    const existing = await this.connection.select<any>('SELECT * FROM agent_job_messages WHERE id = $1', [id]);
+    const row = existing[0];
+    if (!row || row.job_id !== target.jobId || Number(row.task_index) !== target.taskIndex || row.message !== message ||
+      (row.message_kind ?? 'orchestrator') !== messageKind) {
+      throw new Error(`Job message id "${ id }" is already bound to different content or a different task.`);
+    }
+    return this.rowToMessage(row);
   }
 
   async pendingMessagesForThread(threadId: string): Promise<AgentJobMessage[]> {

@@ -96,7 +96,7 @@ import { WorkspaceDetachPolicy } from '../../services/workspaces/WorkspaceDetach
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import Logging from '@pkg/utils/logging';
 
-import type { AgentJobResult, AgentJobTask, AgentJobVisibility } from './jobRegistry';
+import type { AgentJob, AgentJobResult, AgentJobTask, AgentJobVisibility } from './jobRegistry';
 import type { AgentContainerLifecycleRun } from '../../services/AgentContainerLauncher';
 import type { WorkspaceNeed } from '../../services/workspaces/WorkspaceNeedPolicy';
 import { WorkspaceLaunchFieldsValidator, type WorkspaceLaunchFields } from './WorkspaceLaunchFieldsValidator';
@@ -965,9 +965,46 @@ export class SpawnAgentWorker extends BaseTool {
     return HiddenTaskLauncher.launch(request, value => this.runHiddenTasks(value));
   }
 
+  /** Starts a durable executor task through this Mac's ordinary hidden-runner path. */
+  public async launchRemoteExecutorTask(input: {
+    job: AgentJob;
+    taskIndex: number;
+    parentThreadId: string;
+  }, request: HiddenTaskLaunchRequest<SpawnTask, Record<string, unknown>, TabVisibilityDecision>): Promise<void> {
+    const job = await getJob(input.job.jobId);
+    const task = job?.tasks[input.taskIndex];
+    if (!job || job.parentChannel !== 'remote' || job.parentThreadId !== input.parentThreadId ||
+      !task || task.status !== 'running' || !task.inputProducerId?.startsWith('remote-job-spawn:')) {
+      throw new Error('The durable remote executor task is no longer admitted for launch.');
+    }
+    const parentDepth = Math.max(0, (Number(task.depth) || 1) - 1);
+    this.setState({ metadata: { wsChannel: job.parentChannel, threadId: job.parentThreadId, routedAgentId: job.parentAgentId } });
+    const hiddenRequest: HiddenTaskLaunchRequest<SpawnTask, Record<string, unknown>, TabVisibilityDecision> = {
+      tasks: [task as SpawnTask],
+      input: { ...request.input, remoteExecutorJobId: job.jobId },
+      parent: {
+        parentChannel: job.parentChannel,
+        parentThreadId: job.parentThreadId,
+        parentAgentId: job.parentAgentId,
+        parentDepth,
+      },
+      decisions: [],
+    };
+    const response = await this.runHiddenTasks(hiddenRequest);
+    if (!response.successBoolean) throw new Error(response.responseString || 'Remote hidden task launch was refused.');
+  }
+
   private async runHiddenTasks(request: HiddenTaskLaunchRequest<SpawnTask, any, TabVisibilityDecision>): Promise<ToolResponse> {
-    const { tasks, input, parent: parentContext, decisions } = request;
+    const { input, parent: parentContext, decisions } = request;
     const { parentChannel, parentThreadId, parentAgentId, parentDepth } = parentContext;
+    const remoteExecutorJobId = typeof input.remoteExecutorJobId === 'string' ? input.remoteExecutorJobId : undefined;
+    const remoteExecutorJob = remoteExecutorJobId ? await getJob(remoteExecutorJobId) : undefined;
+    if (remoteExecutorJobId && (!remoteExecutorJob || remoteExecutorJob.parentChannel !== 'remote' ||
+      remoteExecutorJob.parentThreadId !== parentThreadId || remoteExecutorJob.status !== 'running' ||
+      remoteExecutorJob.tasks.length !== 1 || remoteExecutorJob.tasks[0]?.status !== 'running')) {
+      throw new Error('The durable remote executor job is no longer eligible for hidden launch.');
+    }
+    const tasks = remoteExecutorJob ? remoteExecutorJob.tasks.map(task => task as SpawnTask) : request.tasks;
     // ── Options ───────────────────────────────────────────────────
     const parallel: boolean = input.parallel !== false; // default true
     const async_: boolean = input.async !== false;       // default true
@@ -1820,8 +1857,8 @@ export class SpawnAgentWorker extends BaseTool {
 
     // ── Async mode: fire and forget ─────────────────────────────
     if (async_) {
-      const job = await createJob(jobTasks, parentChannel, parentThreadId, jobOptions);
-      if (job.deduplicated) {
+      const job = remoteExecutorJob ?? await createJob(jobTasks, parentChannel, parentThreadId, jobOptions);
+      if (!remoteExecutorJob && job.deduplicated) {
         this.assertDeduplicatedEffort(tasks, job.tasks);
         if (tasks[0].followUpOf) await (await trackingService()).link({ jobId: job.jobId, taskIndex: 0 }, { followUpOf: tasks[0].followUpOf }, parentThreadId ?? '');
         const response = {

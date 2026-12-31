@@ -29,11 +29,13 @@ import { returnedJobResult } from '../../../tools/agents/jobDelivery';
 import type { AgentJob, AgentJobResult, AgentJobTask } from '../../../tools/agents/jobRegistry';
 import type { AgentJobMessage } from '../../../database/models/AgentJobMessagingModel';
 import type { AgentJobMessagingRepository } from '../../Repositories/AgentJobMessagingRepository';
+import type { AgentJobRemoteLink } from '../../Repositories/AgentJobRemoteLinkRepository';
 import type { AgentJobService } from '../AgentJobService';
 import type { AgentStateService } from '../AgentStateService';
 import type { JobCompletionDelivery } from '../../../tools/agents/jobDelivery';
 import type { JobRuntimeRegistry } from '../JobRuntimeRegistry';
 import type { JobStopService } from '../JobStopService';
+import { RemoteJobPeerAuthorization } from './RemoteJobPeerAuthorization';
 
 export interface RemoteJobMirrorDependencies {
   link: MacLink;
@@ -41,7 +43,7 @@ export interface RemoteJobMirrorDependencies {
   processor: RemoteJobInboxProcessor;
   links: Pick<AgentJobRemoteLinkStore,
     'findByLocalTask' | 'findByRequest' | 'findByRemoteJob' | 'setAccepted' | 'setLinkState'
-    | 'recordCheckin' | 'recordStopReceipt' | 'listForPeer' | 'listMirrors'>;
+    | 'bindPeerEpoch' | 'recordCheckin' | 'recordStopReceipt' | 'listForPeer' | 'listMirrors'>;
   jobs: Pick<AgentJobService, 'getJob' | 'updateJobTask' | 'recordTaskReturn' | 'recordTaskCompletionOnce' | 'completeJob'>;
   states: Pick<AgentStateService, 'mutateJob' | 'notifyPresentationChange'>;
   messaging: Pick<AgentJobMessagingRepository, 'appendRemoteCheckin' | 'messagesForTask' | 'markMessagesDelivered'>;
@@ -60,6 +62,7 @@ export class RemoteJobMirror {
   private readonly notifier: ReportProgressParentNotifier;
   private readonly now: () => number;
   private readonly createId: () => string;
+  private readonly authorization: RemoteJobPeerAuthorization;
   private started = false;
   private readonly unsubs: Array<() => void> = [];
   private readonly pendingMessageThreads = new Map<string, string>();
@@ -69,6 +72,7 @@ export class RemoteJobMirror {
     this.notifier = deps.notifier ?? new ReportProgressParentNotifier();
     this.now = deps.now ?? Date.now;
     this.createId = deps.createId ?? randomUUID;
+    this.authorization = new RemoteJobPeerAuthorization(deps.link);
   }
 
   /** Registers handlers before the durable link handler starts, then repairs mirror state. */
@@ -116,7 +120,10 @@ export class RemoteJobMirror {
 
   private registerHandlers(): void {
     const register = (type: RemoteJobMessageType, handler: RemoteJobInboxHandler): void => {
-      this.unsubs.push(this.deps.processor.register(type, handler));
+      this.unsubs.push(this.deps.processor.register(type, async record => {
+        if (!await this.authorizeRecord(record)) return;
+        await handler(record);
+      }));
     };
     register('job.accepted', row => this.accepted(row));
     register('job.rejected', row => this.rejected(row));
@@ -145,6 +152,10 @@ export class RemoteJobMirror {
 
   private async rehydrateLink(link: AgentJobRemoteLink): Promise<void> {
     const peer = this.deps.link.peer(link.peerDeviceId);
+    if (!peer || !link.peerKeyFingerprint || link.peerKeyFingerprint !== peer.keyFingerprint || link.peerPairedAt !== peer.pairedAt) {
+      await this.markLost(link, 'device pairing changed or was revoked');
+      return;
+    }
     await this.deps.links.setLinkState(link.peerDeviceId, peer?.online && peer.route !== 'offline' ? peer.route : 'down');
     const job = await this.deps.jobs.getJob(link.localJobId);
     const task = job?.tasks[link.localTaskIndex];
@@ -332,9 +343,7 @@ export class RemoteJobMirror {
 
   private async stopped(record: RemoteJobInboxRecord): Promise<void> {
     const body = this.body<RemoteJobStoppedBody>(record);
-    const link = body.requestId
-      ? await this.deps.links.findByRequest(record.peerDeviceId, body.requestId)
-      : body.remoteJobId ? await this.deps.links.findByRemoteJob(record.peerDeviceId, body.remoteJobId) : undefined;
+    const link = await this.deps.links.findByRequest(record.peerDeviceId, body.requestId);
     if (!link || link.role !== 'mirror') return;
     if (link.stopId === body.stopId && link.stopSentAt) {
       await this.deps.links.recordStopReceipt(record.peerDeviceId, body.remoteJobId, body.stopId, {
@@ -373,20 +382,50 @@ export class RemoteJobMirror {
   }
 
   private async markLost(link: AgentJobRemoteLink, reason: string): Promise<void> {
+    const job = await this.deps.jobs.getJob(link.localJobId);
+    const task = job?.tasks[link.localTaskIndex];
+    if (!job || !task || !['running', 'parked'].includes(job.status) || !['queued', 'running', 'parked'].includes(task.status)) return;
+    const result: AgentJobResult = {
+      label: task.label || task.agentId,
+      status: 'error',
+      output: reason,
+      threadId: task.threadId ?? '',
+      contract: task.contract?.name ?? 'result',
+    };
+    if (!await this.deps.jobs.recordTaskCompletionOnce(job.jobId, link.localTaskIndex, result)) return;
     let changed = false;
     await this.deps.states.mutateJob(link.localJobId, current => {
       const task = current.tasks[link.localTaskIndex];
-      if (!task || !['running', 'parked'].includes(current.status) || !['queued', 'running', 'parked'].includes(task.status)) return undefined;
+      if (!task || !task.completion || !['running', 'parked'].includes(current.status)) return undefined;
       changed = true;
       const tasks = current.tasks.map((item, index) => index === link.localTaskIndex
         ? { ...item, status: 'lost' as const, stateReason: reason, lifecycleStatus: 'lost', finishedAt: this.now() }
         : item);
-      return { ...current, status: 'failed', finishedAt: this.now(), error: reason, tasks };
+      const results = [...current.results];
+      results[link.localTaskIndex] = result;
+      return { ...current, status: 'failed', finishedAt: this.now(), error: reason, results, tasks };
     });
     if (changed) {
       this.deps.runtime.abortScopes.delete(link.localJobId);
+      const lost = await this.deps.jobs.getJob(link.localJobId);
+      if (lost) await this.deps.delivery.deliver(lost, [result], link.localTaskIndex, reason);
       this.deps.states.notifyPresentationChange();
     }
+  }
+
+  private async authorizeRecord(record: RemoteJobInboxRecord): Promise<AgentJobRemoteLink | undefined> {
+    const body = RemoteJobProtocol.parse(record.type, record.body);
+    if (!body || !this.authorization.isCurrent(record)) return undefined;
+    const requestId = 'requestId' in body ? body.requestId : undefined;
+    const remoteJobId = 'remoteJobId' in body ? body.remoteJobId : undefined;
+    const link = requestId
+      ? await this.deps.links.findByRequest(record.peerDeviceId, requestId)
+      : remoteJobId ? await this.deps.links.findByRemoteJob(record.peerDeviceId, remoteJobId) : undefined;
+    if (!this.authorization.isCurrent(record) || !link || link.role !== 'mirror' ||
+      link.peerKeyFingerprint !== record.peerKeyFingerprint || link.peerPairedAt !== record.peerPairedAt) return undefined;
+    if (link.peerEpoch) return link.peerEpoch === record.peerEpoch ? link : undefined;
+    if (!record.peerEpoch || !await this.deps.links.bindPeerEpoch(link.localJobId, link.localTaskIndex, record.peerEpoch)) return undefined;
+    return { ...link, peerEpoch: record.peerEpoch };
   }
 
   private async failMirror(link: AgentJobRemoteLink, reason: string): Promise<void> {
@@ -410,6 +449,11 @@ export class RemoteJobMirror {
   private async onLinkEvent(event: MacLinkEvent): Promise<void> {
     if (event.type === 'peer-added' || event.type === 'peer-updated') {
       await this.deps.links.setLinkState(event.peer.deviceId, event.peer.online && event.peer.route !== 'offline' ? event.peer.route : 'down');
+      for (const link of await this.deps.links.listForPeer(event.peer.deviceId)) {
+        if (link.role === 'mirror' && (link.peerKeyFingerprint !== event.peer.keyFingerprint || link.peerPairedAt !== event.peer.pairedAt)) {
+          await this.markLost(link, 'device pairing changed');
+        }
+      }
       this.deps.states.notifyPresentationChange();
       return;
     }
