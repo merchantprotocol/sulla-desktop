@@ -32,16 +32,41 @@ export class RemoteJobEnvelopeSender {
     return this.sendOnChannel(peerDeviceId, MAC_LINK_JOBS_REPLY_CHANNEL, type, body, options);
   }
 
-  private async sendOnChannel(peerDeviceId: string, channel: LinkChannel, type: RemoteJobMessageType, body: unknown, options: RemoteJobSendOptions): Promise<boolean> {
-    const allowed = channel === MAC_LINK_JOBS_REPLY_CHANNEL
-      ? this.peerGrant.allowsJobs(peerDeviceId)
-      : this.peerGrant.allowsOutboundJobs(peerDeviceId);
-    if (!allowed) throw new Error(`Remote jobs are not granted in this direction for paired device ${ peerDeviceId }.`);
+  async sendTerminalNotice(
+    peerDeviceId: string,
+    type: 'job.rejected' | 'job.stopped',
+    body: unknown,
+    options: RemoteJobSendOptions,
+  ): Promise<boolean> {
+    if (type !== 'job.rejected' && type !== 'job.stopped') {
+      throw new TypeError(`Remote job message ${ type } is not a terminal notice`);
+    }
+    return this.sendOnChannel(peerDeviceId, MAC_LINK_JOBS_REPLY_CHANNEL, type, body, options, true);
+  }
+
+  private async sendOnChannel(
+    peerDeviceId: string,
+    channel: LinkChannel,
+    type: RemoteJobMessageType,
+    body: unknown,
+    options: RemoteJobSendOptions,
+    terminalNotice = false,
+  ): Promise<boolean> {
+    if (!terminalNotice) {
+      const allowed = channel === MAC_LINK_JOBS_REPLY_CHANNEL
+        ? this.peerGrant.allowsJobs(peerDeviceId)
+        : this.peerGrant.allowsOutboundJobs(peerDeviceId);
+      if (!allowed) throw new Error(`Remote jobs are not granted in this direction for paired device ${ peerDeviceId }.`);
+    }
     const encoded = this.codec.encode(type, body);
     for (const item of encoded) {
       const part = item.body && 'part' in item.body ? item.body.part : undefined;
       const id = item.id ?? (part && part.count > 1 ? this.ids.create(`${ options.id }:part:${ part.index }`) : options.id);
-      const sendOptions: LinkSendOptions = { id, ...(options.urgent ? { urgent: true } : {}) };
+      const sendOptions: LinkSendOptions = {
+        id,
+        ...(options.urgent ? { urgent: true } : {}),
+        ...(terminalNotice ? { notice: 'terminal' } : {}),
+      };
       const receipt = await this.link().send(peerDeviceId, channel, item.type, item.body, sendOptions);
       if (!receipt.persisted) return false;
     }
