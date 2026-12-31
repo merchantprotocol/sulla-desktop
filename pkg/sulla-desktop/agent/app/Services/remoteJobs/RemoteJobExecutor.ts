@@ -376,7 +376,7 @@ export class RemoteJobExecutor {
           ...(task.contract ? { contract: task.contract } : {}),
           ...(task.model ? { model: task.model } : {}),
           ...(task.provider ? { provider: task.provider } : {}),
-          ...(task.runLocation ? { runLocation: task.runLocation } : {}),
+          ...(task.runLocation === 'vm' || task.runLocation === 'container' ? { runLocation: task.runLocation } : {}),
         },
         taskIndex,
         threadId: task.threadId || `remote-agent-${ link.requestId }-${ taskIndex }`,

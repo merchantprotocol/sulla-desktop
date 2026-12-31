@@ -65,7 +65,7 @@ export interface AgentResultItem extends ResultTracking {
   /** Technical details for the card's Details section. */
   model?:        string;
   modelStatus?:  import('../agentState/AgentModelStatus').AgentModelStatusValue;
-  runLocation?:  'vm' | 'container';
+  runLocation?:  'vm' | 'container' | 'remote';
   workspace?:    string;
   startedAt?:    number;
   endedAt?:      number;
