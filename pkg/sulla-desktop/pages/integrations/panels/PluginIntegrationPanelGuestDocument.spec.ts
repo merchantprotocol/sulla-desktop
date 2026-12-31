@@ -78,8 +78,52 @@ describe('PluginIntegrationPanelGuestDocument', () => {
     expect(await transport.drain()).toHaveLength(0);
 
     for (let index = 0; index < 250; index++) say({ type: 'sulla-integration-panel:resize', height: index });
-    expect(await transport.drain()).toHaveLength(100);
+    let queued = 0;
+    for (let batch = await transport.drain(); batch.length; batch = await transport.drain()) {
+      expect(batch.length).toBeLessThanOrEqual(10);
+      queued += batch.length;
+    }
+    expect(queued).toBe(100);
+    dom.window.close();
+  });
+
+  // Story: a plugin panel cannot smuggle extra, huge or unserializable data to Sulla
+  // Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+  // Catches: extra fields reaching the host, or an oversize or cyclic message being queued
+  it('rebuilds approved messages and drops oversize or cyclic ones', async() => {
+    const { dom, transport, say, load } = openGuest('<p>panel</p>');
+    load();
+    say({ type: 'sulla-integration-panel:resize', height: 500, extra: 'x' });
+    say({ type: 'sulla-integration-panel:get-settings', values: { a: 1 } });
+    say({ type: 'sulla-integration-panel:set-settings', values: { a: 1 }, integrationId: 'other' });
+    say({ type: 'sulla-integration-panel:set-settings', values: { a: 'x'.repeat(70_000) } });
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    say({ type: 'sulla-integration-panel:set-settings', values: cyclic });
+
+    // Read the guest queue directly so the host's own filter cannot hide a shell that let something in.
+    const queued = (dom.window as any)[PluginIntegrationPanelGuestDocument.BRIDGE_GLOBAL].drain();
+    expect([...queued]).toEqual([
+      { type: 'sulla-integration-panel:resize', height: 500 },
+      { type: 'sulla-integration-panel:get-settings' },
+      { type: 'sulla-integration-panel:set-settings', values: { a: 1 } },
+    ]);
     expect(await transport.drain()).toHaveLength(0);
     dom.window.close();
+  });
+
+  // Story: a misbehaving plugin guest cannot flood Sulla or push huge messages into it
+  // Asked: 2026-12-30 · Source: Slack factory brief, plugin panel containment
+  // Catches: the host trusting the guest's own queue limits
+  it('takes at most ten messages per drain and filters oversize ones on the host side', async() => {
+    const small = { type: 'sulla-integration-panel:get-settings' };
+    const huge = { type: 'sulla-integration-panel:set-settings', values: { a: 'x'.repeat(70_000) } };
+    const transport = new PluginIntegrationPanelGuestTransport(() => ({
+      executeJavaScript: async() => [huge, ...Array(25).fill(small)],
+    }) as any);
+    const drained = await transport.drain();
+    expect(drained.length).toBeGreaterThan(0);
+    expect(drained.length).toBeLessThanOrEqual(10);
+    expect(drained).not.toContainEqual(huge);
   });
 });
