@@ -23,14 +23,15 @@ export class DesktopTabsWorker extends BaseTool {
   }
 
   /**
-   * Stable caller id used as the foreground lease holder and in the audit log.
-   * Must match spawn_agent, AgentTabPromoter, AgentChatTabCloser and
-   * BrowserTabForegroundPolicy (holderId = jobId), so a job's return/stop frees
-   * a slot it took through focus_tab and one job's leases interoperate.
+   * Task-scoped caller id used for tab custody and foreground leases. Thread
+   * callers retain their thread identity; anonymous default callers are refused.
    */
   protected callerId(): string {
     const caller = TabCaller.fromToolState(this.state);
-    return caller.jobId || caller.executionThreadId || caller.threadId;
+    if (caller.jobId && Number.isSafeInteger(caller.taskIndex) && caller.taskIndex! >= 0) return `${ caller.jobId }#${ caller.taskIndex }`;
+    const thread = caller.executionThreadId || caller.threadId;
+    if (!thread || thread === 'default') throw new Error('desktop_tabs requires a caller with a job task or thread identity; refusing the shared default identity');
+    return thread;
   }
 
   protected async _validatedCall(input: Record<string, unknown>): Promise<ToolResponse> {

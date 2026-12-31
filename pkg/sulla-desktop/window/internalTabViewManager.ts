@@ -241,6 +241,7 @@ export class InternalTabViewManager {
 
   activate(owner: Electron.BrowserWindow, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown, shellStart = Date.now()): void {
     let tab = this.tabs.get(tabId);
+    if (tab?.agentFilesSurface) return;
     if (!tab) {
       tab = {
         id: tabId,
@@ -327,6 +328,10 @@ export class InternalTabViewManager {
     for (const [tabId, tab] of this.tabs) {
       if (tab.owner !== owner || tab.crashed) continue;
       if (!tab.view || tab.releasing) continue;
+      if (tab.agentFilesSurface) {
+        if (tab.visible) this.attach(tab);
+        continue;
+      }
       if (tab.visible) this.attach(tab);
       this.refreshChatDecisions(tab);
       this.forwardChatActivity(tabId, tab);
@@ -373,7 +378,7 @@ export class InternalTabViewManager {
     view.setBounds(tab.bounds);
     this.tabOpenTelemetry.mark(tab.id, 'attached');
     this.tabViewLayoutLog.dump(tab.owner, 'attach', tab.id); // on-screen telemetry (SULLA_DEBUG_TAB_VIEWS=1)
-    this.notifyHostLayout(tab, true);
+    if (!tab.agentFilesSurface) this.notifyHostLayout(tab, true);
   }
 
   /**
@@ -433,10 +438,18 @@ export class InternalTabViewManager {
 
   setBounds(owner: Electron.BrowserWindow, tabId: string, bounds: Electron.Rectangle): void {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.owner !== owner) return;
+    if (!tab || tab.owner !== owner || tab.agentFilesSurface) return;
     tab.bounds = bounds;
     if (tab.visible && tab.view) tab.view.setBounds(bounds);
     this.notifyHostLayout(tab);
+  }
+
+  /** Surface-only bounds update used by the off-screen Files session, never owner IPC. */
+  setAgentFilesSurfaceBounds(owner: Electron.BrowserWindow, tabId: string, bounds: Electron.Rectangle): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab?.agentFilesSurface || tab.owner !== owner) return;
+    tab.bounds = bounds;
+    if (tab.visible && tab.view) tab.view.setBounds(bounds);
   }
 
   /**
@@ -515,6 +528,7 @@ export class InternalTabViewManager {
   }
 
   openWorkspaceTab(sender: Electron.WebContents, input: unknown): void {
+    if (this.isAgentFilesSurface(sender)) return;
     const owner = this.resolveOwner(sender);
     if (!owner || sender.isDestroyed()) throw new Error('Invalid workspace tab request');
     const validated = WorkspaceTabRequestValidator.validate(input);
@@ -853,7 +867,7 @@ export class InternalTabViewManager {
 
   setVisible(owner: Electron.BrowserWindow, tabId: string, visible: boolean): void {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.owner !== owner) return;
+    if (!tab || tab.owner !== owner || tab.agentFilesSurface) return;
     const revealed = visible && !tab.visible; // on-screen telemetry
     tab.visible = visible;
     if (visible) {
@@ -891,7 +905,7 @@ export class InternalTabViewManager {
 
   reload(owner: Electron.BrowserWindow, tabId: string, force = false): void {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.owner !== owner) return;
+    if (!tab || tab.owner !== owner || tab.agentFilesSurface) return;
 
     const shouldShow = tab.visible || this.selectedTabIds.get(owner.id) === tabId;
     const documentFile = this.isPaperTabDescriptor(tab.descriptor)
@@ -935,7 +949,7 @@ export class InternalTabViewManager {
   visibleTabFor(owner: Electron.BrowserWindow): string | null {
     let firstVisible: string | null = null;
     for (const [tabId, tab] of this.tabs) {
-      if (tab.owner !== owner || !tab.visible || tab.crashed || tab.transferring || !tab.view || tab.view.webContents.isDestroyed()) continue;
+      if (tab.agentFilesSurface || tab.owner !== owner || !tab.visible || tab.crashed || tab.transferring || !tab.view || tab.view.webContents.isDestroyed()) continue;
       if (tab.view.webContents.isFocused?.()) return tabId;
       firstVisible ??= tabId;
     }
@@ -948,7 +962,7 @@ export class InternalTabViewManager {
     // route still identifies it as the tab the user is looking at. Preserve
     // that target so Cmd+R can run reload() and recover its renderer (even if
     // the crashed or selected view was already destroyed).
-    if (!selectedTabId || selectedTab?.owner !== owner || selectedTab.transferring) return null;
+    if (!selectedTabId || selectedTab?.agentFilesSurface || selectedTab?.owner !== owner || selectedTab.transferring) return null;
     if (selectedTab.crashed || (selectedTab.visible && (!selectedTab.view || selectedTab.view.webContents.isDestroyed()))) {
       return selectedTabId;
     }
@@ -965,7 +979,7 @@ export class InternalTabViewManager {
 
   moveToWindow(tabId: string, target: Electron.BrowserWindow): boolean {
     const tab = this.tabs.get(tabId);
-    if (!tab || target.isDestroyed()) return false;
+    if (!tab || tab.agentFilesSurface || target.isDestroyed()) return false;
     if (tab.owner !== target) {
       const previousOwner = tab.owner;
       const wasSelected = this.selectedTabIds.get(previousOwner.id) === tabId;
@@ -1025,10 +1039,28 @@ export class InternalTabViewManager {
     return null;
   }
 
+  isAgentFilesSurface(sender: Electron.WebContents): boolean {
+    for (const tab of this.tabs.values()) if (tab.agentFilesSurface && tab.view?.webContents === sender) return true;
+    return false;
+  }
+
+  isAgentFilesSurfaceTab(sender: Electron.WebContents, tabId: string): boolean {
+    const tab = this.tabs.get(tabId);
+    return Boolean(tab?.agentFilesSurface && tab.view?.webContents === sender);
+  }
+
+  documentFileForAgentFilesSurface(tabId: string): { fileId: string; path: string; collectionId: string } | null {
+    const tab = this.tabs.get(tabId);
+    if (!tab?.agentFilesSurface) return null;
+    const documentFile = this.extractDocumentFile(tab.descriptor);
+    if (!documentFile?.path || typeof documentFile.collectionId !== 'string') return null;
+    return { fileId: documentFile.fileId, path: documentFile.path, collectionId: documentFile.collectionId };
+  }
+
   /** True when sender is a registered tab host that is currently hidden, crashed, releasing, or transferring. */
   isHiddenHost(sender: Electron.WebContents): boolean {
     for (const tab of this.tabs.values()) {
-      if (tab.view?.webContents === sender) return !tab.visible || tab.crashed || tab.releasing || tab.transferring;
+      if (tab.view?.webContents === sender) return Boolean(tab.agentFilesSurface || !tab.visible || tab.crashed || tab.releasing || tab.transferring);
     }
     return false;
   }
@@ -1036,7 +1068,7 @@ export class InternalTabViewManager {
   /** True when another visible tab host in the same owner window currently holds keyboard focus. */
   hasOtherFocusedVisibleHost(sender: Electron.WebContents, owner: Electron.BrowserWindow): boolean {
     for (const tab of this.tabs.values()) {
-      if (tab.owner !== owner || !tab.visible || tab.crashed || tab.releasing || tab.transferring) continue;
+      if (tab.agentFilesSurface || tab.owner !== owner || !tab.visible || tab.crashed || tab.releasing || tab.transferring) continue;
       const wc = tab.view?.webContents;
       if (wc && wc !== sender && !wc.isDestroyed() && wc.isFocused()) return true;
     }
@@ -1071,7 +1103,7 @@ export class InternalTabViewManager {
   }
 
   private hostBounds(tab: InternalTabView): Electron.Rectangle | null {
-    return !this.shuttingDown && tab.visible && !tab.crashed && this.chromeReadyOwners.has(tab.owner.id)
+    return !tab.agentFilesSurface && !this.shuttingDown && tab.visible && !tab.crashed && this.chromeReadyOwners.has(tab.owner.id)
       ? tab.bounds
       : null;
   }
