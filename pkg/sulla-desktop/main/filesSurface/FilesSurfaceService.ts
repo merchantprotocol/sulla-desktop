@@ -255,19 +255,13 @@ export class FilesSurfaceService {
     const session = contents.session;
     if (this.guardedPermissionSessions.has(session)) return;
     this.guardedPermissionSessions.add(session);
-    // This app has no default-session permission grants. Keep requests denied, and
-    // explicitly deny clipboard permissions for the hidden surface webContents.
-    session.setPermissionRequestHandler((requester, permission, callback) => {
-      if (this.surfaceContents.has(requester) && (permission === 'clipboard-read' || permission === 'clipboard-sanitized-write')) {
-        callback(false);
-        return;
-      }
-      // No other permission is granted by this app's default session policy.
-      callback(false);
+    // Internal tabs share Electron's default session, which had no permission
+    // handler, so Electron granted requests. Keep that behaviour for every other
+    // webContents (Capture Studio mic/camera, voice) and deny every permission,
+    // including clipboard, only to hidden agent surfaces.
+    session.setPermissionRequestHandler((requester, _permission, callback) => {
+      callback(!this.surfaceContents.has(requester));
     });
-    session.setPermissionCheckHandler((requester, permission) => {
-      if (this.surfaceContents.has(requester) && (permission === 'clipboard-read' || permission === 'clipboard-sanitized-write')) return false;
-      return false;
-    });
+    session.setPermissionCheckHandler((requester) => !(requester && this.surfaceContents.has(requester)));
   }
 }
