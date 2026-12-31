@@ -91,6 +91,11 @@ export class AgentJobMessagingModel {
   ): ReturnType<AgentJobMessagingRepository['appendCheckin']> =>
     agentJobProvider.messaging.appendCheckin(...args);
 
+  static readonly appendRemoteCheckin = (
+    ...args: Parameters<AgentJobMessagingRepository['appendRemoteCheckin']>
+  ): ReturnType<AgentJobMessagingRepository['appendRemoteCheckin']> =>
+    agentJobProvider.messaging.appendRemoteCheckin(...args);
+
   static readonly telemetryForJob = (
     ...args: Parameters<AgentJobMessagingRepository['telemetryForJob']>
   ): ReturnType<AgentJobMessagingRepository['telemetryForJob']> =>

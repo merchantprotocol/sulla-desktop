@@ -8,7 +8,7 @@ import type { ToolManifest } from '../registry';
 export const agentToolManifests: ToolManifest[] = [
   {
     name:        'spawn_agent',
-    description: 'The one way to delegate. Launch one or more child agents, each with a return contract. Children run hidden in the background by default; the human can open any child from the sub-agent rail. Hidden is the default. A visibility "tab" task opens a live chat tab in the BACKGROUND: it never becomes the human\'s active tab, it closes when the child returns its contract (or is stopped), and it auto-closes after 30 minutes unused (the job keeps running hidden). Foreground is opt-in: pass foreground: {reason: "<why the human must see it now>"}; only one agent foreground tab can exist fleet-wide, so a missing reason or a held slot opens the tab in the background and the response says why (taskVisibility[i].foreground). Every child shows in your sub-agent rail and your <subagent_directory> block, finishes with agents/return_result, and its result wakes you. Supports parallel execution and async (fire-and-forget) mode for hidden children.',
+    description: 'The one way to delegate. Launch one or more child agents, each with a return contract. Children run hidden in the background by default; the human can open any child from the sub-agent rail. Hidden is the default. Set task.targetDevice to an exact paired Mac id/name from agents/list_devices for remote work; remote tasks must stay hidden and cannot seed a workspace. A visibility "tab" task opens a live chat tab in the BACKGROUND: it never becomes the human\'s active tab, it closes when the child returns its contract (or is stopped), and it auto-closes after 30 minutes unused (the job keeps running hidden). Foreground is opt-in: pass foreground: {reason: "<why the human must see it now>"}; only one agent foreground tab can exist fleet-wide, so a missing reason or a held slot opens the tab in the background and the response says why (taskVisibility[i].foreground). Every child shows in your sub-agent rail and your <subagent_directory> block, finishes with agents/return_result, and its result wakes you. Supports parallel execution and async (fire-and-forget) mode for hidden children.',
     category:    'meta',
     schemaDef:   {
       tasks: {
@@ -18,6 +18,7 @@ export const agentToolManifests: ToolManifest[] = [
           type:       'object',
           properties: {
             agentId:   { type: 'string', description: 'Database-backed agent slug (e.g. "codex-test"). Omit to use the default agent. Must match an enabled agent definition.', optional: true },
+            targetDevice: { type: 'string', optional: true, description: 'Exact paired Mac deviceId or exact name from agents/list_devices. The current deviceId/name runs locally. Remote tasks must use visibility:hidden and cannot set workspacePath.' },
             runLocation: { type: 'enum', enum: ['vm', 'container'], optional: true, description: 'Per-run execution location override. Never changes the agent definition. Containers support claude-code, codex, and antigravity; other providers fail explicitly.' },
             sandboxed: { type: 'boolean', optional: true, description: 'Per-run "Run sandboxed" override. true gives this run its own private container (today\'s per-agent checkout); false joins the shared repo workspace, the default. Omit to use the agent definition\'s Run sandboxed setting. Never changes the agent definition. Use it next to runLocation; it only matters for container runs. Until shared workspaces ship, every container run still gets its own container.' },
             repo: { type: 'string', optional: true, description: 'Per-run repo for a shared workspace: GitHub owner/name or a github.com URL. An invalid repo is rejected. Never changes the agent definition. Until shared workspaces ship, it is recorded but every container run still gets its own container.' },
@@ -152,7 +153,7 @@ export const agentToolManifests: ToolManifest[] = [
   },
   {
     name:        'send_job_message',
-    description: 'Send new direction to one or all running tasks in a delegated job, hidden or tab. Hidden workers get it live when possible, otherwise at their next model-call boundary; a tab child gets it in its chat (steers a live turn or starts one).',
+    description: 'Send new direction to one or all running tasks in a delegated job, hidden or tab. Hidden workers get it live when possible, otherwise at their next model-call boundary; a tab child gets it in its chat (steers a live turn or starts one). Remote mirror tasks durably route messages to the paired Mac and mark them delivered after the link reports consumed.',
     category:    'agents',
     schemaDef:   {
       jobId:     { type: 'string', description: 'The job ID returned by spawn_agent.' },
@@ -269,6 +270,14 @@ export const agentToolManifests: ToolManifest[] = [
     loader:         () => import('./close_agent_conversation'),
   },
   {
+    name:        'list_devices',
+    description: 'List this Mac and paired Macs with deviceId, exact name, self, online, current route and last-seen time. Use a deviceId or exact name as spawn_agent task.targetDevice; revoked and unpaired devices are not listed.',
+    category:    'agents',
+    schemaDef:   {},
+    operationTypes: ['read'],
+    loader:         () => import('./list_devices'),
+  },
+  {
     name:           'list_agents',
     description:    'List the live named agents you can message (heartbeat, mobile-relay, other frontends) with their channel, status, and uptime — the roster from turn context, queryable on demand. Message any with a <channel:CHANNEL>text</channel:CHANNEL> tag (fire-and-forget; the reply arrives on a later turn). Use spawn_agent for bounded delegated work.',
     category:       'agents',
@@ -278,7 +287,7 @@ export const agentToolManifests: ToolManifest[] = [
   },
   {
     name:        'agents_directory',
-    description: 'Directory of every callable custom agent (from agent_definitions) as compact cards: when to call it, when not to, what to send, what it returns, cost tier, and which agents it can call. Use it to pick the right specialist before spawn_agent. Search with query, fetch one card with slug, or omit both to list all enabled agents.',
+    description: 'Directory of every callable custom agent (from agent_definitions) as compact cards: when to call it, when not to, what to send, what it returns, cost tier, and which agents it can call. Use it to pick the right specialist before spawn_agent. For paired Mac work, first call agents/list_devices, then set spawn_agent tasks[].targetDevice to an exact device id or name. Search with query, fetch one card with slug, or omit both to list all enabled agents.',
     category:    'agents',
     schemaDef:   {
       query:           { type: 'string', optional: true, description: 'Free-text description of the work (e.g. "build a dashboard from sales data"); returns matching agents, best first.' },

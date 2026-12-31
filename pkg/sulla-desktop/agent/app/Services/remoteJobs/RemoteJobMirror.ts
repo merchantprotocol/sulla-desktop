@@ -1,0 +1,452 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { randomUUID } from 'node:crypto';
+import type { MacLink, MacLinkEvent } from '../../../../main/macLink/MacLinkContract';
+import { RemoteJobInbox } from './RemoteJobInbox';
+import { RemoteJobInboxProcessor, type RemoteJobInboxHandler } from './RemoteJobInboxProcessor';
+import type { RemoteJobInboxRecord } from './RemoteJobInboxRepository';
+import type { AgentJobRemoteLink, AgentJobRemoteLinkStore } from '../../Repositories/AgentJobRemoteLinkRepository';
+import { RemoteJobPayloadCodec } from './RemoteJobPayloadCodec';
+import {
+  RemoteJobProtocol,
+  type RemoteJobAcceptedBody,
+  type RemoteJobCheckinBody,
+  type RemoteJobMessageType,
+  type RemoteJobRejectedBody,
+  type RemoteJobResultBody,
+  type RemoteJobStateBody,
+  type RemoteJobStoppedBody,
+  type RemoteJobSyncBody,
+} from './RemoteJobProtocol';
+import { RemoteMirrorAbortScope } from './RemoteMirrorAbortScope';
+import { StopPrincipal } from '../../ValueObjects/StopPrincipal';
+import { ReportProgressParentNotifier } from '../../../services/ReportProgressParentNotifier';
+import { contractCandidate, contractReturnStatus, normalizeContract, validateContractResult } from '../../../tools/agents/contract';
+import { returnedJobResult } from '../../../tools/agents/jobDelivery';
+import type { AgentJob, AgentJobResult, AgentJobTask } from '../../../tools/agents/jobRegistry';
+import type { AgentJobMessage } from '../../../database/models/AgentJobMessagingModel';
+import type { AgentJobMessagingRepository } from '../../Repositories/AgentJobMessagingRepository';
+import type { AgentJobService } from '../AgentJobService';
+import type { AgentStateService } from '../AgentStateService';
+import type { JobCompletionDelivery } from '../../../tools/agents/jobDelivery';
+import type { JobRuntimeRegistry } from '../JobRuntimeRegistry';
+import type { JobStopService } from '../JobStopService';
+
+export interface RemoteJobMirrorDependencies {
+  link: MacLink;
+  inbox: RemoteJobInbox;
+  processor: RemoteJobInboxProcessor;
+  links: Pick<AgentJobRemoteLinkStore,
+    'findByLocalTask' | 'findByRequest' | 'findByRemoteJob' | 'setAccepted' | 'setLinkState'
+    | 'recordCheckin' | 'recordStopReceipt' | 'listForPeer' | 'listMirrors'>;
+  jobs: Pick<AgentJobService, 'getJob' | 'updateJobTask' | 'recordTaskReturn' | 'recordTaskCompletionOnce' | 'completeJob'>;
+  states: Pick<AgentStateService, 'mutateJob' | 'notifyPresentationChange'>;
+  messaging: Pick<AgentJobMessagingRepository, 'appendRemoteCheckin' | 'messagesForTask' | 'markMessagesDelivered'>;
+  delivery: Pick<JobCompletionDelivery, 'deliver'>;
+  runtime: Pick<JobRuntimeRegistry, 'abortScopes'>;
+  stops: Pick<JobStopService, 'stopTask'>;
+  codec?: RemoteJobPayloadCodec;
+  notifier?: ReportProgressParentNotifier;
+  now?: () => number;
+  createId?: () => string;
+}
+
+/** Applies remote executor events to the local durable mirror and its parent wake path. */
+export class RemoteJobMirror {
+  private readonly codec: RemoteJobPayloadCodec;
+  private readonly notifier: ReportProgressParentNotifier;
+  private readonly now: () => number;
+  private readonly createId: () => string;
+  private started = false;
+  private readonly unsubs: Array<() => void> = [];
+  private readonly pendingMessageThreads = new Map<string, string>();
+
+  constructor(private readonly deps: RemoteJobMirrorDependencies) {
+    this.codec = deps.codec ?? new RemoteJobPayloadCodec();
+    this.notifier = deps.notifier ?? new ReportProgressParentNotifier();
+    this.now = deps.now ?? Date.now;
+    this.createId = deps.createId ?? randomUUID;
+  }
+
+  /** Registers handlers before the durable link handler starts, then repairs mirror state. */
+  async start(): Promise<void> {
+    if (!this.started) {
+      this.started = true;
+      this.registerHandlers();
+      this.unsubs.push(this.deps.link.on(event => {
+        void this.onLinkEvent(event).catch(error => console.warn('[RemoteJobMirror] Mac Link event handling failed:', (error as Error).message));
+      }));
+      this.deps.inbox.start(this.deps.processor);
+    }
+    await this.rehydrate();
+  }
+
+  stop(): void {
+    for (const unsubscribe of this.unsubs.splice(0)) unsubscribe();
+    this.deps.inbox.stop();
+    this.deps.processor.stop();
+    this.started = false;
+  }
+
+  /** Sends a durable orchestrator message to the executor using the message row id as idempotency key. */
+  async sendMessage(jobId: string, taskIndex: number, message: AgentJobMessage, fromLabel: string): Promise<void> {
+    const link = await this.deps.links.findByLocalTask(jobId, taskIndex);
+    if (!link || link.role !== 'mirror') throw new Error(`Remote mirror link for ${ jobId }#${ taskIndex } was not found.`);
+    this.pendingMessageThreads.set(message.id, '');
+    try {
+      const body = this.codec.encode('job.message', {
+        v: 1,
+        parentDeviceId: this.deps.link.localDeviceId(),
+        requestId: link.requestId,
+        ...(link.remoteJobId ? { remoteJobId: link.remoteJobId } : {}),
+        ...(link.remoteTaskIndex !== null ? { taskIndex: link.remoteTaskIndex } : {}),
+        messageId: message.id,
+        text: message.message,
+        fromLabel,
+      })[0];
+      await this.deps.link.send(link.peerDeviceId, 'jobs', body.type, body.body, { id: message.id });
+    } catch (error) {
+      this.pendingMessageThreads.delete(message.id);
+      throw error;
+    }
+  }
+
+  private registerHandlers(): void {
+    const register = (type: RemoteJobMessageType, handler: RemoteJobInboxHandler): void => {
+      this.unsubs.push(this.deps.processor.register(type, handler));
+    };
+    register('job.accepted', row => this.accepted(row));
+    register('job.rejected', row => this.rejected(row));
+    register('job.state', row => this.state(row));
+    register('job.checkin', row => this.checkin(row));
+    register('job.result', row => this.result(row));
+    register('job.stopped', row => this.stopped(row));
+    register('job.tick', row => this.tick(row));
+    register('job.sync', row => this.sync(row));
+  }
+
+  private async rehydrate(): Promise<void> {
+    const links = (await this.deps.links.listMirrors()).filter(link => link.role === 'mirror');
+    for (const link of links) {
+      try { await this.rehydrateLink(link) }
+      catch (error) {
+        const code = (error as { code?: string })?.code;
+        if (code === 'revoked' || code === 'not_paired') {
+          await this.markLost(link, 'device revoked');
+          continue;
+        }
+        console.warn(`[RemoteJobMirror] rehydrate failed for ${ link.localJobId }#${ link.localTaskIndex }:`, (error as Error).message);
+      }
+    }
+  }
+
+  private async rehydrateLink(link: AgentJobRemoteLink): Promise<void> {
+    const peer = this.deps.link.peer(link.peerDeviceId);
+    await this.deps.links.setLinkState(link.peerDeviceId, peer?.online && peer.route !== 'offline' ? peer.route : 'down');
+    const job = await this.deps.jobs.getJob(link.localJobId);
+    const task = job?.tasks[link.localTaskIndex];
+    if (!job || !task) return;
+    // A durable stop may have committed just before shutdown, after the task
+    // was locally settled; it still needs an abort scope to replay that stop.
+    const scope = new RemoteMirrorAbortScope(job.jobId, link.localTaskIndex, this.deps.links, this.deps.link, this.codec, this.now, this.createId);
+    const active = ['queued', 'running', 'parked'].includes(task.status) && ['running', 'parked'].includes(job.status);
+    const stopPending = Boolean(link.stopId && link.stopSentAt && !link.stopReceipt);
+    if (active || stopPending) this.deps.runtime.abortScopes.set(job.jobId, scope);
+    if (link.stopId && link.stopSentAt && !link.stopReceipt) {
+      await scope.resendPendingStop();
+    } else if (task.status !== 'stopped' && task.status !== 'lost' && ['running', 'parked'].includes(job.status)) {
+      if (link.remoteJobId) await this.sendSync(link);
+      else await this.sendSpawn(job, link);
+    }
+    if (task.status !== 'stopped' && task.status !== 'lost' && ['running', 'parked'].includes(job.status)) {
+      const pending = (await this.deps.messaging.messagesForTask(job.jobId, link.localTaskIndex)).filter(message => !message.deliveredAt);
+      for (const message of pending) await this.sendMessage(job.jobId, link.localTaskIndex, message, job.parentAgentId ?? job.parentChannel ?? 'orchestrator');
+    }
+  }
+
+  private async sendSpawn(job: AgentJob, link: AgentJobRemoteLink): Promise<void> {
+    const task = job.tasks[link.localTaskIndex];
+    const body = this.codec.encode('job.spawn', {
+      v: 1,
+      requestId: link.requestId,
+      parent: {
+        deviceId: this.deps.link.localDeviceId(),
+        jobId: link.localJobId,
+        taskIndex: link.localTaskIndex,
+        threadId: link.parentThreadId || job.parentThreadId || 'remote-parent',
+        depth: Math.max(0, (task.depth ?? 1) - 1),
+      },
+      task: {
+        taskIndex: 0,
+        agentId: task.agentId,
+        label: task.label,
+        prompt: task.prompt,
+        ...(task.contract ? { contract: task.contract } : {}),
+        ...(task.model ? { model: task.model } : {}),
+        ...(task.provider ? { provider: task.provider } : {}),
+        ...(task.remote?.runLocation ? { runLocation: task.remote.runLocation } : {}),
+      },
+    })[0];
+    await this.deps.link.send(link.peerDeviceId, 'jobs', body.type, body.body, { id: link.requestId });
+  }
+
+  private async sendSync(link: AgentJobRemoteLink): Promise<void> {
+    if (!link.remoteJobId) return;
+    const body = this.codec.encode('job.sync', {
+      v: 1,
+      requestId: link.requestId,
+      remoteJobId: link.remoteJobId,
+      parentDeviceId: this.deps.link.localDeviceId(),
+      parentJobId: link.localJobId,
+      parentTaskIndex: link.localTaskIndex,
+    })[0];
+    await this.deps.link.send(link.peerDeviceId, 'jobs', body.type, body.body, { id: this.createId() });
+  }
+
+  private async accepted(record: RemoteJobInboxRecord): Promise<void> {
+    const body = this.body<RemoteJobAcceptedBody>(record);
+    const link = await this.deps.links.findByRequest(record.peerDeviceId, body.requestId);
+    if (!link || link.role !== 'mirror') return;
+    await this.deps.links.setAccepted(link.localJobId, link.localTaskIndex, body.remoteJobId, body.remoteTaskIndex);
+    const accepted = await this.deps.links.findByLocalTask(link.localJobId, link.localTaskIndex);
+    if (!accepted || accepted.remoteJobId !== body.remoteJobId) {
+      console.warn(`[RemoteJobMirror] conflicting accept for ${ link.localJobId }#${ link.localTaskIndex } was ignored.`);
+      return;
+    }
+    const job = await this.deps.jobs.getJob(link.localJobId);
+    if (!job || !job.tasks[link.localTaskIndex] || job.tasks[link.localTaskIndex].status === 'stopped') return;
+    await this.deps.jobs.updateJobTask(link.localJobId, link.localTaskIndex, {
+      remote: { ...job.tasks[link.localTaskIndex].remote, deviceId: link.peerDeviceId, requestId: link.requestId,
+        remoteJobId: body.remoteJobId, remoteTaskIndex: body.remoteTaskIndex },
+    });
+    this.deps.states.notifyPresentationChange();
+  }
+
+  private async rejected(record: RemoteJobInboxRecord): Promise<void> {
+    const body = this.body<RemoteJobRejectedBody>(record);
+    const link = await this.deps.links.findByRequest(record.peerDeviceId, body.requestId);
+    if (link?.role === 'mirror') await this.failMirror(link, `${ body.code }: ${ body.message }`);
+  }
+
+  private async state(record: RemoteJobInboxRecord): Promise<void> {
+    const body = this.body<RemoteJobStateBody>(record);
+    const link = await this.deps.links.findByRemoteJob(record.peerDeviceId, body.remoteJobId);
+    if (!link || link.role !== 'mirror' || (link.remoteTaskIndex !== null && link.remoteTaskIndex !== body.taskIndex)) return;
+    const status = this.taskStatus(body.lifecycleStatus) ?? this.taskStatus(body.status);
+    if (!status) return;
+    if (status === 'stopped') {
+      await this.applyRemoteStop(link, 'remote executor reported stopped');
+      return;
+    }
+    if (status === 'lost') {
+      await this.markLost(link, body.stateReason || 'remote executor reported lost');
+      return;
+    }
+    const patch: Partial<AgentJobTask> = {
+      status,
+      lifecycleStatus: body.lifecycleStatus,
+      ...(body.stateReason !== undefined ? { stateReason: body.stateReason } : {}),
+      ...(body.waitReason !== undefined ? { waitReason: body.waitReason } : {}),
+      ...(body.wakeAt && Number.isFinite(Date.parse(body.wakeAt)) ? { wakeAt: Date.parse(body.wakeAt) } : {}),
+      ...(Number.isFinite(Date.parse(body.at)) ? { lastActivityAt: Date.parse(body.at) } : {}),
+    };
+    await this.deps.jobs.updateJobTask(link.localJobId, link.localTaskIndex, patch);
+    this.deps.states.notifyPresentationChange();
+  }
+
+  private async checkin(record: RemoteJobInboxRecord): Promise<void> {
+    const body = this.body<RemoteJobCheckinBody>(record);
+    const link = await this.deps.links.findByRemoteJob(record.peerDeviceId, body.remoteJobId);
+    if (!link || link.role !== 'mirror' || (link.remoteTaskIndex !== null && link.remoteTaskIndex !== body.taskIndex)) return;
+    await this.deps.links.recordCheckin(link.localJobId, link.localTaskIndex, body.at);
+    const receipt = await this.deps.messaging.appendRemoteCheckin(link.localJobId, link.localTaskIndex, record.peerDeviceId, body.checkinId, {
+      step: 'remote progress', summary: body.summary, blockers: body.blockers, filesTouched: body.filesTouched,
+    });
+    if (receipt) await this.notifier.notify(receipt);
+    this.deps.states.notifyPresentationChange();
+  }
+
+  private async result(record: RemoteJobInboxRecord): Promise<void> {
+    const body = this.body<RemoteJobResultBody>(record);
+    const link = await this.deps.links.findByRemoteJob(record.peerDeviceId, body.remoteJobId);
+    if (!link || link.role !== 'mirror' || (link.remoteTaskIndex !== null && link.remoteTaskIndex !== body.taskIndex)) return;
+    const job = await this.deps.jobs.getJob(link.localJobId);
+    const task = job?.tasks[link.localTaskIndex];
+    if (!job || !task || task.returnedAt || task.status === 'lost') return;
+    if (task.status === 'stopped') {
+      if (link.stopReceipt?.partial) await this.storePartialResult(link, task, body);
+      return;
+    }
+    if (body.status === 'error' || body.status === 'failed') {
+      await this.failMirror(link, body.summary || this.outputText(body.output));
+      return;
+    }
+    const contract = normalizeContract(task.contract);
+    const candidate = body.result !== undefined
+      ? contractCandidate(contract, { result: body.result })
+      : contractCandidate(contract, { status: body.status, summary: body.summary, output: body.output });
+    const mismatch = validateContractResult(contract, candidate);
+    if (mismatch) {
+      await this.failMirror(link, `Remote result did not match contract "${ contract.name }": ${ mismatch }`);
+      return;
+    }
+    const resultStatus = contractReturnStatus(contract, candidate);
+    const result = returnedJobResult({ ...task, result: candidate, summary: body.summary }, task.label || task.agentId, '');
+    const recorded = await this.deps.jobs.recordTaskReturn(link.localJobId, link.localTaskIndex, {
+      result: candidate,
+      summary: body.summary,
+      status: resultStatus === 'failed' ? 'error' : resultStatus,
+      acceptedResult: result,
+    });
+    await this.deps.jobs.completeJob(link.localJobId, [result]);
+    const completed = await this.deps.jobs.getJob(link.localJobId) ?? recorded;
+    await this.deps.delivery.deliver(completed, [result], link.localTaskIndex);
+    this.deps.states.notifyPresentationChange();
+  }
+
+  private async storePartialResult(link: AgentJobRemoteLink, task: AgentJobTask, body: RemoteJobResultBody): Promise<void> {
+    const value = body.result ?? body.output;
+    const result: AgentJobResult = {
+      label: task.label || task.agentId,
+      status: 'stopped',
+      output: body.summary || this.outputText(value),
+      threadId: '',
+      contract: task.contract?.name ?? 'result',
+      ...(value !== undefined ? { result: value } : {}),
+    };
+    await this.deps.states.mutateJob(link.localJobId, current => {
+      const currentTask = current.tasks[link.localTaskIndex];
+      if (!currentTask || currentTask.status !== 'stopped' || currentTask.completion) return undefined;
+      const tasks = current.tasks.map((candidate, index) => index === link.localTaskIndex
+        ? { ...candidate, result: value, summary: body.summary, completion: result }
+        : candidate);
+      const results = [...current.results];
+      results[link.localTaskIndex] = result;
+      return { ...current, results, tasks };
+    });
+    this.deps.states.notifyPresentationChange();
+  }
+
+  private async stopped(record: RemoteJobInboxRecord): Promise<void> {
+    const body = this.body<RemoteJobStoppedBody>(record);
+    const link = body.requestId
+      ? await this.deps.links.findByRequest(record.peerDeviceId, body.requestId)
+      : body.remoteJobId ? await this.deps.links.findByRemoteJob(record.peerDeviceId, body.remoteJobId) : undefined;
+    if (!link || link.role !== 'mirror') return;
+    if (link.stopId === body.stopId && link.stopSentAt) {
+      await this.deps.links.recordStopReceipt(record.peerDeviceId, body.remoteJobId, body.stopId, {
+        durationMs: Math.max(0, this.now() - Date.parse(link.stopSentAt)),
+        partial: body.partial,
+      });
+    }
+    await this.applyRemoteStop(link, 'remote executor stopped the task');
+    this.deps.runtime.abortScopes.delete(link.localJobId);
+    this.deps.states.notifyPresentationChange();
+  }
+
+  private async tick(record: RemoteJobInboxRecord): Promise<void> {
+    const parsed = this.body<{ remoteJobId: string; taskIndex: number; lastActivityAt: string }>(record);
+    const link = await this.deps.links.findByRemoteJob(record.peerDeviceId, parsed.remoteJobId);
+    const at = Date.parse(parsed.lastActivityAt);
+    if (!link || link.role !== 'mirror' || (link.remoteTaskIndex !== null && link.remoteTaskIndex !== parsed.taskIndex) || !Number.isFinite(at)) return;
+    await this.deps.jobs.updateJobTask(link.localJobId, link.localTaskIndex, { lastActivityAt: at });
+  }
+
+  private async sync(record: RemoteJobInboxRecord): Promise<void> {
+    const body = this.body<RemoteJobSyncBody>(record);
+    if (body.known !== false || body.parentDeviceId !== this.deps.link.localDeviceId()) return;
+    const link = await this.deps.links.findByRequest(record.peerDeviceId, body.requestId);
+    if (!link || link.role !== 'mirror' || link.localJobId !== body.parentJobId || link.localTaskIndex !== body.parentTaskIndex) return;
+    await this.markLost(link, 'remote job missing after executor restart');
+  }
+
+  private async applyRemoteStop(link: AgentJobRemoteLink, reason: string): Promise<void> {
+    const job = await this.deps.jobs.getJob(link.localJobId);
+    const task = job?.tasks[link.localTaskIndex];
+    if (!job || !task || !['running', 'parked'].includes(job.status) || !['queued', 'running', 'parked'].includes(task.status)) return;
+    const scope = this.deps.runtime.abortScopes.get(job.jobId);
+    if (scope instanceof RemoteMirrorAbortScope) scope.suppressNextStop(link.localTaskIndex);
+    await this.deps.stops.stopTask(job.jobId, link.localTaskIndex, StopPrincipal.system('remote-device'), reason);
+  }
+
+  private async markLost(link: AgentJobRemoteLink, reason: string): Promise<void> {
+    let changed = false;
+    await this.deps.states.mutateJob(link.localJobId, current => {
+      const task = current.tasks[link.localTaskIndex];
+      if (!task || !['running', 'parked'].includes(current.status) || !['queued', 'running', 'parked'].includes(task.status)) return undefined;
+      changed = true;
+      const tasks = current.tasks.map((item, index) => index === link.localTaskIndex
+        ? { ...item, status: 'lost' as const, stateReason: reason, lifecycleStatus: 'lost', finishedAt: this.now() }
+        : item);
+      return { ...current, status: 'failed', finishedAt: this.now(), error: reason, tasks };
+    });
+    if (changed) {
+      this.deps.runtime.abortScopes.delete(link.localJobId);
+      this.deps.states.notifyPresentationChange();
+    }
+  }
+
+  private async failMirror(link: AgentJobRemoteLink, reason: string): Promise<void> {
+    const job = await this.deps.jobs.getJob(link.localJobId);
+    const task = job?.tasks[link.localTaskIndex];
+    if (!job || !task || task.completion || task.returnedAt) return;
+    const result: AgentJobResult = {
+      label: task.label || task.agentId,
+      status: 'error',
+      output: reason,
+      threadId: '',
+      contract: task.contract?.name ?? 'result',
+    };
+    if (!await this.deps.jobs.recordTaskCompletionOnce(job.jobId, link.localTaskIndex, result)) return;
+    await this.deps.jobs.completeJob(job.jobId, [result]);
+    const completed = await this.deps.jobs.getJob(job.jobId);
+    if (completed) await this.deps.delivery.deliver(completed, [result], link.localTaskIndex, reason);
+    this.deps.states.notifyPresentationChange();
+  }
+
+  private async onLinkEvent(event: MacLinkEvent): Promise<void> {
+    if (event.type === 'peer-added' || event.type === 'peer-updated') {
+      await this.deps.links.setLinkState(event.peer.deviceId, event.peer.online && event.peer.route !== 'offline' ? event.peer.route : 'down');
+      this.deps.states.notifyPresentationChange();
+      return;
+    }
+    if (event.type === 'route-changed') {
+      await this.deps.links.setLinkState(event.deviceId, event.to === 'offline' ? 'down' : event.to);
+      this.deps.states.notifyPresentationChange();
+      return;
+    }
+    if (event.type === 'peer-revoked') {
+      await this.deps.links.setLinkState(event.deviceId, 'down');
+      for (const link of await this.deps.links.listForPeer(event.deviceId)) {
+        if (link.role === 'mirror') await this.markLost(link, 'device revoked');
+      }
+      this.deps.states.notifyPresentationChange();
+      return;
+    }
+    if (event.type === 'consumed' && event.channel === 'jobs' && this.pendingMessageThreads.has(event.id)) {
+      const threadId = this.pendingMessageThreads.get(event.id) ?? '';
+      this.pendingMessageThreads.delete(event.id);
+      await this.deps.messaging.markMessagesDelivered([event.id], threadId);
+    }
+  }
+
+  private body<T>(record: RemoteJobInboxRecord): T {
+    const parsed = RemoteJobProtocol.parse(record.type, record.body);
+    if (!parsed) throw new TypeError(`Invalid ${ record.type } message in durable remote-job inbox.`);
+    return parsed as T;
+  }
+
+  private taskStatus(status: string): AgentJobTask['status'] | undefined {
+    return ['queued', 'running', 'parked', 'blocked', 'completed', 'error', 'stopped', 'lost'].includes(status)
+      ? status as AgentJobTask['status'] : undefined;
+  }
+
+  private outputText(value: unknown): string {
+    if (typeof value === 'string') return value;
+    if (value === undefined) return '';
+    try { return JSON.stringify(value) } catch { return String(value) }
+  }
+}
