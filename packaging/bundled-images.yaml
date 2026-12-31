@@ -16,8 +16,8 @@ images:
   - { name: redis, source: redis:7-alpine }
   - { name: sulla-accounts, source: ghcr.io/praxeic/sulla-accounts:sha-51553083cc2b89b0838182af8201a6bef6b4faa5 }
   - { name: sulla-vault, source: ghcr.io/praxeic/sulla-vault:sha-052b821a2e28eca8469900d3a759339fe482a7bb }
-  - { name: sulla-relay, source: ghcr.io/praxeic/sulla-relay:sha-01264cd944ddc1181d586e683a823dc555325166 }
-  - { name: sulla-files, source: ghcr.io/praxeic/sulla-files:sha-ac7696870a609e5a9384750234d9e02ab4218326 }
+  - { name: sulla-relay, source: ghcr.io/praxeic/sulla-relay:sha-a55c30cc1721338b1fef1f2c20031e256b932327 }
+  - { name: sulla-files, source: ghcr.io/praxeic/sulla-files:sha-aa082a1961088a5bcc5304d952a0123f6bab614c }
   - { name: sulla-files-fuse, source: ghcr.io/praxeic/sulla-files-fuse:sha-acdd6868af0f1b3ec2cc84354c9331685959009a }
   - { name: sulla-tools, source: ghcr.io/praxeic/sulla-tools:sha-013b974e64d4904341b37881ea070eb130470529 }
   - { name: sulla-workflows, source: ghcr.io/praxeic/sulla-workflows:sha-01264cd944ddc1181d586e683a823dc555325166 }
