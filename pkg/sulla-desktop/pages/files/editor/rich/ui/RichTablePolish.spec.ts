@@ -258,6 +258,29 @@ describe('Ordered list markers stay byte-exact (review fix on epic #5015)', () =
     expect(editor.saved).toBe('003. one\n004. twoX\n005. three\n');
   });
 
+  // risk: data integrity — adding an item to a lazily numbered list must not renumber the untouched "1." items.
+  it('adding an item to a "1. 1. 1." list keeps the untouched items as "1."', () => {
+    const editor = suite.editor('1. one\n1. two\n1. three\n');
+    editor.caretAt('one');
+
+    editor.press('Enter');
+    editor.type('new');
+
+    expect(editor.saved.endsWith('\n1. two\n1. three\n')).toBe(true);
+    expect(editor.saved.startsWith('1. one\n')).toBe(true);
+  });
+
+  // risk: data integrity — adding an item after a zero-padded list keeps the untouched items' padded markers.
+  it('adding an item at the end of a zero-padded "003." list keeps the untouched markers', () => {
+    const editor = suite.editor('003. one\n004. two\n005. three\n');
+    editor.caretAt('three');
+
+    editor.press('Enter');
+    editor.type('four');
+
+    expect(editor.saved.startsWith('003. one\n004. two\n')).toBe(true);
+  });
+
   // risk: data integrity — a correctly numbered list still renumbers after an item is added.
   it('adding an item to a correctly numbered list numbers it next', () => {
     const editor = suite.editor('1. one\n2. two\n');
