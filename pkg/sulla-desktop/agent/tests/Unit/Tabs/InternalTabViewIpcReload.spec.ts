@@ -42,6 +42,8 @@ vi.mock('@pkg/window/internalTabViewManager', () => ({
       recordOpenTiming:       vi.fn(),
       descriptorFor:          vi.fn(),
       notifyTabUpdate:        vi.fn(),
+      isAgentFilesSurface:    vi.fn(() => false),
+      isAgentFilesSurfaceTab: vi.fn(() => false),
     }),
   },
 }));

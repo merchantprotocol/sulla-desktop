@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-vi.mock('@pkg/window/agentWindowTrust', () => ({ isAgentWindowSender: vi.fn() }));
+vi.mock('@pkg/window/agentWindowTrust', () => ({ isAgentWindowSenderForChannel: vi.fn() }));
 vi.mock('@pkg/main/sullaFilesClient', () => ({
   FilesApiError: class FilesApiError extends Error {
     constructor(message:string, readonly status:number) { super(message); }
   },
 }));
 
-import { isAgentWindowSender } from '@pkg/window/agentWindowTrust';
+import { isAgentWindowSenderForChannel } from '@pkg/window/agentWindowTrust';
 import { SullaFilesIpcPreviewReadService, SullaFilesPreviewContentClassifier, type SullaFilesPreviewReadCaps } from '@pkg/main/SullaFilesIpcPreviewReadService';
 
 const CAPS:SullaFilesPreviewReadCaps = { html:4, markdown:4, code:4, csv:4, image:4, pdf:1024 };
@@ -145,7 +145,7 @@ describe('bounded Files preview read', () => {
 
   it('rejects an untrusted sender, subframe, non-string and oversized fileId', async() => {
     const register = vi.fn();
-    vi.mocked(isAgentWindowSender).mockReturnValue(false);
+    vi.mocked(isAgentWindowSenderForChannel).mockReturnValue(false);
     const service = serviceFor(clientFor());
     service.register({ handle:register } as never);
     const handlers = new Map(register.mock.calls.map(([channel, handler]) => [channel, handler]));
@@ -155,7 +155,7 @@ describe('bounded Files preview read', () => {
     const event = { sender:{ id:17, mainFrame }, senderFrame:mainFrame };
     await expect(handler(event, { fileId:'f', requestId:'request-1' })).rejects.toThrow('Untrusted');
     expect(() => cancelHandler(event, { requestId:'request-1' })).toThrow('Untrusted');
-    vi.mocked(isAgentWindowSender).mockReturnValue(true);
+    vi.mocked(isAgentWindowSenderForChannel).mockReturnValue(true);
     await expect(handler({ ...event, senderFrame:{} }, { fileId:'f', requestId:'request-1' })).rejects.toThrow('Untrusted');
     await expect(handler(event, { fileId:42, requestId:'request-1' })).rejects.toThrow('Invalid');
     await expect(handler(event, { fileId:'f' })).rejects.toThrow('Invalid');
@@ -178,7 +178,7 @@ describe('bounded Files preview read', () => {
     const event = { sender:{ id:29, mainFrame }, senderFrame:mainFrame };
     let startStream!: () => void;
     const streamStarted = new Promise<void>(resolve => { startStream = resolve; });
-    vi.mocked(isAgentWindowSender).mockReturnValue(true);
+    vi.mocked(isAgentWindowSenderForChannel).mockReturnValue(true);
 
     const pending = readHandler(event, { fileId:'f', requestId:'request-29' });
     await streamStarted;

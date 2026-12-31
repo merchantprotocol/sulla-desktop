@@ -81,7 +81,7 @@ describe('SullaFilesIpcOpenedCopyService', () => {
     await expect(service.revealMaterializedCopy({ fileId: 'f1' })).resolves.toMatchObject({ status: 'unavailable', code: 'no-local-copy' });
     const target = await service.materialize({ fileId: 'f1' });
     await expect(service.revealMaterializedCopy({ fileId: 'f1' })).resolves.toEqual({ status: 'revealed', target: 'materialized-copy', fileId: 'f1', versionId: 'v1' });
-    expect(desktop.showItemInFolder).toHaveBeenCalledWith(target);
+    expect(desktop.showItemInFolder).toHaveBeenCalledWith(target, undefined);
     await fs.appendFile(target, ' tampered');
     await expect(service.revealMaterializedCopy({ fileId: 'f1' })).resolves.toMatchObject({ status: 'unavailable', code: 'local-copy-changed' });
     expect(desktop.showItemInFolder).toHaveBeenCalledTimes(1);

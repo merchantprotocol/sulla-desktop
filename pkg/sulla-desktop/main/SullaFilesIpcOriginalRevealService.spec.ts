@@ -65,7 +65,7 @@ describe('SullaFilesIpcOriginalRevealService', () => {
     const { service, desktop, calls } = harness();
     await expect(service.reveal({ fileId: FILE_ID, versionId: VERSION_ID })).resolves.toEqual({ status: 'revealed', target: 'tracked-original', fileId: FILE_ID, versionId: VERSION_ID });
     expect(calls).toEqual(['/v1/original-reveal/attest', '/v1/original-reveal/redeem']);
-    expect(desktop.showItemInFolder).toHaveBeenCalledWith(path.join(await fs.realpath(root), 'notes', 'a.txt'));
+    expect(desktop.showItemInFolder).toHaveBeenCalledWith(path.join(await fs.realpath(root), 'notes', 'a.txt'), undefined);
   });
 
   it('refuses a changed original without redeeming or revealing, and hides host paths in the error', async() => {
@@ -115,8 +115,10 @@ describe('SullaFilesIpcOriginalRevealService', () => {
   it('falls back to the downloaded copy when there is no current original', async() => {
     // risk: behaviour — files without a tracked original must still reveal their verified local copy.
     const { service, copies, desktop } = harness({ attest: { status: 'unavailable', code: 'no-current-original' } });
-    await expect(service.reveal({ fileId: FILE_ID })).resolves.toMatchObject({ code: 'no-local-copy' });
-    expect(copies.revealMaterializedCopy).toHaveBeenCalledWith({ fileId: FILE_ID });
+    const sender = { id: 7 } as any;
+    await expect(service.reveal({ fileId: FILE_ID }, sender)).resolves.toMatchObject({ code: 'no-local-copy' });
+    // The caller's sender travels with the fallback so a hidden Files surface is refused there too (#5049).
+    expect(copies.revealMaterializedCopy).toHaveBeenCalledWith({ fileId: FILE_ID }, sender);
     expect(desktop.showItemInFolder).not.toHaveBeenCalled();
   });
 
