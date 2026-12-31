@@ -465,6 +465,8 @@ function onGridWheel(event:WheelEvent):void {
 }
 
 .spreadsheet-format-toolbar {
+  position: relative;
+  z-index: 20;
   display: flex;
   flex: 0 0 auto;
   align-items: center;
@@ -473,6 +475,11 @@ function onGridWheel(event:WheelEvent):void {
   border-bottom: 1px solid var(--border-default);
   padding: 5px 10px;
   white-space: nowrap;
+}
+
+.spreadsheet-grid :deep(header.univer-w-screen) {
+  position: relative;
+  z-index: 20;
 }
 
 .spreadsheet-format-toolbar label {
@@ -494,6 +501,8 @@ function onGridWheel(event:WheelEvent):void {
 }
 
 .spreadsheet-merge-actions {
+  position: relative;
+  z-index: 20;
   display: inline-flex;
   align-items: center;
   gap: 6px;
