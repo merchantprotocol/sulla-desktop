@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { Fragment, type Node as ProseMirrorNode } from 'prosemirror-model';
-import { EditorState } from 'prosemirror-state';
+import { EditorState, type Transaction } from 'prosemirror-state';
 
 import { MarkdownSchema } from './MarkdownSchema';
 import { RichDocumentEngine } from './RichDocumentEngine';
