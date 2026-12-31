@@ -5,43 +5,49 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <template v-if="item">
-    <DocumentEditorShell
-      :data-source="dataSource"
-      :collection-id="activeCollectionId || documentFile.collectionId"
-      :item="item"
-      :files="collectionFiles.length ? collectionFiles : [item]"
-      :reload-key="documentFile.reloadNonce"
-      :can-back="canBack"
-      :can-forward="canForward"
-      @back="backToFiles"
-      @navigate="navigateFile"
-      @open-external="openExternal"
-      @navigate-history="navigateHistory"
-      @saved="onSaved"
-    />
-    <div v-if="notice" class="document-notice" role="alert" @click="clearNotice">
-      {{ notice }}
-      <button type="button" aria-label="Dismiss notice" @click.stop="clearNotice">×</button>
-    </div>
-  </template>
-  <DocumentLoadingState
-    v-else-if="waiting"
-    :message="waiting === 'connecting' ? 'Starting Sulla Files…' : 'Loading document…'"
-    :show-refresh="waiting === 'connecting'"
-    @refresh="refresh"
-  />
-  <DocumentLoadingState
-    v-else
-    variant="error"
-    :message="loadError || 'This file is no longer available'"
-    show-refresh
-    @refresh="refresh"
-  />
+  <FilesPage class="document-files-layout" :tab-id="props.tabId" :navigation="filesLayoutNavigation">
+    <template #editor>
+      <div class="document-page-content">
+        <template v-if="item">
+          <DocumentEditorShell
+            :data-source="dataSource"
+            :collection-id="activeCollectionId || documentFile.collectionId"
+            :item="item"
+            :files="collectionFiles.length ? collectionFiles : [item]"
+            :reload-key="documentFile.reloadNonce"
+            :can-back="canBack"
+            :can-forward="canForward"
+            @back="backToFiles"
+            @navigate="navigateFile"
+            @open-external="openExternal"
+            @navigate-history="navigateHistory"
+            @saved="onSaved"
+          />
+          <div v-if="notice" class="document-notice" role="alert" @click="clearNotice">
+            {{ notice }}
+            <button type="button" aria-label="Dismiss notice" @click.stop="clearNotice">×</button>
+          </div>
+        </template>
+        <DocumentLoadingState
+          v-else-if="waiting"
+          :message="waiting === 'connecting' ? 'Starting Sulla Files…' : 'Loading document…'"
+          :show-refresh="waiting === 'connecting'"
+          @refresh="refresh"
+        />
+        <DocumentLoadingState
+          v-else
+          variant="error"
+          :message="loadError || 'This file is no longer available'"
+          show-refresh
+          @refresh="refresh"
+        />
+      </div>
+    </template>
+  </FilesPage>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { openWorkspaceTab, useBrowserTabs, type BrowserTab } from '@pkg/composables/useBrowserTabs';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -50,6 +56,7 @@ import { DesktopFilesDataSource } from './files/DesktopFilesDataSource';
 import { DocumentTabLoader } from './files/DocumentTabLoader';
 import DocumentEditorShell from './files/editor/DocumentEditorShell.vue';
 import DocumentLoadingState from './files/editor/DocumentLoadingState.vue';
+import FilesPage from './FilesPage.vue';
 import { HtmlNavigation, type HtmlNavigationSnapshot } from './files/editor/htmlNavigation';
 import type { FilesItem } from './files/types';
 
@@ -64,6 +71,15 @@ let committedNavSnapshot: HtmlNavigationSnapshot = navigation.snapshot();
 const item = ref<FilesItem | null>(null);
 const collectionFiles = ref<FilesItem[]>([]);
 const activeCollectionId = ref(props.documentFile.collectionId ?? '');
+const filesLayoutNavigation = computed(() => {
+  const path = (item.value?.path ?? props.documentFile.path ?? '').replace(/^\/+|\/+$/g, '');
+  const slash = path.lastIndexOf('/');
+  return {
+    path: slash < 0 ? '' : path.slice(0, slash),
+    section: 'files',
+    ...(activeCollectionId.value ? { collectionId: activeCollectionId.value } : {}),
+  };
+});
 const loadError = ref('');
 const notice = ref('');
 const waiting = ref<'' | 'opening' | 'connecting'>('opening');
@@ -329,6 +345,9 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.document-page-content{position:relative;width:100%;height:100%;min-width:0;min-height:0;overflow:hidden}
+.document-files-layout{container-type:inline-size}
+@container (max-width:520px){.document-files-layout{grid-template-columns:minmax(0,1fr)}.document-files-layout :deep(.nav){display:none}}
 .document-notice {
   position: fixed;
   z-index: 20;

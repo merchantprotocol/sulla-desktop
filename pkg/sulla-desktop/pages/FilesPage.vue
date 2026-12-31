@@ -13,7 +13,9 @@
     @navigation-consumed="emit('navigation-consumed')"
     @navigation-result="emit('navigation-result', $event)"
     @open-editor="openEditor"
-  />
+  >
+    <template v-if="$slots.editor" #editor><slot name="editor" /></template>
+  </FilesBrowser>
 </template>
 
 <script setup lang="ts">
