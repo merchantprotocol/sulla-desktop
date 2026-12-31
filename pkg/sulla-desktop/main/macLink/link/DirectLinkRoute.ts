@@ -95,6 +95,22 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     }
   }
 
+  /** Retire a silent socket but keep the peer desired and honor the capped dial backoff. */
+  markUnhealthy(peerId: PeerDeviceId): void {
+    const peer = this.desiredPeers.get(peerId);
+    if (!peer) return;
+    const retry = this.reconnectTimers.get(peerId);
+    if (retry !== undefined) this.clock.clearTimeout(retry);
+    this.reconnectTimers.delete(peerId);
+    const session = this.sessions.get(peerId);
+    if (session) {
+      this.sessions.delete(peerId);
+      this.emitState({ peerId, connected: false });
+      session.close();
+    }
+    this.scheduleDial(peer, false);
+  }
+
   send(peerId: PeerDeviceId, frame: LinkWireFrame): boolean {
     return this.sessions.get(peerId)?.send(frame) ?? false;
   }
@@ -168,6 +184,7 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       this.dial(peer);
     }, delay);
     this.reconnectTimers.set(peer.deviceId, timer);
+    if (!immediate) this.attempts.set(peer.deviceId, attempt + 1);
   }
 
   private dial(peer: PairedPeerRecord): void {
@@ -180,7 +197,6 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
     if (!this.desiredPeers.has(peer.deviceId) || this.localDeviceId() >= peer.deviceId) return;
     const endpoint = endpoints[index];
     if (!endpoint) {
-      this.attempts.set(peer.deviceId, (this.attempts.get(peer.deviceId) ?? 0) + 1);
       this.scheduleDial(peer, false);
       return;
     }
@@ -271,7 +287,6 @@ export class DirectLinkRoute implements LinkRoute, LinkUpgradeEndpoint {
       void this.dialCandidate(dialPeer, endpoints, endpointIndex + 1);
       return;
     }
-    this.attempts.set(peerId, (this.attempts.get(peerId) ?? 0) + 1);
     const record = this.directory.get(peerId);
     if (record) this.scheduleDial(record, false);
   }

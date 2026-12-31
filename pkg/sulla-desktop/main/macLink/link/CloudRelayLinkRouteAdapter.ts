@@ -96,6 +96,12 @@ export class CloudRelayLinkRouteAdapter implements LinkRoute {
     connection.authenticated = false;
   }
 
+  /** Close a silent relay session and keep the route's capped reconnect policy. */
+  markUnhealthy(peerId: PeerDeviceId): void {
+    const connection = this.peers.get(peerId);
+    if (connection) this.fail(connection);
+  }
+
   send(peerId: PeerDeviceId, frame: LinkWireFrame): boolean {
     const connection = this.peers.get(peerId);
     if (!connection || connection.closed || !connection.transportUp || !connection.authenticated) return false;

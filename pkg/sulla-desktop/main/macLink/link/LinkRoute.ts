@@ -75,6 +75,8 @@ export interface LinkRoute {
   open(peer: PairedPeerRecord): Promise<void>;
   /** Close the peer connection and cancel route-local retries. */
   close(peerId: PeerDeviceId): void;
+  /** Mark a silent live session unhealthy and let the route apply its retry backoff. */
+  markUnhealthy?(peerId: PeerDeviceId): void;
   /** Send one already-authenticated protocol frame; false means not writable. */
   send(peerId: PeerDeviceId, frame: LinkWireFrame): boolean;
   /** Optional transport drain used for short signed control exchanges before revocation shutdown. */

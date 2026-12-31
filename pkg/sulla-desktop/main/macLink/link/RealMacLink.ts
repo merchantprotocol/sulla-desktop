@@ -41,6 +41,13 @@ const DEAD_LETTER_ERROR = 'Handler failed after bounded retries';
 const MIN_RETRANSMIT_MS = 500;
 const MAX_RETRANSMIT_MS = 5_000;
 
+interface PingState {
+  route: LinkRoute;
+  lastSentAt?: number;
+  outstanding: Map<string, number>;
+  missedPings: number;
+}
+
 /** Durable MacLink protocol engine. Routes provide only authenticated raw frames. */
 export class RealMacLink implements MacLink {
   private readonly peersById = new Map<PeerDeviceId, LinkPeer>();
@@ -54,7 +61,7 @@ export class RealMacLink implements MacLink {
   private readonly draining = new Set<string>();
   private readonly retryAttempts = new Map<string, number>();
   private readonly drainRetryTimers = new Map<string, unknown>();
-  private readonly pings = new Map<PeerDeviceId, { id: string; sentAt: number; route: LinkRoute }>();
+  private readonly pings = new Map<PeerDeviceId, PingState>();
   private readonly peerEpochs = new Map<PeerDeviceId, string>();
   private readonly pairedRecords = new Map<PeerDeviceId, PairedPeerRecord>();
   private readonly revocationsReceived = new Set<PeerDeviceId>();
@@ -347,7 +354,10 @@ export class RealMacLink implements MacLink {
     if (event.lastSeenAt !== undefined) current.lastSeenAt = event.lastSeenAt;
     if (event.rttMs !== undefined) current.rttMs = event.rttMs;
     this.updatePeerRoute(event.peerId);
-    if (previousRoute !== current.route) this.clearPeerInFlight(event.peerId);
+    if (previousRoute !== current.route) {
+      this.clearPeerInFlight(event.peerId);
+      this.pings.delete(event.peerId);
+    }
     const selected = this.selectedRoute(event.peerId);
     if (selected && (previousRoute !== current.route || (event.connected && selected === route))) {
       if (event.connected && selected === route) this.clearPeerInFlight(event.peerId);
@@ -503,9 +513,11 @@ export class RealMacLink implements MacLink {
     }
     if (frame.kind === 'pong') {
       const pending = this.pings.get(peerId);
-      if (!pending || pending.id !== frame.id || pending.route !== route) return;
-      this.pings.delete(peerId);
-      const rtt = Math.max(0, this.clock.now() - pending.sentAt);
+      const sentAt = pending?.route === route ? pending.outstanding.get(frame.id) : undefined;
+      if (!pending || sentAt === undefined) return;
+      pending.outstanding.clear();
+      pending.missedPings = 0;
+      const rtt = Math.max(0, this.clock.now() - sentAt);
       peer.rttMs = peer.rttMs === undefined ? rtt : peer.rttMs * 0.8 + rtt * 0.2;
       this.emit({ type: 'peer-updated', peer: { ...peer } });
       return;
@@ -827,23 +839,33 @@ export class RealMacLink implements MacLink {
       for (const [route, isConnected] of states ?? []) {
         const lastSeenAt = routeTimes?.get(route);
         if (!isConnected || lastSeenAt === undefined || now - lastSeenAt < PEER_SILENCE_MS) continue;
-        states?.set(route, false);
-        routeTimes?.delete(route);
-        this.updatePeerRoute(peer.deviceId);
-        route.close(peer.deviceId);
-        const record = this.directory.get(peer.deviceId);
-        if (record) void route.open(record);
+        this.markRouteUnhealthy(peer.deviceId, route);
       }
       const selected = this.selectedRoute(peer.deviceId);
-      if (!selected) continue;
-      const current = this.pings.get(peer.deviceId);
-      if (current && (current.route !== selected || now - current.sentAt > PEER_SILENCE_MS)) {
+      if (!selected) {
         this.pings.delete(peer.deviceId);
+        continue;
       }
-      if (!this.pings.has(peer.deviceId)) {
-        const ping = { id: randomUUID(), sentAt: now, route: selected };
-        this.pings.set(peer.deviceId, ping);
-        selected.send(peer.deviceId, { kind: 'ping', id: ping.id, sentAt: now });
+      let pingState = this.pings.get(peer.deviceId);
+      if (!pingState || pingState.route !== selected) {
+        pingState = { route: selected, outstanding: new Map(), missedPings: 0 };
+        this.pings.set(peer.deviceId, pingState);
+      }
+      for (const [id, sentAt] of pingState.outstanding) {
+        if (now - sentAt < HEARTBEAT_INTERVAL_MS) continue;
+        pingState.outstanding.delete(id);
+        pingState.missedPings++;
+      }
+      if (pingState.missedPings >= 2) {
+        this.pings.delete(peer.deviceId);
+        this.markRouteUnhealthy(peer.deviceId, selected);
+        continue;
+      }
+      if (pingState.lastSentAt === undefined || now - pingState.lastSentAt >= HEARTBEAT_INTERVAL_MS) {
+        const ping = { id: randomUUID(), sentAt: now };
+        pingState.lastSentAt = now;
+        pingState.outstanding.set(ping.id, ping.sentAt);
+        selected.send(peer.deviceId, { kind: 'ping', id: ping.id, sentAt: ping.sentAt });
       }
     }
     for (const peer of this.peersById.keys()) await this.expirePending(peer);
@@ -872,6 +894,17 @@ export class RealMacLink implements MacLink {
         this.peerEpochs.get(peerId) !== paired.epoch) return false;
     const route = this.selectedRoute(peerId);
     return route ? route.send(peerId, frame) : false;
+  }
+
+  private markRouteUnhealthy(peerId: PeerDeviceId, route: LinkRoute): void {
+    if (this.revoking.has(peerId) || this.revoked.has(peerId)) return;
+    this.pings.delete(peerId);
+    if (route.markUnhealthy) {
+      route.markUnhealthy(peerId);
+      return;
+    }
+    route.close(peerId);
+    void this.onRouteState(route, { peerId, connected: false }).catch(() => undefined);
   }
 
   private selectedRoute(peerId: PeerDeviceId): LinkRoute | undefined {
