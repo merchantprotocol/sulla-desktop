@@ -11,7 +11,7 @@ export type RichSourceEditHandler=(range:RichSourceRange)=>void;
 
 const opaqueLabels:Record<string,string>={
   htmlBlock:'HTML block', htmlInline:'Inline HTML', footnoteRef:'Footnote reference',
-  footnoteDef:'Footnote definition', frontMatter:'Document properties', mathInline:'Inline math',
+  footnoteDef:'Footnote definition', mathInline:'Inline math',
   mathBlock:'Math block', refLink:'Reference link', rawUnknown:'Unsupported syntax',
 };
 
@@ -80,6 +80,14 @@ export class RichMarkdownNodeView implements NodeView {
 
   private createStandardDom(node:ProseMirrorNode):{dom:HTMLElement;contentDOM?:HTMLElement}{
     const name=node.type.name;
+    if(name==='frontMatter'){
+      const hidden=document.createElement('div');
+      hidden.className='rich-front-matter-hidden';
+      hidden.contentEditable='false';
+      hidden.setAttribute('aria-hidden','true');
+      hidden.style.display='none';
+      return{dom:hidden};
+    }
     const tag=this.tagFor(node);
     const dom=document.createElement(tag);
     dom.dataset.richNode=name;

@@ -20,8 +20,18 @@ export class MarkdownSourceEditorSetup {
     { tag:tags.monospace, color:'var(--text-accent)' },
     { tag:tags.quote, color:'var(--text-secondary)' },
   ]);
+  private readonly sourceTypography = EditorView.theme({
+    '.cm-content, .cm-gutter': {
+      fontFamily:'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace)',
+      fontSize:'13px',
+      lineHeight:'1.7',
+    },
+    '.cm-gutters': { background:'transparent', border:'0' },
+    '.cm-lineNumbers .cm-gutterElement': { minWidth:'40px', padding:'0 8px 0 0' },
+    '.cm-line': { padding:'0 16px' },
+  });
 
   extensions():Extension[] {
-    return [lineNumbers(), EditorView.lineWrapping, markdown({ base:markdownLanguage }), syntaxHighlighting(this.sourceHighlighting)];
+    return [lineNumbers(), EditorView.lineWrapping, markdown({ base:markdownLanguage }), syntaxHighlighting(this.sourceHighlighting), this.sourceTypography];
   }
 }
