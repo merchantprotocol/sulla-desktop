@@ -82,6 +82,7 @@ type RemoteChatErrorCode = 'error' | 'aborted' | 'run_failed';
 
 const MAX_LIVE_MESSAGES_PER_THREAD = 120;
 const FINISHED_REMOTE_RUN_TTL_MS = 5 * 60_000;
+const BARE_TERMINAL_DEDUPE_MS = 5_000;
 
 interface AcceptedRemoteRun {
   runId:          string;
@@ -103,6 +104,8 @@ export class RemoteChatBridge {
   private readonly statusReportByThread = new Map<string, string>();
   private readonly liveBufferByThread = new Map<string, RemoteChatMessage[]>();
   private readonly acceptedRunsByThread = new Map<string, Map<string, AcceptedRemoteRun>>();
+  /** Thread id -> time a bare (no accepted run) terminal event was sent; one per Desktop run. */
+  private readonly bareTerminalSentAt = new Map<string, number>();
   private readonly enricher: RemoteThreadStateEnricher;
 
   constructor(
@@ -217,6 +220,7 @@ export class RemoteChatBridge {
     this.pushLiveMessage(threadId, userMessage);
     const persistIds = [threadId, tab?.chatThreadId, tab?.tabId].filter((v): v is string => Boolean(v));
     await this.history.appendUserMessage?.(persistIds, userMessage).catch(() => undefined);
+    this.bareTerminalSentAt.delete(threadId);
     this.runningThreads.add(threadId);
     this.sleepHold.acquire(`remote-web:${ threadId }`);
     this.emit({ type: 'chat.message', threadId, message: userMessage });
@@ -431,6 +435,7 @@ export class RemoteChatBridge {
 
     if (kind === 'thinking') {
       this.clearFinishedRunsForThread(threadId);
+      this.bareTerminalSentAt.delete(threadId);
       this.runningThreads.add(threadId);
       this.emit({ type: 'chat.activity', threadId, message: cleaned });
       return;
@@ -438,6 +443,7 @@ export class RemoteChatBridge {
 
     if (kind === 'streaming') {
       this.clearFinishedRunsForThread(threadId);
+      this.bareTerminalSentAt.delete(threadId);
       this.runningThreads.add(threadId);
       if (this.streamByThread.get(threadId) === cleaned) return;
       this.streamByThread.set(threadId, cleaned);
@@ -492,6 +498,9 @@ export class RemoteChatBridge {
     this.pruneFinishedRuns();
     const runs = this.acceptedRunsByThread.get(threadId);
     if (!runs?.size) {
+      const sentAt = this.bareTerminalSentAt.get(threadId);
+      if (sentAt !== undefined && Date.now() - sentAt < BARE_TERMINAL_DEDUPE_MS) return;
+      this.bareTerminalSentAt.set(threadId, Date.now());
       if (outcome === 'done') {
         this.emit({ type: 'chat.done', conversationId: threadId, threadId, content: value });
       } else {
