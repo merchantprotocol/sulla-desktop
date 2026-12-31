@@ -236,7 +236,8 @@ describe('D8 · Markdown typing shortcuts', () => {
     editor.type(`${ typed }x`);
 
     expect(editor.ancestry().slice(0, ancestry.length)).toEqual(ancestry);
-    expect(editor.saved).toBe(`Intro\n${ saved }\n`);
+    expect(editor.saved).toBe(`Intro\n\n${ saved }\n`);
+    expect(suite.reopened(editor.saved)).toEqual(['paragraph:Intro', `${ ancestry[ancestry.length - 1] }:x`]);
   });
 
   // risk: data accuracy — ``` converts the line into a code block.
@@ -381,7 +382,8 @@ describe('D12 · Paste', () => {
       'text/html':'<h2 style="color:red" class="gdoc">Big</h2><ul><li><b>bold</b> <a href="https://e.com" style="x">link</a></li></ul><script>alert(1)</script>',
     })).toBe(true);
 
-    expect(editor.saved).toBe('Hello\n## Big\n- **bold** [link](https://e.com/)\n');
+    expect(editor.saved).toBe('Hello\n\n## Big\n- **bold** [link](https://e.com/)\n');
+    expect(suite.reopened(editor.saved)).toEqual(['paragraph:Hello', 'heading:Big', 'bulletList:bold link']);
     expect(editor.host.innerHTML).not.toContain('style=');
     expect(editor.saved).not.toContain('alert');
   });

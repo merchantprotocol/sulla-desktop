@@ -25,7 +25,7 @@ describe('RichBlockMenu', () => {
   // risk: data integrity — choosing a slash command must not replace typed text with an unselected block.
   it('filters slash-menu options, moves selection with arrows, and inserts only the selected block', async() => {
     const wrapper = mount(RichBlockMenu, { props: { open: true } });
-    const input = wrapper.get('input[aria-label="Filter blocks"]');
+    const input = wrapper.get('input[aria-label="Insert block"]');
 
     await input.setValue('heading');
     expect(wrapper.findAll('[role="option"]').map(option => option.text())).toHaveLength(3);
@@ -41,7 +41,7 @@ describe('RichBlockMenu', () => {
     const source = 'Keep this text';
     const wrapper = mount(RichBlockMenu, { props: { open: true } });
 
-    await wrapper.get('input[aria-label="Filter blocks"]').trigger('keydown', { key: 'Escape' });
+    await wrapper.get('input[aria-label="Insert block"]').trigger('keydown', { key: 'Escape' });
 
     expect(wrapper.emitted('close')).toHaveLength(1);
     expect(wrapper.emitted('insert')).toBeUndefined();
