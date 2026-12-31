@@ -127,9 +127,15 @@
       </div>
     </nav>
 
-    <div class="spreadsheet-grid-frame" @wheel.capture="onGridWheel">
+    <div v-if="state.databaseAvailable && !databaseTableActive" class="spreadsheet-database-upgrade" role="status">
+      <span>Turn this sheet into a typed database to add status, people, dates and linked records.</span>
+      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="useColumnTypes">Use column types</button>
+    </div>
+
+    <div class="spreadsheet-grid-frame" :class="{ 'spreadsheet-database-mode':databaseTableActive }" @wheel.capture="onGridWheel">
       <div ref="gridRoot" class="spreadsheet-grid" />
       <SpreadsheetFilterHeaderOverlay
+        v-if="!databaseTableActive"
         :key="state.activeSheetId"
         :enabled="state.sortFilter.enabled"
         :columns="state.sortFilter.columns"
@@ -141,9 +147,9 @@
         @apply="applyFilterSelection"
         @clear="clearFilterSelection"
       />
-      <div v-if="toastMessage" class="spreadsheet-sort-toast" role="status" aria-live="polite">{{ toastMessage }}</div>
-      <SpreadsheetChartOverlay :charts="state.charts" :active-sheet-id="state.activeSheetId" />
-      <section v-if="chartPanelOpen" class="spreadsheet-chart-panel" aria-label="Create a chart">
+      <div v-if="toastMessage && !databaseTableActive" class="spreadsheet-sort-toast" role="status" aria-live="polite">{{ toastMessage }}</div>
+      <SpreadsheetChartOverlay v-if="!databaseTableActive" :charts="state.charts" :active-sheet-id="state.activeSheetId" />
+      <section v-if="chartPanelOpen && !databaseTableActive" class="spreadsheet-chart-panel" aria-label="Create a chart">
         <header class="spreadsheet-chart-panel-header">
           <h2>Chart</h2>
           <button type="button" aria-label="Close chart panel" @click="chartPanelOpen = false">×</button>
@@ -172,6 +178,17 @@
           <button type="button" class="spreadsheet-chart-insert" @click="insertChart">Insert chart</button>
         </div>
       </section>
+      <div v-if="databaseTableActive && controller.sheetDatabase" class="spreadsheet-database-overlay">
+        <SheetDatabaseGridPanel
+          :key="`${state.activeSheetId}:${state.databaseRevision}`"
+          :database="controller.sheetDatabase!"
+          :sheet-id="state.activeSheetId"
+          :sheets="state.sheets"
+          :actor="controller.sheetDatabaseActor"
+          :revision="state.databaseRevision"
+          :apply-operations="controller.applyDatabaseOperations.bind(controller)"
+        />
+      </div>
       <div v-if="state.loading" class="spreadsheet-loading" role="status">Opening spreadsheet…</div>
     </div>
   </main>
@@ -184,14 +201,19 @@ import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetC
 import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
 import { registerBrowserTabCloseGuard } from '@pkg/composables/useBrowserTabs';
 import { SpreadsheetEditorController } from './SpreadsheetEditorController';
+import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvider';
+import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
+import SheetDatabaseGridPanel from './database/SheetDatabaseGridPanel.vue';
 import { SpreadsheetCodecRegistry } from './SpreadsheetCodecRegistry';
 import { DesktopSpreadsheetFileIoPort } from './io/DesktopSpreadsheetFileIoPort';
 import { SpreadsheetFileGateway } from './io/SpreadsheetFileGateway';
 import { SpreadsheetSaveSchedulerFactory } from './io/SpreadsheetSaveSchedulerFactory';
 import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFactory';
+import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import SpreadsheetChartOverlay from './SpreadsheetChartOverlay.vue';
 import SpreadsheetFilterHeaderOverlay from './SpreadsheetFilterHeaderOverlay.vue';
 import SpreadsheetSortFilterToolbar from './SpreadsheetSortFilterToolbar.vue';
+import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 
 import type { SpreadsheetEditorSnapshot } from './SpreadsheetEditorController';
 import type { SpreadsheetSortDirection } from './SpreadsheetSortFilterController';
@@ -233,10 +255,30 @@ const state = ref<SpreadsheetEditorSnapshot>({
   error:'',
   notice:'',
   remoteUpdate:null,
+  databaseAvailable:false,
+  databaseRevision:0,
 });
 let unregisterCloseGuard:(() => void) | undefined;
 let resizeObserver:ResizeObserver | undefined;
 let toastTimer:number | undefined;
+const databaseProvider = new SheetDatabaseProvider();
+const databaseActorProvider = new SheetDatabaseActorProvider(async () => {
+  try {
+    const [account, savedName] = await Promise.all([
+      ipcRenderer.invoke('sulla-cloud:get-status'),
+      SullaSettingsModel.get('primaryUserName', 'You'),
+    ]);
+    const configuredName = typeof savedName === 'string' ? savedName.trim() : '';
+    return {
+      kind:'person',
+      id:account.signedIn && account.userId ? account.userId : 'local-person',
+      name:account.signedIn && account.name.trim() ? account.name.trim() : configuredName || 'You',
+    };
+  }
+  catch {
+    return { kind:'person', id:'local-person', name:'You' };
+  }
+});
 const controller = new SpreadsheetEditorController(
   props.documentFile,
   new SpreadsheetFileGateway(new DesktopSpreadsheetFileIoPort()),
@@ -244,6 +286,8 @@ const controller = new SpreadsheetEditorController(
   new SpreadsheetUniverSessionFactory(),
   new SpreadsheetSaveSchedulerFactory(),
   snapshot => { state.value = snapshot; },
+  databaseProvider,
+  databaseActorProvider,
 );
 const visibleSheets = computed(() => state.value.sheets.filter(sheet => !sheet.hidden));
 const activeSheet = computed(() => state.value.sheets.find(sheet => sheet.id === state.value.activeSheetId));
@@ -253,6 +297,15 @@ const supportsSheetStructure = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.doc
 const supportsMerges = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFile.path));
 const mergeTooltip = computed(() => supportsMerges.value ? 'Merge or unmerge selected cells' : 'Merging needs an Excel file');
 const fallbackName = computed(() => props.documentFile.path.split('/').at(-1) || 'Spreadsheet');
+const databaseTableActive = computed(() => {
+  void state.value.databaseRevision;
+  return state.value.databaseAvailable && Boolean(controller.sheetDatabase?.isTable(state.value.activeSheetId));
+});
+
+function useColumnTypes():void {
+  if (!state.value.activeSheetId) return;
+  controller.applyDatabaseOperations([{ op:'make-table', sheetId:state.value.activeSheetId }]);
+}
 onMounted(() => {
   window.addEventListener('keydown', onKeydown, true);
   unregisterCloseGuard = registerBrowserTabCloseGuard(props.tabId, () => controller.saveNow());
@@ -814,6 +867,40 @@ function onGridWheel(event:WheelEvent):void {
   min-height: 280px;
 }
 
+.spreadsheet-database-upgrade {
+  display:flex;
+  flex:0 0 auto;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  border-bottom:1px solid var(--border-default);
+  padding:8px 12px;
+  color:var(--text-secondary);
+  background:var(--bg-surface-hover);
+  font-size:12px;
+}
+
+.spreadsheet-database-upgrade button {
+  flex:0 0 auto;
+  border:1px solid var(--accent-primary);
+  border-radius:7px;
+  padding:6px 10px;
+  color:var(--text-on-accent,#fff);
+  background:var(--accent-primary);
+  font-size:12px;
+  font-weight:600;
+}
+
+.spreadsheet-database-upgrade button:disabled { opacity:.6; }
+
+.spreadsheet-database-overlay {
+  position:absolute;
+  z-index:6;
+  inset:0;
+  overflow:hidden;
+  background:var(--bg-surface);
+}
+
 .spreadsheet-loading {
   position: absolute;
   inset: 0;
@@ -825,6 +912,8 @@ function onGridWheel(event:WheelEvent):void {
 }
 
 @media (max-width: 560px) {
+  .spreadsheet-database-upgrade { align-items:flex-start; flex-direction:column; }
+  .spreadsheet-database-upgrade button { width:100%; }
   .spreadsheet-chart-panel {
     top: auto;
     right: 0;
