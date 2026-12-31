@@ -58,7 +58,10 @@ export function peerRecord(deviceId: string, patch: Partial<PairedPeerRecord> = 
   return {
     deviceId, name: deviceId, platform: 'darwin', publicKey: Buffer.alloc(32, 1).toString('base64'),
     keyFingerprint: `fp-${ deviceId }`, tailnetLogin: 'owner@example.com', pairingRoute: 'tailnet', addresses: [], dnsName: `${ deviceId }.tail1.ts.net`,
-    httpsPort: 8443, pairedAt: 1, epoch: 'epoch-1', ...patch,
+    httpsPort: 8443, pairedAt: 1, epoch: 'epoch-1',
+    trustSource: 'code', trustSources: ['code'], isOtherAccount: false,
+    grants: { useThisMac: true, thisMacCanUse: true }, grantSources: { useThisMac: ['code'], thisMacCanUse: ['code'] },
+    ...patch,
   } as PairedPeerRecord;
 }
 
