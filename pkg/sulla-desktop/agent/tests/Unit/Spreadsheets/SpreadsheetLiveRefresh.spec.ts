@@ -9,6 +9,7 @@ async function fixture(dirty = false) {
   let version = 'v1';
   let local = dirty ? 'local edits' : '';
   let update:SpreadsheetRemoteUpdate | null = null;
+  let location = '';
   const port:SpreadsheetFileIoPort = {
     read:async() => ({ bytes:new Uint8Array(), version, name:'test.csv', size:0, mime:'text/csv' }),
     save:async() => ({ conflict:{ currentVersion:'v2' } }),
@@ -19,6 +20,7 @@ async function fixture(dirty = false) {
   };
   const gateway = new SpreadsheetFileGateway(port);
   const controller = new SpreadsheetLiveRefreshController(gateway, {
+    fileLocationChanged:(path,collection) => { location = collection + '/' + path; },
     currentVersionId:() => version,
     hasUnsavedEdits:() => !!local,
     reloadLatest:async(next, discard) => {
@@ -33,7 +35,7 @@ async function fixture(dirty = false) {
   const ref = { fileId:'synthetic', collectionId:'synthetic', path:'test.csv' };
   await gateway.read(ref);
   controller.connect(ref);
-  return { controller, notify:(next:string) => notify({ currentVersion:next }), state:() => ({ version, local, update }) };
+  return { controller, notifyLocation:() => notify({currentVersion:'v1',path:'renamed.csv',collectionId:'moved'}), notify:(next:string) => notify({ currentVersion:next }), state:() => ({ version, local, update, location }) };
 }
 
 // Story: Jonathon sees agent edits in a clean open spreadsheet
@@ -73,5 +75,15 @@ it('suppresses the own-save notification but retains stale-save conflicts', asyn
   expect(f.state().update).toBeNull();
   f.controller.onSaveSnapshot({ status:'conflict', label:'Conflict', versionId:'v1', conflict:{ currentVersion:'v3' } });
   expect(f.state()).toMatchObject({ local:'local edits', version:'v1', update:{ versionId:'v3', hasLocalEdits:true } });
+  f.controller.close();
+});
+
+// Story: Jonathon can rename an open spreadsheet without losing its location
+// Asked: 2026-12-30 · Source: Feature Brief B B11/B15; review fixtures 2026-12-31
+// Catches: a same-version location event ignored by the open tab
+it('updates the tab location on a same-version move without discarding edits', async() => {
+  const f = await fixture(true);
+  f.notifyLocation();
+  expect(f.state()).toMatchObject({location:'moved/renamed.csv',version:'v1',local:'local edits',update:null});
   f.controller.close();
 });
