@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <SpreadsheetEditorShell v-if="spreadsheet" :tab-id="tabId" :document-file="documentFile" />
+  <SpreadsheetEditorShell v-if="spreadsheet" :key="`${documentFile.fileId}:${documentFile.reloadNonce ?? 0}`" :tab-id="tabId" :document-file="documentFile" />
   <DocumentPage v-else :tab-id="tabId" :document-file="documentFile" />
 </template>
 

@@ -24,3 +24,14 @@ documentation states VoxCeleb weights follow the Creative Commons Attribution 4.
 International License (CC BY 4.0): https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md
 The model weights require attribution; dataset provenance has not been independently
 cleared by this project.
+
+Spreadsheet editor dependencies
+-------------------------------
+
+The Files spreadsheet editor uses `@univerjs/presets` and
+`@univerjs/preset-sheets-core` version 1.7.0, Copyright DreamNum Co., Ltd.,
+under the Apache License 2.0 (`LICENSES/Apache-2.0.txt`). Its React runtime
+uses `react` and `react-dom` version 19.3.1, Copyright Meta Platforms, Inc. and
+affiliates, under the MIT License (`LICENSES/MIT.txt`). `rxjs` version 7.8.2
+is also used under the Apache License 2.0. These direct dependencies are pinned
+in `package.json` and `yarn.lock`.
