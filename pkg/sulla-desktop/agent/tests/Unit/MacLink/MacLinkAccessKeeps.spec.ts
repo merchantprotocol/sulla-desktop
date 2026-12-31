@@ -101,7 +101,7 @@ describe('Accepting a Mac that is already linked', () => {
 
   const pin = (owner: Linked, other: Linked, useThisMac: boolean, thisMacCanUse: boolean) => owner.directory.add({
     ...peerRecord(other.deviceId), publicKey: other.publicKey, keyFingerprint: owner.protocol.fingerprint(other.publicKey),
-    pairingRoute: 'lan', addresses: [`http://${ other.address }:6125`], trustSource: 'lan-accepted', trustSources: ['lan-accepted'],
+    pairingRoute: 'lan', tailnetLogin: null, addresses: [`http://${ other.address }:6125`], trustSource: 'lan-accepted', trustSources: ['lan-accepted'],
     grants: { useThisMac, thisMacCanUse },
     grantSources: { useThisMac: useThisMac ? ['lan-accepted'] : [], thisMacCanUse: thisMacCanUse ? ['lan-accepted'] : [] },
   });
@@ -197,13 +197,13 @@ describe('Mac-to-Mac link beside Remote Access', () => {
     const auth = new RemoteAccessAuth({ load: async() => null, save: async() => undefined } as any);
     await auth.initialize();
     await auth.updateConfig({ localPort: port });
-    const tabs = { onChange: () => () => undefined, listTabs: async() => [] };
+    const tabs = { onChange: () => () => undefined, listTabs: () => [] };
     server = new RemoteAccessServer({
       auth, tabs: tabs as any, chat: { ensureStarted: () => undefined, onEvent: () => () => undefined } as any, staticDir: __dirname,
     } as any);
     (server as any).selectLanHosts = () => [];
     server.setMacLinkUpgradeHandler(((_request: unknown, socket: { end(text: string): void }) => socket.end('HTTP/1.1 418 Handled\r\nConnection: close\r\n\r\n')) as any);
-    const coordinator = new RemoteAccessCoordinator(auth, {} as any, tabs as any, {} as any, server);
+    const coordinator = new RemoteAccessCoordinator(auth, {} as any, tabs as any, { getRunningThreadIds: () => [] } as any, server);
 
     let linkPort: number;
     if (first === 'the web app') {

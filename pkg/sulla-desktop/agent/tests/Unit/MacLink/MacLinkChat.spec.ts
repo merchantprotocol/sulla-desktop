@@ -94,8 +94,8 @@ const command = (id: string, text = 'hello') => ({
 const runs = (side: ReturnType<typeof machine>) => side.agentMessages.filter(message => message.type === 'user_message');
 
 describe('Mac-to-Mac chat', () => {
-  let mac: ReturnType<typeof machine>;
-  let imac: ReturnType<typeof machine>;
+  let mac: ReturnType<typeof machine<LoopbackMacLink>>;
+  let imac: ReturnType<typeof machine<LoopbackMacLink>>;
   beforeEach(() => {
     const a = new LoopbackMacLink('mac');
     const b = new LoopbackMacLink('imac');
