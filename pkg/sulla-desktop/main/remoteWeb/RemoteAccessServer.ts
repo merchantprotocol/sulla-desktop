@@ -295,7 +295,7 @@ export class RemoteAccessServer {
     this.broadcast({ type: 'tabs.updated', activeTabId, tabs });
   }
 
-  private broadcast(payload: Record<string, unknown>): void {
+  private broadcast(payload: unknown): void {
     const text = JSON.stringify(payload);
     for (const client of this.clients) {
       if (client.socket.readyState === WebSocket.OPEN) {

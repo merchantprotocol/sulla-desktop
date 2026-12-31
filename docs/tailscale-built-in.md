@@ -24,7 +24,7 @@ Main process only: `SullaTailscale.instance()`. Renderer code uses IPC (`tailsca
   `{ mode: 'built-in'|'system'|'off', enabled, backendState: 'NoState'|'NeedsLogin'|'NeedsMachineAuth'|'Starting'|'Running'|'Stopped', loggedIn, authUrl: string|null, self: { nodeId, hostName, dnsName, ips: string[] } | null, tailnetName: string|null, userLogin: string|null, httpsCertsEnabled, version }`
 - `setEnabled(on: boolean)`: on starts the daemon (built-in mode) and brings the node up; off logs nothing out, stops the daemon, nothing left listening.
 - `startLogin(): Promise<{ authUrl }>`: returns the tailscale.com login URL for Settings to show as a link or QR. Resolves `status().loggedIn === true` once Jonathon finishes in the browser (event fires). Node hostname = this Mac's name.
-- `logout()`: removes this Mac from the tailnet (`tailscale logout`), wipes the built-in state, stops the daemon (C6).
+- `logout()`: logs out only the built-in node, disables Sulla's Tailscale use, wipes Sulla's built-in state, and stops its daemon (C6). When Sulla is using the system Tailscale app, this never logs out the system app; it only stops Sulla's use of that backend.
 - `peers(): Promise<TailnetPeer[]>`: every other node on the tailnet.
   `TailnetPeer { nodeId, hostName, dnsName, ips: string[], os, online, lastSeen: string|null, userLogin, isSulla?: boolean }`
   Epic A filters this down to *paired* Macs; this API does not know about pairing.

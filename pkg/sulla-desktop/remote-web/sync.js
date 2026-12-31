@@ -258,7 +258,7 @@ export class ThreadSyncController {
       const failed = event.type === 'chat.error';
       const pendingStream = failed ? '' : String(this.state.streamingByThread.get(key) || event.content || '').trim();
       if (failed) {
-        const errorId = event.messageId || event.runId || `rlive_error_${ Date.now() }`;
+        const errorId = event.runId ? `rlive_error_${ event.runId }` : `rlive_error_${ Date.now() }`;
         const list = this.state.messagesByThread.get(key) || [];
         if (!list.some(message => message.id === errorId)) {
           this.state.messagesByThread.set(key, [
@@ -306,6 +306,10 @@ export class ThreadSyncController {
     if (event.type === 'decision.resolved') {
       this.state.decisions = this.state.decisions.filter(d => d.id !== event.id);
       this.onRender();
+      return;
+    }
+    if (event.type === 'decision.deferred') {
+      return;
     }
   }
 

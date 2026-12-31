@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +20,7 @@ export interface TailscaledRuntimeFilesDeps {
   makeTemporaryDirectory?: (prefix: string) => Promise<string>;
   readText?: (candidate: string) => Promise<string>;
   writeText?: (candidate: string, content: string) => Promise<void>;
+  renamePath?: (source: string, destination: string) => Promise<void>;
   readOwnerId?: (candidate: string) => Promise<number | undefined>;
   currentUserId?: () => number | undefined;
   temporaryDirectory?: () => string;
@@ -38,18 +40,22 @@ export class TailscaledRuntimeFiles {
   private readonly makeTemporaryDirectory: (prefix: string) => Promise<string>;
   private readonly readText: (candidate: string) => Promise<string>;
   private readonly writeText: (candidate: string, content: string) => Promise<void>;
+  private readonly renamePath: (source: string, destination: string) => Promise<void>;
   private readonly readOwnerId: (candidate: string) => Promise<number | undefined>;
   private readonly currentUserId: () => number | undefined;
   private readonly temporaryDirectory: () => string;
   private activeSocketDirectory: string | null = null;
   private activeSocketPath: string | null = null;
   private activeSocketIsTemporary = false;
+  private malformedPidFileLogged = false;
 
   constructor(userDataPath: string, deps: TailscaledRuntimeFilesDeps = {}) {
     this.stateDirectory = path.join(userDataPath, 'tailscale');
     this.logsDirectory = path.join(this.stateDirectory, 'logs');
     this.pidFilePath = path.join(this.stateDirectory, 'tailscaled.pid');
-    this.preferredSocketDirectory = path.join(path.dirname(userDataPath), 'ts', 's');
+    const resolvedUserDataPath = path.resolve(userDataPath);
+    const userDataHash = crypto.createHash('sha256').update(resolvedUserDataPath).digest('hex').slice(0, 8);
+    this.preferredSocketDirectory = path.join(path.dirname(resolvedUserDataPath), `sulla-ts-${ userDataHash }`);
     this.preferredSocketPath = path.join(this.preferredSocketDirectory, 's.sock');
     this.makeDirectory = deps.makeDirectory ?? (async(candidate) => { await fs.mkdir(candidate, { recursive: true, mode: 0o700 }) });
     this.setDirectoryMode = deps.setDirectoryMode ?? ((candidate, mode) => fs.chmod(candidate, mode));
@@ -60,6 +66,7 @@ export class TailscaledRuntimeFiles {
       await fs.writeFile(candidate, content, { mode: 0o600 });
       await fs.chmod(candidate, 0o600);
     });
+    this.renamePath = deps.renamePath ?? ((source, destination) => fs.rename(source, destination));
     this.readOwnerId = deps.readOwnerId ?? (async(candidate) => {
       const details = await fs.lstat(candidate);
       if (!details.isDirectory() || details.isSymbolicLink()) throw new Error(`Tailscale runtime path is not a directory: ${ candidate }`);
@@ -83,25 +90,41 @@ export class TailscaledRuntimeFiles {
     try {
       content = await this.readText(this.pidFilePath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.malformedPidFileLogged = false;
+        return null;
+      }
       throw error;
     }
     let record: unknown;
     try {
       record = JSON.parse(content);
     } catch (error) {
-      throw new Error('The bundled Tailscale PID file is malformed', { cause: error });
+      await this.discardMalformedProcessRecord(error);
+      return null;
     }
-    if (!record || typeof record !== 'object') throw new Error('The bundled Tailscale PID file is malformed');
+    if (!record || typeof record !== 'object') {
+      await this.discardMalformedProcessRecord();
+      return null;
+    }
     const candidate = record as Partial<TailscaledProcessRecord>;
     if (!Number.isSafeInteger(candidate.pid) || (candidate.pid ?? 0) < 1 || typeof candidate.socketPath !== 'string') {
-      throw new Error('The bundled Tailscale PID file is malformed');
+      await this.discardMalformedProcessRecord();
+      return null;
     }
+    this.malformedPidFileLogged = false;
     return { pid: candidate.pid!, socketPath: candidate.socketPath };
   }
 
   async writeProcessRecord(pid: number): Promise<void> {
-    await this.writeText(this.pidFilePath, JSON.stringify({ pid, socketPath: this.socketPath }));
+    const temporaryPath = `${ this.pidFilePath }.${ process.pid }.${ crypto.randomBytes(6).toString('hex') }.tmp`;
+    try {
+      await this.writeText(temporaryPath, JSON.stringify({ pid, socketPath: this.socketPath }));
+      await this.renamePath(temporaryPath, this.pidFilePath);
+    } catch (error) {
+      await this.removePath(temporaryPath).catch(() => undefined);
+      throw error;
+    }
   }
 
   async clearProcessRecord(expectedPid?: number): Promise<void> {
@@ -189,5 +212,13 @@ export class TailscaledRuntimeFiles {
 
   private assertShortSocketPath(candidate: string): void {
     if (Buffer.byteLength(candidate) >= 104) throw new Error('Tailscale LocalAPI socket path exceeds the macOS limit');
+  }
+
+  private async discardMalformedProcessRecord(cause?: unknown): Promise<void> {
+    if (!this.malformedPidFileLogged) {
+      console.warn('[Tailscale] Removing malformed tailscaled PID file and treating it as stale.', cause instanceof Error ? cause.message : '');
+      this.malformedPidFileLogged = true;
+    }
+    await this.removePath(this.pidFilePath);
   }
 }

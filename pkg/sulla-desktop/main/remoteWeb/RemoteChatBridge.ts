@@ -75,14 +75,19 @@ export type RemoteChatEvent =
   | RemoteChatErrorEvent
   | { type: 'chat.status'; threadId: string; statusReport: string }
   | { type: 'decision.pending'; decision: RemotePendingDecision }
-  | { type: 'decision.resolved'; id: string; conversationId: string };
+  | { type: 'decision.resolved'; id: string; conversationId: string }
+  | { type: 'decision.deferred'; id: string; conversationId: string };
+
+type RemoteChatErrorCode = 'error' | 'aborted' | 'run_failed';
 
 const MAX_LIVE_MESSAGES_PER_THREAD = 120;
+const FINISHED_REMOTE_RUN_TTL_MS = 5 * 60_000;
 
 interface AcceptedRemoteRun {
   runId:          string;
   messageId:      string;
   conversationId: string;
+  finishedAt?:    number;
 }
 
 /**
@@ -216,6 +221,7 @@ export class RemoteChatBridge {
     this.sleepHold.acquire(`remote-web:${ threadId }`);
     this.emit({ type: 'chat.message', threadId, message: userMessage });
 
+    this.clearFinishedRunsForThread(threadId);
     const run: AcceptedRemoteRun = { runId: messageId, messageId, conversationId: threadId };
     const threadRuns = this.acceptedRunsByThread.get(threadId) ?? new Map<string, AcceptedRemoteRun>();
     threadRuns.set(run.runId, run);
@@ -322,7 +328,10 @@ export class RemoteChatBridge {
   }): Promise<{ accepted: boolean; reason?: string }> {
     const result = await this.decisions.resolve(input);
     if (result.accepted) {
-      this.emit({ type: 'decision.resolved', id: input.id, conversationId: input.conversationId });
+      const event = { id: input.id, conversationId: input.conversationId };
+      this.emit(input.action === 'deferred'
+        ? { type: 'decision.deferred', ...event }
+        : { type: 'decision.resolved', ...event });
     }
     return result;
   }
@@ -336,6 +345,7 @@ export class RemoteChatBridge {
       this.sleepHold.release(`remote-web:${ threadId }`);
     }
     this.runningThreads.clear();
+    this.acceptedRunsByThread.clear();
   }
 
   private handleChannelMessage(msg: { type: string; data?: unknown }): void {
@@ -420,12 +430,14 @@ export class RemoteChatBridge {
     if (!cleaned) return;
 
     if (kind === 'thinking') {
+      this.clearFinishedRunsForThread(threadId);
       this.runningThreads.add(threadId);
       this.emit({ type: 'chat.activity', threadId, message: cleaned });
       return;
     }
 
     if (kind === 'streaming') {
+      this.clearFinishedRunsForThread(threadId);
       this.runningThreads.add(threadId);
       if (this.streamByThread.get(threadId) === cleaned) return;
       this.streamByThread.set(threadId, cleaned);
@@ -471,7 +483,13 @@ export class RemoteChatBridge {
     this.sleepHold.release(`remote-web:${ threadId }`);
   }
 
-  private finishAcceptedRuns(threadId: string, outcome: 'done' | 'error' | 'aborted', value: string, code = outcome): void {
+  private finishAcceptedRuns(
+    threadId: string,
+    outcome: 'done' | 'error' | 'aborted',
+    value: string,
+    code: RemoteChatErrorCode = outcome === 'done' ? 'error' : outcome,
+  ): void {
+    this.pruneFinishedRuns();
     const runs = this.acceptedRunsByThread.get(threadId);
     if (!runs?.size) {
       if (outcome === 'done') {
@@ -481,13 +499,15 @@ export class RemoteChatBridge {
       }
       return;
     }
-    this.acceptedRunsByThread.delete(threadId);
-    for (const run of runs.values()) {
+    const activeRuns = [...runs.values()].filter(run => run.finishedAt === undefined);
+    if (!activeRuns.length) return;
+    for (const run of activeRuns) {
+      run.finishedAt = Date.now();
       if (outcome === 'done') {
         this.emit({ type: 'chat.done', ...run, threadId, content: value });
       } else {
         this.pushLiveMessage(threadId, {
-          id:        run.messageId,
+          id:        `rlive_error_${ run.runId }`,
           role:      'system',
           kind:      'error',
           content:   value,
@@ -495,6 +515,25 @@ export class RemoteChatBridge {
         });
         this.emit({ type: 'chat.error', ...run, threadId, code, message: value });
       }
+    }
+  }
+
+  private clearFinishedRunsForThread(threadId: string): void {
+    const runs = this.acceptedRunsByThread.get(threadId);
+    if (!runs) return;
+    for (const [runId, run] of runs) {
+      if (run.finishedAt !== undefined) runs.delete(runId);
+    }
+    if (runs.size === 0) this.acceptedRunsByThread.delete(threadId);
+  }
+
+  private pruneFinishedRuns(): void {
+    const expiredAt = Date.now() - FINISHED_REMOTE_RUN_TTL_MS;
+    for (const [threadId, runs] of this.acceptedRunsByThread) {
+      for (const [runId, run] of runs) {
+        if (run.finishedAt !== undefined && run.finishedAt <= expiredAt) runs.delete(runId);
+      }
+      if (runs.size === 0) this.acceptedRunsByThread.delete(threadId);
     }
   }
 

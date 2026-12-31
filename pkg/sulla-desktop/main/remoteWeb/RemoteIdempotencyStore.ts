@@ -17,8 +17,10 @@ interface IdempotencyEntry {
 }
 
 export type IdempotencyResult<T> =
-  | { kind: 'executed' | 'replayed'; value: T }
-  | { kind: 'conflict' | 'capacity' };
+  | { kind: 'executed'; value: T }
+  | { kind: 'replayed'; value: T }
+  | { kind: 'conflict' }
+  | { kind: 'capacity' };
 
 /** Keeps bounded, session-scoped idempotency results for Remote Access mutations. */
 export class RemoteIdempotencyStore {
@@ -59,10 +61,24 @@ export class RemoteIdempotencyStore {
     };
     this.entries.set(scopedKey, entry);
     void entry.result.then(
-      () => { entry.settled = true; },
-      () => { entry.settled = true; },
+      value => {
+        entry.settled = true;
+        if (!this.isDefinitiveOutcome(value) && this.entries.get(scopedKey) === entry) this.entries.delete(scopedKey);
+      },
+      () => {
+        entry.settled = true;
+        if (this.entries.get(scopedKey) === entry) this.entries.delete(scopedKey);
+      },
     );
     return { kind: 'executed', value: await entry.result as T };
+  }
+
+  private isDefinitiveOutcome(value: unknown): boolean {
+    if (!value || typeof value !== 'object') return false;
+    const status = (value as { status?: unknown }).status;
+    if (typeof status !== 'number') return false;
+    return (status >= 200 && status < 300)
+      || (status >= 400 && status < 500 && status !== 408 && status !== 425 && status !== 429);
   }
 
   private removeExpired(currentTime: number): void {

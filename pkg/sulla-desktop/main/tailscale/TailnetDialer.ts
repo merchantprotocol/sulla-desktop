@@ -124,6 +124,7 @@ export class TailnetDialer {
       if (response[0] !== 5 || response[1] !== 0) throw new TailscaleError('peer_unreachable', `Tailscale SOCKS5 proxy could not reach ${ host }:${ port }`);
       await this.readSocksAddress(socket, response[3]);
       socket.setTimeout(0);
+      socket.resume();
       return socket;
     } catch (error) {
       socket.destroy();
@@ -158,20 +159,31 @@ export class TailnetDialer {
   private readExactly(socket: net.Socket, size: number): Promise<Buffer> {
     return new Promise((resolve, reject) => {
       let buffer = Buffer.alloc(0);
-      const onData = (chunk: Buffer): void => {
-        buffer = Buffer.concat([buffer, chunk]);
-        if (buffer.length < size) return;
-        cleanup();
-        if (buffer.length > size) socket.unshift(buffer.subarray(size));
-        resolve(buffer.subarray(0, size));
+      const onReadable = (): void => {
+        let chunk: Buffer | null;
+        while ((chunk = socket.read(size - buffer.length) as Buffer | null) !== null) {
+          buffer = Buffer.concat([buffer, chunk]);
+          if (buffer.length < size) continue;
+          cleanup();
+          resolve(buffer);
+          return;
+        }
       };
       const onError = (error: Error): void => { cleanup(); reject(error) };
-      const cleanup = (): void => {
-        socket.off('data', onData);
-        socket.off('error', onError);
+      const onEnd = (): void => {
+        cleanup();
+        reject(new TailscaleError('peer_unreachable', 'Tailscale SOCKS5 proxy closed before its reply was complete'));
       };
-      socket.on('data', onData);
+      const cleanup = (): void => {
+        socket.off('readable', onReadable);
+        socket.off('error', onError);
+        socket.off('end', onEnd);
+      };
+      socket.pause();
+      socket.on('readable', onReadable);
       socket.once('error', onError);
+      socket.once('end', onEnd);
+      onReadable();
     });
   }
 
