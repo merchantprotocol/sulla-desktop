@@ -78,7 +78,7 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
   };
 
   /** One "app run" on the executor Mac. The launcher never resolves, like a long agent run. */
-  async function boot() {
+  async function boot(linkSource: () => LoopbackMacLink = () => executor) {
     const processor = new RemoteJobInboxProcessor(inboxRows);
     const provider = new RemoteJobServiceProvider({
       jobs: jobs as any,
@@ -92,14 +92,16 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
       launcher: { launch: (request: any) => { launched.push(request.job.jobId); return new Promise<void>(() => {}) } },
       messages: { route: async(input: any) => { routed.push(input) } },
       agentResolver: { findBySlug: async(slug: string) => ({ slug, enabled: true, status: 'production' }) },
-      link: executor,
+      link: linkSource,
     } as any);
-    const inbox = new RemoteJobInbox(inboxRows, executor);
+    const inbox = new RemoteJobInbox(inboxRows, linkSource);
     await provider.start();
     inbox.start(processor);
     const shutdown = () => { inbox.stop(); processor.stop(); provider.stop() };
     cleanups.push(shutdown);
-    return { provider, shutdown };
+    /** What AgentJobServiceProvider does on each later use of the remote-job services. */
+    const rebind = async() => { await provider.start(); inbox.start(processor) };
+    return { provider, shutdown, rebind };
   }
 
   const spawn = (requestId: string, from = parent) => from.send('E', 'jobs', 'job.spawn', {
@@ -384,5 +386,38 @@ dbDescribe('remote job executor (the Mac that runs the job)', () => {
 
     await vi.waitFor(() => expect(replies('job.stopped')).toHaveLength(1));
     expect(cascaded).toEqual(['exec-1']);
+  });
+
+  // Story: After this Mac restarts, a job the iMac no longer has is reported, not waited on forever
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC10
+  // Catches: the iMac staying silent about a vanished job, leaving the parent parked for good
+  it('answers a sync for a job it no longer has with known:false', async() => {
+    await boot();
+    await spawn('req-1');
+    await vi.waitFor(() => expect(replies('job.accepted')).toHaveLength(1));
+    stored.delete('exec-1');
+
+    await parent.send('E', 'jobs', 'job.sync', {
+      v: 1, requestId: 'req-1', remoteJobId: 'exec-1', parentDeviceId: 'P', parentJobId: 'parent-job', parentTaskIndex: 0,
+    }, { id: 'sync-1' });
+
+    await vi.waitFor(() => expect(replies('job.sync')).toHaveLength(1));
+    expect(replies('job.sync')[0].body).toMatchObject({ requestId: 'req-1', parentJobId: 'parent-job', known: false });
+  });
+
+  // Story: Unpairing still stops remote work when the Mac link is installed after the app has started
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC12
+  // Catches: listeners left bound to the placeholder link, so spawns and revocation on the real link are ignored
+  it('moves its listeners to the link installed after startup', async() => {
+    let current = new LoopbackMacLink('E');
+    const { rebind } = await boot(() => current);
+    current = executor;
+    await rebind();
+
+    await spawn('req-1');
+    await vi.waitFor(() => expect(launched).toEqual(['exec-1']));
+    executor.revoke('P');
+
+    await vi.waitFor(() => expect(stopped).toEqual(['exec-1#0']));
   });
 });

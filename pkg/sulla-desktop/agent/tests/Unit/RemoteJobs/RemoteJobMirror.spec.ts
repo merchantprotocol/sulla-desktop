@@ -228,6 +228,23 @@ describe('parent mirror of a job running on another Mac', () => {
     expect(w.task().status).toBe('running');
   });
 
+  // Story: A job the iMac lost ends here with an error that wakes the parent once
+  // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC10
+  // Catches: known:false being ignored (parent parked forever) or waking the parent twice
+  it('fails a job the executing Mac no longer knows and wakes the parent once', async() => {
+    const w = world();
+    await w.startMirror();
+    const unknown = {
+      requestId: 'req-1', remoteJobId: 'job-e', parentDeviceId: 'P', parentJobId: 'mirror-job', parentTaskIndex: 0, known: false,
+    };
+
+    await w.fromExecutor('job.sync', unknown, 'unknown-1');
+    await w.fromExecutor('job.sync', unknown, 'unknown-2');
+
+    expect(w.task().status).toBe('error');
+    expect(w.delivery.deliver).toHaveBeenCalledTimes(1);
+  });
+
   // Story: A launch interrupted by a restart still reaches the iMac, as one job
   // Asked: 2026-12-30 · Source: FEATURE-mac-to-mac.md, acceptance AC10
   // Catches: an unaccepted spawn being forgotten, or resent under a new id that would run twice
