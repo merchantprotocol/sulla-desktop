@@ -222,7 +222,6 @@ describe('sandboxed launches are unchanged by shared workspaces', () => {
         expect(lifecycle.containerName).toBe(nameOf(create));
         expect(labelsOf(create)).toContain('com.sulla.workload=agent');
         expect(volumesOf(create).some(v => v.endsWith(':/run/secrets/sulla-agent:ro'))).toBe(true);
-        expect(create.some(a => a.startsWith('SULLA_AGENT_SESSION_DIR='))).toBe(false);
         expect(lifecycle.workspaceMode).toBe('sandboxed');
         expect(lifecycle.sharedWorkspace).toBeUndefined();
         expect(shared.port.join).not.toHaveBeenCalled();
@@ -272,7 +271,6 @@ describe('shared workspace join', () => {
         expect(exec[4]).toBe(shared.worktree.path);
         expect(exec).toContain('--env');
         expect(exec.some(a => a.startsWith('HOME='))).toBe(true);
-        expect(exec.some(a => a.startsWith('SULLA_AGENT_SESSION_DIR=/run/secrets/sulla-ws/sulla-wss-job1-0.'))).toBe(true);
         expect(exec[exec.indexOf('/bin/bash') - 1]).toBe('sulla-ws-acme--widgets');
       } finally {
         await lifecycle.close('delegated-job-finished');
@@ -412,6 +410,52 @@ describe('resuming a single-agent container created before the session folder fi
         const provider = guest.guestArgs().find(a => a.includes('sulla-provider'))!;
         expect(provider.slice(provider.indexOf(lifecycle.containerName) + 1, provider.indexOf('/bin/sh'))).toEqual(prefix);
       } finally { await lifecycle.close() }
+    });
+  });
+});
+
+describe('startup CLI self-check', () => {
+  const CHECK = 'sulla files/collections {}';
+
+  // Story: every agent, fresh or resumed, proves its sulla CLI works before its first turn, using the env its own commands get
+  // Asked: 2026-12-30 · Source: Jonathon, agent-container CLI fix brief
+  // Catches: a launch path that skips the check; a single-agent container naming its session folder; a shared session losing its own
+  it.each([
+    ['single, fresh', {}, undefined],
+    ['single, resumed', { recoverExistingWorkspace: true }, undefined],
+    ['shared, fresh', { workspace: sharedDecision }, '/run/secrets/sulla-ws/sulla-wss-job1-0.'],
+    ['shared, resumed', { workspace: sharedDecision, pinnedWorkspaceMode: 'shared', recoverExistingWorkspace: true }, '/run/secrets/sulla-ws/sulla-wss-job1-0.'],
+  ])('%s: runs one check with the right session folder', async(_name, extra, sessionDir) => {
+    const guest = fakeGuest();
+    const { dependencies, prep } = deps({ sharedWorkspaces: fakeSharedPort().port });
+    await withHost(async() => {
+      const lifecycle = await createAgentContainerLifecycle(run(extra), dependencies);
+      try {
+        const checks = prep.probes.filter(a => a.join(' ').endsWith(CHECK));
+        expect(checks).toHaveLength(1);
+        const named = [...checks[0], ...(guest.created() ?? [])].filter(a => a.startsWith('SULLA_AGENT_SESSION_DIR='));
+        if (sessionDir) {
+          expect(named).toHaveLength(1);
+          expect(named[0].startsWith(`SULLA_AGENT_SESSION_DIR=${ sessionDir }`)).toBe(true);
+        } else {
+          expect(named).toEqual([]);
+        }
+      } finally { await lifecycle.close() }
+    });
+  });
+
+  it('a failing CLI stops the launch with its error text and stops the container', async() => {
+    const guest = fakeGuest();
+    const { dependencies, prep } = deps();
+    prep.guestExec = async(args: string[]) => {
+      if (args.join(' ').endsWith(CHECK)) throw Object.assign(new Error('exited 77'), { exitCode: 77, stderr: 'No current lease for this tool session' });
+      return { stdout: '', stderr: '' } as any;
+    };
+    await withHost(async() => {
+      await expect(createAgentContainerLifecycle(run(), dependencies)).rejects.toMatchObject({
+        name: 'AgentCliSelfCheckError', message: expect.stringContaining('No current lease for this tool session'),
+      });
+      expect(guest.guestArgs().some(a => a[0] === 'docker' && a[1] === 'stop')).toBe(true);
     });
   });
 });
