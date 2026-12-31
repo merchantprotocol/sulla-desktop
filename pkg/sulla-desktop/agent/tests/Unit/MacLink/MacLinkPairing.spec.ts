@@ -64,8 +64,8 @@ class Mac {
       } as any,
       { request: (endpoint: string, _method: string, body: any) => this.send(endpoint, body) } as any,
       {
-        ensureMacLinkListener: async() => { this.listening = true; return 6125 },
-        getMacLinkListenerAddresses: () => ['http://192.168.1.10:6125'],
+        ensureMacLinkListener: async() => { this.listening = true; return 6126 },
+        getMacLinkListenerAddresses: () => ['http://192.168.1.10:6126'],
         stopMacLinkListener:   async() => { this.listening = false },
         cancelPairing:         async() => undefined,
       } as any,
@@ -282,8 +282,8 @@ describe('Mac-to-Mac pairing', () => {
     const { code } = await imac.service.startCode();
     await mac.service.join(IMAC, code);
 
-    expect(mac.directory.get('imac')!.addresses).toEqual([`http://${ IP.imac }:6125`]);
-    expect(imac.directory.get('mac')!.addresses).toEqual([`http://${ IP.mac }:6125`]);
+    expect(mac.directory.get('imac')!.addresses).toEqual([`http://${ IP.imac }:6126`]);
+    expect(imac.directory.get('mac')!.addresses).toEqual([`http://${ IP.mac }:6126`]);
   });
 
   // Story 4: The tailnet can reach the Mac listener only while a code is active or a Mac is paired
@@ -291,7 +291,7 @@ describe('Mac-to-Mac pairing', () => {
   // Catches: the port left open on the tailnet after a cancelled or expired code or a revocation
   it('opens the Tailscale forward for a code or a pairing and removes it afterwards', async() => {
     await imac.service.startCode();
-    expect([...imac.forwards]).toEqual([[6125, 6125]]);
+    expect([...imac.forwards]).toEqual([[6126, 6126]]);
     await imac.service.cancelCode();
     expect(imac.forwards.size).toBe(0);
 
