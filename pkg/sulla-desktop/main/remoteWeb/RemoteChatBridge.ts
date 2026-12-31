@@ -473,7 +473,14 @@ export class RemoteChatBridge {
 
   private finishAcceptedRuns(threadId: string, outcome: 'done' | 'error' | 'aborted', value: string, code = outcome): void {
     const runs = this.acceptedRunsByThread.get(threadId);
-    if (!runs?.size) return;
+    if (!runs?.size) {
+      if (outcome === 'done') {
+        this.emit({ type: 'chat.done', conversationId: threadId, threadId, content: value });
+      } else {
+        this.emit({ type: 'chat.error', conversationId: threadId, threadId, code, message: value });
+      }
+      return;
+    }
     this.acceptedRunsByThread.delete(threadId);
     for (const run of runs.values()) {
       if (outcome === 'done') {

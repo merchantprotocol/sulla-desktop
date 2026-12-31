@@ -137,8 +137,8 @@ export interface RemoteChatMessage {
 
 export interface RemoteChatDoneEvent {
   type:           'chat.done';
-  runId:          string;
-  messageId:      string;
+  runId?:         string;
+  messageId?:     string;
   conversationId: string;
   threadId:       string;
   content:        string;
@@ -146,8 +146,8 @@ export interface RemoteChatDoneEvent {
 
 export interface RemoteChatErrorEvent {
   type:           'chat.error';
-  runId:          string;
-  messageId:      string;
+  runId?:         string;
+  messageId?:     string;
   conversationId: string;
   threadId:       string;
   code:           string;
