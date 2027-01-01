@@ -28,10 +28,28 @@ export interface RichEditorUiState {
   active:Partial<Record<'bold'|'italic'|'strike'|'code'|'link'|'bulletList'|'orderedList'|'checklist'|'quote'|'codeBlock',boolean>>;
   styleLabel:string;
   selectedText:string;
-  selectionBox:{left:number;top:number;placement:'above'|'below'}|null;
+  selectionBox:RichSelectionBox|null;
   blockTop:number;
   canUndo:boolean;
   canRedo:boolean;
+}
+
+export interface RichSelectionBox {
+  left:number;
+  top:number;
+  placement:'above'|'below';
+  selectionTop:number;
+  selectionBottom:number;
+  visibleTop:number;
+  visibleBottom:number;
+}
+
+export interface RichLinkAnchor {
+  selectionTop:number;
+  selectionBottom:number;
+  bubblePlacement?:'above'|'below';
+  visibleTop:number;
+  visibleBottom:number;
 }
 
 export interface RichLinkRequest {
@@ -40,6 +58,7 @@ export interface RichLinkRequest {
   label:string;
   left:number;
   top:number;
+  anchor?:RichLinkAnchor;
 }
 
 export interface RichDocumentSessionCallbacks {
@@ -507,7 +526,9 @@ export class RichDocumentSession {
       selection=state.selection;
     }
     const rect=view.coordsAtPos(selection.from),end=view.coordsAtPos(selection.to),host=view.dom.getBoundingClientRect();
-    const bubblePlacement=selection.empty?undefined:this.selectionBox(selection.from,selection.to)?.placement;
+    const selectionBox=this.selectionBox(selection.from,selection.to);
+    const bubblePlacement=selection.empty?undefined:selectionBox?.placement;
+    const viewport=this.visibleShellBounds(view,host);
     const belowBubbleOffset=bubblePlacement==='below'?46:0;
     const activeLink=selection.$from.marks().find(mark=>mark.type===this.markType('link'));
     this.callbacks.onLinkRequest({
@@ -516,6 +537,7 @@ export class RichDocumentSession {
       label:selection.empty?'':state.doc.textBetween(selection.from,selection.to,'\n','\n'),
       left:rect.left-host.left,
       top:end.bottom-host.top+8+belowBubbleOffset,
+      anchor:{selectionTop:rect.top,selectionBottom:end.bottom,bubblePlacement,visibleTop:selectionBox?.visibleTop??viewport.top,visibleBottom:selectionBox?.visibleBottom??viewport.bottom},
     });
   }
 
@@ -841,17 +863,25 @@ export class RichDocumentSession {
     });
   }
 
-  private selectionBox(from:number,to:number):{left:number;top:number;placement:'above'|'below'}|null{
+  private selectionBox(from:number,to:number):RichSelectionBox|null{
     const view=this.view;
     if(!view)return null;
     try{
       const start=view.coordsAtPos(from),end=view.coordsAtPos(to),host=view.dom.getBoundingClientRect();
-      const shell=view.dom.closest<HTMLElement>('.document-editor-shell')?.getBoundingClientRect();
-      const above=start.top-(shell?.top??host.top)-46;
-      const placement=above>=8?'above':'below';
+      const viewport=this.visibleShellBounds(view,host);
+      const placement=start.top-46>=viewport.top+8?'above':'below';
       const top=placement==='above'?start.top-host.top-46:end.bottom-host.top+8;
-      return{left:(start.left+end.right)/2-host.left,top,placement};
+      return{left:(start.left+end.right)/2-host.left,top,placement,selectionTop:start.top,selectionBottom:end.bottom,visibleTop:viewport.top,visibleBottom:viewport.bottom};
     }catch{return null}
+  }
+
+  private visibleShellBounds(view:EditorView,host:DOMRect):{top:number;bottom:number}{
+    const shellElement=view.dom.closest<HTMLElement>('.document-editor-shell');
+    const shell=shellElement?.getBoundingClientRect();
+    const toolbarBottom=shellElement?.querySelector<HTMLElement>('.editor-toolbar-host')?.getBoundingClientRect().bottom;
+    const bottom=Math.min(window.innerHeight,shell?.bottom??window.innerHeight);
+    const top=Math.min(bottom,Math.max(shell?.top??host.top,toolbarBottom??shell?.top??host.top));
+    return{top,bottom};
   }
 
   private blockTop():number{
