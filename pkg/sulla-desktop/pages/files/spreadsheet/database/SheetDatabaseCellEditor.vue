@@ -74,7 +74,7 @@ watch(() => [props.value, props.column.id], () => {
   cancelled = false;
   committedDraft = '';
   const current = props.value;
-  textDraft.value = current?.type === 'invalid' ? String(current.raw ?? '')
+  textDraft.value = current?.type === 'invalid' ? presenter.text(current, props.column)
     : current?.type === 'text' || current?.type === 'url' || current?.type === 'contact' || current?.type === 'person' ? current.text
       : current?.type === 'number' || current?.type === 'currency' ? String(current.value)
         : current?.type === 'date' ? props.column.options.withTime ? localDateTimeInput(current.iso) : current.iso.slice(0, 10)

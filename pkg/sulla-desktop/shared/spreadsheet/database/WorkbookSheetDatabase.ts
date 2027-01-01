@@ -15,6 +15,7 @@ import {
 import {
   SheetDbActivityEntryFactory, SheetDbActivityStore, SheetDbIdFactory, SheetDbSchemaStore,
 } from './SheetDbMetadataStores';
+import { SheetDbColumnTypeInferer } from './SheetDbColumnTypeInferer';
 import { SheetDbValueCodec } from './SheetDbValueCodec';
 
 interface PlannedValue { column: SheetDbColumn; col: number; cell: CellValue; typed: SheetDbCellValue }
@@ -44,6 +45,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     valueCodec = new SheetDbValueCodec(),
     idFactory = new SheetDbIdFactory(),
     activityFactory = new SheetDbActivityEntryFactory(),
+    private readonly columnTypeInferer = new SheetDbColumnTypeInferer(),
   ) {
     this.document = document;
     this.valueCodec = valueCodec;
@@ -350,7 +352,10 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const existingName = this.cellText(header[col]?.value ?? { kind: 'empty' }).trim();
       const name = existingName || `Column ${ col + 1 }`;
 
-      columns.push({ id: this.idFactory.create('col'), name, type: 'text', options: {}, ...(columns.length === 0 ? { primary: true } : {}) });
+      const primary = columns.length === 0;
+      const type = this.columnTypeInferer.infer(this.document, sheetId, headerRow, col, sheet.rowCount, primary);
+
+      columns.push({ id: this.idFactory.create('col'), name, type, options: {}, ...(primary ? { primary: true } : {}) });
       if (!existingName) edits.push(this.textEdit(sheetId, { row: headerRow, col }, name));
     }
     const rowIdCol = Math.max(sheet.colCount, lastHeader + 1);
