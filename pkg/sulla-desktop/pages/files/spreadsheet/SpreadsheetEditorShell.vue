@@ -249,7 +249,7 @@
           :actor="controller.sheetDatabaseActor"
           :revision="state.databaseRevision"
           :apply-operations="controller.applyDatabaseOperations.bind(controller)"
-          v-bind="{ onSelectionChange:captureDatabaseSelection }"
+          v-bind="{ onSelectionChange:captureDatabaseSelection, onOpenSheet:openDatabaseSheetRow }"
           @cell-edit="edit => controller.recordDatabaseCellEdit(edit)"
         />
         <component
@@ -346,7 +346,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetCodec';
 import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
@@ -832,6 +832,15 @@ function openDatabaseRow(sheetId:string, rowId:string):void {
   if (!controller.sheetDatabase?.getRow(sheetId, rowId)) return;
   openDatabaseSheetId.value = sheetId;
   openDatabaseRowId.value = rowId;
+}
+
+async function openDatabaseSheetRow(sheetId:string, rowId:string):Promise<void> {
+  if (!controller.sheetDatabase?.getRow(sheetId, rowId)) return;
+  if (state.value.activeSheetId !== sheetId) {
+    controller.activateSheet(sheetId);
+    await nextTick();
+  }
+  if (state.value.activeSheetId === sheetId) openDatabaseRow(sheetId, rowId);
 }
 
 function closeDatabaseRow():void {
