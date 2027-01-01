@@ -476,7 +476,8 @@
 
 
 /* ── Header: noir nav with backdrop blur ── */
-.theme-noir-dark header {
+/* Spreadsheet headers stay on the slate chrome tokens (Epic C mockup fidelity C-21). */
+.theme-noir-dark header:not(:is(.spreadsheet-editor-shell, .database-add-column-popover, .sheet-view-menu, .database-name-dialog-backdrop) header) {
   background: #01030a !important;
 }
 
