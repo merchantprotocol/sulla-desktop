@@ -177,7 +177,6 @@ export class MarkdownSourceMap {
       result = result.replace(/\\/g, '\\\\');
       if (tableCell) {
         result = result.replace(/\|/g, '\\|');
-        result = result.replace(/<(?=br\s*\/?\s*>)/gi, '\\<');
       }
       result = result.replace(/\*([^\s*](?:[^*]*?[^\s*])?)\*/g, '\\*$1\\*');
       result = result.replace(/_([^\s_](?:[^_]*?[^\s_])?)_/g, '\\_$1\\_');
@@ -186,6 +185,7 @@ export class MarkdownSourceMap {
       result = result.replace(/(!?)\[([^\]]+)\](?=\(|\[)/g, (_, image: string, label: string) => `${ image }\\[${ label }\\]`);
       result = result.replace(/<(?=(?:https?:\/\/|mailto:|[^ <>@]+@)[^>]*>)/gi, '\\<');
       result = result.replace(/&(?:(?:#\d+|#x[\da-f]+|[a-z][\da-z]+));/gi, match => `\\${ match }`);
+      if (tableCell) result = result.replace(/<br\s*\/?\s*>/gi, '&lt;br&gt;');
       result = result.split(/\r\n|\r|\n/).map((line) => {
         if (/^ {0,3}#{1,6}(?:\s|$)/.test(line)) return line.replace(/^ {0,3}#/, '\\#');
         if (/^ {0,3}>/.test(line)) return line.replace(/^ {0,3}>/, '\\>');

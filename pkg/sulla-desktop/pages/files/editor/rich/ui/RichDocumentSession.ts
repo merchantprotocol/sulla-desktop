@@ -322,6 +322,23 @@ export class RichDocumentSession {
     });
     if(!children.length)return false;
     const selection=view.state.selection;
+    if(normalized.includes('\n')){
+      let cellDepth=-1;
+      for(let depth=selection.$from.depth;depth>0;depth--){
+        if(this.isTableCellName(selection.$from.node(depth).type.name.toLowerCase())){cellDepth=depth;break}
+      }
+      if(cellDepth>0){
+        const cell=selection.$from.node(cellDepth),cellPosition=selection.$from.before(cellDepth),cellEnd=selection.$from.after(cellDepth);
+        const paragraph=schema.nodes.paragraph??cell.firstChild?.type;
+        const replacement=paragraph?.createAndFill(null,Fragment.fromArray(children));
+        if(replacement){
+          this.engine.markDirty(cellPosition+1,cellEnd-1);
+          view.dispatch(view.state.tr.replaceWith(cellPosition+1,cellEnd-1,replacement).scrollIntoView());
+          view.focus();
+          return true;
+        }
+      }
+    }
     this.engine.markDirty(selection.from,selection.to);
     try{
       const transaction=view.state.tr.replaceSelection(new Slice(Fragment.fromArray(children),0,0)).scrollIntoView();
@@ -804,7 +821,7 @@ export class RichDocumentSession {
         for(let index=0;index<nextRowIndex;index++)cellPosition+=table.child(index).nodeSize;
         for(let index=0;index<nextColumn;index++)cellPosition+=nextRow.child(index).nodeSize;
         const cell=nextRow.child(nextColumn);
-        const innerOffset=cell.firstChild?.isTextblock?2:1;
+        const innerOffset=cell.firstChild?.isTextblock?2+cell.firstChild.content.size:1;
         const selection=TextSelection.near(state.doc.resolve(Math.min(cellPosition+innerOffset,state.doc.content.size)),1);
         view.dispatch(state.tr.setSelection(selection).scrollIntoView());
         view.focus();

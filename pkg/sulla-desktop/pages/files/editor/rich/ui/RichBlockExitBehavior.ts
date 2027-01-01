@@ -68,7 +68,21 @@ export class RichBlockExitBehavior {
   private exitCodeAtEnd(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
     const {$from}=state.selection;
     if(!state.selection.empty||!this.isCodeBlock($from.parent)||$from.parentOffset!==$from.parent.content.size)return false;
+    if(this.isLastDocumentBlock(state))return this.canEdit();
     return this.exitCodeBlock(state,dispatch,view);
+  }
+
+  private isLastDocumentBlock(state:EditorState):boolean{
+    const $from=state.selection.$from;
+    for(let depth=$from.depth;depth>0;depth--){
+      const parent=$from.node(depth-1),currentIndex=$from.index(depth-1);
+      for(let index=currentIndex+1;index<parent.childCount;index++){
+        const sibling=parent.child(index);
+        if(depth===1&&sibling.attrs.trailingPlaceholder===true)continue;
+        return false;
+      }
+    }
+    return true;
   }
 
   private exitCodeBlock(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
