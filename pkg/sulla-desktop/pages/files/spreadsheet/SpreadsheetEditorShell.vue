@@ -327,7 +327,7 @@
         <span>{{ summary.rowCount }} of {{ summary.totalRows }} rows</span>
         <span v-for="metric in summary.metrics" :key="metric">{{ metric }}</span>
       </footer>
-    </div>
+    </section>
     <SheetDatabaseNameDialog
       :open="sheetNameDialogOpen"
       title="Rename sheet"
