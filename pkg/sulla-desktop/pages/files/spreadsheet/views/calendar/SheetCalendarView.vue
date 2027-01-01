@@ -51,7 +51,7 @@
       </section>
     </div>
     <p v-if="snapshot.undatedCount" class="sheet-calendar-note" role="note">
-      {{ snapshot.undatedCount }} {{ snapshot.undatedCount === 1 ? 'job' : 'jobs' }} without a due date {{ snapshot.undatedCount === 1 ? "isn't" : "aren't" }} shown.
+      {{ snapshot.undatedCount }} {{ snapshot.undatedCount === 1 ? 'row' : 'rows' }} without a date {{ snapshot.undatedCount === 1 ? "isn't" : "aren't" }} shown.
     </p>
   </section>
 </template>

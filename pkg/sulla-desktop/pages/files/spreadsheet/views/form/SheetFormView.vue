@@ -28,16 +28,67 @@
         </details>
       </header>
       <p v-if="visibleFields.length === 0" class="sheet-form-empty" role="status">Add visible columns to this table to create a form.</p>
-      <div v-else class="sheet-form-questions" aria-label="Questions and mapped columns">
+      <form v-else class="sheet-form-questions" aria-label="Form response" @submit.prevent="submit">
         <div v-for="column in visibleFields" :key="column.id" class="sheet-form-question">
-          <span class="sheet-form-question-icon" :class="`type-${column.type}`" aria-hidden="true">{{ fieldIcon(column) }}</span>
+          <span class="sheet-form-question-icon" :class="`type-${column.type}`" aria-hidden="true"><SheetDatabaseTypeIcon :type="column.type" :size="14" /></span>
           <div class="sheet-form-question-copy">
-            <b>{{ column.name }}</b>
-            <small>Column · {{ column.name }}</small>
+            <label :for="`sheet-form-${column.id}`">{{ column.name }}<span v-if="column.primary" aria-label="required"> *</span></label>
+            <small>{{ formController.fieldControlLabel(column) }}</small>
           </div>
-          <small class="sheet-form-question-control">{{ formController.fieldControlLabel(column) }}</small>
+          <div class="sheet-form-question-control">
+            <input
+              v-if="column.type === 'text' || column.type === 'person' || column.type === 'url' || column.type === 'contact'"
+              :id="`sheet-form-${column.id}`"
+              :type="inputType(column)"
+              :value="textValue(column.id)"
+              :placeholder="column.type === 'person' ? 'Name' : ''"
+              :aria-required="Boolean(column.primary)"
+              :aria-invalid="Boolean(errors[column.id])"
+              :aria-describedby="errors[column.id] ? `sheet-form-error-${column.id}` : undefined"
+              @input="setText(column.id, $event)"
+            />
+            <input
+              v-else-if="column.type === 'number' || column.type === 'currency'"
+              :id="`sheet-form-${column.id}`"
+              type="number"
+              step="any"
+              :value="textValue(column.id)"
+              :aria-invalid="Boolean(errors[column.id])"
+              @input="setText(column.id, $event)"
+            />
+            <input
+              v-else-if="column.type === 'date'"
+              :id="`sheet-form-${column.id}`"
+              :type="column.options.withTime ? 'datetime-local' : 'date'"
+              :value="textValue(column.id)"
+              :aria-invalid="Boolean(errors[column.id])"
+              @input="setText(column.id, $event)"
+            />
+            <select v-else-if="column.type === 'status'" :id="`sheet-form-${column.id}`" :value="textValue(column.id)" :aria-invalid="Boolean(errors[column.id])" @change="setText(column.id, $event)">
+              <option value="">Choose status…</option>
+              <option v-for="option in column.options.statusOptions || []" :key="option.id" :value="option.id">{{ option.label }}</option>
+            </select>
+            <label v-else-if="column.type === 'checkbox'" class="sheet-form-check"><input :id="`sheet-form-${column.id}`" type="checkbox" :checked="booleanValue(column.id)" @change="setBoolean(column.id, $event)" /> Yes</label>
+            <select v-else-if="column.type === 'link' && column.options.allowMultiple" :id="`sheet-form-${column.id}`" multiple :value="linkValue(column.id)" :aria-invalid="Boolean(errors[column.id])" @change="setLinks(column.id, $event)">
+              <option v-for="row in targetRows(column)" :key="row.rowId" :value="row.rowId">{{ targetLabel(column, row.rowId) }}</option>
+            </select>
+            <select v-else-if="column.type === 'link'" :id="`sheet-form-${column.id}`" :value="textValue(column.id)" :aria-invalid="Boolean(errors[column.id])" @change="setText(column.id, $event)">
+              <option value="">No linked row</option>
+              <option v-for="row in targetRows(column)" :key="row.rowId" :value="row.rowId">{{ targetLabel(column, row.rowId) }}</option>
+            </select>
+            <textarea v-else-if="column.type === 'files'" :id="`sheet-form-${column.id}`" :value="textValue(column.id)" placeholder="One Sulla Files path per line" @input="setText(column.id, $event)" />
+            <output v-else-if="column.type === 'rollup'" class="sheet-form-readonly">Calculated from linked rows</output>
+            <span v-if="column.type === 'person'" class="sheet-form-agent"><label><input v-model="agentDrafts[column.id]" type="checkbox" /> Agent</label></span>
+            <span v-if="errors[column.id]" :id="`sheet-form-error-${column.id}`" class="sheet-form-error" role="alert">{{ errors[column.id] }}</span>
+          </div>
         </div>
-      </div>
+        <p v-if="errors._form" class="sheet-form-error sheet-form-submit-error" role="alert">{{ errors._form }}</p>
+        <div v-if="submitted" class="sheet-form-success" role="status">
+          <span>Row added to the sheet.</span>
+          <button type="button" @click="addAnother">Add another</button>
+        </div>
+        <button v-else type="submit" class="sheet-form-submit">Submit</button>
+      </form>
       <div class="sheet-form-used-by">
         <span class="sheet-form-used-icon" aria-hidden="true">◎</span>
         <b>Used by</b>
@@ -55,18 +106,26 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 
-import type { SheetDbColumn } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
+import type { SheetDbColumn, SheetDbRow } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetViewComponentProps } from '../SheetViewRegistry';
+import type { SheetFormDraftValue } from '../SheetFormController';
 
+import SheetDatabaseTypeIcon from '../../database/SheetDatabaseTypeIcon.vue';
+import { SheetDatabaseCellPresenter } from '../../database/SheetDatabaseCellPresenter';
 import { SheetFormController } from '../SheetFormController';
 import { SheetViewColumnPolicy } from '../SheetViewColumnPolicy';
 
 const props = defineProps<SheetViewComponentProps>();
+const presenter = new SheetDatabaseCellPresenter();
 const columnPolicy = new SheetViewColumnPolicy();
 const formController = new SheetFormController(props.database, props.sheetId, props.applyOperations);
 const copyStatus = ref('');
+const drafts = reactive<Record<string, SheetFormDraftValue>>({});
+const agentDrafts = reactive<Record<string, boolean>>({});
+const errors = ref<Record<string, string>>({});
+const submitted = ref(false);
 const availableColumns = computed(() => {
   void props.revision;
   const hidden = new Set(props.view.hiddenColumnIds ?? []);
@@ -97,6 +156,73 @@ const pagePathParts = computed(() => (connectedPage.value?.pagePath ?? '').split
 const pageTitle = computed(() => pagePathParts.value.at(-1) || 'Connected page');
 const pageLocation = computed(() => pagePathParts.value.slice(0, -1).join(' › '));
 
+watch(availableColumns, columns => {
+  for (const column of columns) {
+    if (drafts[column.id] !== undefined) continue;
+    drafts[column.id] = column.type === 'checkbox' ? false : column.type === 'link' && column.options.allowMultiple ? [] : '';
+    agentDrafts[column.id] = false;
+  }
+}, { immediate:true });
+
+function textValue(columnId:string):string {
+  const value = drafts[columnId];
+  return typeof value === 'string' ? value : '';
+}
+
+function linkValue(columnId:string):string[] {
+  const value = drafts[columnId];
+  return Array.isArray(value) ? value : [];
+}
+
+function booleanValue(columnId:string):boolean { return drafts[columnId] === true; }
+
+function setText(columnId:string, event:Event):void { drafts[columnId] = (event.target as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement).value; }
+function setBoolean(columnId:string, event:Event):void { drafts[columnId] = (event.target as HTMLInputElement).checked; }
+function setLinks(columnId:string, event:Event):void { drafts[columnId] = Array.from((event.target as HTMLSelectElement).selectedOptions).map(option => option.value); }
+
+function inputType(column:SheetDbColumn):string {
+  if (column.type === 'url') return 'url';
+  if (column.type === 'contact' && column.options.contactKind === 'email') return 'email';
+  if (column.type === 'contact' && column.options.contactKind === 'phone') return 'tel';
+  return 'text';
+}
+
+function targetRows(column:SheetDbColumn):readonly SheetDbRow[] {
+  return column.options.linkTargetSheetId ? props.database.listRows(column.options.linkTargetSheetId) : [];
+}
+
+function targetLabel(column:SheetDbColumn, rowId:string):string {
+  const sheetId = column.options.linkTargetSheetId;
+  if (!sheetId) return rowId;
+  const table = props.database.schema().tables.find(candidate => candidate.sheetId === sheetId);
+  const primary = table?.columns.find(candidate => candidate.primary) ?? table?.columns[0];
+  const row = props.database.getRow(sheetId, rowId);
+  const value = primary && row ? row.values[primary.id] : undefined;
+  return primary && value ? presenter.text(value, primary) || `Row ${(row?.rowIndex ?? 0) + 1}` : 'Linked row';
+}
+
+function submit():void {
+  const values:Record<string, SheetFormDraftValue> = { ...drafts };
+  for (const column of visibleFields.value) {
+    if (column.type === 'person' && agentDrafts[column.id] && typeof values[column.id] === 'string' && values[column.id]) {
+      values[column.id] = `agent:${values[column.id]}`;
+    }
+  }
+  const result = formController.submit(visibleFields.value, values);
+  errors.value = { ...result.errors };
+  if (result.ok) submitted.value = true;
+}
+
+function addAnother():void {
+  formController.reset();
+  submitted.value = false;
+  errors.value = {};
+  for (const column of availableColumns.value) {
+    drafts[column.id] = column.type === 'checkbox' ? false : column.type === 'link' && column.options.allowMultiple ? [] : '';
+    agentDrafts[column.id] = false;
+  }
+}
+
 async function copyFormLink():Promise<void> {
   if (!pageReference.value) return;
   try {
@@ -106,18 +232,6 @@ async function copyFormLink():Promise<void> {
   catch {
     copyStatus.value = 'Could not copy the form link.';
   }
-}
-
-function fieldIcon(column:SheetDbColumn):string {
-  if (column.type === 'person') return '♙';
-  if (column.type === 'files') return '⌁';
-  if (column.type === 'date') return '◷';
-  if (column.type === 'status') return '●';
-  if (column.type === 'link') return '↗';
-  if (column.type === 'checkbox') return '□';
-  if (column.type === 'currency' || column.type === 'number') return '#';
-  if (column.type === 'url') return '◎';
-  return 'T';
 }
 
 function saveFieldIds(nextIds:readonly string[]):void {
@@ -168,7 +282,19 @@ function moveField(columnId:string, direction:-1 | 1):void {
 .sheet-form-question-copy{display:flex;min-width:0;flex-direction:column;gap:2px}
 .sheet-form-question-copy b,.sheet-form-used-by>b{font-size:13px;font-weight:500}
 .sheet-form-question-copy small{color:var(--text-muted,var(--text-secondary));font-size:10px}
-.sheet-form-question-control{margin-left:auto;color:var(--text-secondary);font-size:12px;text-align:right;white-space:nowrap}
+.sheet-form-question-control{display:flex;min-width:0;max-width:55%;margin-left:auto;flex:0 1 55%;flex-direction:column;align-items:stretch;gap:4px;color:var(--text-secondary);font-size:12px;text-align:right}
+.sheet-form-question-control>input,.sheet-form-question-control>select,.sheet-form-question-control>textarea{box-sizing:border-box;width:100%;min-height:30px;border:1px solid var(--border-default);border-radius:6px;padding:5px 7px;color:var(--text-primary);background:var(--bg-surface);font:inherit;font-size:12px;text-align:left}
+.sheet-form-question-control>textarea{min-height:56px;resize:vertical}
+.sheet-form-question-control>select[multiple]{min-height:62px}
+.sheet-form-question-copy label{font-size:13px;font-weight:500}
+.sheet-form-question-copy label span{color:var(--status-error)}
+.sheet-form-agent,.sheet-form-check{display:flex;align-items:center;gap:7px;color:var(--text-secondary);font-size:11px;text-align:left}
+.sheet-form-readonly{color:var(--text-secondary);font-size:12px;text-align:left}
+.sheet-form-error{color:var(--status-error);font-size:11px;text-align:left}
+.sheet-form-submit-error{margin:0}
+.sheet-form-submit,.sheet-form-success button{min-height:36px;border:0;border-radius:7px;padding:8px 14px;color:var(--text-on-accent,var(--bg-surface));background:var(--accent-primary);font-size:12px;font-weight:600;cursor:pointer}
+.sheet-form-success{display:flex;align-items:center;justify-content:space-between;gap:10px;border:1px solid var(--border-default);border-radius:8px;padding:10px 12px;color:var(--text-primary);background:var(--bg-surface-hover);font-size:12px}
+.sheet-form-success button{min-height:31px;padding:6px 10px}
 .sheet-form-used-by{display:flex;min-height:40px;align-items:center;gap:10px;border-top:1px solid var(--border-default);border-bottom:1px solid var(--border-default);padding:8px 0}
 .sheet-form-used-by small{margin-left:auto;color:var(--text-secondary);font-size:12px;text-align:right}
 .sheet-form-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:16px}

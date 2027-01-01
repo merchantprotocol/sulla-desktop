@@ -45,7 +45,7 @@
     <Teleport to="body">
       <div v-if="savedViewMenuOpen" ref="savedViewMenu" class="sheet-view-menu" :style="savedViewMenuPosition" role="menu" aria-label="Saved views">
         <p class="sheet-view-menu-heading">Saved views · {{ sheetName }}</p>
-        <button type="button" role="menuitem" :class="{ selected:!selectedView }" @click="selectSavedView('')"><span aria-hidden="true">▦</span>All jobs</button>
+        <button type="button" role="menuitem" :class="{ selected:!selectedView }" @click="selectSavedView('')"><span aria-hidden="true">▦</span>All rows</button>
         <button
           v-for="view in views"
           :key="view.id"
@@ -167,7 +167,7 @@ const views = computed(() => { void props.revision; return controller.value.view
 const selectedView = computed(() => views.value.find(view => view.id === props.activeViewId));
 const editingView = computed(() => views.value.find(view => view.id === editingViewId.value));
 const activeKind = computed(() => selectedView.value?.kind ?? 'grid');
-const activeViewName = computed(() => selectedView.value?.name ?? 'All jobs');
+const activeViewName = computed(() => selectedView.value?.name ?? 'All rows');
 const activeFilters = computed(() => selectedView.value?.filters ?? []);
 const columns = computed(() => {
   void props.revision;

@@ -36,11 +36,11 @@ export interface SheetDatabaseRowCardLinkedRecord {
   statusColumn?:SheetDbColumn;
   ownerColumn?:SheetDbColumn;
   dateColumn?:SheetDbColumn;
-  priceColumn?:SheetDbColumn;
+  amountColumn?:SheetDbColumn;
   statusValue?:SheetDbCellValue;
   ownerValue?:SheetDbCellValue;
   dateValue?:SheetDbCellValue;
-  priceValue?:SheetDbCellValue;
+  amountValue?:SheetDbCellValue;
 }
 
 export interface SheetDatabaseRowCardNeighbors {
@@ -58,38 +58,31 @@ export class SheetDatabaseRowCardPresenter {
   ) {}
 
   titleParts(row:SheetDbRow | null, columns:readonly SheetDbColumn[]):{ title:string; identifier:string } {
+    const identifierColumn = this.identifierColumn(columns);
     const primary = columns.find(column => column.primary) ?? columns[0];
-    const raw = primary && row ? this.cells.text(row.values[primary.id], primary) : '';
-    const match = raw.match(/^(\d{3,})\s+(.+)$/);
+    const titleColumn = primary?.id !== identifierColumn?.id ? primary
+      : columns.find(column => column.type === 'text' && column.id !== identifierColumn?.id);
+    const raw = titleColumn && row ? this.cells.text(row.values[titleColumn.id], titleColumn) : '';
+    const identifier = identifierColumn && row ? this.cells.text(row.values[identifierColumn.id], identifierColumn) : '';
 
-    return match ? { title:match[2] ?? raw, identifier:match[1] ?? '' }
-      : { title:raw || (row ? `Row ${row.rowIndex + 1}` : 'Row details'), identifier:'' };
+    return { title:raw || (row ? `Row ${row.rowIndex + 1}` : 'Row details'), identifier };
   }
 
   summaryColumns(columns:readonly SheetDbColumn[]):SheetDbColumn[] {
-    return columns.filter(column => column.type === 'status' || column.type === 'person'
-      || (column.type === 'date' && column.name.trim().toLowerCase() === 'due'));
+    return columns.filter(column => column.type === 'status' || column.type === 'person' || column.type === 'date');
   }
 
   fieldColumns(columns:readonly SheetDbColumn[]):SheetDbColumn[] {
+    const identifierColumn = this.identifierColumn(columns);
+    const longText = this.longTextColumn(columns);
     const visible = columns.filter(column => !column.primary && column.type !== 'files' && !this.isBacklinkColumn(column)
-      && column.name.trim().toLowerCase() !== 'notes'
-      && (column.type !== 'link' || column.name.trim().toLowerCase() === 'customer'));
-    const priority = (column:SheetDbColumn):number => {
-      const name = column.name.trim().toLowerCase();
-
-      if (column.type === 'status') return 10;
-      if (column.type === 'person') return 20;
-      if (column.type === 'link' && name === 'customer') return 30;
-      if (column.type === 'date' && name === 'due') return 40;
-      if ((column.type === 'currency' || column.type === 'number') && name.includes('price')) return 50;
-      if (column.type === 'checkbox' && name === 'done') return 60;
-      if (column.type === 'files') return 70;
-      if (column.type === 'link') return 80;
-      return 90;
+      && column.id !== identifierColumn?.id && column.id !== longText?.id);
+    const priority:Record<SheetDbColumn['type'], number> = {
+      status:10, person:20, link:30, date:40, currency:50, number:55, checkbox:60,
+      text:70, contact:80, url:85, rollup:90, files:100,
     };
 
-    return visible.map((column, index) => ({ column, index })).sort((left, right) => priority(left.column) - priority(right.column) || left.index - right.index)
+    return visible.map((column, index) => ({ column, index })).sort((left, right) => priority[left.column.type] - priority[right.column.type] || left.index - right.index)
       .map(item => item.column);
   }
 
@@ -112,13 +105,12 @@ export class SheetDatabaseRowCardPresenter {
       const targetRowId = value?.type === 'link' ? value.rowIds[0] : undefined;
       const targetRow = targetSheetId && targetRowId ? this.database.getRow(targetSheetId, targetRowId) : null;
       const targetTable = targetSheetId ? this.database.schema().tables.find(table => table.sheetId === targetSheetId) : undefined;
-      const targetColumns = this.columnPolicy.visible(targetTable?.columns ?? []);
+      const targetColumns = this.columnPolicy.visible(targetTable?.columns ?? [])
+        .filter(column => !column.primary && column.type !== 'files' && !this.isBacklinkColumn(column)).slice(0, 3);
       const sourceSheetName = this.sheetName(targetSheetId ?? '');
-      const address = targetColumns.find(item => item.name.trim().toLowerCase() === 'address');
-      const phone = targetColumns.find(item => item.name.trim().toLowerCase() === 'phone');
 
-      if (!targetRow || !address || !phone) continue;
-      for (const column of [address, phone]) {
+      if (!targetRow) continue;
+      for (const column of targetColumns) {
         output.push({
           id:`${link.id}:${targetRow.rowId}:${column.id}`,
           sourceSheetName,
@@ -161,10 +153,8 @@ export class SheetDatabaseRowCardPresenter {
     const parts = this.titleParts(row, columns);
     const statusColumn = columns.find(column => column.type === 'status');
     const ownerColumn = columns.find(column => column.type === 'person');
-    const dateColumn = columns.find(column => column.type === 'date' && column.name.trim().toLowerCase() === 'due')
-      ?? columns.find(column => column.type === 'date');
-    const priceColumn = columns.find(column => ['currency', 'number'].includes(column.type)
-      && column.name.trim().toLowerCase().includes('price'));
+    const dateColumn = columns.find(column => column.type === 'date');
+    const amountColumn = columns.find(column => column.type === 'currency' || column.type === 'number');
 
     return {
       row,
@@ -172,19 +162,21 @@ export class SheetDatabaseRowCardPresenter {
       statusColumn,
       ownerColumn,
       dateColumn,
-      priceColumn,
+      amountColumn,
       statusValue:statusColumn ? row.values[statusColumn.id] : undefined,
       ownerValue:ownerColumn ? row.values[ownerColumn.id] : undefined,
       dateValue:dateColumn ? row.values[dateColumn.id] : undefined,
-      priceValue:priceColumn ? row.values[priceColumn.id] : undefined,
+      amountValue:amountColumn ? row.values[amountColumn.id] : undefined,
     };
   }
 
-  notesColumn(columns:readonly SheetDbColumn[]):SheetDbColumn | undefined {
-    return columns.find(column => column.name.trim().toLowerCase() === 'notes');
+  longTextColumn(columns:readonly SheetDbColumn[]):SheetDbColumn | undefined {
+    const identifierColumn = this.identifierColumn(columns);
+
+    return columns.find(column => column.type === 'text' && !column.primary && column.id !== identifierColumn?.id);
   }
 
-  notesText(row:SheetDbRow | null, column:SheetDbColumn | undefined):string {
+  longText(row:SheetDbRow | null, column:SheetDbColumn | undefined):string {
     return row && column ? this.cells.text(row.values[column.id], column) : '';
   }
 
@@ -203,5 +195,9 @@ export class SheetDatabaseRowCardPresenter {
     return this.sheets.find(sheet => sheet.id === sheetId)?.name
       ?? this.database.schema().tables.find(table => table.sheetId === sheetId)?.sheetName
       ?? 'Linked sheet';
+  }
+
+  private identifierColumn(columns:readonly SheetDbColumn[]):SheetDbColumn | undefined {
+    return columns.find(column => /^(?:row\s*)?(?:id|number|key|#)$/i.test(column.name.trim()));
   }
 }

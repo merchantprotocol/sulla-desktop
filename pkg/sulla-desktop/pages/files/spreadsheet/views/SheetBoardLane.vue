@@ -27,7 +27,7 @@
       </div>
       <div :style="{ height:`${visible.after}px` }" aria-hidden="true" />
       <p v-if="rows.length === 0" class="sheet-board-lane-empty">Nothing here for this view</p>
-      <button v-if="option.id" type="button" class="sheet-board-lane-add" @click="emit('add-row', option)">＋ New job</button>
+      <button v-if="option.id" type="button" class="sheet-board-lane-add" @click="emit('add-row', option)">＋ New row</button>
     </div>
   </section>
 </template>
@@ -69,6 +69,9 @@ const totalValue = computed(() => props.rows.reduce((total, row) => {
 }, 0));
 const formattedTotal = computed(() => {
   if (!props.valueColumn || props.rows.length === 0 || totalValue.value <= 0) return '';
+  if (props.valueColumn.type === 'number') {
+    return new Intl.NumberFormat(undefined, { maximumFractionDigits:props.valueColumn.options.decimals ?? 2 }).format(totalValue.value);
+  }
   try {
     return new Intl.NumberFormat('en-US', { style:'currency', currency:props.valueColumn.options.currency || 'USD', maximumFractionDigits:0 }).format(totalValue.value);
   }
