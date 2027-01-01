@@ -7,11 +7,11 @@
 import { mount } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
 
-import { DocumentLineEndings } from './DocumentLineEndings';
-import { DocumentTextDecoder } from './DocumentTextDecoder';
-import { DocumentTextEditingPolicy } from './DocumentTextEditingPolicy';
-import { documentEditorTypeIdForPath } from './editorTypes';
-import TextEditingArea from './TextEditingArea.vue';
+import { DocumentLineEndings } from '../../../../pages/files/editor/DocumentLineEndings';
+import { DocumentTextDecoder } from '../../../../pages/files/editor/DocumentTextDecoder';
+import { DocumentTextEditingPolicy } from '../../../../pages/files/editor/DocumentTextEditingPolicy';
+import { documentEditorTypeIdForPath } from '../../../../pages/files/editor/editorTypes';
+import TextEditingArea from '../../../../pages/files/editor/TextEditingArea.vue';
 
 describe('document byte integrity', () => {
   // risk: data loss — a valid UTF-8 BOM must remain in the exact text passed back for saving.
@@ -62,6 +62,21 @@ describe('document byte integrity', () => {
     expect(wrapper.props('modelValue')).toBe(mixed);
     // HTMLTextAreaElement normalizes CRLF on its value property; the Vue source stays byte-for-byte intact.
     expect(wrapper.get('textarea').element.value).toBe(mixed.replace(/\r\n/g, '\n'));
+    wrapper.unmount();
+  });
+
+  // Story: Jonathon can edit a CRLF .txt file without silently changing its line-ending codec.
+  // Asked: 2027-01-01 · Source: PR #5111 (R2-08).
+  // Catches: TextEditingArea emitting LF after a normal edit to a CRLF source.
+  it('emits CRLF after editing a CRLF text file', async() => {
+    const wrapper = mount(TextEditingArea, { props: { modelValue: 'A\r\nB\r\n', readOnly:false } });
+    const content = wrapper.get('.cm-content').element as HTMLElement;
+    content.dispatchEvent(new KeyboardEvent('keydown', { key:'End', bubbles:true }));
+    content.dispatchEvent(new KeyboardEvent('keydown', { key:'Enter', bubbles:true }));
+    await wrapper.vm.$nextTick();
+    const emitted = wrapper.emitted('update:modelValue')?.at(-1)?.[0] as string | undefined;
+    expect(emitted).toContain('A\r\nB\r\n');
+    if (emitted) expect(emitted.match(/\r\n|\n/g)?.every(separator => separator === '\r\n')).toBe(true);
     wrapper.unmount();
   });
 
