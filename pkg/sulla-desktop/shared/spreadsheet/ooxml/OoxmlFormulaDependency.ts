@@ -15,6 +15,12 @@ interface OoxmlDefinedNameMatcher {
 
 /** Tracks the formula dependency closure used to admit session-local result edits. */
 export class OoxmlFormulaDependency {
+  /**
+   * @param volatileReferencesDepend When true, INDIRECT/OFFSET formulas count as depending on every edit. The
+   * stale-cache pass passes false: spreadsheet apps recalculate volatile formulas on open, so their caches stay.
+   */
+  constructor(private readonly volatileReferencesDepend = true) {}
+
   isDownstreamOfEdit(
     state:OoxmlDocumentState,
     targetSheet:OoxmlSheetState,
@@ -106,7 +112,7 @@ export class OoxmlFormulaDependency {
   ):boolean {
     if (this.referencesCellsAffected(formula, formulaSheet, state, affected)) return true;
     if (this.referencesTablesAffected(formula, formulaSheet, affected, tables)) return true;
-    if (/\b(?:INDIRECT|OFFSET)\s*\(/iu.test(this.withoutTextLiterals(formula))) return true;
+    if (this.volatileReferencesDepend && /\b(?:INDIRECT|OFFSET)\s*\(/iu.test(this.withoutTextLiterals(formula))) return true;
 
     const expression = this.withoutTextLiterals(formula);
     for (const name of definedNames) {
