@@ -36,6 +36,18 @@ export class SheetViewController {
     return this.database.schema().views.filter(view => view.sheetId === this.sheetId);
   }
 
+  openKind(kind:SheetDbViewKind, activeViewId = ''):SheetDbView | undefined {
+    const candidates = this.views().filter(view => view.kind === kind);
+    const existing = candidates.find(view => view.id === activeViewId)
+      ?? candidates.find(view => view.filters.length === 0)
+      ?? candidates[0];
+
+    if (existing) return existing;
+    if (kind === 'grid') return undefined;
+    const view = this.create(kind);
+    return this.save(view) ? view : undefined;
+  }
+
   create(kind:SheetDbViewKind, name?:string):SheetDbView {
     const table = this.database.schema().tables.find(candidate => candidate.sheetId === this.sheetId);
     const status = table?.columns.find(column => column.type === 'status');
@@ -64,6 +76,11 @@ export class SheetViewController {
 
   remove(viewId:string):boolean {
     return this.apply([{ op:'delete-view', viewId }]);
+  }
+
+  removeFilter(view:SheetDbView, filterIndex:number):boolean {
+    if (!Number.isInteger(filterIndex) || filterIndex < 0 || filterIndex >= view.filters.length) return false;
+    return this.save({ ...view, filters:view.filters.filter((_, index) => index !== filterIndex) });
   }
 
   private apply(operations:readonly SheetDbOperation[]):boolean {
