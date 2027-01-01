@@ -103,10 +103,13 @@ describe.skipIf(!core.built)('Sheet database column types (C1)', () => {
     let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Qty', 'Total']));
     const jobs = workbook.sheetId('Jobs');
     workbook = workbook.editOutsideSulla([
-      { op:'set-cell', sheetId:jobs, address:{ row:1, col:0 }, input:'5' },
-      { op:'set-cell', sheetId:jobs, address:{ row:1, col:1 }, input:'=A2*5' },
-      { op:'set-cell', sheetId:jobs, address:{ row:2, col:0 }, input:'199' },
-      { op:'set-cell', sheetId:jobs, address:{ row:2, col:1 }, input:'=A3*5' },
+      { op:'set-cell', sheetId:jobs, address:{ row:1, col:1 }, input:'5' },
+      { op:'set-cell', sheetId:jobs, address:{ row:1, col:2 }, input:'=B2*5' },
+      { op:'set-cell', sheetId:jobs, address:{ row:2, col:1 }, input:'199' },
+      { op:'set-cell', sheetId:jobs, address:{ row:2, col:2 }, input:'=B3*5' },
+      // Seed the cached formula values in the same import batch as the formulas.
+      { op:'set-cell-result', sheetId:jobs, address:{ row:1, col:2 }, value:{ kind:'number', value:25 } },
+      { op:'set-cell-result', sheetId:jobs, address:{ row:2, col:2 }, value:{ kind:'number', value:995 } },
     ]);
     workbook.applyOk([{ op:'make-table', sheetId:jobs }]);
     workbook = workbook.reopen();
@@ -124,7 +127,7 @@ describe.skipIf(!core.built)('Sheet database column types (C1)', () => {
   // Asked: 2027-01-01 · Source: PR #5119 review-fix addendum.
   // Catches: an empty formula cache forcing a mixed formula column to text instead of letting the numeric cache decide.
   it('infers Number from a cached numeric formula even when another formula is uncached', () => {
-    let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Job', 'Total']));
+    let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Total']));
     const jobs = workbook.sheetId('Jobs');
     workbook = workbook.editOutsideSulla([
       { op:'set-cell', sheetId:jobs, address:{ row:1, col:0 }, input:'First' },
@@ -142,7 +145,7 @@ describe.skipIf(!core.built)('Sheet database column types (C1)', () => {
   // Asked: 2027-01-01 · Source: PR #5116 (R2-12).
   // Catches: a later totals block being rediscovered as rows or changing inferred column types.
   it('stops Use column types at the first fully blank row', () => {
-    let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Job', 'Amount']));
+    let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Amount']));
     const jobs = workbook.sheetId('Jobs');
     workbook = workbook.editOutsideSulla([
       { op:'set-cell', sheetId:jobs, address:{ row:1, col:0 }, input:'Job 1' },
@@ -265,7 +268,7 @@ it('lists a grid-typed record directly under the last record after reopen', () =
 // Asked: 2027-01-01 · Source: round-two review regression (R2-12).
 // Catches: addRow appending after a blank gap or later reopening rediscovering the totals block.
 it('inserts a new record before a blank-gap totals footer and keeps the footer out of records', () => {
-  let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Job', 'Amount']));
+  let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Amount']));
   const jobs = workbook.sheetId('Jobs');
   workbook = workbook.editOutsideSulla([
     { op:'set-cell', sheetId:jobs, address:{ row:1, col:0 }, input:'First' },
@@ -284,5 +287,8 @@ it('inserts a new record before a blank-gap totals footer and keeps the footer o
     { type:'text', text:'First' }, { type:'text', text:'Second' }, { type:'text', text:'Inserted' },
   ]);
   expect(workbook.columnTexts('Jobs', 'Job')).toContain('TOTALS');
-  expect(workbook.rows('Jobs').some(row => workbook.value('Jobs', row.rowId, 'Job')?.text === 'TOTALS')).toBe(false);
+  expect(workbook.rows('Jobs').some(row => {
+    const job = workbook.value('Jobs', row.rowId, 'Job');
+    return job?.type === 'text' && job.text === 'TOTALS';
+  })).toBe(false);
 });
