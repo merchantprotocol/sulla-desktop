@@ -42,9 +42,9 @@ describe('RichBlockHandleHoverController', () => {
     const scheduled: Array<() => void> = [];
     const cancelHide = vi.fn();
     const onTop = vi.fn();
-    const controller = new RichBlockHandleHoverController(onTop, (callback: () => void) => {
+    const controller = new RichBlockHandleHoverController(onTop, (callback: () => void, _delayMs: number): ReturnType<typeof setTimeout> => {
       scheduled.push(callback);
-      return scheduled.length;
+      return scheduled.length as unknown as ReturnType<typeof setTimeout>;
     }, cancelHide);
     const editor = new FakeElement();
     const canvas = new FakeElement();
@@ -68,9 +68,9 @@ describe('RichBlockHandleHoverController', () => {
     installDomTypes();
     const scheduled: Array<() => void> = [];
     const onTop = vi.fn();
-    const controller = new RichBlockHandleHoverController(onTop, (callback: () => void) => {
+    const controller = new RichBlockHandleHoverController(onTop, (callback: () => void, _delayMs: number): ReturnType<typeof setTimeout> => {
       scheduled.push(callback);
-      return scheduled.length;
+      return scheduled.length as unknown as ReturnType<typeof setTimeout>;
     });
     controller.setMenuOpen(true, 42);
     controller.pointerLeftHandle();
@@ -90,9 +90,9 @@ describe('RichBlockHandleHoverController', () => {
     installDomTypes();
     const scheduled: Array<() => void> = [];
     const onTop = vi.fn();
-    const controller = new RichBlockHandleHoverController(onTop, (callback: () => void) => {
+    const controller = new RichBlockHandleHoverController(onTop, (callback: () => void, _delayMs: number): ReturnType<typeof setTimeout> => {
       scheduled.push(callback);
-      return scheduled.length;
+      return scheduled.length as unknown as ReturnType<typeof setTimeout>;
     });
     const document = new FakeDocument();
     const canvas = new FakeElement();
