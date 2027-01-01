@@ -37,6 +37,8 @@ export class SheetDbColumnTypeInferer {
     const value = cell.value;
 
     if (cell.formula !== undefined) {
+      // An uncached or erroring formula result says nothing about the column's type; a cached string result is text.
+      if (value.kind === 'empty' || value.kind === 'error') return undefined;
       if (value.kind !== 'number') return 'text';
       return this.isDateFormat(cell.style?.numberFormat) ? 'date' : 'number';
     }
