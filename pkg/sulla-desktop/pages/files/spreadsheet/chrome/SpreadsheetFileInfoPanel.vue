@@ -9,24 +9,24 @@
     <header class="spreadsheet-file-info-header">
       <div>
         <span class="spreadsheet-file-info-kicker">FILE INFO</span>
-        <h2>Still a normal Excel file</h2>
+        <h2>Still a normal {{ fileKind }}</h2>
       </div>
       <button type="button" class="spreadsheet-file-info-close" aria-label="Close file info" @click="emit('close')">×</button>
     </header>
 
     <div class="spreadsheet-file-info-body">
       <div class="spreadsheet-file-info-file">
-        <span class="spreadsheet-file-info-extension">XLSX</span>
-        <div><strong>{{ fileName }}</strong><small>{{ sheetNames.length }} sheets · version {{ versionLabel }}</small></div>
+        <span class="spreadsheet-file-info-extension">{{ fileExtension }}</span>
+        <div><strong>{{ fileName }}</strong><small>{{ sheetCountLabel }} · version {{ versionLabel }}</small></div>
       </div>
 
       <div class="spreadsheet-file-info-checks">
-        <div><span aria-hidden="true">✓</span><p>Opens in Excel, Numbers and Google Sheets<small>{{ sheetNames.join(' · ') }}</small></p></div>
-        <div><span aria-hidden="true">✓</span><p>It’s your file, in your Files<small>No hidden database. Copy it, email it, back it up.</small></p></div>
+        <div><span aria-hidden="true">✓</span><p>Opens in spreadsheet apps<small>{{ sheetNames.join(' · ') }}</small></p></div>
+        <div><span aria-hidden="true">✓</span><p>Your original stays in Files<small>Plain copies include visible sheets only; hidden database metadata is excluded.</small></p></div>
         <div><span aria-hidden="true">✓</span><p>Every save is a version you can restore<small>Including changes made by Sulla and connected pages.</small></p></div>
       </div>
 
-      <h3>What someone in Excel sees</h3>
+      <h3>What someone in a spreadsheet app sees</h3>
       <div v-if="preview.columns.length" class="spreadsheet-file-preview-scroll">
         <table class="spreadsheet-file-preview">
           <thead><tr><th /> <th v-for="(column, index) in preview.columns" :key="`${column}-${index}`">{{ columnLetter(index) }}</th></tr></thead>
@@ -44,7 +44,7 @@
     </div>
 
     <footer class="spreadsheet-file-info-footer">
-      <button type="button" @click="emit('open-excel')"><span aria-hidden="true">↗</span> Open in Excel</button>
+      <button type="button" @click="emit('open-file')"><span aria-hidden="true">↗</span> Open in app</button>
       <button type="button" @click="emit('download-plain-copy')"><span aria-hidden="true">↓</span> Download plain copy</button>
     </footer>
   </section>
@@ -55,13 +55,16 @@ import type { SpreadsheetFilePreview } from './SpreadsheetFileInfoPresenter';
 
 defineProps<{
   fileName:string;
+  fileKind:string;
+  fileExtension:string;
   versionLabel:string;
   sheetNames:readonly string[];
+  sheetCountLabel:string;
   preview:SpreadsheetFilePreview;
 }>();
 const emit = defineEmits<{
   close:[];
-  'open-excel':[];
+  'open-file':[];
   'download-plain-copy':[];
 }>();
 

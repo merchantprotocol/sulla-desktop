@@ -6,14 +6,6 @@
 import type { CellValue } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SheetDatabase, SheetDbCellValue, SheetDbColumn, SheetDbRow } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
-/** Payload emitted by SheetDatabaseGridPanel when a typed cell becomes selected. */
-export interface SheetDatabaseCellSelection {
-  address:string;
-  displayValue:string;
-  columnName:string;
-  typeHint:string;
-}
-
 /** Formats a typed database cell for compact grid and row-card display. */
 export class SheetDatabaseCellPresenter {
   isAgent(value:SheetDbCellValue | undefined):boolean {
@@ -29,10 +21,16 @@ export class SheetDatabaseCellPresenter {
     return value.text.replace(/^agent:/i, '').trim().split(/\s+/).filter(Boolean)[0] ?? '';
   }
 
-  primaryText(value:SheetDbCellValue | undefined, column:SheetDbColumn):{ id:string; title:string } | undefined {
+  primaryText(
+    value:SheetDbCellValue | undefined,
+    column:SheetDbColumn,
+    row?:SheetDbRow,
+    columns:readonly SheetDbColumn[] = [],
+  ):{ id:string; title:string } | undefined {
     if (!column.primary || value?.type !== 'text') return undefined;
-    const match = /^(\d{4})\s+(.+)$/.exec(value.text.trim());
-    return match ? { id:match[1] ?? '', title:match[2] ?? '' } : undefined;
+    const idColumn = columns.find(candidate => this.isIdColumn(candidate));
+    const id = idColumn && row ? this.idValue(row.values[idColumn.id]) : '';
+    return id ? { id, title:idColumn?.id === column.id ? '' : value.text } : undefined;
   }
 
   isOverdue(value:SheetDbCellValue | undefined, row:SheetDbRow | undefined, columns:readonly SheetDbColumn[]):boolean {
@@ -57,20 +55,20 @@ export class SheetDatabaseCellPresenter {
     }
     const hints:Readonly<Record<string, string>> = {
       text:'Text · Names, notes, anything', number:'Number · Counts, hours, measurements',
-      person:'Person or agent · Someone from Crew, or Sulla', date:'Date · Due dates; shows on Calendar and Timeline',
+      person:'Person or agent · A person or agent from your workspace', date:'Date · Due dates; shows on Calendar and Timeline',
       rollup:'Rollup · Sum or count from linked rows', files:'Files · Photos and PDFs from your Files',
       checkbox:'Checkbox · Yes or no', url:'Web link · A URL', contact:'Phone or email · Tap to call or write',
     };
     return hints[column.type] ?? column.type;
   }
 
-  selection(address:string, column:SheetDbColumn, value:SheetDbCellValue | undefined, database:SheetDatabase):SheetDatabaseCellSelection {
-    return {
-      address,
-      displayValue:this.displayValue(value, column, database),
-      columnName:column.name,
-      typeHint:this.typeHint(column, database),
-    };
+  private isIdColumn(column:SheetDbColumn):boolean {
+    return ['id', 'number', 'key', '#'].includes(column.name.trim().toLocaleLowerCase('en-US'));
+  }
+
+  private idValue(value:SheetDbCellValue | undefined):string {
+    if (value?.type === 'text') return value.text.trim();
+    return value?.type === 'number' ? String(value.value) : '';
   }
 
   displayValue(value:SheetDbCellValue | undefined, column:SheetDbColumn, database?:SheetDatabase):string {

@@ -16,9 +16,9 @@
   --primary-btn-hover-bg: #245f78;
   --primary-btn-text: #ffffff;
   /* Shared Noir component tokens */
-  --nx-paper: #101729;
-  --nx-surface: #101729;
-  --nx-glass: rgba(32, 41, 58, 0.78);
+  --nx-paper: #01030a;
+  --nx-surface: #070d1a;
+  --nx-glass: rgba(7, 13, 26, 0.75);
   --nx-ink: #f3f5f8;
   --nx-read-1: #f3f5f8;
   --nx-read-2: #dee4ec;
@@ -30,7 +30,7 @@
   --nx-accent: var(--accent-primary);
   --nx-accent-2: var(--accent-primary-hover);
   --nx-glow: color-mix(in srgb, var(--accent-primary) 40%, transparent);
-  --nx-indicator-bg: #181f31;
+  --nx-indicator-bg: #070d1a;
   --nx-indicator-edge: color-mix(in srgb, var(--accent-primary) 45%, transparent);
   --nx-shadow-lg: 0 12px 48px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.04);
   --nx-success: #3fb950;
@@ -49,19 +49,19 @@
   --spring: linear(0, .0258, .09, .1763, .2732, .3724, .4683, .5573, .6376, .7082, .7689, .8202, .8628, .8976, .9256, .9476, .9648, .9778, .9875, .9945, .9994, 1.0026, 1.0047, 1.0058, 1.0062, 1.0062, 1.0059, 1.0055, 1.0049, 1.0043, 1.0036, 1.0031, 1.0025, 1.002, 1.0016, 1.0013, 1) .58s;
 
   /* Backgrounds — noir terminal palette (design guide gray ramp) */
-  --body-bg: #101729;            /* Slate canvas approved for the Files spreadsheet shell. */
-  --bg-page: #101729;            /* Level 0 — page and editor canvas */
-  --bg-surface: #101729;         /* Level 100 — cards, panels, sidebar */
-  --bg-surface-alt: #0d1425;     /* Level 200 — nested panels and inset surfaces */
+  --body-bg: #01030a;            /* Override legacy token so body/wrapper match */
+  --bg-page: #01030a;            /* Level 0 — deepest page background */
+  --bg-surface: #070d1a;         /* Level 100 — cards, panels, sidebar */
+  --bg-surface-alt: #03060c;     /* Level 200 — nested panels, terminal bars */
   /* Chat header, browser toolbar and active tab share this; lighter than the titlebar and rail. */
   --bg-chrome-active: var(--bg-surface);
-  --bg-chrome: #20293a;          /* Slate file bar and app chrome from the approved sheet mockup. */
-  --bg-surface-hover: #181f31;   /* Raised surfaces and database lanes. */
-  --bg-elevated: #181f31;        /* Menus and popovers use the lane slate. */
-  --bg-header: rgba(32, 41, 58, 0.94);
-  --bg-input: #0d1425;           /* Recessed inputs, inset feel */
+  --bg-chrome: #111a2b;          /* header, traffic-light corner and icon rail; must contrast with --bg-surface (active tab) */
+  --bg-surface-hover: #070d1a;   /* Level 300 — hover, active, elevated */
+  --bg-elevated: #070d1a;        /* Level 300 — modals, dropdowns, popovers */
+  --bg-header: rgba(1, 3, 10, 0.85);
+  --bg-input: #01030a;           /* Level 0 — recessed inputs, inset feel */
   --bg-overlay: rgba(0, 0, 0, 0.7);
-  --bg-editor-canvas: #101729;   /* Slate canvas shared by Files editor chrome and sidebar. */
+  --bg-editor-canvas: #0f172a;   /* Slate canvas shared by Files editor chrome and sidebar. */
 
   /* Text — design guide gray ramp hierarchy */
   --text-primary: #f3f5f8;       /* Level 900 — headings, key values */
@@ -81,7 +81,7 @@
   --border-subtle: rgba(168, 192, 220, 0.08);
 
   /* Semantic Backgrounds */
-  --bg-primary: #101729;
+  --bg-primary: #01030a;
   --bg-hover: rgba(255, 255, 255, 0.08);
   --bg-active: rgba(255, 255, 255, 0.12);
   --bg-success: rgba(63, 185, 80, 0.18);
@@ -125,7 +125,7 @@
   --ring-color: color-mix(in srgb, var(--accent-primary) 50%, transparent);
 
   /* Editor */
-  --editor-bg: #101729;
+  --editor-bg: #01030a;
   --editor-border: rgba(168, 192, 220, 0.08);
   --editor-btn-color: #a9b3c1;
   --editor-btn-hover: rgba(255, 255, 255, 0.10);
@@ -168,14 +168,14 @@
   --scrollbar-thumb-dropdown: rgba(168, 192, 220, 0.08);
 
   /* Header */
-  --header-bg: #20293a;
+  --header-bg: #01030a;
   --header-border: rgba(168, 192, 220, 0.08);
   --header-btn-bg: #070d1a;
   --header-btn-text: #f3f5f8;
   --header-border-size: 1px;
 
   /* Footer */
-  --footer-bg: #101729;
+  --footer-bg: #01030a;
   --footer-border: rgba(168, 192, 220, 0.08);
 
   /* Nav */

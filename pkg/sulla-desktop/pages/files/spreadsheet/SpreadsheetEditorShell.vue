@@ -12,9 +12,9 @@
       </button>
       <div class="spreadsheet-editor-breadcrumbs">
         <strong class="spreadsheet-editor-file-name" :title="breadcrumbFileName">{{ breadcrumbFileName }}</strong>
-        <span class="spreadsheet-file-type-chip" title="This is a normal Excel workbook">
+        <span class="spreadsheet-file-type-chip" :title="`This is a normal ${fileDescription.kindLabel}`">
           <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3 1.75h6l4 4v8.5H3zM9 1.75v4h4M5.5 9h5M5.5 11.5h5" /></svg>
-          Excel file · {{ visibleSheets.length }} sheets
+          {{ fileDescription.kindLabel }} · {{ sheetCountLabel }}
         </span>
       </div>
       <span class="spreadsheet-header-spacer" />
@@ -194,7 +194,7 @@
     <section class="spreadsheet-editor-content">
       <div class="spreadsheet-editor-workarea">
         <div class="spreadsheet-grid-workspace">
-          <div class="spreadsheet-grid-frame" :class="{ 'spreadsheet-database-mode':databaseTableActive }" @wheel.capture="onGridWheel" @click.capture="selectDatabaseCell">
+          <div class="spreadsheet-grid-frame" :class="{ 'spreadsheet-database-mode':databaseTableActive }" @wheel.capture="onGridWheel">
             <div ref="gridRoot" class="spreadsheet-grid" />
             <SpreadsheetFilterHeaderOverlay
               v-if="!databaseTableActive"
@@ -245,11 +245,13 @@
           v-if="!activeDatabaseView || activeDatabaseView.kind === 'grid'"
           :database="databaseForGridView!"
           :sheet-id="state.activeSheetId"
+          :collection-id="props.documentFile.collectionId"
           :sheets="state.sheets"
           :actor="controller.sheetDatabaseActor"
           :revision="state.databaseRevision"
           :apply-operations="controller.applyDatabaseOperations.bind(controller)"
-          v-bind="{ onSelectionChange:captureDatabaseSelection, onOpenSheet:openDatabaseSheetRow }"
+          @selection-change="captureDatabaseSelection"
+          @open-sheet="openDatabaseSheetRow"
           @cell-edit="edit => controller.recordDatabaseCellEdit(edit)"
         />
         <component
@@ -271,6 +273,7 @@
           :database="databaseForGridView!"
           :sheet-id="openDatabaseSheetId"
           :row-id="openDatabaseRowId"
+          :collection-id="props.documentFile.collectionId"
           :sheets="state.sheets"
           :actor="controller.sheetDatabaseActor"
           :revision="state.databaseRevision"
@@ -298,11 +301,14 @@
           <SpreadsheetFileInfoPanel
             v-else-if="activeDock === 'info'"
             :file-name="breadcrumbFileName"
+            :file-kind="fileDescription.kindLabel"
+            :file-extension="fileDescription.extensionLabel"
             :version-label="fileVersionLabel"
             :sheet-names="visibleSheets.map(sheet => sheet.name)"
+            :sheet-count-label="sheetCountLabel"
             :preview="filePreview"
             @close="closeDock"
-            @open-excel="openInExcel"
+            @open-file="openInDefaultApp"
             @download-plain-copy="downloadPlainCopy"
           />
         </aside>
@@ -517,6 +523,8 @@ const fallbackName = computed(() => props.documentFile.path.split('/').at(-1) ||
 const breadcrumbPath = computed(() => props.documentFile.path.split('/').slice(0, -1).filter(Boolean).join(' / '));
 const parentFolderName = computed(() => breadcrumbPath.value.split('/').filter(Boolean).at(-1) ?? '');
 const breadcrumbFileName = computed(() => state.value.fileName || fallbackName.value);
+const fileDescription = computed(() => fileInfoPresenter.describeFile(breadcrumbFileName.value));
+const sheetCountLabel = computed(() => fileInfoPresenter.sheetCountLabel(visibleSheets.value.length));
 const actorName = computed(() => controller.sheetDatabaseActor.name || 'You');
 const actorInitial = computed(() => actorName.value.trim().charAt(0).toLocaleUpperCase('en-US') || 'Y');
 const databaseTableActive = computed(() => {
@@ -532,23 +540,8 @@ function sheetRowCount(sheetId:string):number {
   return database?.isTable(sheetId) ? database.countRows(sheetId) : state.value.sheets.find(sheet => sheet.id === sheetId)?.rowCount ?? 0;
 }
 
-function captureDatabaseSelection(selection:SpreadsheetDatabaseSelection | null):void {
+function captureDatabaseSelection(selection:SpreadsheetDatabaseSelection):void {
   controller.setDatabaseSelection(selection);
-}
-
-function selectDatabaseCell(event:MouseEvent):void {
-  if (!databaseGridViewActive.value || !(event.target instanceof Element)) return;
-  const cell = event.target.closest<HTMLTableCellElement>('.database-table td.database-cell');
-  const rowElement = cell?.parentElement;
-  const bodyRows = cell?.closest('tbody')?.rows;
-  const rowIndex = bodyRows && rowElement ? Array.from(bodyRows).indexOf(rowElement as HTMLTableRowElement) : -1;
-  const columnIndex = cell ? cell.cellIndex - 1 : -1;
-  const database = databaseForGridView.value;
-  const table = database?.schema().tables.find(candidate => candidate.sheetId === state.value.activeSheetId);
-  const row = rowIndex >= 0 ? database?.listRows(state.value.activeSheetId)[rowIndex] : undefined;
-  const column = table?.columns[columnIndex];
-
-  if (row && column) controller.setDatabaseSelection(selectionPresenter.present(row, column));
 }
 
 function toggleDock(dock:'sites' | 'info'):void {
@@ -619,7 +612,7 @@ async function restorePreviousVersion():Promise<void> {
   }
 }
 
-async function openInExcel():Promise<void> {
+async function openInDefaultApp():Promise<void> {
   try {
     const open = filesDataSource.openFileWithDefaultApp ?? filesDataSource.openFile;
     await open.call(filesDataSource, props.documentFile.fileId, state.value.save.versionId || undefined);
@@ -631,11 +624,17 @@ async function openInExcel():Promise<void> {
 
 async function downloadPlainCopy():Promise<void> {
   try {
-    const downloaded = await filesDataSource.downloadFile(props.documentFile.fileId, breadcrumbFileName.value, state.value.save.versionId || undefined);
-    if (!downloaded) showToast('The workbook download was canceled.');
+    const plainCopy = controller.createPlainCopy();
+    const download = document.createElement('a');
+    download.href = URL.createObjectURL(new Blob([plainCopy.bytes], { type:plainCopy.mimeType }));
+    download.download = plainCopy.fileName;
+    download.click();
+    const objectUrl = download.href;
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+    showToast('Downloaded a plain copy with only visible sheets.');
   }
   catch (error) {
-    showToast(error instanceof Error ? error.message : 'Could not download the workbook.');
+    showToast(error instanceof Error ? error.message : 'Could not create the plain spreadsheet copy.');
   }
 }
 
@@ -1035,6 +1034,28 @@ function onGridWheel(event:WheelEvent):void {
 </script>
 
 <style scoped>
+/* Approved slate palette (C-21): only in the Noir dark theme, and only inside this editor. */
+:global(.theme-noir-dark .spreadsheet-editor-shell) {
+  --nx-paper: #101729;
+  --nx-surface: #101729;
+  --nx-glass: rgba(32, 41, 58, 0.78);
+  --nx-indicator-bg: #181f31;
+  --body-bg: #101729;
+  --bg-page: #101729;
+  --bg-surface: #101729;
+  --bg-surface-alt: #0d1425;
+  --bg-chrome: #20293a;
+  --bg-surface-hover: #181f31;
+  --bg-elevated: #181f31;
+  --bg-header: rgba(32, 41, 58, 0.94);
+  --bg-input: #0d1425;
+  --bg-editor-canvas: #101729;
+  --bg-primary: #101729;
+  --editor-bg: #101729;
+  --header-bg: #20293a;
+  --footer-bg: #101729;
+}
+
 .spreadsheet-editor-shell {
   display: flex;
   height: 100%;

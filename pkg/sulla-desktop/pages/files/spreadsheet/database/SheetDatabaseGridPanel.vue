@@ -59,7 +59,7 @@
                 @cancel="cancelCell"
               />
               <button v-else type="button" class="database-cell-hit-area" :aria-disabled="column.readOnly" @click.capture="selectCell(row, column)" @click="editCell(row.rowId, column.id)">
-                <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row.values[column.id]" :row="row" :columns="columns" @open-row="openCellRow(row, column, $event)" />
+                <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row.values[column.id]" :row="row" :columns="columns" @open-row="(sheetId, rowId) => openCellRow(row, column, sheetId, rowId)" />
               </button>
             </td>
             <td class="database-add-cell" />
@@ -165,6 +165,7 @@
       :database="database"
       :sheet-id="openedSheetId"
       :row-id="openedRowId"
+      :collection-id="collectionId"
       :sheets="sheets"
       :actor="actor"
       :revision="revision"
@@ -184,8 +185,8 @@ import SheetDatabaseRowCard from './SheetDatabaseRowCard.vue';
 import SheetDatabaseTypeIcon from './SheetDatabaseTypeIcon.vue';
 import type { SheetDatabaseCellEdit } from './SheetDatabaseCellEditHistory';
 import { SheetDatabaseCellPresenter } from './SheetDatabaseCellPresenter';
-import type { SheetDatabaseCellSelection } from './SheetDatabaseCellPresenter';
 import { SheetDatabaseUiController } from './SheetDatabaseUiController';
+import { SpreadsheetDatabaseSelectionPresenter } from '../chrome/SpreadsheetDatabaseSelectionPresenter';
 
 import type {
   SheetDatabase,
@@ -199,10 +200,12 @@ import type {
   SheetDbStatusOption,
 } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { SpreadsheetDatabaseSelection } from '../SpreadsheetEditorController';
 
 const props = defineProps<{
   database:SheetDatabase;
   sheetId:string;
+  collectionId?:string;
   sheets:readonly SheetSummary[];
   actor:SheetDbActor;
   revision:number;
@@ -210,14 +213,14 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   'cell-edit':[edit:SheetDatabaseCellEdit];
-  'selection-change':[selection:SheetDatabaseCellSelection];
+  'selection-change':[selection:SpreadsheetDatabaseSelection];
   'open-sheet':[sheetId:string, rowId:string];
 }>();
 const columnTypes:readonly { type:SheetDbColumnType; label:string; hint:string }[] = [
   { type:'text', label:'Text', hint:'Names, notes, anything' }, { type:'number', label:'Number', hint:'Counts, hours, measurements' },
-  { type:'currency', label:'Currency', hint:'Prices and totals, in USD' }, { type:'status', label:'Status', hint:'Coloured options, like Quoted or Done' },
-  { type:'person', label:'Person or agent', hint:'Someone from Crew, or Sulla' }, { type:'date', label:'Date', hint:'Due dates; shows on Calendar and Timeline' },
-  { type:'link', label:'Link to another sheet', hint:'Point at a row in Customers or Crew' }, { type:'rollup', label:'Rollup', hint:'Sum or count from linked rows' },
+  { type:'currency', label:'Currency', hint:'Prices and totals, in USD' }, { type:'status', label:'Status', hint:'Colour-coded choices defined for this column' },
+  { type:'person', label:'Person or agent', hint:'A person or agent from your workspace' }, { type:'date', label:'Date', hint:'Due dates; shows on Calendar and Timeline' },
+  { type:'link', label:'Link to another sheet', hint:'Point at a row in another sheet' }, { type:'rollup', label:'Rollup', hint:'Sum or count from linked rows' },
   { type:'files', label:'Files', hint:'Photos and PDFs from your Files' }, { type:'checkbox', label:'Checkbox', hint:'Yes or no' },
   { type:'url', label:'Web link', hint:'A URL' }, { type:'contact', label:'Phone or email', hint:'Tap to call or write' },
 ];
@@ -226,7 +229,7 @@ const currencyCodes = ['USD', 'CAD', 'EUR', 'GBP', 'AUD', 'NZD', 'JPY'];
 const showAddColumn = ref(false);
 const menuColumnId = ref('');
 const newColumnName = ref('');
-const newColumnType = ref<SheetDbColumnType>('link');
+const newColumnType = ref<SheetDbColumnType>('text');
 const linkTargetSheetId = ref('');
 const allowMultiple = ref(true);
 const currency = ref('USD');
@@ -255,12 +258,13 @@ const ui = computed(() => {
 const table = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === props.sheetId); });
 const columns = computed(() => ui.value.columns());
 const presenter = new SheetDatabaseCellPresenter();
+const selectionPresenter = new SpreadsheetDatabaseSelectionPresenter();
 const displayColumns = computed(() => new Map(columns.value.map(column => [column.id, presenter.displayColumn(props.database, column)] as const)));
 const rows = computed(() => ui.value.rows());
 const targetSheets = computed(() => props.sheets.filter(sheet => sheet.id !== props.sheetId && !sheet.readOnly && !sheet.name.startsWith('_sulla_')));
 const currentSheetName = computed(() => props.sheets.find(sheet => sheet.id === props.sheetId)?.name ?? 'this sheet');
 const selectedTargetName = computed(() => targetSheets.value.find(sheet => sheet.id === linkTargetSheetId.value)?.name ?? 'the selected sheet');
-const linkPrompt = computed(() => currentSheetName.value === 'Jobs' ? 'Link each job to a row in' : 'Link each row to a row in');
+const linkPrompt = 'Link each row to a row in';
 const linkColumns = computed(() => columns.value.filter(column => column.type === 'link'));
 const rollupTargetColumns = computed(() => {
   const link = linkColumns.value.find(column => column.id === rollupLinkColumnId.value);
@@ -279,21 +283,9 @@ function isEditing(rowId:string, columnId:string):boolean { return activeEdit.va
 function isSelectedCell(rowId:string, columnId:string):boolean { return selectedCell.value?.rowId === rowId && selectedCell.value.columnId === columnId; }
 function selectCell(row:SheetDbRow, column:SheetDbColumn):void {
   selectedCell.value = { rowId:row.rowId, columnId:column.id };
-  const columnIndex = columns.value.findIndex(candidate => candidate.id === column.id);
-  const address = `${columnAddress(columnIndex + 1)}${row.rowIndex + 1}`;
-  emit('selection-change', presenter.selection(address, column, row.values[column.id], props.database));
+  emit('selection-change', selectionPresenter.present(row, column));
 }
-function columnAddress(index:number):string {
-  let remainder = index;
-  let address = '';
-  while (remainder > 0) {
-    const digit = (remainder - 1) % 26;
-    address = String.fromCharCode(65 + digit) + address;
-    remainder = Math.floor((remainder - 1) / 26);
-  }
-  return address;
-}
-function openCellRow(row:SheetDbRow, column:SheetDbColumn, [sheetId, rowId]:[string,string]):void {
+function openCellRow(row:SheetDbRow, column:SheetDbColumn, sheetId:string, rowId:string):void {
   selectCell(row, column);
   openRow(sheetId, rowId);
 }
@@ -325,8 +317,8 @@ function openAddColumnFromClick(event:Event):void {
 function openAddColumn(anchor:HTMLElement):void {
   configColumn.value = undefined;
   addColumnAnchor.value = anchor;
-  newColumnName.value = 'Site contact';
-  newColumnType.value = 'link';
+  newColumnName.value = '';
+  newColumnType.value = 'text';
   linkTargetSheetId.value = targetSheets.value[0]?.id ?? '';
   allowMultiple.value = true;
   showAddColumn.value = true;
