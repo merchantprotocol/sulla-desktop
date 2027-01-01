@@ -70,17 +70,23 @@ it('R2-14 trims all trailing code newlines when leaving the block', () => {
 // Story: Jonathon can type a fenced-code language shortcut and preserve its language on save/reopen.
 // Asked: 2027-01-01 · Source: PR #5111 (R2-15).
 // Catches: conversion on the third backtick, lost fenceInfo, or an extra blank block.
-it('R2-15 waits for space, creates a language-aware fenced code block, and round-trips it', () => {
+it('R2-15 waits for Enter after a language shortcut and round-trips the code block', () => {
   const instance = editor('');
   instance.type('```js');
   expect(instance.topLevel()[0].type.name).toBe('paragraph');
-  instance.type(' ');
   instance.press('Enter');
-  expect(instance.topLevel().filter((node: ProseMirrorNode) => node.attrs.trailingPlaceholder !== true)).toHaveLength(1);
-  expect(instance.topLevel()[0].type.name).toBe('codeBlock');
-  expect(instance.topLevel()[0].attrs.fenceInfo).toBe('js');
-  expect(instance.saved).toContain('```js');
+  const blocks = instance.topLevel().filter((node: ProseMirrorNode) => node.attrs.trailingPlaceholder !== true);
+  expect(blocks).toHaveLength(1);
+  expect(blocks[0].type.name).toBe('codeBlock');
+  expect(blocks[0].attrs.fenceInfo).toBe('js');
+  expect(blocks[0].textContent).toBe('');
+  expect(instance.saved).toMatch(/^``` ?js\n```/);
   expect(reopened(instance.saved).topLevel()[0].attrs.fenceInfo).toBe('js');
+
+  const bare = editor('');
+  bare.type('```');
+  bare.type(' ');
+  expect(bare.topLevel()[0].type.name).toBe('codeBlock');
 });
 
 // Story: Jonathon can press Enter in a table cell to move to the same column in the next row without changing shape.
@@ -90,7 +96,7 @@ it('R2-01 Enter moves down one table row and typing changes only that cell', () 
   const instance = editor('| A | B |\n| --- | --- |\n| Paper | 1 |\n| Pen | 2 |\n');
   instance.caretAt('Paper');
   expect(instance.press('Enter')).toBe(true);
-  expect(instance.ancestry()[0]).toMatch(/cell/);
+  expect(instance.ancestry()[0]).toMatch(/cell/i);
   instance.type('X');
   expect(instance.saved).toContain('| PenX | 2 |');
   expect(instance.saved).not.toContain('| PaperX |');
@@ -109,7 +115,11 @@ it('R2-01/R2- W2 stores table-cell hard breaks as <br> and reloads them in the s
   instance.type('X');
   expect(instance.saved).toContain('Paper<br>X');
   let table = reopened(instance.saved).topLevel().find((node: ProseMirrorNode) => node.type.name === 'table')!;
-  expect(table.child(1).child(0).textContent).toBe('Paper\nX');
+  const hardBreakCell = table.child(1).child(0);
+  expect(hardBreakCell.childCount).toBe(3);
+  expect(hardBreakCell.child(0).text).toBe('Paper');
+  expect(hardBreakCell.child(1).type.name).toBe('hardBreak');
+  expect(hardBreakCell.child(2).text).toBe('X');
 
   const pasted = editor('| A | B |\n| --- | --- |\n| old | 1 |\n');
   pasted.caretAt('old');
@@ -118,7 +128,11 @@ it('R2-01/R2- W2 stores table-cell hard breaks as <br> and reloads them in the s
   table = reopened(pasted.saved).topLevel().find((node: ProseMirrorNode) => node.type.name === 'table')!;
   expect(table.childCount).toBe(2);
   expect(table.child(1).childCount).toBe(2);
-  expect(table.child(1).child(0).textContent).toBe('first\nsecond');
+  const pastedCell = table.child(1).child(0);
+  expect(pastedCell.childCount).toBe(3);
+  expect(pastedCell.child(0).text).toBe('first');
+  expect(pastedCell.child(1).type.name).toBe('hardBreak');
+  expect(pastedCell.child(2).text).toBe('second');
 });
 
 // Story: Jonathon can Tab out of the last table cell and type into the new row's first cell.
