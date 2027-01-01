@@ -624,11 +624,16 @@ async function openInDefaultApp():Promise<void> {
 
 async function downloadPlainCopy():Promise<void> {
   try {
-    const downloaded = await filesDataSource.downloadFile(props.documentFile.fileId, breadcrumbFileName.value, state.value.save.versionId || undefined);
-    if (!downloaded) showToast('The workbook download was canceled.');
+    const plainCopy = controller.createPlainCopy();
+    const download = document.createElement('a');
+    download.href = URL.createObjectURL(new Blob([plainCopy.bytes], { type:plainCopy.mimeType }));
+    download.download = plainCopy.fileName;
+    download.click();
+    URL.revokeObjectURL(download.href);
+    showToast('Downloaded a plain copy with only visible sheets.');
   }
   catch (error) {
-    showToast(error instanceof Error ? error.message : 'Could not download the workbook.');
+    showToast(error instanceof Error ? error.message : 'Could not create the plain spreadsheet copy.');
   }
 }
 

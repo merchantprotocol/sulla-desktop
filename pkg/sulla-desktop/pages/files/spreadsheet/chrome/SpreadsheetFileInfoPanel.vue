@@ -22,7 +22,7 @@
 
       <div class="spreadsheet-file-info-checks">
         <div><span aria-hidden="true">✓</span><p>Opens in spreadsheet apps<small>{{ sheetNames.join(' · ') }}</small></p></div>
-        <div><span aria-hidden="true">✓</span><p>It’s your file, in your Files<small>No hidden database. Copy it, email it, back it up.</small></p></div>
+        <div><span aria-hidden="true">✓</span><p>Your original stays in Files<small>Plain copies include visible sheets only; hidden database metadata is excluded.</small></p></div>
         <div><span aria-hidden="true">✓</span><p>Every save is a version you can restore<small>Including changes made by Sulla and connected pages.</small></p></div>
       </div>
 

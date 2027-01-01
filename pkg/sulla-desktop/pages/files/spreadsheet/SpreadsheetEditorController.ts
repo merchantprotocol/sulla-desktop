@@ -20,6 +20,7 @@ import { SheetDatabaseCellEditHistory, type SheetDatabaseCellEdit } from './data
 import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
 
 import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch, SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import { SHEET_DB_ACTIVITY_SHEET, SHEET_DB_LINK_COMPANION_PREFIX, SHEET_DB_ROW_ID_HEADER, SHEET_DB_SCHEMA_SHEET } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetDatabase, SheetDbActor, SheetDbOperation } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import { SpreadsheetChartModelBuilder, type SpreadsheetChartType, type SpreadsheetChartViewModel } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
 import type { WorkspaceDocumentFile } from '@pkg/shared/workspaceTabRequest';
@@ -47,6 +48,12 @@ export interface SpreadsheetDatabaseSelection {
   value:string;
   columnName:string;
   typeHint:string;
+}
+
+export interface SpreadsheetPlainCopy {
+  fileName:string;
+  mimeType:string;
+  bytes:Uint8Array;
 }
 
 interface SpreadsheetDocumentEditHistoryEntry {
@@ -260,6 +267,53 @@ export class SpreadsheetEditorController {
     if (this.disposed) return;
     if (selection && !selection.address.trim()) return;
     this.publish({ databaseSelection:selection ? { ...selection } : null });
+  }
+
+  createPlainCopy():SpreadsheetPlainCopy {
+    const source = this.document;
+    if (!source) throw new Error('The spreadsheet is not open yet.');
+
+    const saved = source.save();
+    if (!saved.ok) throw new Error('Could not prepare the current spreadsheet edits for a plain copy.');
+
+    const sourceName = this.stateValue.fileName || this.documentFile.path;
+    const fileName = sourceName.split(/[\\/]/).at(-1) || sourceName;
+    const opened = this.codecs.forFileName(fileName).open(saved.bytes, fileName);
+    if (!opened.ok) throw new Error(opened.refusal.message);
+
+    const copy = opened.document;
+    const userSheets = copy.sheets.filter(sheet => !sheet.hidden && !this.isPlainCopyMetadataSheet(sheet.name));
+    if (userSheets.length === 0) throw new Error('This spreadsheet has no visible user sheets to include in a plain copy.');
+
+    const userSheetIds = new Set(userSheets.map(sheet => sheet.id));
+    const edits:SpreadsheetEdit[] = copy.sheets
+      .filter(sheet => !userSheetIds.has(sheet.id))
+      .map(sheet => ({ op:'delete-sheet', sheetId:sheet.id }));
+    const tables = this.database?.schema().tables ?? [];
+
+    for (const sheet of userSheets) {
+      if (sheet.colCount < 1 || sheet.rowCount < 1) continue;
+      const table = tables.find(candidate => candidate.sheetId === sheet.id);
+      const headerRow = Math.min(table?.headerRow ?? 0, sheet.rowCount - 1);
+      const headers = copy.readRange(sheet.id, {
+        start:{ row:headerRow, col:0 },
+        end:{ row:headerRow, col:sheet.colCount - 1 },
+      })[0] ?? [];
+      const internalColumns = headers.flatMap((cell, index) => {
+        if (cell.value.kind !== 'text') return [];
+        const header = cell.value.text.trim();
+        return header === SHEET_DB_ROW_ID_HEADER || header.startsWith(SHEET_DB_LINK_COMPANION_PREFIX) ? [index] : [];
+      });
+
+      for (const columnIndex of internalColumns.reverse()) edits.push({ op:'delete-cols', sheetId:sheet.id, index:columnIndex, count:1 });
+    }
+
+    const blocked = copy.apply(edits);
+    if (blocked.length) throw new Error(`Could not remove hidden database metadata from the plain copy: ${blocked.map(item => item.reason).join('; ')}`);
+
+    const plain = copy.save();
+    if (!plain.ok) throw new Error('Could not encode the plain spreadsheet copy.');
+    return { fileName, mimeType:this.plainCopyMimeType(copy.format), bytes:plain.bytes };
   }
 
   applyDatabaseOperations(operations:readonly SheetDbOperation[]):boolean {
@@ -1069,6 +1123,17 @@ export class SpreadsheetEditorController {
 
     while (existing.has(name.toLocaleLowerCase('en-US'))) name = `Sheet${ ++number }`;
     return name;
+  }
+
+  private isPlainCopyMetadataSheet(name:string):boolean {
+    const normalized = name.trim().toLocaleLowerCase('en-US');
+    return normalized === SHEET_DB_SCHEMA_SHEET || normalized === SHEET_DB_ACTIVITY_SHEET || normalized.startsWith('_sulla_');
+  }
+
+  private plainCopyMimeType(format:SpreadsheetDocument['format']):string {
+    if (format === 'csv') return 'text/csv;charset=utf-8';
+    if (format === 'xlsm') return 'application/vnd.ms-excel.sheet.macroEnabled.12';
+    return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   }
 
   private isSheetStructureEdit(edit:SpreadsheetEdit):boolean {
