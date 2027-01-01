@@ -70,7 +70,7 @@ function apply(){if(normalizedHref.value)emit('apply',{href:normalizedHref.value
 </script>
 
 <style scoped>
-.rich-link-popover{position:absolute;z-index:36;display:flex;align-items:center;gap:6px;max-width:calc(100% - 16px);padding:4px;border:1px solid var(--editor-line,var(--border-default));border-radius:10px;background:var(--editor-card,var(--bg-surface));box-shadow:0 1px 2px color-mix(in srgb,var(--editor-text,var(--text-primary)) 6%,transparent),0 16px 40px color-mix(in srgb,var(--editor-text,var(--text-primary)) 14%,transparent);color:var(--editor-text,var(--text-primary));font-family:var(--font-body,inherit);font-size:12.5px}
+.rich-link-popover{position:absolute;z-index:36;box-sizing:border-box;display:flex;align-items:center;gap:6px;max-width:calc(100% - 16px);padding:4px;border:1px solid var(--editor-line,var(--border-default));border-radius:10px;background:var(--editor-card,var(--bg-surface));box-shadow:0 1px 2px color-mix(in srgb,var(--editor-text,var(--text-primary)) 6%,transparent),0 16px 40px color-mix(in srgb,var(--editor-text,var(--text-primary)) 14%,transparent);color:var(--editor-text,var(--text-primary));font-family:var(--font-body,inherit);font-size:12.5px}
 .rich-link-popover:has(.rich-link-field){display:block;width:340px;padding:10px}
 .rich-link-popover:has(.rich-link-field){display:flex;flex-direction:column;align-items:stretch;box-sizing:border-box;max-height:420px;overflow:hidden}
 .rich-link-results-heading,.rich-link-field,.rich-link-label,.rich-link-footer{flex:none}.rich-link-results{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}

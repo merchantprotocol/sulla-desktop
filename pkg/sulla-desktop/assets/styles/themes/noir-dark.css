@@ -424,6 +424,13 @@
   -webkit-font-smoothing: antialiased;
 }
 
+/* Keep the document editor's sticky chrome on the slate canvas, not the near-black page surface. */
+.theme-noir-dark .document-editor-shell > .editor-bar,
+.theme-noir-dark .document-editor-shell > .editor-toolbar-host,
+.theme-noir-dark .document-editor-shell > .editor-toolbar-host .rich-toolbar-scroll {
+  background-color: var(--bg-editor-canvas, #0f172a);
+}
+
 .theme-noir-dark ::selection {
   background: color-mix(in srgb, var(--accent-primary) 30%, transparent);
   color: #f3f5f8;

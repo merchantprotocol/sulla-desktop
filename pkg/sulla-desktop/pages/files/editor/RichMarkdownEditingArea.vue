@@ -168,45 +168,53 @@ function resolveCollaboration():EditorCollaboration{
   return localCollaboration.binding;
 }
 
-function overlayOffset():{left:number;top:number}{
-  const view=session?.editorView,container=canvas.value;
-  if(!view||!container)return{left:0,top:0};
-  const viewBounds=view.dom.getBoundingClientRect(),containerBounds=container.getBoundingClientRect();
-  return{left:viewBounds.left-containerBounds.left,top:viewBounds.top-containerBounds.top};
-}
-
-function locateOverlay(left:number,top:number,width=300):{left:number;top:number}{
-  const offset=overlayOffset(),bounds=canvas.value?.getBoundingClientRect();
-  const maxLeft=Math.max(8,(bounds?.width??width)-width-8);
-  return{left:Math.max(8,Math.min(maxLeft,left+offset.left)),top:Math.max(8,top+offset.top)};
-}
-
 class RichLinkPopoverPositioner{
   constructor(
     private readonly getCanvas:()=>HTMLElement|undefined,
-    private readonly locate:(left:number,top:number,width?:number)=>{left:number;top:number},
+    private readonly getHost:()=>HTMLElement|undefined,
   ){}
 
-  place(left:number,top:number,width:number):{left:number;top:number;maxHeight:number}{
-    const position=this.locate(left,top,width),canvas=this.getCanvas();
+  offset():{left:number;top:number}{
+    const host=this.getHost(),canvas=this.getCanvas();
+    if(!host||!canvas)return{left:0,top:0};
+    const hostBounds=host.getBoundingClientRect(),canvasBounds=canvas.getBoundingClientRect();
+    return{left:hostBounds.left-canvasBounds.left,top:hostBounds.top-canvasBounds.top};
+  }
+
+  locate(left:number,top:number,width=300,minimumViewportTop?:number):{left:number;top:number}{
+    const offset=this.offset(),canvas=this.getCanvas(),bounds=canvas?.getBoundingClientRect();
+    const maxLeft=Math.max(8,(bounds?.width??width)-width-8);
+    const minTop=minimumViewportTop===undefined?8:minimumViewportTop+8-(bounds?.top??0);
+    return{left:Math.max(8,Math.min(maxLeft,left+offset.left)),top:Math.max(minTop,top+offset.top)};
+  }
+
+  place(request:RichLinkRequest,width=340):{left:number;top:number;maxHeight:number}{
+    const anchor=request.anchor,position=this.locate(request.left,request.top,width,anchor?.visibleTop),canvas=this.getCanvas();
     const shell=canvas?.closest<HTMLElement>('.document-editor-shell');
     const canvasTop=canvas?.getBoundingClientRect().top??0;
-    const viewportBottom=Math.min(window.innerHeight,shell?.getBoundingClientRect().bottom??window.innerHeight);
-    const availableHeight=viewportBottom-canvasTop-position.top-8;
-    return{...position,maxHeight:Math.max(160,Math.min(420,availableHeight))};
+    const viewportBottom=anchor?.visibleBottom??Math.min(window.innerHeight,shell?.getBoundingClientRect().bottom??window.innerHeight);
+    const availableBelow=Math.max(0,viewportBottom-canvasTop-position.top-8);
+    if(!anchor||availableBelow>=160)return{...position,maxHeight:Math.min(420,availableBelow)};
+
+    const editorBottom=(anchor.bubblePlacement==='above'?anchor.selectionTop-46:anchor.selectionTop)-8;
+    const availableAbove=Math.max(0,editorBottom-anchor.visibleTop-8);
+    const maxHeight=Math.min(420,availableAbove);
+    const hostTop=this.getHost()?.getBoundingClientRect().top??canvasTop;
+    const top=editorBottom-maxHeight-hostTop;
+    return{...this.locate(request.left,top,width,anchor.visibleTop),maxHeight};
   }
 }
 
-const linkPopoverPositioner=new RichLinkPopoverPositioner(()=>canvas.value,locateOverlay);
+const linkPopoverPositioner=new RichLinkPopoverPositioner(()=>canvas.value,()=>session?.editorView?.dom);
 
 function onUiState(state:RichEditorUiState):void{
-  const offset=overlayOffset();
-  uiState.value={...state,blockTop:state.blockTop+offset.top,selectionBox:state.selectionBox?{...locateOverlay(state.selectionBox.left-100,state.selectionBox.top,220),placement:state.selectionBox.placement}:null};
+  const offset=linkPopoverPositioner.offset();
+  uiState.value={...state,blockTop:state.blockTop+offset.top,selectionBox:state.selectionBox?{...state.selectionBox,...linkPopoverPositioner.locate(state.selectionBox.left-100,state.selectionBox.top,220,state.selectionBox.visibleTop)}:null};
 }
 
 function onLinkRequest(request:RichLinkRequest):void{
   linkRequest.value=request;
-  linkPosition.value=linkPopoverPositioner.place(request.left,request.top,340);
+  linkPosition.value=linkPopoverPositioner.place(request,340);
   linkOpen.value=true;
   blockMenuOpen.value=false;
 }
@@ -224,7 +232,7 @@ function createSession():void{
   const callbacks:RichDocumentSessionCallbacks={
     onChange(source){const value=localCollaboration?.toSource(source)??documentLineEndings.toSource(source,lineEndingInfo);sourceValue.value=value;emit('update:modelValue',value)},
     onUiState,
-    onOpenBlockMenu(point){blockMenuPoint.value=locateOverlay(point.left,point.top);blockMenuInitialQuery.value='/';commitBlockMenuQuery.value=true;blockMenuOpen.value=true;linkOpen.value=false},
+    onOpenBlockMenu(point){blockMenuPoint.value=linkPopoverPositioner.locate(point.left,point.top);blockMenuInitialQuery.value='/';commitBlockMenuQuery.value=true;blockMenuOpen.value=true;linkOpen.value=false},
     onCloseBlockMenu(){blockMenuOpen.value=false},
     onLinkRequest,
     onInsertImage,
@@ -260,7 +268,7 @@ function insertMenuItem(item:RichBlockMenuItem):void{
 }
 
 function openBlockMenuAtHandle():void{
-  blockMenuPoint.value=locateOverlay(8,(hoveredBlockTop.value??uiState.value.blockTop)+28);
+  blockMenuPoint.value=linkPopoverPositioner.locate(8,(hoveredBlockTop.value??uiState.value.blockTop)+28);
   blockMenuInitialQuery.value='';
   commitBlockMenuQuery.value=false;
   blockMenuOpen.value=true;
