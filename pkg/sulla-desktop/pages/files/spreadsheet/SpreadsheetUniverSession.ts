@@ -197,6 +197,11 @@ export class SpreadsheetUniverSession {
     return true;
   }
 
+  setDarkMode(isDark:boolean):void {
+    if (this.disposed) return;
+    this.univerAPI.toggleDarkMode(isDark);
+  }
+
   hasUncommittedEdit():boolean {
     // Univer keeps a focused, hidden contenteditable around to capture keyboard input.
     // Focus therefore does not mean a cell has an in-progress draft; use its own edit
