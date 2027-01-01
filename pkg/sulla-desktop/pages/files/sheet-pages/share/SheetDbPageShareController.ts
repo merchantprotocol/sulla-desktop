@@ -25,7 +25,12 @@ export class SheetDbPageShareController {
 
   async revoke(grant:SheetDbPageGrant):Promise<void> {
     if (!this.files.unpublishSheetDbPage) throw new Error('Turning off public sheet-page sharing is unavailable on this Files source.');
-    await this.files.unpublishSheetDbPage({ collectionId:this.collectionId, grant });
+    await this.files.unpublishSheetDbPage({ collectionId:this.collectionId, grant:this.plainGrant(grant) });
+  }
+
+  /** Vue hands us a reactive Proxy; Electron IPC structured-clones its payload and rejects Proxies. */
+  private plainGrant(grant:SheetDbPageGrant):SheetDbPageGrant {
+    return JSON.parse(JSON.stringify(grant)) as SheetDbPageGrant;
   }
 }
 
