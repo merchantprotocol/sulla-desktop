@@ -68,8 +68,20 @@ export class RichBlockExitBehavior {
   private exitCodeAtEnd(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
     const {$from}=state.selection;
     if(!state.selection.empty||!this.isCodeBlock($from.parent)||$from.parentOffset!==$from.parent.content.size)return false;
-    if(this.isLastDocumentBlock(state))return this.canEdit();
+    if(this.isLastDocumentBlock(state))return this.moveIntoTrailingPlaceholder(state,dispatch,view);
     return this.exitCodeBlock(state,dispatch,view);
+  }
+
+  /** Moves the caret into the trailing placeholder paragraph below a last code block without changing the document. */
+  private moveIntoTrailingPlaceholder(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
+    if(!this.canEdit())return false;
+    const $from=state.selection.$from,after=$from.after($from.depth);
+    if(after>=state.doc.content.size)return true;
+    const target=TextSelection.findFrom(state.doc.resolve(after),1,true);
+    if(!target)return true;
+    dispatch?.(state.tr.setSelection(target).scrollIntoView());
+    view?.focus();
+    return true;
   }
 
   private isLastDocumentBlock(state:EditorState):boolean{
