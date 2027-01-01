@@ -56,6 +56,7 @@
                 :value="row.values[column.id]"
                 :database="database"
                 @commit="saveCell(row.rowId, column, $event)"
+                @cancel="cancelCell"
               />
               <button v-else type="button" class="database-cell-hit-area" @click="editCell(row.rowId, column.id)">
                 <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row.values[column.id]" @open-row="openRow" />
@@ -144,6 +145,7 @@ import { computed, ref } from 'vue';
 import SheetDatabaseCellEditor from './SheetDatabaseCellEditor.vue';
 import SheetDatabaseCellView from './SheetDatabaseCellView.vue';
 import SheetDatabaseRowCard from './SheetDatabaseRowCard.vue';
+import type { SheetDatabaseCellEdit } from './SheetDatabaseCellEditHistory';
 import { SheetDatabaseCellPresenter } from './SheetDatabaseCellPresenter';
 import { SheetDatabaseUiController } from './SheetDatabaseUiController';
 
@@ -167,6 +169,7 @@ const props = defineProps<{
   revision:number;
   applyOperations:(operations:readonly SheetDbOperation[]) => boolean;
 }>();
+const emit = defineEmits<{ 'cell-edit':[edit:SheetDatabaseCellEdit] }>();
 const columnTypes:readonly { type:SheetDbColumnType; label:string; icon:string }[] = [
   { type:'text', label:'Text', icon:'T' }, { type:'number', label:'Number', icon:'#' },
   { type:'currency', label:'Currency', icon:'$' }, { type:'status', label:'Status', icon:'◉' },
@@ -196,7 +199,10 @@ const activeEdit = ref<{ rowId:string; columnId:string } | undefined>();
 const openedSheetId = ref('');
 const openedRowId = ref('');
 
-const ui = computed(() => { void props.revision; return new SheetDatabaseUiController(props.database, props.sheetId, props.actor, props.applyOperations); });
+const ui = computed(() => {
+  void props.revision;
+  return new SheetDatabaseUiController(props.database, props.sheetId, props.actor, props.applyOperations, edit => emit('cell-edit', edit));
+});
 const table = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === props.sheetId); });
 const columns = computed(() => ui.value.columns());
 const presenter = new SheetDatabaseCellPresenter();
@@ -221,6 +227,7 @@ function typeIcon(type:SheetDbColumnType):string { return columnTypes.find(item 
 function isEditing(rowId:string, columnId:string):boolean { return activeEdit.value?.rowId === rowId && activeEdit.value.columnId === columnId; }
 function editCell(rowId:string, columnId:string):void { activeEdit.value = { rowId, columnId }; }
 function saveCell(rowId:string, column:SheetDbColumn, value:SheetDbCellValue):void { if (ui.value.updateCell(rowId, column, value)) activeEdit.value = undefined; }
+function cancelCell():void { activeEdit.value = undefined; }
 function openRow(sheetId:string, rowId:string):void {
   if (!sheetId || !rowId || !props.database.getRow(sheetId, rowId)) return;
   openedSheetId.value = sheetId;
