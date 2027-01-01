@@ -5,16 +5,16 @@
 
 export type SheetCalendarMode = 'month' | 'week';
 
-/** Produces stable Monday-first Calendar grids without embedding date math in the view. */
+/** Produces stable Sunday-first Calendar grids without embedding date math in the view. */
 export class SheetCalendarLayout {
   days(anchor:Date, mode:SheetCalendarMode):Date[] {
     const start = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate());
     if (mode === 'week') {
-      start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+      start.setDate(start.getDate() - start.getDay());
       return Array.from({ length:7 }, (_value, index) => this.addDays(start, index));
     }
     start.setDate(1);
-    start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+    start.setDate(start.getDate() - start.getDay());
     const days:Date[] = [];
     while (days.length < 35 || days.at(-1)?.getMonth() === anchor.getMonth()) days.push(this.addDays(start, days.length));
     if (days.length % 7 !== 0) while (days.length % 7 !== 0) days.push(this.addDays(start, days.length));

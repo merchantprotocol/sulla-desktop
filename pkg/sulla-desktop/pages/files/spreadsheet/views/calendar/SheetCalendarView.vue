@@ -34,21 +34,25 @@
         @dragover.prevent
         @drop.prevent="dropOnDay($event, day.key)"
       >
-        <header><span>{{ day.date.getDate() }}</span><small v-if="day.rows.length">{{ day.rows.length }}</small></header>
+        <header><span>{{ day.date.getDate() }}</span></header>
         <div class="sheet-calendar-day-rows">
           <button
             v-for="row in day.rows"
             :key="row.rowId"
             type="button"
             class="sheet-calendar-row"
+            :style="{ '--sheet-calendar-event-color':statusColor(row) }"
             draggable="true"
             :title="rowTitle(row)"
             @dragstart="startDrag($event, row.rowId)"
             @click="emit('open-row', sheetId, row.rowId)"
-          >{{ rowTitle(row) }}</button>
+          ><span class="sheet-calendar-event-dot" aria-hidden="true"></span><span>{{ rowTitle(row) }}</span></button>
         </div>
       </section>
     </div>
+    <p v-if="snapshot.undatedCount" class="sheet-calendar-note" role="note">
+      {{ snapshot.undatedCount }} {{ snapshot.undatedCount === 1 ? 'job' : 'jobs' }} without a due date {{ snapshot.undatedCount === 1 ? "isn't" : "aren't" }} shown.
+    </p>
   </section>
 </template>
 
@@ -77,8 +81,8 @@ const draggedRowId = ref('');
 const snapshot = computed(() => { void props.revision; return rowsProvider.load(props.database, props.sheetId, props.view); });
 const periodLabel = computed(() => new Intl.DateTimeFormat(undefined, mode.value === 'month' ? { month:'long', year:'numeric' } : { dateStyle:'medium' }).format(anchor.value));
 const weekdays = computed(() => {
-  const monday = new Date(2026, 7, 3);
-  return Array.from({ length:7 }, (_value, index) => new Intl.DateTimeFormat(undefined, { weekday:'short' }).format(new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + index)));
+  const sunday = new Date(2026, 7, 2);
+  return Array.from({ length:7 }, (_value, index) => new Intl.DateTimeFormat(undefined, { weekday:'short' }).format(new Date(sunday.getFullYear(), sunday.getMonth(), sunday.getDate() + index)));
 });
 const days = computed(() => layout.days(anchor.value, mode.value).map(date => {
   const key = layout.dateKey(date);
@@ -118,6 +122,15 @@ function rowTitle(row:SheetDbRow):string {
   const value = column ? row.values[column.id] : undefined;
   return column && value ? presenter.text(value, column) || `Row ${row.rowIndex + 1}` : `Row ${row.rowIndex + 1}`;
 }
+
+function statusColor(row:SheetDbRow):string {
+  const column = snapshot.value.statusColumn;
+  const value = column ? row.values[column.id] : undefined;
+  const option = column && value?.type === 'status'
+    ? column.options.statusOptions?.find(candidate => candidate.id === value.optionId)
+    : undefined;
+  return option?.color || 'var(--accent-primary)';
+}
 </script>
 
 <style scoped>
@@ -128,6 +141,7 @@ function rowTitle(row:SheetDbRow):string {
 .sheet-calendar-nav button,.sheet-calendar-mode button{min-height:30px;border:1px solid var(--border-default);border-radius:7px;padding:5px 9px;color:var(--text-primary);background:var(--bg-surface);font:inherit}
 .sheet-calendar-nav button:first-child,.sheet-calendar-nav button:nth-child(3){width:30px;padding:3px;font-size:18px}
 .sheet-calendar-today{font-size:11px!important}
+.sheet-calendar-mode button{font-size:11px}
 .sheet-calendar-options{flex-wrap:wrap}
 .sheet-calendar-options label{display:flex;align-items:center;gap:6px;color:var(--text-secondary);font-size:11px}
 .sheet-calendar-options select{max-width:145px;border:1px solid var(--border-default);border-radius:6px;padding:6px;color:var(--text-primary);background:var(--bg-surface);font:inherit}
@@ -137,11 +151,13 @@ function rowTitle(row:SheetDbRow):string {
 .sheet-calendar-day{min-width:0;min-height:74px;border-right:1px solid var(--border-default);border-bottom:1px solid var(--border-default);padding:4px;background:var(--bg-surface)}
 .sheet-calendar-day.outside-month{background:var(--bg-surface-hover)}
 .sheet-calendar-day.today>header span{display:grid;width:21px;height:21px;place-items:center;border-radius:50%;color:var(--text-on-accent,var(--bg-surface));background:var(--accent-primary)}
-.sheet-calendar-day>header{display:flex;align-items:center;justify-content:space-between;color:var(--text-secondary);font-size:10px}
-.sheet-calendar-day>header small{font-size:9px}
+.sheet-calendar-day>header{display:flex;align-items:center;color:var(--text-secondary);font-size:12px}
 .sheet-calendar-day-rows{display:flex;max-height:94px;flex-direction:column;gap:3px;overflow-y:auto;margin-top:3px}
-.sheet-calendar-row{display:block;min-width:0;overflow:hidden;border:1px solid var(--border-default);border-left:3px solid var(--accent-primary);border-radius:5px;padding:3px 4px;color:var(--text-primary);background:var(--bg-surface);font-size:10px;text-align:left;text-overflow:ellipsis;white-space:nowrap;cursor:grab}
+.sheet-calendar-row{display:flex;min-width:0;min-height:22px;align-items:center;gap:5px;overflow:hidden;border:1px solid var(--border-default);border-radius:6px;padding:2px 6px;color:var(--text-primary);background:var(--bg-surface);font-size:11px;text-align:left;white-space:nowrap;cursor:grab}
 .sheet-calendar-row:hover{border-color:var(--border-focus);background:var(--bg-surface-hover)}
+.sheet-calendar-row>span:last-child{overflow:hidden;text-overflow:ellipsis}
+.sheet-calendar-event-dot{width:6px;height:6px;flex:0 0 6px;border-radius:50%;background:var(--sheet-calendar-event-color,var(--accent-primary))}
+.sheet-calendar-note{display:flex;align-items:center;margin:0;padding:10px 12px;color:var(--text-secondary);font-size:12px}
 .sheet-calendar-empty{margin:18px;color:var(--text-secondary);font-size:13px}
 .sheet-calendar-grid.mode-week .sheet-calendar-day{min-height:150px}
 @media(max-width:620px){.sheet-calendar-toolbar{align-items:flex-start}.sheet-calendar-nav{width:100%;justify-content:space-between}.sheet-calendar-nav h2{flex:1}.sheet-calendar-options{width:100%;justify-content:space-between}.sheet-calendar-options label{flex:1}.sheet-calendar-options select{max-width:165px}.sheet-calendar-day{min-height:62px;padding:3px 2px}.sheet-calendar-day-rows{max-height:90px}.sheet-calendar-row{font-size:9px;padding:3px 2px}.sheet-calendar-grid.mode-week .sheet-calendar-day{min-height:138px}}
