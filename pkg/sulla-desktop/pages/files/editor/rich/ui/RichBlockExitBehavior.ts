@@ -24,6 +24,7 @@ export class RichBlockExitBehavior {
 
   private enter(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
     if(!this.canEdit())return false;
+    if(this.startCodeBlockFromFence(state,dispatch,view))return true;
     const {$from,$to}=state.selection;
     if(state.selection.empty&&this.isCodeBlock($from.parent)&&$from.parentOffset===$from.parent.content.size&&$from.parent.textContent.endsWith('\n')){
       return this.exitCodeBlock(state,dispatch,view);
@@ -71,7 +72,32 @@ export class RichBlockExitBehavior {
 
   private exitCodeBlock(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
     if(!this.canEdit()||!this.isCodeBlock(state.selection.$from.parent))return false;
-    return exitCode(state,dispatch,view);
+    const {$from}=state.selection;
+    const trailingNewlines=/(\n+)$/.exec($from.parent.textContent)?.[1].length??0;
+    if(!trailingNewlines)return exitCode(state,dispatch,view);
+
+    const trimTransaction=state.tr.delete($from.end()-trailingNewlines,$from.end());
+    const trimmedState=state.apply(trimTransaction);
+    let exitTransaction:Transaction|undefined;
+    if(!exitCode(trimmedState,transaction=>{exitTransaction=transaction})||!exitTransaction)return false;
+    exitTransaction.steps.forEach(step=>trimTransaction.step(step));
+    trimTransaction.setSelection(TextSelection.create(trimTransaction.doc,exitTransaction.selection.anchor,exitTransaction.selection.head));
+    dispatch?.(trimTransaction.scrollIntoView());
+    view?.focus();
+    return true;
+  }
+
+  private startCodeBlockFromFence(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
+    const {$from}=state.selection;
+    const codeBlock=state.schema.nodes.codeBlock??state.schema.nodes.code_block;
+    if(!state.selection.empty||!codeBlock||!$from.parent.isTextblock||$from.parent.type.name!=='paragraph'||$from.parentOffset!==$from.parent.content.size)return false;
+    const match=/^```([^\s`]*)$/.exec($from.parent.textContent);
+    if(!match)return false;
+    const start=$from.start(),end=$from.end();
+    const transaction=state.tr.delete(start,end).setBlockType(start,start,codeBlock,{fenced:true,fenceChar:'`',fenceLength:3,fenceInfo:match[1]??'',indent:'',sourceRange:null});
+    dispatch?.(transaction.scrollIntoView());
+    view?.focus();
+    return true;
   }
 
   private exitCodeFromAnywhere(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
