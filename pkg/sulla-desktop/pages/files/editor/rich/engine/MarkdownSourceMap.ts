@@ -175,7 +175,10 @@ export class MarkdownSourceMap {
     let result = text;
     if (this.kind !== 'text') {
       result = result.replace(/\\/g, '\\\\');
-      if (tableCell) result = result.replace(/\|/g, '\\|');
+      if (tableCell) {
+        result = result.replace(/\|/g, '\\|');
+        result = result.replace(/<(?=br\s*\/?\s*>)/gi, '\\<');
+      }
       result = result.replace(/\*([^\s*](?:[^*]*?[^\s*])?)\*/g, '\\*$1\\*');
       result = result.replace(/_([^\s_](?:[^_]*?[^\s_])?)_/g, '\\_$1\\_');
       result = result.replace(/~~([^\s~](?:[^~]*?[^\s~])?)~~/g, '\\~~$1\\~~');

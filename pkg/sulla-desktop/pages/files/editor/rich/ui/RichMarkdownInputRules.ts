@@ -81,7 +81,7 @@ export class RichMarkdownInputRules {
       const contentStart=start+match[0].indexOf(text),contentEnd=contentStart+text.length;
       const transaction=state.tr.delete(contentEnd,end).delete(start,contentStart);
       transaction.addMark(start,start+text.length,type.create(attrs));
-      transaction.setStoredMarks([]);
+      transaction.removeStoredMark(type);
       return transaction;
     },{inCodeMark:false}));
   }

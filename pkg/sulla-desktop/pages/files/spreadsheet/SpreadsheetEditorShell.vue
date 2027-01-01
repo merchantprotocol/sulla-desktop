@@ -429,19 +429,16 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown, true);
   window.addEventListener('resize', scheduleGridFrameMeasurement, { passive:true });
   unregisterCloseGuard = registerBrowserTabCloseGuard(props.tabId, () => controller.saveNow());
-  if (gridRoot.value) {
-    gridWidth.value = gridRoot.value.clientWidth;
+  const root = gridRoot.value;
+
+  if (root) {
+    gridWidth.value = root.clientWidth;
     resizeObserver = new ResizeObserver(scheduleGridFrameMeasurement);
-    resizeObserver.observe(gridRoot.value);
-    gridLayoutObserver = new MutationObserver(scheduleGridFrameMeasurement);
-    gridLayoutObserver.observe(gridRoot.value, {
-      attributes:true,
-      attributeFilter:['aria-hidden', 'class', 'hidden', 'style'],
-      childList:true,
-      subtree:true,
-    });
+    resizeObserver.observe(root);
     controller.setDarkMode(isDark.value);
-    void controller.open(gridRoot.value).then(() => {
+    void controller.open(root).then(() => {
+      if (root !== gridRoot.value) return;
+      observeFormulaBarLayout(root);
       scheduleGridFrameMeasurement();
       const firstVisibleSheet = visibleSheets.value[0];
       if (firstVisibleSheet && firstVisibleSheet.id !== state.value.activeSheetId) controller.activateSheet(firstVisibleSheet.id);
@@ -463,6 +460,21 @@ onBeforeUnmount(() => {
 
 let observedGridCanvas:HTMLElement | null = null;
 let gridMeasureRetries = 0;
+
+function observeFormulaBarLayout(root:HTMLElement):void {
+  const formulaBar = root.querySelector<HTMLElement>(
+    '[data-u-comp="formula-bar"], [data-u-comp="formulaBar"], [class*="formula-bar"], [class*="formulaBar"]',
+  );
+
+  if (!formulaBar) return;
+  resizeObserver?.observe(formulaBar);
+  gridLayoutObserver = new MutationObserver(scheduleGridFrameMeasurement);
+  gridLayoutObserver.observe(formulaBar, {
+    attributes:true,
+    attributeFilter:['aria-hidden', 'class', 'hidden', 'style'],
+    childList:true,
+  });
+}
 
 // The sheet canvas (column headers + cells) is the largest canvas Univer renders; the formula bar has its own,
 // smaller canvas above it. Filter arrows sit on the sheet canvas's top edge, which is the column-header row.
@@ -684,10 +696,8 @@ function onKeydown(event:KeyboardEvent):void {
 
 function isEditingTextOrDatabaseCell(target:EventTarget | null):boolean {
   if (!(target instanceof Element)) return false;
-  // Univer parks keyboard focus in a hidden contenteditable even when no cell or formula-bar draft is active.
-  // `hasUncommittedEdit()` is checked before this helper; route every idle grid undo through the document log,
-  // which remains authoritative when structural commands recreate the Univer session.
-  if (gridRoot.value?.contains(target)) return false;
+  // The normal cell editor stays mounted while idle; actual popup fields inside the grid still need native undo.
+  if (target.closest('#__editor___INTERNAL_EDITOR__DOCS_NORMAL')) return false;
   return target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], .database-cell-editor') !== null;
 }
 

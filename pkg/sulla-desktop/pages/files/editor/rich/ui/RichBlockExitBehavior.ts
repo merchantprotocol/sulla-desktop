@@ -27,7 +27,7 @@ export class RichBlockExitBehavior {
     if(this.startCodeBlockFromFence(state,dispatch,view))return true;
     const {$from,$to}=state.selection;
     if(state.selection.empty&&this.isCodeBlock($from.parent)&&$from.parentOffset===$from.parent.content.size&&$from.parent.textContent.endsWith('\n')){
-      return this.exitCodeBlock(state,dispatch,view);
+      return this.exitCodeAfterBlankLine(state,dispatch,view);
     }
     if(state.selection.empty&&$from.parent.isTextblock&&$from.parent.content.size===0&&this.hasAncestor($from,node=>this.isQuote(node))){
       const range=$from.blockRange($to);
@@ -73,11 +73,15 @@ export class RichBlockExitBehavior {
 
   private exitCodeBlock(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
     if(!this.canEdit()||!this.isCodeBlock(state.selection.$from.parent))return false;
-    const {$from}=state.selection;
-    const trailingNewlines=/(\n+)$/.exec($from.parent.textContent)?.[1].length??0;
-    if(!trailingNewlines)return exitCode(state,dispatch,view);
+    return exitCode(state,dispatch,view);
+  }
 
-    const trimTransaction=state.tr.delete($from.end()-trailingNewlines,$from.end());
+  private exitCodeAfterBlankLine(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
+    if(!this.canEdit()||!this.isCodeBlock(state.selection.$from.parent))return false;
+    const {$from}=state.selection;
+    if(!$from.parent.textContent.endsWith('\n'))return exitCode(state,dispatch,view);
+
+    const trimTransaction=state.tr.delete($from.end()-1,$from.end());
     const trimmedState=state.apply(trimTransaction);
     let exitTransaction:Transaction|undefined;
     if(!exitCode(trimmedState,transaction=>{exitTransaction=transaction})||!exitTransaction)return false;
