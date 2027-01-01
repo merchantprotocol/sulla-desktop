@@ -47,7 +47,7 @@ export class FilesBrowserState {
   /** Bumped by every refresh and mutation so a stale load never overwrites newer state. */
   refreshGeneration = 0;
 
-  constructor(readonly props:FilesBrowserProps, readonly emit:FilesBrowserEmit) {}
+  constructor(readonly props:FilesBrowserProps, readonly emit:FilesBrowserEmit, readonly editorHosted = false) {}
 
   readonly dismissOperationError = ():void => { this.operationError.value = '' };
 
