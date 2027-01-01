@@ -821,7 +821,7 @@ export class RichDocumentSession {
         for(let index=0;index<nextRowIndex;index++)cellPosition+=table.child(index).nodeSize;
         for(let index=0;index<nextColumn;index++)cellPosition+=nextRow.child(index).nodeSize;
         const cell=nextRow.child(nextColumn);
-        const innerOffset=cell.firstChild?.isTextblock?2+cell.firstChild.content.size:1;
+        const innerOffset=cell.isTextblock?1+cell.content.size:cell.firstChild?.isTextblock?2+cell.firstChild.content.size:1;
         const selection=TextSelection.near(state.doc.resolve(Math.min(cellPosition+innerOffset,state.doc.content.size)),1);
         view.dispatch(state.tr.setSelection(selection).scrollIntoView());
         view.focus();
