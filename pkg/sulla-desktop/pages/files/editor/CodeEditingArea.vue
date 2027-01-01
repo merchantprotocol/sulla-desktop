@@ -5,9 +5,9 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <section class="code-area">
+  <section class="code-area" :class="{ 'json-code-area': filePath.toLowerCase().endsWith('.json') }">
     <div v-if="validationIssue" class="code-validation-warning" role="alert" :title="validationIssue.message">
-      <span class="warning-icon" aria-hidden="true">!</span>
+      <svg class="warning-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17h.01"/></svg>
       <span class="validation-detail"><b>This isn't valid {{ validationIssue.kind }}.</b> {{ validationIssue.message }}</span>
       <button type="button" class="validation-action" @click="goToIssueLine">Go to line {{ validationIssue.line }}</button>
       <button v-if="validationIssue.kind==='JSON' && validationIssue.missingCommaAt!==undefined && !readOnly" type="button" class="validation-action" @click="addMissingComma">Add the comma</button>
@@ -212,9 +212,10 @@ defineExpose({ flushPendingSnapshot, toggleWrap, formatDocument, canFormat, wrap
 .code-editor-host{height:min(70vh,820px);min-height:420px;overflow:hidden;border:1px solid var(--border-default);border-radius:12px;background:var(--editor-source-paper,var(--editor-card,var(--bg-surface)))}
 .code-editor-host :deep(.cm-editor){height:100%;background:transparent}
 .code-editor-host :deep(.cm-scroller){overflow:auto!important}
-.code-editor-host :deep(.cm-content){padding:14px 0 48px}
+.json-code-area .code-editor-host :deep(.cm-content){padding:14px 0 48px;font-family:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;font-size:13px;line-height:1.7}
+.json-code-area .code-editor-host :deep(.cm-gutters){font-family:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;font-size:13px;line-height:1.7}
 .code-validation-warning{display:flex;align-items:center;gap:10px;min-height:34px;padding:9px 10px 9px 12px;border:1px solid var(--border-warning);border-radius:10px;background:var(--bg-warning);color:var(--text-primary);font-size:13px}
-.warning-icon{display:grid;width:16px;height:16px;flex:none;place-items:center;border:1px solid currentColor;border-radius:50%;font-size:11px;font-weight:700}
+.warning-icon{display:block;width:16px;height:16px;flex:none;fill:none;stroke:var(--text-warning);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .validation-detail{flex:1;min-width:0;color:var(--text-secondary)}
 .validation-detail b{color:var(--text-primary);font-weight:600}
 .validation-action{flex:none;padding:5px 9px;border:1px solid var(--border-default);border-radius:7px;background:var(--editor-source-paper,var(--editor-card,var(--bg-surface)));color:var(--text-primary);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}

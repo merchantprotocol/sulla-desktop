@@ -94,7 +94,7 @@ function chooseOverflow(command:RichToolbarCommand){moreOpen.value=false;emit('c
 </script>
 
 <style scoped>
-.rich-toolbar-scroll{position:sticky;top:52px;z-index:9;width:100%;container-type:inline-size;padding:6px 0 8px;background:var(--editor-card,var(--bg-surface));overflow:visible}
+.rich-toolbar-scroll{position:relative;z-index:9;width:100%;container-type:inline-size;padding:6px 0 8px;background:var(--editor-card,var(--bg-surface));overflow:visible}
 .rich-toolbar-scroll.menu-open{z-index:40}
 .rich-toolbar{display:flex;align-items:center;gap:0;width:100%;min-width:0;max-width:820px;box-sizing:border-box;margin:0 auto;padding:4px;border:1px solid var(--editor-line,var(--border-default));border-radius:12px;background:var(--editor-card,var(--bg-surface));box-shadow:var(--shadow-sm,0 1px 2px rgba(0,0,0,.05));}
 .rich-tool{position:relative;display:grid;place-items:center;box-sizing:border-box;flex:none;width:30px;min-width:30px;height:30px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--editor-muted,var(--text-secondary));cursor:pointer;transition:background 120ms ease,color 120ms ease,transform 120ms ease}
@@ -121,7 +121,7 @@ function chooseOverflow(command:RichToolbarCommand){moreOpen.value=false;emit('c
 .rich-more-menu{left:auto;right:0;min-width:170px}
 .rich-more-menu button[aria-pressed=true]{background:var(--editor-accent-soft,var(--bg-info));color:var(--editor-accent,var(--accent-primary-hover))}
 @media (max-width: 640px) {
-  .rich-toolbar-scroll{top:48px;padding:6px 0 8px;background:var(--editor-paper,var(--bg-page));overflow:visible}
+  .rich-toolbar-scroll{padding:6px 0 8px;background:var(--editor-paper,var(--bg-page));overflow:visible}
   .rich-toolbar{max-width:100%;margin:0}
   .rich-ov,.rich-ov-sep{display:none}
   .rich-more-wrap{display:block}
