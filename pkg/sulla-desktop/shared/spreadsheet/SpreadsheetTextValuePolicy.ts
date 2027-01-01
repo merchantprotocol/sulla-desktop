@@ -12,6 +12,9 @@ export class SpreadsheetTextValuePolicy {
     const value = Number(text);
 
     if (!Number.isFinite(value)) return undefined;
+    // Preserve the CSV's lexical form unless JavaScript's canonical rendering is identical.
+    if (String(value) !== text) return undefined;
+    if (this.hasTooManySignificantDigits(text)) return undefined;
     // Integers past 2^53 (long ids, card numbers) would lose digits as numbers.
     if (!text.includes('.') && !Number.isSafeInteger(value)) return undefined;
 
@@ -27,5 +30,11 @@ export class SpreadsheetTextValuePolicy {
     const digits = text.replace(/^[+-]/, '');
 
     return digits.length > 1 && digits.startsWith('0');
+  }
+
+  private hasTooManySignificantDigits(text:string):boolean {
+    const digits = text.replace(/^[+-]/, '').replace('.', '').replace(/^0+/, '');
+
+    return digits.length > 15;
   }
 }

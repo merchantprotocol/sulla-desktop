@@ -1507,33 +1507,20 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const sheet = this.sheet(table.sheetId);
 
       if (!sheet) continue;
-      let dataEnd = sheet.rowCount;
-
-      for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
-        if (!this.hasTableRowData(table, row)) {
-          dataEnd = row;
-          break;
-        }
-      }
+      const rows = [...this.scanRowIndex(table).values()];
       for (const column of table.columns) {
         const col = this.columnIndex(table, column);
-
-        if (col < 0) continue;
         let formulaFound = false;
 
-        for (let row = table.headerRow + 1; row < dataEnd; row++) {
-          if (this.document.readCell(table.sheetId, { row, col }).formula !== undefined) {
-            formulaFound = true;
-            break;
+        if (col >= 0) {
+          for (const row of rows) {
+            if (this.document.readCell(table.sheetId, { row, col }).formula !== undefined) {
+              formulaFound = true;
+              break;
+            }
           }
         }
-        if (!formulaFound) continue;
-        column.readOnly = true;
-        if (column.type === 'text') {
-          const inferred = this.columnTypeInferer.infer(this.document, table.sheetId, table.headerRow, col, dataEnd, column.primary);
-
-          if (inferred !== 'text') column.type = inferred;
-        }
+        column.readOnly = formulaFound;
       }
     }
   }
@@ -1673,7 +1660,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const id = idColumn < 0 ? '' : this.cellText(this.document.readCell(table.sheetId, { row, col: idColumn }).value).trim();
       const hasData = this.hasTableRowData(table, row);
 
-      if (!id && !hasData) break;
+      if (!id && !hasData) continue;
 
       if (id && !seen.has(id)) {
         output.set(id, row);
