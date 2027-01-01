@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { CellValue } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SheetDatabase, SheetDbCellValue, SheetDbColumn } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 /** Formats a typed database cell for compact grid and row-card display. */
@@ -34,7 +35,7 @@ export class SheetDatabaseCellPresenter {
 
   text(value:SheetDbCellValue | undefined, column:SheetDbColumn, database?:SheetDatabase):string {
     if (!value || value.type === 'empty') return '';
-    if (value.type === 'invalid') return String(value.raw ?? 'Invalid value');
+    if (value.type === 'invalid') return this.rawText(value.raw);
     if (value.type === 'status') return value.label;
     if (value.type === 'date') return this.date(value.iso, column.options.withTime);
     if (value.type === 'checkbox') return value.checked ? 'Checked' : 'Unchecked';
@@ -100,5 +101,14 @@ export class SheetDatabaseCellPresenter {
     return new Intl.DateTimeFormat(undefined, withTime
       ? { dateStyle:'medium', timeStyle:'short' }
       : { dateStyle:'medium', timeZone:'UTC' }).format(date);
+  }
+
+  private rawText(value:CellValue):string {
+    if (value.kind === 'text') return value.text;
+    if (value.kind === 'number') return value.raw ?? String(value.value);
+    if (value.kind === 'date') return value.raw ?? String(value.serial);
+    if (value.kind === 'boolean') return value.value ? 'TRUE' : 'FALSE';
+    if (value.kind === 'error') return value.code;
+    return 'Invalid value';
   }
 }

@@ -21,7 +21,7 @@ export class SheetDbValueCodec {
 
     switch (column.type) {
     case 'text':
-      return raw.kind === 'text' ? { type: 'text', text: raw.text } : this.invalid(raw, 'Expected text');
+      return { type: 'text', text: this.scalarText(raw) };
     case 'person':
       return raw.kind === 'text' && raw.text.trim() ? { type: 'person', text: raw.text } : this.invalid(raw, 'Expected a person or agent name');
     case 'url':
@@ -232,6 +232,14 @@ export class SheetDbValueCodec {
     const value = Number(normalized);
 
     return Number.isFinite(value) ? value : null;
+  }
+
+  private scalarText(value:CellValue):string {
+    if (value.kind === 'text') return value.text;
+    if (value.kind === 'number') return value.raw ?? String(value.value);
+    if (value.kind === 'date') return value.raw ?? String(value.serial);
+    if (value.kind === 'boolean') return value.value ? 'TRUE' : 'FALSE';
+    return '';
   }
 
   private isUrl(value: string): boolean {
