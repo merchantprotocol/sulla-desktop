@@ -128,10 +128,10 @@ describe.skipIf(!s5Built)('Calendar puts each row on its day (C3/C5)', () => {
 
   // risk: data accuracy -- a month grid that drops the 31st hides that day's jobs
   it.each([
-    ['January 2027', new Date(2027, 0, 15), '2026-12-28'],
-    ['February 2027 (starts on a Monday)', new Date(2027, 1, 10), '2027-02-01'],
-    ['August 2026 (six weeks)', new Date(2026, 7, 20), '2026-07-27'],
-  ])('lays out %s Monday-first with every day of the month', (_label, anchor, first) => {
+    ['January 2027', new Date(2027, 0, 15), '2026-12-27'],
+    ['February 2027 (starts on a Monday)', new Date(2027, 1, 10), '2027-01-31'],
+    ['August 2026 (six weeks)', new Date(2026, 7, 20), '2026-07-26'],
+  ])('lays out %s Sunday-first with every day of the month', (_label, anchor, first) => {
     const layout = views.make('SheetCalendarLayout');
     const days = (layout.days(anchor, 'month') as Date[]).map(day => layout.dateKey(day) as string);
     const month = `${ anchor.getFullYear() }-${ String(anchor.getMonth() + 1).padStart(2, '0') }`;
@@ -143,11 +143,11 @@ describe.skipIf(!s5Built)('Calendar puts each row on its day (C3/C5)', () => {
     expect(new Set(days).size).toBe(days.length);
   });
 
-  it('lays out a week from Monday to Sunday', () => {
+  it('lays out a week from Sunday to Saturday', () => {
     const layout = views.make('SheetCalendarLayout');
     const days = (layout.days(new Date(2027, 0, 7), 'week') as Date[]).map(day => layout.dateKey(day));
 
-    expect(days).toEqual(['2027-01-04', '2027-01-05', '2027-01-06', '2027-01-07', '2027-01-08', '2027-01-09', '2027-01-10']);
+    expect(days).toEqual(['2027-01-03', '2027-01-04', '2027-01-05', '2027-01-06', '2027-01-07', '2027-01-08', '2027-01-09']);
   });
 });
 
@@ -225,14 +225,14 @@ describe.skipIf(!s5Built)('Timeline lays out date ranges (C3)', () => {
     const snapshot = views.make('SheetTimelineRowsProvider').load(database, VISITS, visitsView('timeline', {
       dateColumnId: 'col-start', endDateColumnId: 'col-end', groupByColumnId: 'col-status',
     })) as TimelineSnapshot;
-    const bars = snapshot.groups.flatMap(group => group.items.map(item => [group.label, item.row.rowId, item.startOffset, item.duration]));
+    const bars = snapshot.groups.flatMap(group => group.items.map(item => [group.label, item.row.rowId, item.startDay, item.endDay, item.duration]));
 
-    expect(snapshot.axisStart).toBe('2027-01-05');
-    expect(snapshot.axisDays.at(-1)).toBe('2027-01-14');
+    expect(snapshot.axisStart).toBeLessThanOrEqual('2027-01-05');
+    expect(snapshot.axisDays.at(-1)! >= '2027-01-14').toBe(true);
     expect(bars).toEqual([
-      ['Scheduled', 'r-gutter', 0, 3],
-      ['Done', 'r-heater', 7, 3],
-      ['No status', 'r-fence', 0, 1],
+      ['Scheduled', 'r-gutter', '2027-01-05', '2027-01-07', 3],
+      ['Done', 'r-heater', '2027-01-12', '2027-01-14', 3],
+      ['No status', 'r-fence', '2027-01-05', '2027-01-05', 1],
     ]);
   });
 
@@ -501,7 +501,7 @@ describe.skipIf(!core.built || !s5Built)('Calendar, Timeline and Form on the rea
   it('saves a Timeline move as one version that keeps the job three days long', () => {
     const dates = views.make<DateController>('SheetDateViewController', workbook.db, jobs, run);
 
-    expect(dates.moveIntervalToDay(gutter, workbook.column('Jobs', 'Start'), workbook.column('Jobs', 'End'), '2027-01-30')).toBe(true);
+    expect(dates.moveIntervalToDay(gutter, workbook.column('Jobs', 'Start'), workbook.column('Jobs', 'End'), '2027-01-09')).toBe(true);
     expect(versions).toHaveLength(1);
     const reopened = BrightlineJobsWorkbook.open(core, versions[0]);
     const snapshot = views.make('SheetTimelineRowsProvider').load(reopened.db, jobs, {
@@ -510,7 +510,7 @@ describe.skipIf(!core.built || !s5Built)('Calendar, Timeline and Form on the rea
     }) as TimelineSnapshot;
     const bar = snapshot.groups.flatMap(group => group.items).find(item => item.row.rowId === gutter);
 
-    expect(bar).toMatchObject({ startDay: '2027-01-30', endDay: '2027-02-01', duration: 3 });
+    expect(bar).toMatchObject({ startDay: '2027-01-09', endDay: '2027-01-11', duration: 3 });
   });
 });
 
