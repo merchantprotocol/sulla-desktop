@@ -56,6 +56,9 @@
   -webkit-font-smoothing: antialiased;
   font-feature-settings: "tnum" 1, "cv11" 1;
 }
+html.theme-noir-dark .files-browser {
+  --nav-bg: var(--bg-editor-canvas, var(--bg-surface-alt));
+}
 .selection-slot { height:52px; margin-bottom:12px; overflow:hidden; background:transparent; }
 .selection-slot.active { overflow-x:auto; }
 .selection-bar { height:40px; box-sizing:border-box; white-space:nowrap; width:max-content; min-width:100%; display:flex; align-items:center; gap:8px; margin:0 0 12px; padding:8px 10px; border:1px solid var(--accent-line); border-radius:8px; background:var(--accent-soft); }

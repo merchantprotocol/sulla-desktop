@@ -27,8 +27,8 @@
       </div>
 
       <span class="rich-toolbar-separator" />
-      <button class="rich-tool rich-letter" type="button" title="Bold · ⌘B" aria-label="Bold" :aria-pressed="active.bold" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','bold')"><b>B</b></button>
-      <button class="rich-tool rich-letter italic" type="button" title="Italic · ⌘I" aria-label="Italic" :aria-pressed="active.italic" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','italic')"><i>I</i></button>
+      <button class="rich-tool rich-letter" type="button" title="Bold · ⌘B" aria-label="Bold" :aria-pressed="active.bold" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','bold')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h6a4 4 0 0 1 0 8H7zM7 12h7a4 4 0 0 1 0 8H7z" /></svg></button>
+      <button class="rich-tool rich-letter italic" type="button" title="Italic · ⌘I" aria-label="Italic" :aria-pressed="active.italic" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','italic')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h10M5 20h10M15 4 9 20" /></svg></button>
       <button class="rich-tool rich-letter strike rich-ov" type="button" title="Strikethrough · ⇧⌘X" aria-label="Strikethrough" :aria-pressed="active.strike" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','strike')"><s>S</s></button>
       <button class="rich-tool rich-ov" type="button" title="Inline code · ⌘E" aria-label="Inline code" :aria-pressed="active.code" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','code')"><svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/></svg></button>
       <button class="rich-tool" type="button" title="Link · ⌘K" aria-label="Link" :aria-pressed="active.link" :disabled="disabled || sourceMode" @mousedown.prevent @click="emit('command','link')"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1.1 1.1"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1.1-1.1"/></svg></button>
@@ -94,25 +94,25 @@ function chooseOverflow(command:RichToolbarCommand){moreOpen.value=false;emit('c
 </script>
 
 <style scoped>
-.rich-toolbar-scroll{position:sticky;top:52px;z-index:9;width:100%;container-type:inline-size;padding:6px 0 8px;background:var(--editor-card,var(--bg-surface));overflow:visible}
+.rich-toolbar-scroll{position:relative;z-index:9;width:100%;container-type:inline-size;padding:6px 0 8px;background:var(--editor-card,var(--bg-surface));overflow:visible}
 .rich-toolbar-scroll.menu-open{z-index:40}
-.rich-toolbar{display:flex;align-items:center;gap:2px;width:100%;min-width:0;max-width:820px;box-sizing:border-box;margin:0 auto;padding:4px;border:1px solid var(--editor-line,var(--border-default));border-radius:12px;background:var(--editor-card,var(--bg-surface));box-shadow:var(--shadow-sm,0 1px 2px rgba(0,0,0,.05));}
-.rich-tool{position:relative;display:grid;place-items:center;flex:none;min-width:30px;height:30px;padding:0 6px;border:0;border-radius:8px;background:transparent;color:var(--editor-muted,var(--text-secondary));cursor:pointer;transition:background 120ms ease,color 120ms ease,transform 120ms ease}
+.rich-toolbar{display:flex;align-items:center;gap:0;width:100%;min-width:0;max-width:820px;box-sizing:border-box;margin:0 auto;padding:4px;border:1px solid var(--editor-line,var(--border-default));border-radius:12px;background:var(--editor-card,var(--bg-surface));box-shadow:var(--shadow-sm,0 1px 2px rgba(0,0,0,.05));}
+.rich-tool{position:relative;display:grid;place-items:center;box-sizing:border-box;flex:none;width:30px;min-width:30px;height:30px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--editor-muted,var(--text-secondary));cursor:pointer;transition:background 120ms ease,color 120ms ease,transform 120ms ease}
 .rich-tool svg,.rich-source-toggle svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
 .rich-tool:hover:not(:disabled),.rich-source-toggle:hover:not(:disabled){background:var(--bg-hover,rgba(0,0,0,.04));color:var(--editor-text,var(--text-primary))}
 .rich-tool:active:not(:disabled){transform:scale(.94)}
 .rich-tool[aria-pressed=true]{background:var(--editor-accent-soft,var(--bg-info,rgba(14,165,233,.1)));color:var(--editor-accent,var(--accent-primary-hover))}
 .rich-tool:disabled,.rich-source-toggle:disabled{opacity:.38;cursor:default}
 .rich-tool:focus-visible,.rich-source-toggle:focus-visible{outline:2px solid var(--accent-primary);outline-offset:1px}
-.rich-letter{font-family:Georgia,serif;font-size:16px;color:var(--editor-text,var(--text-primary))}.rich-letter.italic{font-style:italic}.rich-letter.strike{font-family:inherit;font-size:14px}
-.rich-toolbar-separator{width:1px;height:18px;margin:0 4px;background:var(--editor-line,var(--border-default));flex:none}
+.rich-letter{color:var(--editor-text,var(--text-primary))}.rich-letter svg{width:18px;height:18px;stroke-width:1.5}.rich-letter.italic{font-style:italic}.rich-letter.strike{font-size:14px}
+.rich-toolbar-separator{width:1px;height:18px;margin:0 3px;background:var(--editor-line,var(--border-default));flex:none}
 .rich-style-wrap{position:relative;flex:none}
-.rich-style{display:flex;justify-content:space-between;gap:8px;width:124px;padding:0 8px 0 10px;color:var(--editor-text,var(--text-primary));font-size:12.5px;font-weight:500}
+.rich-style{display:flex;box-sizing:border-box;justify-content:space-between;gap:8px;width:124px;padding:0 8px 0 10px;color:var(--editor-text,var(--text-primary));font-size:12.5px;font-weight:500}
 .rich-style svg{width:14px;height:14px;color:var(--editor-dim,var(--text-muted))}
 .rich-style-menu{position:absolute;top:calc(100% + 7px);left:0;z-index:30;display:grid;gap:2px;min-width:190px;padding:5px;border:1px solid var(--editor-line,var(--border-default));border-radius:11px;background:var(--editor-card,var(--bg-surface));box-shadow:0 1px 2px color-mix(in srgb,var(--editor-text,var(--text-primary)) 6%,transparent),0 16px 40px color-mix(in srgb,var(--editor-text,var(--text-primary)) 14%,transparent)}
 .rich-style-menu button{padding:6px 9px;border:0;border-radius:7px;background:transparent;color:var(--editor-text,var(--text-primary));text-align:left;cursor:pointer}.rich-style-menu button:hover,.rich-style-menu button:focus-visible{outline:0;background:var(--editor-accent-soft,var(--bg-info))}
 .rich-heading-1{font-size:18px;font-weight:700}.rich-heading-2{font-size:16px;font-weight:650}.rich-heading-3{font-size:14px;font-weight:650}
-.rich-source-toggle{margin-left:auto;display:flex;align-items:center;gap:8px;flex:none;height:30px;padding:0 8px 0 10px;border:0;border-radius:8px;background:transparent;color:var(--editor-muted,var(--text-secondary));font:500 12.5px/1 var(--font-body,inherit);white-space:nowrap;cursor:pointer}
+.rich-source-toggle{margin-left:auto;display:flex;align-items:center;gap:8px;flex:none;height:30px;padding:0 6px;border:0;border-radius:8px;background:transparent;color:var(--editor-muted,var(--text-secondary));font:500 12.5px/1 var(--font-body,inherit);white-space:nowrap;cursor:pointer}
 .rich-switch{position:relative;width:26px;height:16px;border-radius:999px;background:var(--border-strong,#cbd5e1);transition:background 160ms ease}
 .rich-switch::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform 200ms cubic-bezier(.16,1,.3,1)}
 .rich-source-toggle[aria-pressed=true] .rich-switch{background:var(--editor-accent,var(--accent-primary))}.rich-source-toggle[aria-pressed=true] .rich-switch::after{transform:translateX(10px)}
@@ -120,12 +120,8 @@ function chooseOverflow(command:RichToolbarCommand){moreOpen.value=false;emit('c
 .rich-more-wrap{position:relative;display:none;flex:none}
 .rich-more-menu{left:auto;right:0;min-width:170px}
 .rich-more-menu button[aria-pressed=true]{background:var(--editor-accent-soft,var(--bg-info));color:var(--editor-accent,var(--accent-primary-hover))}
-@container (max-width: 790px) {
-  .rich-ov,.rich-ov-sep{display:none}
-  .rich-more-wrap{display:block}
-}
 @media (max-width: 640px) {
-  .rich-toolbar-scroll{top:48px;padding:6px 0 8px;background:var(--editor-paper,var(--bg-page));overflow:visible}
+  .rich-toolbar-scroll{padding:6px 0 8px;background:var(--editor-paper,var(--bg-page));overflow:visible}
   .rich-toolbar{max-width:100%;margin:0}
   .rich-ov,.rich-ov-sep{display:none}
   .rich-more-wrap{display:block}
