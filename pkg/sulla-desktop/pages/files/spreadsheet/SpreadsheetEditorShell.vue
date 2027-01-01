@@ -1609,6 +1609,8 @@ function onGridWheel(event:WheelEvent):void {
 .spreadsheet-database-summary span:first-child{font-variant-numeric:tabular-nums}
 .spreadsheet-database-active .spreadsheet-grid :deep([data-u-comp="formula-bar"]),.spreadsheet-database-active .spreadsheet-grid :deep([data-u-comp="formulaBar"]),.spreadsheet-database-active .spreadsheet-grid :deep([class*="formula-bar"]),.spreadsheet-database-active .spreadsheet-grid :deep([class*="formulaBar"]){display:none!important}
 .spreadsheet-database-active .spreadsheet-database-overlay{top:0}
+/* Keep Univer's canvas (inline z-index 8) and header (20) inside their own layer in database mode, so the overlay, which no longer creates a stacking context, still paints and takes clicks above them. */
+.spreadsheet-database-mode>.spreadsheet-grid{position:relative;z-index:0}
 .spreadsheet-database-active :deep(.database-grid-panel){min-height:0}
 .spreadsheet-database-active :deep(.database-table thead tr){counter-reset:spreadsheet-column}
 .spreadsheet-database-active :deep(.database-table thead tr th:not(:first-child):not(.database-add-head)){counter-increment:spreadsheet-column}
