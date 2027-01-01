@@ -198,7 +198,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       const result = this.applyOne(candidate, edit, prior, downstreamFormulaCells);
 
       if (result.blocked) blocked.push(result.blocked);
-      else if (result.changed) accepted.push(edit);
+      else if (result.changed || this.confirmsStaleFormulaResult(edit, downstreamFormulaCells)) accepted.push(edit);
     }
     if (blocked.length) return blocked;
     this.state = candidate;
@@ -219,6 +219,14 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     }
     this.state = nextState;
     this.editLog = nextLog;
+  }
+
+  // An evaluator result equal to the cached value changes no cell, but when an input edit invalidated that
+  // formula it still proves the cache fresh, so it is logged for the stale-cache pass to keep <v>.
+  private confirmsStaleFormulaResult(edit:SpreadsheetEdit, downstream?:ReadonlySet<string>):boolean {
+    if (edit.op !== 'set-cell-result' || edit.unevaluated || !downstream) return false;
+
+    return downstream.has(this.cellIdentity(edit.sheetId, edit.address));
   }
 
   save(): SpreadsheetSaveResult {
