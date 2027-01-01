@@ -59,7 +59,7 @@
                 @cancel="cancelCell"
               />
               <button v-else type="button" class="database-cell-hit-area" :aria-disabled="column.readOnly" @click.capture="selectCell(row, column)" @click="editCell(row.rowId, column.id)">
-                <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row.values[column.id]" :row="row" :columns="columns" @open-row="openCellRow(row, column, $event)" />
+                <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row.values[column.id]" :row="row" :columns="columns" @open-row="(sheetId, rowId) => openCellRow(row, column, sheetId, rowId)" />
               </button>
             </td>
             <td class="database-add-cell" />
@@ -293,7 +293,7 @@ function columnAddress(index:number):string {
   }
   return address;
 }
-function openCellRow(row:SheetDbRow, column:SheetDbColumn, [sheetId, rowId]:[string,string]):void {
+function openCellRow(row:SheetDbRow, column:SheetDbColumn, sheetId:string, rowId:string):void {
   selectCell(row, column);
   openRow(sheetId, rowId);
 }
