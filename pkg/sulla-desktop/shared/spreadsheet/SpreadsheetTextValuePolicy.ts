@@ -11,7 +11,11 @@ export class SpreadsheetTextValuePolicy {
     if (!this.numberPattern.test(text) || this.isLeadingZeroCode(text)) return undefined;
     const value = Number(text);
 
-    return Number.isFinite(value) ? value : undefined;
+    if (!Number.isFinite(value)) return undefined;
+    // Integers past 2^53 (long ids, card numbers) would lose digits as numbers.
+    if (!text.includes('.') && !Number.isSafeInteger(value)) return undefined;
+
+    return value;
   }
 
   needsQuotePrefix(text:string):boolean {
