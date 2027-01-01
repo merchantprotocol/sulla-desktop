@@ -10,6 +10,7 @@ import { filesToolManifests } from '../../../../tools/files/manifests';
 import { SpreadsheetA1RangeParser } from '../../../../tools/files/spreadsheet/SpreadsheetA1RangeParser';
 import { SpreadsheetAgentService } from '../../../../tools/files/spreadsheet/SpreadsheetAgentService';
 import { SheetDatabaseOpenerRegistry } from '../../../../tools/files/spreadsheet/database/SheetDatabaseOpenerRegistry';
+import { UniverSpreadsheetFormulaEvaluator } from '../../../../tools/files/spreadsheet/UniverSpreadsheetFormulaEvaluator';
 import { toolDecisionPort, type ToolDecisionPort } from '../../../../tools/toolDecisionPort';
 
 import { SHEET_DB_ROW_ID_HEADER, SHEET_DB_SCHEMA_SHEET } from '../../../../../shared/spreadsheet/database/SheetDatabaseContracts';
@@ -22,7 +23,7 @@ const FILE = 'file-jobs';
 const PATH = 'Brightline/Jobs.xlsx';
 const sheetDbTools = filesToolManifests.filter(manifest => manifest.name.startsWith('files_sheetdb_'));
 const service = (server: VersionedFilesServer) => new (SpreadsheetAgentService as any)(
-  server, new SpreadsheetCodecRegistry([new OoxmlSpreadsheetCodec()]), new SpreadsheetA1RangeParser(), new SheetDatabaseOpenerRegistry(core.opener()),
+  server, new SpreadsheetCodecRegistry([new OoxmlSpreadsheetCodec()]), new SpreadsheetA1RangeParser(), new UniverSpreadsheetFormulaEvaluator(), new SheetDatabaseOpenerRegistry(core.opener()),
 );
 const hasDatabaseService = typeof (SpreadsheetAgentService.prototype as any).applyDatabaseOperations === 'function';
 
