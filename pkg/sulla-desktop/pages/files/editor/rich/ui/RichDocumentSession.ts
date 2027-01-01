@@ -28,7 +28,7 @@ export interface RichEditorUiState {
   active:Partial<Record<'bold'|'italic'|'strike'|'code'|'link'|'bulletList'|'orderedList'|'checklist'|'quote'|'codeBlock',boolean>>;
   styleLabel:string;
   selectedText:string;
-  selectionBox:{left:number;top:number}|null;
+  selectionBox:{left:number;top:number;placement:'above'|'below'}|null;
   blockTop:number;
   canUndo:boolean;
   canRedo:boolean;
@@ -506,14 +506,16 @@ export class RichDocumentSession {
       state=view.state;
       selection=state.selection;
     }
-    const rect=view.coordsAtPos(selection.from),host=view.dom.getBoundingClientRect();
+    const rect=view.coordsAtPos(selection.from),end=view.coordsAtPos(selection.to),host=view.dom.getBoundingClientRect();
+    const bubblePlacement=selection.empty?undefined:this.selectionBox(selection.from,selection.to)?.placement;
+    const belowBubbleOffset=bubblePlacement==='below'?46:0;
     const activeLink=selection.$from.marks().find(mark=>mark.type===this.markType('link'));
     this.callbacks.onLinkRequest({
       mode:activeLink?'edit':'create',
       href:String(activeLink?.attrs.href??''),
       label:selection.empty?'':state.doc.textBetween(selection.from,selection.to,'\n','\n'),
       left:rect.left-host.left,
-      top:rect.bottom-host.top+8,
+      top:end.bottom-host.top+8+belowBubbleOffset,
     });
   }
 
@@ -839,14 +841,16 @@ export class RichDocumentSession {
     });
   }
 
-  private selectionBox(from:number,to:number):{left:number;top:number}|null{
+  private selectionBox(from:number,to:number):{left:number;top:number;placement:'above'|'below'}|null{
     const view=this.view;
     if(!view)return null;
     try{
       const start=view.coordsAtPos(from),end=view.coordsAtPos(to),host=view.dom.getBoundingClientRect();
-      const above=start.top-host.top-46;
-      const top=above>=8?above:end.bottom-host.top+8;
-      return{left:(start.left+end.right)/2-host.left,top};
+      const shell=view.dom.closest<HTMLElement>('.document-editor-shell')?.getBoundingClientRect();
+      const above=start.top-(shell?.top??host.top)-46;
+      const placement=above>=8?'above':'below';
+      const top=placement==='above'?start.top-host.top-46:end.bottom-host.top+8;
+      return{left:(start.left+end.right)/2-host.left,top,placement};
     }catch{return null}
   }
 
