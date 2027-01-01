@@ -111,6 +111,8 @@ beforeEach(() => {
   harness.shellMounts = 0;
   harness.shellUnmounts = 0;
   vi.mocked(ipcRenderer.invoke).mockClear();
+  // jsdom has no ResizeObserver; FilesBrowserLifecycle.mount needs one for the grid.
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   for (const tab of [...store.tabs]) store.releaseTab(tab.id);
 });
 
@@ -120,6 +122,7 @@ afterEach(() => {
   WorkspaceTabLauncher.resetShared();
   window.history.replaceState({}, '', '/');
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('DocumentPage single-pass direct load, relative link navigation, Back/Forward & race resilience', () => {
