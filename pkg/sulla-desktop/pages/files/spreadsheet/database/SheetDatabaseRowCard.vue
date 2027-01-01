@@ -74,7 +74,7 @@
                 <span class="database-attachment-name">{{ attachment.name }}</span>
                 <small>{{ attachment.sizeLabel }}<span v-if="attachment.dateLabel"> · {{ attachment.dateLabel }}</span></small>
               </button>
-              <button type="button" class="database-attachment-add" :disabled="filesLoading" aria-label="Add a file" title="Add a file" @click="addAttachment">
+              <button type="button" class="database-attachment-add" :disabled="filesLoading || !filesProvider" aria-label="Add a file" title="Add a file" @click="addAttachment">
                 <span>＋</span>
               </button>
             </div>
@@ -155,7 +155,7 @@ import { SheetDatabaseRowCardCommentController } from './rowcard/SheetDatabaseRo
 import { SheetDatabaseRowCardFilesProvider, type SheetDatabaseRowCardAttachment } from './rowcard/SheetDatabaseRowCardFilesProvider';
 import { SheetDatabaseRowCardLinkController } from './rowcard/SheetDatabaseRowCardLinkController';
 import { SheetDatabaseRowCardPresenter, type SheetDatabaseRowCardLinkGroup } from './rowcard/SheetDatabaseRowCardPresenter';
-import { DesktopFilesDataSource } from '../../DesktopFilesDataSource';
+import type { DesktopFilesDataSource } from '../../DesktopFilesDataSource';
 import { SheetViewColumnPolicy } from '../views/SheetViewColumnPolicy';
 
 import type {
@@ -176,13 +176,15 @@ const props = defineProps<{
   actor:SheetDbActor;
   revision:number;
   applyOperations:(operations:readonly SheetDbOperation[]) => boolean;
+  filesDataSource?:DesktopFilesDataSource;
   collectionId?:string;
+  workbookPath?:string;
 }>();
 const emit = defineEmits<{ close:[]; 'open-sheet':[sheetId:string, rowId:string] }>();
 const presenterCell = new SheetDatabaseCellPresenter();
 const presenter = new SheetDatabaseRowCardPresenter(props.database, props.sheets, presenterCell);
 const activityPresenter = computed(() => new SheetDatabaseActivityPresenter(props.database, presenterCell));
-const filesProvider = new SheetDatabaseRowCardFilesProvider(new DesktopFilesDataSource());
+const filesProvider = computed(() => props.filesDataSource ? new SheetDatabaseRowCardFilesProvider(props.filesDataSource) : null);
 const linkController = computed(() => new SheetDatabaseRowCardLinkController(props.applyOperations));
 const columnPolicy = new SheetViewColumnPolicy();
 const activeSheetId = ref(props.sheetId);
@@ -313,9 +315,16 @@ async function loadAttachments():Promise<void> {
     }
     return;
   }
+  const provider = filesProvider.value;
+  if (!provider) {
+    attachments.value = [];
+    filesError.value = 'Files are unavailable for this spreadsheet.';
+    filesLoading.value = false;
+    return;
+  }
   filesLoading.value = true;
   try {
-    const nextAttachments = await filesProvider.list(paths, props.collectionId ?? '');
+    const nextAttachments = await provider.list(paths, props.collectionId ?? '');
 
     if (generation === attachmentLoadGeneration.value && sheetId === activeSheetId.value && rowId === activeRowId.value) {
       attachments.value = nextAttachments;
@@ -329,6 +338,11 @@ async function loadAttachments():Promise<void> {
 async function addAttachment():Promise<void> {
   const targetColumn = filesColumn.value;
   if (!targetColumn || !row.value) return;
+  const provider = filesProvider.value;
+  if (!provider) {
+    filesError.value = 'Files are unavailable for this spreadsheet.';
+    return;
+  }
   const targetSheetId = activeSheetId.value;
   const targetRowId = activeRowId.value;
   const targetPaths = [...filesPaths.value];
@@ -339,20 +353,18 @@ async function addAttachment():Promise<void> {
   filesLoading.value = true;
   filesError.value = '';
   try {
-    const fallback = `rowcard-${targetSheetId}-${targetRowId.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-    const result = await filesProvider.add(targetPaths, collectionId, fallback);
+    const result = await provider.add(targetPaths, collectionId, props.workbookPath ?? '', targetSheetId, targetRowId);
 
-    if (result.createdFolder && result.uploaded > 0 && !targetPaths.includes(result.folderPath)) {
-      const saved = targetController.updateCell(targetRowId, targetColumn, { type:'files', paths:[...targetPaths, result.folderPath] });
-
-      if (!saved) throw new Error('The file uploaded, but its folder could not be linked to this row.');
+    if (result.uploaded > 0 && result.uploadedPaths.length === 0) {
+      throw new Error('Files accepted the upload, but their paths could not be resolved for this row.');
     }
-    if (result.uploaded > 0 && targetSheetId === activeSheetId.value && targetRowId === activeRowId.value && !result.createdFolder) {
-      const nextAttachments = await filesProvider.list(targetPaths, collectionId);
+    if (result.uploadedPaths.length > 0) {
+      const latestValue = props.database.getRow(targetSheetId, targetRowId)?.values[targetColumn.id];
+      const latestPaths = latestValue?.type === 'files' ? latestValue.paths : targetPaths;
+      const nextPaths = [...new Set([...latestPaths, ...result.uploadedPaths])];
+      const saved = targetController.updateCell(targetRowId, targetColumn, { type:'files', paths:nextPaths });
 
-      if (generation === attachmentLoadGeneration.value && targetSheetId === activeSheetId.value && targetRowId === activeRowId.value) {
-        attachments.value = nextAttachments;
-      }
+      if (!saved) throw new Error('The files uploaded, but their paths could not be linked to this row.');
     }
   }
   catch (error) {
@@ -366,7 +378,9 @@ async function addAttachment():Promise<void> {
 }
 
 function openAttachment(attachment:SheetDatabaseRowCardAttachment):void {
-  void filesProvider.open(attachment).catch(error => { filesError.value = error instanceof Error ? error.message : 'Could not open the file.'; });
+  const provider = filesProvider.value;
+  if (!provider) return;
+  void provider.open(attachment).catch(error => { filesError.value = error instanceof Error ? error.message : 'Could not open the file.'; });
 }
 
 function sendComment():void {

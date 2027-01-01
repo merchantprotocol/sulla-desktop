@@ -20,6 +20,7 @@ export interface SheetDatabaseRowCardAttachment {
 
 export interface SheetDatabaseRowCardUploadResult {
   uploaded:number;
+  uploadedPaths:readonly string[];
   folderPath:string;
   createdFolder:boolean;
 }
@@ -27,7 +28,6 @@ export interface SheetDatabaseRowCardUploadResult {
 /** Resolves database file paths through the existing Files source and media-preview IPC. */
 export class SheetDatabaseRowCardFilesProvider {
   private generation = 0;
-  private preparedCollection = '';
 
   constructor(private readonly source:DesktopFilesDataSource) {}
 
@@ -35,7 +35,7 @@ export class SheetDatabaseRowCardFilesProvider {
     const generation = ++this.generation;
 
     try {
-      await this.prepare(collectionId);
+      this.prepare(collectionId);
       const files = new Map<string, FilesItem>();
 
       for (const path of paths) {
@@ -64,12 +64,12 @@ export class SheetDatabaseRowCardFilesProvider {
     }
   }
 
-  async add(paths:readonly string[], collectionId:string, fallbackPath:string):Promise<SheetDatabaseRowCardUploadResult> {
-    await this.prepare(collectionId);
-    let folderPath = paths[0] ? await this.destination(paths[0]) : this.normalizePath(fallbackPath);
+  async add(paths:readonly string[], collectionId:string, workbookPath:string, sheetId:string, rowId:string):Promise<SheetDatabaseRowCardUploadResult> {
+    this.prepare(collectionId);
+    const folderPath = paths[0] ? await this.destination(paths[0]) : this.rowFolderPath(workbookPath, sheetId, rowId);
     const createdFolder = paths.length === 0;
 
-    if (!folderPath) throw new Error('The attachment folder path is unavailable.');
+    if (createdFolder && !folderPath) throw new Error('The workbook location is unavailable for a new attachment folder.');
     if (createdFolder) {
       try {
         await this.source.createFolder(folderPath);
@@ -78,22 +78,17 @@ export class SheetDatabaseRowCardFilesProvider {
         // A previously-created row folder is reusable; chooseUpload reports access failures.
       }
     }
-    const uploaded = await this.source.chooseUpload(folderPath);
+    const result = await this.source.chooseUploadWithPaths(folderPath);
 
-    return { uploaded, folderPath, createdFolder };
+    return { uploaded:result.uploaded, uploadedPaths:result.paths, folderPath, createdFolder };
   }
 
   open(attachment:SheetDatabaseRowCardAttachment):Promise<void> {
     return this.source.openFile(attachment.id, attachment.versionId);
   }
 
-  private async prepare(collectionId:string):Promise<void> {
-    const requestedCollection = collectionId || 'default';
-
-    if (this.preparedCollection === requestedCollection) return;
+  private prepare(collectionId:string):void {
     if (collectionId) this.source.selectCollection(collectionId);
-    await this.source.load();
-    this.preparedCollection = requestedCollection;
   }
 
   private async destination(path:string):Promise<string> {
@@ -144,6 +139,19 @@ export class SheetDatabaseRowCardFilesProvider {
     const slash = normalized.lastIndexOf('/');
 
     return slash > 0 ? normalized.slice(0, slash) : '';
+  }
+
+  private rowFolderPath(workbookPath:string, sheetId:string, rowId:string):string {
+    const normalized = this.normalizePath(workbookPath);
+    const slash = normalized.lastIndexOf('/');
+    const directory = slash < 0 ? '' : normalized.slice(0, slash);
+    const fileName = slash < 0 ? normalized : normalized.slice(slash + 1);
+    const extension = fileName.lastIndexOf('.');
+    const workbookName = extension > 0 ? fileName.slice(0, extension) : fileName;
+    const rowFolder = `${sheetId}-${rowId}`.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+    if (!workbookName || !rowFolder) return '';
+    return [directory, `${workbookName} files`, rowFolder].filter(Boolean).join('/');
   }
 
   private formatSize(size:number):string {

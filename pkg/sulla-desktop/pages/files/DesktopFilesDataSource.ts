@@ -400,6 +400,16 @@ export class DesktopFilesDataSource extends DesktopFilesIpcCommands implements F
   }
 
   chooseUpload(destination = ''):Promise<number> { return this.ipc.invoke('files-ui:pick-upload', { collectionId: this.collectionId, destination }) }
+  async chooseUploadWithPaths(destination = ''):Promise<{ uploaded:number; paths:string[] }> {
+    const before = await this.listFolderChildren(destination);
+    const beforeState = new Map(before.map(file => [file.id, `${file.currentVersionId}\n${file.updatedAt}`] as const));
+    const uploaded = await this.chooseUpload(destination);
+
+    if (uploaded <= 0) return { uploaded, paths:[] };
+    const after = await this.listFolderChildren(destination);
+
+    return { uploaded, paths:after.filter(file => beforeState.get(file.id) !== `${file.currentVersionId}\n${file.updatedAt}`).map(file => file.path) };
+  }
   createFolder(path:string):Promise<void> { return this.ipc.invoke('files-ui:create-folder', { collectionId: this.collectionId, path }) }
   onCapabilitiesChanged(listener:() => void):() => void {
     this.capabilitiesListeners.add(listener);
