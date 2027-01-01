@@ -16,7 +16,8 @@
       </button>
     </header>
 
-    <div class="connected-sites-body">
+    <div class="connected-sites-body" :class="{ 'has-live-preview':Boolean(selectedGrant) }">
+      <div class="connected-sites-details">
       <div v-if="grants.length" class="site-list" aria-label="Pages connected to this sheet">
         <article
           v-for="grant in grants"
@@ -35,7 +36,7 @@
               <svg v-else viewBox="0 0 24 24"><path d="M4 5.5h16v13H4zM8 9h8M8 12h5M8 15h3" /><path d="M18 15v5M15.5 17.5h5" /></svg>
             </span>
             <span class="site-name">
-              <strong>{{ presenter.pageTitle(grant.pagePath) }}</strong>
+              <strong>{{ displayedPageTitle(grant.pageFileId || '', grant.pagePath) }}</strong>
               <small>{{ grant.pagePath }}</small>
             </span>
             <span class="access-badge" :class="{ writable: grant.access !== 'read' }">
@@ -96,7 +97,7 @@
             <span>Page</span>
             <select v-model="selectedPageFileId">
               <option v-for="page in pageChoices" :key="page.id" :value="page.id">
-                {{ presenter.pageTitle(page.path) }} · {{ page.path }}
+                {{ displayedPageTitle(page.id, page.path) }} · {{ page.path }}
               </option>
             </select>
           </label>
@@ -134,6 +135,7 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 16.5-.8 4.3 4.3-.8L19 8.5 15.5 5 4 16.5Z" /><path d="m13.5 7 3.5 3.5" /></svg>
         <span>{{ presenter.tryHint(selectedGrant, sheetName) }}</span>
       </section>
+      </div>
 
       <section v-if="selectedGrant" class="live-preview" aria-label="Live page preview">
         <div class="preview-toolbar">
@@ -165,6 +167,7 @@ import SheetDbPageSharePanel from './share/SheetDbPageSharePanel.vue';
 import SheetDbConnectedPagePreview from './panel/SheetDbConnectedPagePreview.vue';
 import { SheetDbConnectedPageController } from './panel/SheetDbConnectedPageController';
 import { SheetDbConnectedPagePresenter } from './panel/SheetDbConnectedPagePresenter';
+import { SheetDbConnectedPageTitleProvider } from './panel/SheetDbConnectedPageTitleProvider';
 
 const props = defineProps<{
   dataSource:FilesDataSource;
@@ -177,12 +180,14 @@ const props = defineProps<{
 const emit = defineEmits<{ 'grant-updated':[grant:SheetDbPageGrant]; close:[] }>();
 const presenter = new SheetDbConnectedPagePresenter();
 const connection = new SheetDbConnectedPageController(props.dataSource);
+const titleProvider = new SheetDbConnectedPageTitleProvider(props.dataSource, props.collectionId);
 const selectedId = ref('');
 const shareOpenId = ref('');
 const connectOpen = ref(false);
 const connectLoading = ref(false);
 const connectError = ref('');
 const pageChoices = ref<FilesItem[]>([]);
+const pageTitles = ref<Record<string, string>>({});
 const selectedPageFileId = ref('');
 const connectAccess = ref<'read' | 'read-add'>('read');
 const connectColumnIds = ref<string[]>([]);
@@ -204,6 +209,17 @@ const sheetName = computed(() => {
 watch(grants, current => {
   if (!current.some(grant => grant.id === selectedId.value)) selectedId.value = current[0]?.id ?? '';
 }, { immediate:true });
+watch([grants, pageChoices], async([currentGrants, currentChoices]) => {
+  const pages = new Map<string, string>();
+  for (const grant of currentGrants) if (grant.pageFileId) pages.set(grant.pageFileId, grant.pagePath);
+  for (const page of currentChoices) pages.set(page.id, page.path);
+  const titles = await Promise.all([...pages].map(async([fileId, path]) => [fileId, await titleProvider.titleFor(fileId, path)] as const));
+  pageTitles.value = { ...pageTitles.value, ...Object.fromEntries(titles) };
+}, { immediate:true });
+
+function displayedPageTitle(fileId:string, path:string):string {
+  return pageTitles.value[fileId] || presenter.pageTitle(path);
+}
 
 function selectPage(grantId:string):void {
   selectedId.value = grantId;
@@ -255,7 +271,7 @@ function submitConnection():void {
 .connected-sites-header{display:flex;align-items:flex-start;gap:10px;padding:14px 10px 12px 16px;border-bottom:1px solid var(--border-default);flex:none}
 .header-copy{flex:1;min-width:0}.panel-kicker{font-size:11px;font-weight:600;letter-spacing:.06em;color:var(--text-secondary)}.connected-sites-header h2{margin:3px 0 0;font-size:17px;font-weight:600;letter-spacing:-.02em;line-height:1.2}
 .icon-button{display:grid;place-items:center;flex:none;width:30px;height:30px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--text-secondary);cursor:pointer}.icon-button:hover{background:var(--bg-hover);color:var(--text-primary)}.icon-button svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round}
-.connected-sites-body{display:flex;flex:1;flex-direction:column;gap:12px;min-height:0;overflow:auto;padding:12px 12px 16px;scrollbar-gutter:stable}
+.connected-sites-body{display:flex;flex:1;flex-direction:column;gap:12px;min-height:0;overflow:auto;padding:12px 12px 16px;scrollbar-gutter:stable}.connected-sites-details{display:flex;min-width:0;flex-direction:column;gap:12px}
 .site-list{display:grid;gap:8px}.site-card{min-width:0;padding:0 10px 8px;border-radius:12px;background:var(--bg-page);box-shadow:inset 0 0 0 1px var(--border-default)}.site-card.selected{box-shadow:inset 0 0 0 1.5px var(--accent-primary)}
 .site-card-select{display:grid;grid-template-columns:28px minmax(0,1fr) auto;gap:2px 8px;align-items:center;width:100%;padding:10px 0 8px;border:0;background:transparent;text-align:left;color:inherit;cursor:pointer}
 .site-icon{display:grid;place-items:center;width:28px;height:28px;border-radius:8px;background:var(--bg-surface);color:var(--text-secondary);box-shadow:inset 0 0 0 1px var(--border-default)}.site-icon svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
@@ -269,5 +285,6 @@ function submitConnection():void {
 .connect-editor{display:grid;gap:9px;padding:12px;border:1px solid var(--border-default);border-radius:10px;background:var(--bg-page)}.connect-editor h3{margin:0;font-size:13px;font-weight:600}.connect-editor>p{margin:0;color:var(--text-secondary);font-size:11px;line-height:1.4}.connect-field{display:grid;gap:4px;color:var(--text-secondary);font-size:11px}.connect-field select{min-width:0;width:100%;padding:7px 8px;border:1px solid var(--border-default);border-radius:7px;background:var(--bg-surface);color:var(--text-primary);font:inherit}.connect-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:0;padding:8px;border:1px solid var(--border-subtle);border-radius:8px}.connect-columns legend{padding:0 3px;color:var(--text-secondary);font-size:10.5px}.connect-column{display:flex;align-items:center;gap:5px;min-width:0;color:var(--text-primary);font-size:11px}.connect-column input{accent-color:var(--accent-primary)}.connect-column span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.connect-error{color:var(--status-error)!important}.connect-empty{padding:7px 0}.connect-actions{display:flex;justify-content:flex-end;gap:7px}.secondary-button,.primary-button{padding:6px 9px;border:1px solid var(--border-default);border-radius:7px;background:var(--bg-surface);color:var(--text-primary);font-size:11px;cursor:pointer}.primary-button{border-color:var(--accent-primary);background:var(--accent-primary);color:var(--text-on-accent)}.primary-button:disabled{opacity:.5;cursor:default}
 .try-it-note{display:flex;gap:8px;padding:10px 11px;border-radius:9px;background:var(--bg-surface-alt);color:var(--text-secondary);font-size:11px;line-height:1.45}.try-it-note svg{flex:none;width:14px;height:14px;margin-top:1px;fill:none;stroke:var(--accent-primary-hover);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 .live-preview{overflow:hidden;border-radius:12px;background:var(--bg-page);box-shadow:var(--shadow-raised,0 5px 16px rgb(0 0 0 / .08)),inset 0 0 0 1px var(--border-default)}.preview-toolbar{display:flex;align-items:center;gap:6px;min-height:36px;padding:0 8px 0 10px;border-bottom:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);font-size:10.5px}.preview-globe{flex:none;width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.6}.preview-path{flex:1;min-width:0;overflow:hidden;padding:5px 7px;border-radius:6px;background:var(--bg-page);font:10px ui-monospace,SFMono-Regular,Menlo,monospace;text-overflow:ellipsis;white-space:nowrap}.live-indicator{display:flex;flex:none;align-items:center;gap:5px;color:var(--text-secondary);font-size:10px;white-space:nowrap}.live-indicator i{width:6px;height:6px;border-radius:50%;background:var(--status-success);box-shadow:0 0 0 2px var(--bg-success)}
+@media (min-width: 960px){.connected-sites-body.has-live-preview{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);align-content:start;align-items:start}.connected-sites-body.has-live-preview .live-preview{min-width:0}}
 @media (max-width:390px){.connected-sites-header{padding-left:12px}.connected-sites-body{padding-right:9px;padding-left:9px}.site-card-select{grid-template-columns:26px minmax(0,1fr);gap:2px 7px}.access-badge{grid-column:2;justify-self:start}.preview-toolbar{gap:4px;padding-right:6px;padding-left:7px}.live-indicator{font-size:9px}}
 </style>

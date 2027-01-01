@@ -8,10 +8,10 @@ import type { SheetDatabase, SheetDbCellValue, SheetDbColumn, SheetDbRow } from 
 
 /** Presents the active typed cell in the spreadsheet name/formula bar. */
 export class SpreadsheetDatabaseSelectionPresenter {
-  present(row:SheetDbRow, column:SheetDbColumn):SpreadsheetDatabaseSelection {
+  present(row:SheetDbRow, column:SheetDbColumn, database?:SheetDatabase):SpreadsheetDatabaseSelection {
     return {
       address:`${this.columnLetter(column.lastKnownIndex ?? 0)}${row.rowIndex + 1}`,
-      value:this.valueText(row.values[column.id], column),
+      value:this.valueText(row.values[column.id], column, database),
       columnName:column.name,
       typeHint:this.typeHint(column),
     };
@@ -24,7 +24,7 @@ export class SpreadsheetDatabaseSelectionPresenter {
     const table = database.schema().tables.find(candidate => candidate.sheetId === sheetId);
     const column = table?.columns.find(candidate => candidate.lastKnownIndex === coordinates.col) ?? table?.columns[coordinates.col];
     const row = database.listRows(sheetId).find(candidate => candidate.rowIndex === coordinates.row);
-    return row && column ? this.present(row, column) : null;
+    return row && column ? this.present(row, column, database) : null;
   }
 
   private typeHint(column:SheetDbColumn):string {
@@ -33,7 +33,7 @@ export class SpreadsheetDatabaseSelectionPresenter {
     return column.type.replace(/^./, character => character.toLocaleUpperCase('en-US'));
   }
 
-  private valueText(value:SheetDbCellValue | undefined, column:SheetDbColumn):string {
+  private valueText(value:SheetDbCellValue | undefined, column:SheetDbColumn, database?:SheetDatabase):string {
     if (!value || value.type === 'empty') return '';
     if (value.type === 'text' || value.type === 'person' || value.type === 'url' || value.type === 'contact') return value.text;
     if (value.type === 'status') return value.label;
@@ -46,10 +46,27 @@ export class SpreadsheetDatabaseSelectionPresenter {
     }
     if (value.type === 'date') return value.iso;
     if (value.type === 'checkbox') return value.checked ? 'TRUE' : 'FALSE';
-    if (value.type === 'link') return value.labels.join(', ');
+    if (value.type === 'link') return this.linkText(value, column, database);
     if (value.type === 'rollup') return value.value === null ? '' : String(value.value);
     if (value.type === 'files') return value.paths.join(', ');
     return '';
+  }
+
+  private linkText(value:Extract<SheetDbCellValue, { type:'link' }>, column:SheetDbColumn, database?:SheetDatabase):string {
+    const cachedLabels = value.labels.map(label => label.trim());
+    if (column.type !== 'link' || !database || !column.options.linkTargetSheetId) return cachedLabels.filter(Boolean).join(', ');
+
+    const targetSheetId = column.options.linkTargetSheetId;
+    const targetTable = database.schema().tables.find(table => table.sheetId === targetSheetId);
+    const labelColumn = targetTable?.columns.find(candidate => candidate.primary) ?? targetTable?.columns[0];
+    if (!labelColumn) return cachedLabels.filter(Boolean).join(', ');
+
+    const targetRows = new Map(database.listRows(targetSheetId).map(row => [row.rowId, row] as const));
+    const labels = value.rowIds.map((rowId, index) => {
+      const targetRow = targetRows.get(rowId);
+      return targetRow ? this.valueText(targetRow.values[labelColumn.id], labelColumn).trim() : cachedLabels[index] ?? '';
+    });
+    return labels.filter(Boolean).join(', ');
   }
 
   private columnLetter(column:number):string {

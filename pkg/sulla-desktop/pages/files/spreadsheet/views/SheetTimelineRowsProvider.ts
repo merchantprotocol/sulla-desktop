@@ -16,6 +16,7 @@ export interface SheetTimelineItem {
   endDay:string;
   startOffset:number;
   duration:number;
+  stackIndex:number;
   statusColor:string;
 }
 
@@ -23,6 +24,7 @@ export interface SheetTimelineGroup {
   id:string;
   label:string;
   items:readonly SheetTimelineItem[];
+  stackCount:number;
   kind:'person' | 'status' | 'unassigned' | 'all';
   color?:string;
 }
@@ -44,6 +46,7 @@ export interface SheetTimelineSnapshot {
 
 /** Reads filtered rows and groups their date intervals in a stable window around today. */
 export class SheetTimelineRowsProvider {
+  private readonly minimumBarDays = 2;
   private readonly columnPolicy = new SheetViewColumnPolicy();
   private readonly dates = new SheetDateValue();
 
@@ -70,7 +73,7 @@ export class SheetTimelineRowsProvider {
     const axisStart = this.dates.addDays(todayDay, -2);
     const axisEnd = this.dates.addDays(axisStart, 16);
     const axisDays = Array.from({ length:17 }, (_value, index) => this.dates.addDays(axisStart, index));
-    const groups = this.groups(groupByColumn, raw, axisStart, axisEnd);
+    const groups = this.stackGroups(this.groups(groupByColumn, raw, axisStart, axisEnd));
     return { columns, dateColumns, startColumn, endColumn, statusColumn, groupByColumn, groupColumns, axisStart, axisEnd, todayDay, axisDays, groups };
   }
 
@@ -89,6 +92,7 @@ export class SheetTimelineRowsProvider {
       endDay,
       startOffset:0,
       duration:Math.max(1, this.dates.daysBetween(startDay, endDay) + 1),
+      stackIndex:0,
       statusColor:this.statusColor(row, status),
     }];
   }
@@ -103,11 +107,27 @@ export class SheetTimelineRowsProvider {
       });
     if (column?.type === 'status') return this.statusGroups(column, positioned);
     if (column?.type === 'person') return this.personGroups(column, positioned);
-    return [{ id:'all', label:'Timeline', items:positioned, kind:'all' }];
+    return [{ id:'all', label:'Timeline', items:positioned, stackCount:1, kind:'all' }];
+  }
+
+  private stackGroups(groups:readonly SheetTimelineGroup[]):SheetTimelineGroup[] {
+    return groups.map(group => {
+      const laneEnds:number[] = [];
+      const items = [...group.items]
+        .sort((left, right) => left.startOffset - right.startOffset || left.row.rowIndex - right.row.rowIndex || left.row.rowId.localeCompare(right.row.rowId))
+        .map(item => {
+          const visualDuration = Math.max(item.duration, this.minimumBarDays);
+          let stackIndex = laneEnds.findIndex(endOffset => item.startOffset >= endOffset);
+          if (stackIndex < 0) stackIndex = laneEnds.length;
+          laneEnds[stackIndex] = item.startOffset + visualDuration;
+          return { ...item, stackIndex };
+        });
+      return { ...group, items, stackCount:Math.max(1, laneEnds.length) };
+    });
   }
 
   private statusGroups(column:SheetDbColumn, items:readonly SheetTimelineItem[]):SheetTimelineGroup[] {
-    const groups = (column.options.statusOptions ?? []).map(option => ({ id:option.id, label:option.label, items:[] as SheetTimelineItem[], kind:'status' as const, color:option.color }));
+    const groups = (column.options.statusOptions ?? []).map(option => ({ id:option.id, label:option.label, items:[] as SheetTimelineItem[], stackCount:1, kind:'status' as const, color:option.color }));
     const byId = new Map(groups.map(group => [group.id, group] as const));
     const unassigned:SheetTimelineItem[] = [];
     for (const item of items) {
@@ -117,12 +137,12 @@ export class SheetTimelineRowsProvider {
       else unassigned.push(item);
     }
     const used:SheetTimelineGroup[] = groups.filter(group => group.items.length > 0);
-    if (unassigned.length) used.push({ id:'unassigned', label:'No status', items:unassigned, kind:'unassigned' });
+    if (unassigned.length) used.push({ id:'unassigned', label:'No status', items:unassigned, stackCount:1, kind:'unassigned' });
     return used;
   }
 
   private personGroups(column:SheetDbColumn, items:readonly SheetTimelineItem[]):SheetTimelineGroup[] {
-    const groups = new Map<string, { id:string; label:string; items:SheetTimelineItem[]; kind:'person' }>();
+    const groups = new Map<string, { id:string; label:string; items:SheetTimelineItem[]; stackCount:number; kind:'person' }>();
     const unassigned:SheetTimelineItem[] = [];
     for (const item of items) {
       const value = item.row.values[column.id];
@@ -132,12 +152,12 @@ export class SheetTimelineRowsProvider {
         continue;
       }
       const id = `person:${person}`;
-      const group = groups.get(id) ?? { id, label:this.personLabel(person), items:[], kind:'person' as const };
+      const group = groups.get(id) ?? { id, label:this.personLabel(person), items:[], stackCount:1, kind:'person' as const };
       group.items.push(item);
       groups.set(id, group);
     }
     const result:SheetTimelineGroup[] = [...groups.values()];
-    if (unassigned.length) result.push({ id:'unassigned', label:'Unassigned', items:unassigned, kind:'unassigned' });
+    if (unassigned.length) result.push({ id:'unassigned', label:'Unassigned', items:unassigned, stackCount:1, kind:'unassigned' });
     return result;
   }
 
