@@ -18,5 +18,5 @@ const emit=defineEmits<{insert:[];'drag-start':[event:MouseEvent];'pointer-enter
 
 <style scoped>
 .rich-block-handle{position:absolute;z-index:20;left:-52px;display:flex;align-items:center;gap:1px;opacity:0;visibility:hidden;pointer-events:none;transition:opacity 120ms ease,visibility 120ms ease}.rich-block-handle.is-visible,.rich-block-handle:focus-within{opacity:1;visibility:inherit;pointer-events:auto}.rich-block-handle button{display:grid;place-items:center;width:22px;height:24px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--editor-dim,var(--text-muted));cursor:pointer}.rich-block-handle button:hover:not(:disabled){background:var(--bg-hover,rgba(0,0,0,.04));color:var(--editor-text,var(--text-primary))}.rich-block-handle button:disabled{opacity:.38;cursor:default}.rich-block-handle svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.rich-drag-button{cursor:grab!important}
-@media(max-width:640px){.rich-block-handle{left:0}}
+@media(max-width:640px){.rich-block-handle{left:0;transform:translateY(-100%);padding:1px;border-radius:7px;background:var(--editor-card,var(--bg-surface,#fff));box-shadow:0 1px 4px rgba(15,23,42,.16)}}
 </style>
