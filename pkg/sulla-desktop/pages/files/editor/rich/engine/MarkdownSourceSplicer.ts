@@ -251,16 +251,24 @@ export class MarkdownSourceSplicer {
     if (!sourceBlock) return false;
 
     let currentBlock: ProseMirrorNode | undefined;
+    let currentBlockPosition: number | undefined;
     state.doc.forEach((node, position) => {
       if (currentBlock || node.attrs.trailingPlaceholder === true) return;
-      if (currentPosition >= position && currentPosition < position + node.nodeSize) currentBlock = node;
+      if (currentPosition >= position && currentPosition < position + node.nodeSize) {
+        currentBlock = node;
+        currentBlockPosition = position;
+      }
     });
-    if (!currentBlock) return false;
+    if (!currentBlock || currentBlockPosition === undefined) return false;
 
     const currentRange = currentBlock.attrs.sourceRange as MarkdownSourceRange | null | undefined;
+    // External sync can shift source-map offsets without rewriting untouched node attrs.
+    const unchangedBlockShiftedByExternalEdit = currentRange
+      && currentBlockPosition === sourceBlock.pmFrom
+      && currentRange.to - currentRange.from === sourceBlock.sourceRange.to - sourceBlock.sourceRange.from;
     return !currentRange
-      || currentRange.from !== sourceBlock.sourceRange.from
-      || currentRange.to !== sourceBlock.sourceRange.to;
+      || (!unchangedBlockShiftedByExternalEdit
+        && (currentRange.from !== sourceBlock.sourceRange.from || currentRange.to !== sourceBlock.sourceRange.to));
   }
 
   private rangeWithin(range: MarkdownSourceRange, outer: MarkdownSourceRange): boolean {
