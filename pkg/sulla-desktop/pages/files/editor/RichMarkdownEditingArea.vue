@@ -25,11 +25,11 @@
       <RichBlockInsertHandle v-if="!readOnly && !sourceMode" :top="hoveredBlockTop ?? uiState.blockTop" :visible="hoveredBlockTop!==null" @insert="openBlockMenuAtHandle" />
       <RichBlockMenu v-if="!sourceMode" ref="blockMenu" :open="blockMenuOpen" :initial-query="blockMenuInitialQuery" :style="{left:`${blockMenuPoint.left}px`,top:`${blockMenuPoint.top}px`}" @insert="insertMenuItem" @close="closeBlockMenu" />
       <RichSelectionToolbar
-        :visible="Boolean(uiState.selectionBox) && !sourceMode && !blockMenuOpen && !linkOpen"
+        :visible="Boolean(uiState.selectionBox) && !sourceMode && !blockMenuOpen"
         :left="uiState.selectionBox?.left ?? 0"
         :top="uiState.selectionBox?.top ?? 0"
         :disabled="readOnly"
-        :active="uiState.active"
+        :active="selectionToolbarActive"
         @command="executeCommand"
       />
       <RichLinkPopover
@@ -39,7 +39,7 @@
         :link-title="linkRequest.label"
         :show-label="linkRequest.mode==='create'&&!linkRequest.label"
         :candidates="linkCandidates"
-        :style="{left:`${linkPosition.left}px`,top:`${linkPosition.top}px` }"
+        :style="{left:`${linkPosition.left}px`,top:`${linkPosition.top}px`,maxHeight:`${linkPosition.maxHeight}px` }"
         @close="closeLink"
         @open="openLinkedTarget"
         @remove="removeLink"
@@ -119,11 +119,12 @@ const hoveredBlockTop=ref<number|null>(null);
 const blockMenu=ref<{queryText():string}|undefined>();
 const commitBlockMenuQuery=ref(false);
 const contextMenuOpen=ref(false),contextMenuPoint=ref({left:8,top:8});
-const linkOpen=ref(false),linkPosition=ref({left:8,top:8}),pendingImage=ref(false);
+const linkOpen=ref(false),linkPosition=ref({left:8,top:8,maxHeight:420}),pendingImage=ref(false);
 const documentLineEndings=new DocumentLineEndings(),linkTargets=new LinkTargetPolicy();
 let lineEndingInfo:DocumentLineEndingInfo=documentLineEndings.inspect(props.modelValue);
 const linkRequest=ref<RichLinkRequest>({mode:'create',href:'',label:'',left:8,top:8});
 const uiState=ref<RichEditorUiState>({active:{},styleLabel:'Normal text',selectedText:'',selectionBox:null,blockTop:0,canUndo:false,canRedo:false});
+const selectionToolbarActive=computed(()=>({...uiState.value.active,link:linkOpen.value||uiState.value.active.link}));
 const candidateFactory=new RichFileLinkCandidateFactory();
 const linkCandidates=computed<readonly RichLinkCandidate[]>(()=>candidateFactory.create(props.filePath,props.files));
 const quoteAttributions=new RichQuoteAttributionDecorations();
@@ -180,14 +181,32 @@ function locateOverlay(left:number,top:number,width=300):{left:number;top:number
   return{left:Math.max(8,Math.min(maxLeft,left+offset.left)),top:Math.max(8,top+offset.top)};
 }
 
+class RichLinkPopoverPositioner{
+  constructor(
+    private readonly getCanvas:()=>HTMLElement|undefined,
+    private readonly locate:(left:number,top:number,width?:number)=>{left:number;top:number},
+  ){}
+
+  place(left:number,top:number,width:number):{left:number;top:number;maxHeight:number}{
+    const position=this.locate(left,top,width),canvas=this.getCanvas();
+    const shell=canvas?.closest<HTMLElement>('.document-editor-shell');
+    const canvasTop=canvas?.getBoundingClientRect().top??0;
+    const viewportBottom=Math.min(window.innerHeight,shell?.getBoundingClientRect().bottom??window.innerHeight);
+    const availableHeight=viewportBottom-canvasTop-position.top-8;
+    return{...position,maxHeight:Math.max(0,Math.min(420,availableHeight))};
+  }
+}
+
+const linkPopoverPositioner=new RichLinkPopoverPositioner(()=>canvas.value,locateOverlay);
+
 function onUiState(state:RichEditorUiState):void{
   const offset=overlayOffset();
-  uiState.value={...state,blockTop:state.blockTop+offset.top,selectionBox:state.selectionBox?locateOverlay(state.selectionBox.left-100,state.selectionBox.top,220):null};
+  uiState.value={...state,blockTop:state.blockTop+offset.top,selectionBox:state.selectionBox?{...locateOverlay(state.selectionBox.left-100,state.selectionBox.top,220),placement:state.selectionBox.placement}:null};
 }
 
 function onLinkRequest(request:RichLinkRequest):void{
   linkRequest.value=request;
-  linkPosition.value=locateOverlay(request.left,request.top,340);
+  linkPosition.value=linkPopoverPositioner.place(request.left,request.top,340);
   linkOpen.value=true;
   blockMenuOpen.value=false;
 }

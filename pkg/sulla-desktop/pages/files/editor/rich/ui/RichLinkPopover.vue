@@ -20,18 +20,20 @@
         <kbd>↵</kbd>
       </label>
       <label v-if="showLabel" class="rich-link-label"><span>Text</span><input :value="labelValue" aria-label="Link text" @input="updateLabel(($event.target as HTMLInputElement).value)" @keydown.enter.prevent="apply" /></label>
-      <div v-if="model.fileCandidates.length" class="rich-link-group">
-        <h3>Files</h3>
-        <button v-for="candidate in model.fileCandidates" :key="candidate.href" type="button" :class="{selected:candidate.href===model.activeHref}" @mousedown.prevent @click="choose(candidate)">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5zM14 3v5h5"/></svg><span><b>{{ candidate.title }}</b><small>{{ candidate.path || candidate.href }}</small></span>
-        </button>
-      </div>
-      <div class="rich-link-group">
-        <h3>Web</h3>
-        <button v-if="isWebQuery" class="rich-web-candidate" type="button" :class="{selected:model.href===model.query}" @mousedown.prevent @click="model.setQuery(model.query)">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg><span><b>Use this web address</b><small>{{ model.query }}</small></span>
-        </button>
-        <p v-else class="rich-link-web-hint">Paste a web address to link to a page outside Files.</p>
+      <div class="rich-link-group rich-link-results-heading"><h3>{{ model.fileCandidates.length ? 'Files' : 'Web' }}</h3></div>
+      <div class="rich-link-results">
+        <div v-if="model.fileCandidates.length" class="rich-link-group">
+          <button v-for="candidate in model.fileCandidates" :key="candidate.href" type="button" :class="{selected:candidate.href===model.activeHref}" @mousedown.prevent @click="choose(candidate)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5zM14 3v5h5"/></svg><span><b>{{ candidate.title }}</b><small>{{ candidate.path || candidate.href }}</small></span>
+          </button>
+        </div>
+        <div class="rich-link-group">
+          <h3 v-if="model.fileCandidates.length">Web</h3>
+          <button v-if="isWebQuery" class="rich-web-candidate" type="button" :class="{selected:model.href===model.query}" @mousedown.prevent @click="model.setQuery(model.query)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg><span><b>Use this web address</b><small>{{ model.query }}</small></span>
+          </button>
+          <p v-else class="rich-link-web-hint">Paste a web address to link to a page outside Files.</p>
+        </div>
       </div>
       <footer class="rich-link-footer"><span class="rich-link-shortcut">⌘K</span><span class="rich-link-footnote">to open this anytime</span><span class="rich-link-spacer" /><button class="rich-link-button ghost" type="button" :disabled="!href" @click="emit('remove')">Remove</button><button class="rich-link-button primary" type="button" :disabled="!normalizedHref" @click="apply">Apply</button></footer>
     </template>
@@ -70,6 +72,8 @@ function apply(){if(normalizedHref.value)emit('apply',{href:normalizedHref.value
 <style scoped>
 .rich-link-popover{position:absolute;z-index:36;display:flex;align-items:center;gap:6px;max-width:calc(100% - 16px);padding:4px;border:1px solid var(--editor-line,var(--border-default));border-radius:10px;background:var(--editor-card,var(--bg-surface));box-shadow:0 1px 2px color-mix(in srgb,var(--editor-text,var(--text-primary)) 6%,transparent),0 16px 40px color-mix(in srgb,var(--editor-text,var(--text-primary)) 14%,transparent);color:var(--editor-text,var(--text-primary));font-family:var(--font-body,inherit);font-size:12.5px}
 .rich-link-popover:has(.rich-link-field){display:block;width:340px;padding:10px}
+.rich-link-popover:has(.rich-link-field){display:flex;flex-direction:column;align-items:stretch;box-sizing:border-box;max-height:420px;overflow:hidden}
+.rich-link-results-heading,.rich-link-field,.rich-link-label,.rich-link-footer{flex:none}.rich-link-results{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
 .rich-link-mark{width:16px;height:16px;fill:none;stroke:var(--editor-muted,var(--text-secondary));stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
 .rich-link-preview-text{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--editor-muted,var(--text-secondary))}
 .rich-link-button{display:inline-flex;align-items:center;justify-content:center;min-height:30px;padding:0 11px;border:1px solid var(--editor-line,var(--border-default));border-radius:8px;background:var(--editor-card,var(--bg-surface));color:var(--editor-text,var(--text-primary));font:500 12.5px/1 var(--font-body,inherit);white-space:nowrap;cursor:pointer}.rich-link-button:hover:not(:disabled){border-color:var(--border-info,var(--accent-primary));color:var(--accent-primary-hover,var(--accent-primary))}.rich-link-button:disabled{opacity:.45;cursor:default}.rich-link-button.primary{border-color:var(--editor-accent,var(--accent-primary));background:var(--editor-accent,var(--accent-primary));color:var(--text-on-accent,#fff)}.rich-link-button.primary:hover:not(:disabled){background:var(--editor-accent-hover,var(--accent-primary-hover));color:var(--text-on-accent,#fff)}.rich-link-button.ghost{border-color:transparent;background:transparent;color:var(--editor-muted,var(--text-secondary))}
