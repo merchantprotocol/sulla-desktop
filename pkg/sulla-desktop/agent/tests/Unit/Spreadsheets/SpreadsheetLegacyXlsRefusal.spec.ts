@@ -70,7 +70,7 @@ it('publishes the database actor after opening a workbook', async() => {
     dispose: () => undefined,
   };
   const controller = new SpreadsheetEditorController(
-    { fileId:'file-1', collectionId:'collection-1', path:'Jobs.xlsx', name:'Jobs.xlsx' },
+    { fileId:'file-1', collectionId:'collection-1', path:'Jobs.xlsx' },
     new SpreadsheetFileGateway(port),
     new SpreadsheetCodecRegistry([new CsvSpreadsheetCodec(), new OoxmlSpreadsheetCodec()]),
     { create:() => grid } as unknown as SpreadsheetUniverSessionFactory,
