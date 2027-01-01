@@ -8,11 +8,11 @@
   <div
     ref="browserSurface"
     class="files-browser"
-    :class="{ 'files-browser-editor': Boolean($slots.editor) }"
-    @dragenter.prevent="onBrowserDragEnter"
-    @dragover.prevent="onBrowserDragOver"
-    @dragleave="onDragLeave"
-    @drop.prevent="onDrop"
+    :class="{ 'files-browser-editor': editorHosted }"
+    @dragenter.prevent="!editorHosted && onBrowserDragEnter($event)"
+    @dragover.prevent="!editorHosted && onBrowserDragOver($event)"
+    @dragleave="!editorHosted && onDragLeave($event)"
+    @drop.prevent="!editorHosted && onDrop($event)"
   >
     <FilesBrowserSidebar />
     <div v-if="navigationError" class="navigation-error" role="alert">
@@ -21,7 +21,7 @@
     </div>
 
     <main
-      v-if="$slots.editor"
+      v-if="editorHosted"
       ref="mainSurface"
       class="main editor-main"
       tabindex="-1"
@@ -129,7 +129,7 @@
 <script setup lang="ts">
 // The Files screen. A thin shell: FilesBrowserController (browser/) owns the state and behaviour, and the
 // regions render in browser/components/. Props and emits are this component's public API; keep them stable.
-import { computed } from 'vue';
+import { computed, useSlots } from 'vue';
 
 import FileDetail from './FileDetail.vue';
 import SharedByMe from './SharedByMe.vue';
@@ -147,7 +147,8 @@ import type { FilesDataSource, FilesItem } from './types';
 
 const props = defineProps<{ dataSource: FilesDataSource; tabId: string; navigation?: FilesNavigationPayload }>();
 const emit = defineEmits<{ 'navigation-consumed': []; 'navigation-result': [result:FilesNavigationResult]; 'open-editor': [item:FilesItem, collectionId?:string] }>();
-const browser = useFilesBrowser(props, emit);
+const editorHosted = Boolean(useSlots().editor);
+const browser = useFilesBrowser(props, emit, editorHosted);
 const { icons } = browser;
 const dataSource = computed(() => props.dataSource);
 const { snapshot, loading, error, section, selected, detailTab, detailVersion, navigationError, browserSurface, mainSurface } = browser.state;
