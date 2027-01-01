@@ -16,6 +16,11 @@ export interface SheetViewIdSource {
   next():string;
 }
 
+export interface SheetViewKindSelection {
+  readonly saved:boolean;
+  readonly view?:SheetDbView;
+}
+
 export class SheetViewIdGenerator implements SheetViewIdSource {
   next():string {
     if (globalThis.crypto?.randomUUID) return `view-${globalThis.crypto.randomUUID()}`;
@@ -36,16 +41,15 @@ export class SheetViewController {
     return this.database.schema().views.filter(view => view.sheetId === this.sheetId);
   }
 
-  openKind(kind:SheetDbViewKind, activeViewId = ''):SheetDbView | undefined {
+  resolveKind(kind:SheetDbViewKind, activeViewId = ''):SheetViewKindSelection {
     const candidates = this.views().filter(view => view.kind === kind);
     const existing = candidates.find(view => view.id === activeViewId)
       ?? candidates.find(view => view.filters.length === 0)
       ?? candidates[0];
 
-    if (existing) return existing;
-    if (kind === 'grid') return undefined;
-    const view = this.create(kind);
-    return this.save(view) ? view : undefined;
+    if (existing) return { saved:true, view:existing };
+    if (kind === 'grid') return { saved:false };
+    return { saved:false, view:this.create(kind) };
   }
 
   create(kind:SheetDbViewKind, name?:string):SheetDbView {
