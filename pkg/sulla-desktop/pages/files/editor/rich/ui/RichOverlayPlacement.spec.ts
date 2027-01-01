@@ -134,7 +134,9 @@ class OverlayPlacementFixture {
   private overlayBox(element:HTMLElement, width:number, height:number):Box {
     const canvas = this.page.canvas(), style = element.style;
     const left = canvas.left + Number.parseFloat(style.left || '0');
-    if (style.bottom && !style.top) {
+    // A flipped overlay is anchored by CSS bottom with top:auto (or no top at all).
+    const anchoredByBottom = style.bottom !== '' && style.bottom !== 'auto' && (style.top === '' || style.top === 'auto');
+    if (anchoredByBottom) {
       const bottom = canvas.bottom - Number.parseFloat(style.bottom);
       return { left, right:left + width, top:bottom - height, bottom };
     }
