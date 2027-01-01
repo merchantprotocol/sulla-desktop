@@ -217,7 +217,7 @@
         <component
           :is="activeDatabaseViewComponent"
           v-else-if="activeDatabaseView && activeDatabaseViewComponent"
-          :database="controller.sheetDatabase!"
+          :database="databaseForGridView!"
           :sheet-id="state.activeSheetId"
           :view="activeDatabaseView"
           :actor="controller.sheetDatabaseActor"
@@ -230,7 +230,7 @@
         </div>
         <SheetDatabaseRowCard
           v-if="openDatabaseRowId && controller.sheetDatabase"
-          :database="controller.sheetDatabase!"
+          :database="databaseForGridView!"
           :sheet-id="openDatabaseSheetId"
           :row-id="openDatabaseRowId"
           :sheets="state.sheets"
@@ -390,7 +390,7 @@ const databaseForGridView = computed(() => {
   void state.value.databaseRevision;
   const database = controller.sheetDatabase;
   const view = activeDatabaseView.value?.kind === 'grid' ? activeDatabaseView.value : undefined;
-  return database ? new SheetDatabaseViewDataSource(database, view) : undefined;
+  return database ? new SheetDatabaseViewDataSource(database, view, (sheetId, row, col) => controller.computedNumberAt(sheetId, row, col)) : undefined;
 });
 const openDatabaseSheetId = ref('');
 const openDatabaseRowId = ref('');

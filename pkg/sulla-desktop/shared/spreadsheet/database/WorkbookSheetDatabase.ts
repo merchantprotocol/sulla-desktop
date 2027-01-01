@@ -56,6 +56,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     this.schemaValue = this.schemaStore.read();
     this.activityValue = this.activityStore.read(this.schemaStore.sheetIdRemappings());
     this.reconcileColumnMappings();
+    this.markFormulaColumnsReadOnly();
     this.loadLinkCompanionCache();
   }
 
@@ -345,6 +346,22 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
     if (lastHeader < 0) return this.refused('Add a header row before creating a database table');
     if (header.slice(0, lastHeader + 1).some(cell => this.cellText(cell.value).trim() === SHEET_DB_ROW_ID_HEADER)) return this.refused('This sheet contains an orphaned row-id column; reopen its database metadata before making it a table again');
+    const rowIdCol = Math.max(sheet.colCount, lastHeader + 1);
+    let dataEnd = sheet.rowCount;
+
+    for (let row = headerRow + 1; row < sheet.rowCount; row++) {
+      if (!this.hasRowData(sheetId, row, rowIdCol)) {
+        dataEnd = row;
+        break;
+      }
+    }
+    const formulaColumns = new Set<number>();
+
+    for (let row = headerRow + 1; row < dataEnd; row++) {
+      for (let col = 0; col <= lastHeader; col++) {
+        if (this.document.readCell(sheetId, { row, col }).formula !== undefined) formulaColumns.add(col);
+      }
+    }
     const columns: SheetDbColumn[] = [];
     const edits: SpreadsheetEdit[] = [];
 
@@ -353,19 +370,21 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const name = existingName || `Column ${ col + 1 }`;
 
       const primary = columns.length === 0;
-      const type = this.columnTypeInferer.infer(this.document, sheetId, headerRow, col, sheet.rowCount, primary);
+      const type = this.columnTypeInferer.infer(this.document, sheetId, headerRow, col, dataEnd, primary);
 
-      columns.push({ id: this.idFactory.create('col'), name, type, options: {}, ...(primary ? { primary: true } : {}) });
+      columns.push({
+        id: this.idFactory.create('col'), name, type, options:{}, lastKnownIndex:col,
+        ...(formulaColumns.has(col) ? { readOnly:true } : {}),
+        ...(primary ? { primary:true } : {}),
+      });
       if (!existingName) edits.push(this.textEdit(sheetId, { row: headerRow, col }, name));
     }
-    const rowIdCol = Math.max(sheet.colCount, lastHeader + 1);
     edits.push(this.textEdit(sheetId, { row: headerRow, col: rowIdCol }, SHEET_DB_ROW_ID_HEADER));
     edits.push({ op: 'set-col-hidden', sheetId, col: rowIdCol, hidden: true });
     const table: SheetDbTable = { sheetId, sheetName: sheet.name, headerRow, columns };
     const seen = new Set<string>();
 
-    for (let row = headerRow + 1; row < sheet.rowCount; row++) {
-      if (!this.hasRowData(sheetId, row, rowIdCol)) continue;
+    for (let row = headerRow + 1; row < dataEnd; row++) {
       let rowId = this.cellText(this.document.readCell(sheetId, { row, col: rowIdCol }).value).trim();
 
       if (!rowId || seen.has(rowId)) rowId = this.idFactory.create('row');
@@ -1483,6 +1502,42 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     }
   }
 
+  private markFormulaColumnsReadOnly():void {
+    for (const table of this.schemaValue.tables) {
+      const sheet = this.sheet(table.sheetId);
+
+      if (!sheet) continue;
+      let dataEnd = sheet.rowCount;
+
+      for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
+        if (!this.hasTableRowData(table, row)) {
+          dataEnd = row;
+          break;
+        }
+      }
+      for (const column of table.columns) {
+        const col = this.columnIndex(table, column);
+
+        if (col < 0) continue;
+        let formulaFound = false;
+
+        for (let row = table.headerRow + 1; row < dataEnd; row++) {
+          if (this.document.readCell(table.sheetId, { row, col }).formula !== undefined) {
+            formulaFound = true;
+            break;
+          }
+        }
+        if (!formulaFound) continue;
+        column.readOnly = true;
+        if (column.type === 'text') {
+          const inferred = this.columnTypeInferer.infer(this.document, table.sheetId, table.headerRow, col, dataEnd, column.primary);
+
+          if (inferred !== 'text') column.type = inferred;
+        }
+      }
+    }
+  }
+
   private columnCompatible(table: SheetDbTable, column: SheetDbColumn, physicalIndex: number): boolean {
     if (column.type === 'link') return true;
     const sheet = this.sheet(table.sheetId);
@@ -1616,12 +1671,15 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
     for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
       const id = idColumn < 0 ? '' : this.cellText(this.document.readCell(table.sheetId, { row, col: idColumn }).value).trim();
+      const hasData = this.hasTableRowData(table, row);
+
+      if (!id && !hasData) break;
 
       if (id && !seen.has(id)) {
         output.set(id, row);
         seen.add(id);
       }
-      else if (id || this.hasTableRowData(table, row)) output.set(this.provisionalRowId(table, row), row);
+      else if (id || hasData) output.set(this.provisionalRowId(table, row), row);
     }
 
     return output;

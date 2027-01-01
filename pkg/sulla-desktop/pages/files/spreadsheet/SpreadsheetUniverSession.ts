@@ -573,6 +573,14 @@ export class SpreadsheetUniverSession {
     return numeric;
   }
 
+  computedNumberAt(sheetId:string, row:number, col:number):number | undefined {
+    if (this.disposed) return undefined;
+    const sheet = this.workbook.getSheetBySheetId(sheetId);
+    const value = sheet?.getRange(row, col).getCellDataGrid()[0]?.[0]?.v;
+
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  }
+
   dispose():void {
     if (this.disposed) return;
     this.disposed = true;
