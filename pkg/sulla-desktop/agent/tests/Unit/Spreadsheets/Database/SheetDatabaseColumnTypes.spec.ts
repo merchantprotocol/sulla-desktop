@@ -105,8 +105,10 @@ describe.skipIf(!core.built)('Sheet database column types (C1)', () => {
     workbook = workbook.editOutsideSulla([
       { op:'set-cell', sheetId:jobs, address:{ row:1, col:1 }, input:'5' },
       { op:'set-cell', sheetId:jobs, address:{ row:1, col:2 }, input:'=B2*5' },
+      { op:'set-cell-result', sheetId:jobs, address:{ row:1, col:2 }, value:{ kind:'number', value:25 } },
       { op:'set-cell', sheetId:jobs, address:{ row:2, col:1 }, input:'199' },
       { op:'set-cell', sheetId:jobs, address:{ row:2, col:2 }, input:'=B3*5' },
+      { op:'set-cell-result', sheetId:jobs, address:{ row:2, col:2 }, value:{ kind:'number', value:995 } },
     ]);
     workbook.applyOk([{ op:'make-table', sheetId:jobs }]);
     workbook = workbook.reopen();
