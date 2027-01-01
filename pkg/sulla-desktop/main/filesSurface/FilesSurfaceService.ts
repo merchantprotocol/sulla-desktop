@@ -60,6 +60,11 @@ export class FilesSurfaceService {
     return this.instance;
   }
 
+  /** The service if a surface tool already created it; teardown paths must never construct it. */
+  static existingInstance(): FilesSurfaceService | undefined {
+    return this.instance;
+  }
+
   async open(callerId: string, target: FilesSurfaceTarget, viewport?: AgentViewport, confirmDefault = false): Promise<Record<string, unknown>> {
     if (!callerId.trim()) throw new Error('Files surface caller identity is missing');
     if (!target?.fileId || !target.path || !target.collectionId) throw new Error('Files surface requires a resolved document file');
