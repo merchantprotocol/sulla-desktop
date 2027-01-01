@@ -407,7 +407,7 @@ export class InternalTabViewManager {
     tab.owner.contentView.addChildView(view);
     tab.attached = true;
     this.tabOpenTelemetry.mark(tab.id, 'attached');
-    this.tabViewLayoutLog.dump(tab.owner, 'attach-files-surface', tab.id);
+    this.tabViewLayoutLog.dump(tab.owner, 'attach', tab.id); // on-screen telemetry (SULLA_DEBUG_TAB_VIEWS=1)
   }
 
   /**
