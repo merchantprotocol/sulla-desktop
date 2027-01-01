@@ -249,6 +249,102 @@ export class DesktopFilesDataSource extends DesktopFilesIpcCommands implements F
     return snapshot;
   }
 
+  /** Load collection/sidebar metadata without requesting any page of the main folder listing. */
+  async loadSidebar():Promise<FilesSnapshot> {
+    this.capabilities.durableOperations = false;
+    this.capabilities.folderReceipts = false;
+    this.capabilities.nativeFolderReceipts = false;
+    this.capabilities.folderCollisionPolicies = [];
+    this.capabilities.crossCollectionOperations = 'unavailable';
+    const capabilitiesGeneration = ++this.capabilitiesGeneration;
+    this.resetRemoteCapabilities();
+    const [collections, status, cloudBackupStatus] = await Promise.all([
+      this.ipc.invoke('sulla-files:collections') as Promise<FilesApiCollection[]>,
+      this.ipc.invoke('files-ui:status'),
+      this.ipc.invoke('files-ui:cloud-backup-status').catch(() => null) as Promise<import('@pkg/main/cloud/filesSyncV1/containerClient').FilesSyncStatus|null>,
+    ]);
+    const roots = await this.ipc.invoke('files-preferences:list-roots') as { id:string; name:string; collectionId?:string; activation:string; state?:string; pendingFiles?:number; lastError?:string; lastScanAt?:string; lastSyncAt?:string; serverConfigured?:boolean }[];
+    const availableCollections = collections.map(collection => ({ id: collection.id,
+      name: collection.name || roots.find(root => root.collectionId === collection.id)?.name || collection.explorer_path || '',
+      systemArea: (collection as FilesApiCollection & { systemArea?: 'logs' | 'sulla' | null }).systemArea ?? null,
+      treePath: collection.explorer_path ?? '',
+      workspaceScope: (collection as FilesApiCollection & { workspaceScope?: 'personal' | 'organization' }).workspaceScope,
+      orgId: (collection as FilesApiCollection & { orgId?: string }).orgId,
+      orgName: (collection as FilesApiCollection & { orgName?: string }).orgName,
+      level: (collection as FilesApiCollection & { level?: string }).level }));
+    const collection = collections.find(item => item.id === this.collectionId) ??
+      collections.find(item => item.id === roots.find(root => root.id === 'default')?.collectionId) ??
+      collections.find(item => availableCollections.some(candidate => candidate.id === item.id));
+    if (!collection) throw new Error('No Files collection is available yet. Wait for Files to finish starting, then try again.');
+    if (this.collectionId !== collection.id) this.selectCollection(collection.id);
+    if (this.watching && this.watchedCollectionId !== collection.id) {
+      this.watchedCollectionId = collection.id;
+      await this.ipc.invoke('files-ui:watch', collection.id);
+    }
+    const currentOperationCapabilities = await this.operationCapabilities(collection.id);
+    if (capabilitiesGeneration === this.capabilitiesGeneration) Object.assign(this.capabilities, {
+      durableOperations:        currentOperationCapabilities.enabled,
+      folderReceipts:           currentOperationCapabilities.folderReceipts,
+      nativeFolderReceipts:     currentOperationCapabilities.nativeFolderReceipts,
+      folderCollisionPolicies:  currentOperationCapabilities.folderCollisionPolicies,
+      crossCollectionOperations:currentOperationCapabilities.crossCollectionOperations,
+    });
+    const selectedRoot = roots.find(root => root.collectionId === collection.id);
+    this.capabilities.nativeFilesystem = Boolean(selectedRoot?.activation === 'active');
+    this.capabilities.upload = true;
+    this.rootId = selectedRoot?.id ?? '';
+    if (selectedRoot) {
+      status.state = ({ idle: 'synced', scanning: 'syncing', syncing: 'syncing', paused: 'paused', offline: 'error', error: 'error', detached: 'error' } as Record<string, FilesSnapshot['status']['state']>)[selectedRoot.state ?? ''] ?? status.state;
+      status.pendingFiles = selectedRoot.pendingFiles ?? status.pendingFiles;
+      status.lastError = selectedRoot.lastError;
+      status.lastScanAt = selectedRoot.lastScanAt;
+      status.lastSyncAt = selectedRoot.lastSyncAt;
+      status.serverConfigured = selectedRoot.serverConfigured ?? status.serverConfigured;
+    }
+    this.refreshCapabilities(collection.access_role ?? '', capabilitiesGeneration, selectedRoot?.id === 'default');
+    const [trash, stats, folders] = await Promise.all([
+      this.ipc.invoke('sulla-files:trash-list', { collectionId: collection.id }) as Promise<FilesApiFile[]>,
+      this.collectionStats(collection.id),
+      this.ipc.invoke('sulla-files:folders', { collectionId: collection.id, details: true }).catch(() => []) as Promise<FilesFolderState[]>,
+    ]).catch((error) => {
+      if (capabilitiesGeneration === this.capabilitiesGeneration) {
+        this.capabilitiesGeneration++;
+        this.resetRemoteCapabilities();
+      }
+      throw error;
+    });
+    const trashItems = (trash as FilesApiRecord[]).map(record => this.records.trashItem(record));
+
+    return {
+      folders,
+      collection: {
+        id:              collection.id,
+        name:            collection.name,
+        home:            collection.home,
+        orgId:           collection.org_id,
+        retentionPolicy: collection.retention_policy ?? {},
+        storageQuota:    collection.storage_quota === undefined ? undefined : Number(collection.storage_quota),
+        keptBytes:       collection.kept_bytes === undefined ? undefined : Number(collection.kept_bytes),
+        fileCount:       stats?.fileCount,
+        totalBytes:      stats?.totalBytes,
+        agentRunCount:   stats?.agentRunCount,
+        desktopCount:    collection.desktop_count === undefined ? undefined : Number(collection.desktop_count),
+        memberCount:     collection.member_count === undefined ? undefined : Number(collection.member_count),
+        accountName:     collection.account_display_name,
+        accountRole:     collection.access_role,
+        ownerUserId:     collection.owner_user_id,
+        systemArea:      (collection as FilesApiCollection & { systemArea?: 'logs' | 'sulla' | null }).systemArea ?? null,
+        sharedFolders:   collection.shared_folders?.map(folder => folder.folderPath),
+        cloudCatalogSync: Boolean((collection as FilesApiCollection & { cloud_catalog_sync?: boolean }).cloud_catalog_sync),
+        cloudBackup: (() => { const backup=cloudBackupStatus?.collections.find(item=>item.collectionId===collection.id); return backup ? { ...backup, cryptoModule:cloudBackupStatus!.cryptoModule } : undefined })(),
+      },
+      availableCollections,
+      files: [],
+      trash: trashItems,
+      status: { ...status, indexing: stats ? normalizeFilesIndexCoverage(stats.indexing) : this.records.indexCoverage([]) },
+    };
+  }
+
   async loadFolder(path:string):Promise<FilesItem[]> {
     const generation=++this.listingGeneration;
     this.listingPath=path; this.files=[]; this.filesCursor=null; this.filesHasMore=false;

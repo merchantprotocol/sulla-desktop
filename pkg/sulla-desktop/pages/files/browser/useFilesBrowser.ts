@@ -15,10 +15,10 @@ import type { FilesBrowserEmit, FilesBrowserProps } from './FilesBrowserTypes';
  * Thin Vue binding for FilesBrowser.vue: one controller per component instance, its watchers and lifecycle
  * registered in setup, and provided to the browser's child components.
  */
-export function useFilesBrowser(props:FilesBrowserProps, emit:FilesBrowserEmit):FilesBrowserController {
+export function useFilesBrowser(props:FilesBrowserProps, emit:FilesBrowserEmit, editorHosted = false):FilesBrowserController {
   const explorer = useFilesExplorerInteractions(props.tabId);
   const operations = useFilesOperationQueue(props.dataSource, props.tabId);
-  const browser = new FilesBrowserController(props, emit, explorer, operations);
+  const browser = new FilesBrowserController(props, emit, explorer, operations, editorHosted);
 
   browser.lifecycle.bind();
   provide(FilesBrowserController.injectionKey, browser);
