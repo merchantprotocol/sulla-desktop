@@ -21,10 +21,16 @@ export class SheetDatabaseCellPresenter {
     return value.text.replace(/^agent:/i, '').trim().split(/\s+/).filter(Boolean)[0] ?? '';
   }
 
-  primaryText(value:SheetDbCellValue | undefined, column:SheetDbColumn):{ id:string; title:string } | undefined {
+  primaryText(
+    value:SheetDbCellValue | undefined,
+    column:SheetDbColumn,
+    row?:SheetDbRow,
+    columns:readonly SheetDbColumn[] = [],
+  ):{ id:string; title:string } | undefined {
     if (!column.primary || value?.type !== 'text') return undefined;
-    const match = /^(\d{4})\s+(.+)$/.exec(value.text.trim());
-    return match ? { id:match[1] ?? '', title:match[2] ?? '' } : undefined;
+    const idColumn = columns.find(candidate => this.isIdColumn(candidate));
+    const id = idColumn && row ? this.idValue(row.values[idColumn.id]) : '';
+    return id ? { id, title:idColumn?.id === column.id ? '' : value.text } : undefined;
   }
 
   isOverdue(value:SheetDbCellValue | undefined, row:SheetDbRow | undefined, columns:readonly SheetDbColumn[]):boolean {
@@ -54,6 +60,15 @@ export class SheetDatabaseCellPresenter {
       checkbox:'Checkbox · Yes or no', url:'Web link · A URL', contact:'Phone or email · Tap to call or write',
     };
     return hints[column.type] ?? column.type;
+  }
+
+  private isIdColumn(column:SheetDbColumn):boolean {
+    return ['id', 'number', 'key', '#'].includes(column.name.trim().toLocaleLowerCase('en-US'));
+  }
+
+  private idValue(value:SheetDbCellValue | undefined):string {
+    if (value?.type === 'text') return value.text.trim();
+    return value?.type === 'number' ? String(value.value) : '';
   }
 
   displayValue(value:SheetDbCellValue | undefined, column:SheetDbColumn, database?:SheetDatabase):string {

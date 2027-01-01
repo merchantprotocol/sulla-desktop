@@ -29,7 +29,7 @@
     <SheetDatabaseTypeIcon type="files" :size="14" />{{ value.paths.length }}
   </span>
   <span v-else-if="primaryText" class="database-primary-text">
-    <span class="database-job-id">{{ primaryText.id }}</span><span>{{ primaryText.title }}</span>
+    <span v-if="primaryText.id" class="database-primary-id">{{ primaryText.id }}</span><span>{{ primaryText.title }}</span>
   </span>
   <span v-else-if="value?.type === 'date'" class="database-date" :class="{ 'database-date-overdue':presenter.isOverdue(value, row, columns) }">
     {{ presenter.text(value, column) }}
@@ -54,7 +54,7 @@ const props = defineProps<{ value?:SheetDbCellValue; column:SheetDbColumn; row?:
 const emit = defineEmits<{ 'open-row':[sheetId:string, rowId:string] }>();
 const presenter = new SheetDatabaseCellPresenter();
 const columns = computed(() => props.columns ?? []);
-const primaryText = computed(() => presenter.primaryText(props.value, props.column));
+const primaryText = computed(() => presenter.primaryText(props.value, props.column, props.row, columns.value));
 
 function statusStyle(optionId:string):Record<string, string> {
   const color = props.column.options.statusOptions?.find(option => option.id === optionId)?.color || 'var(--accent-primary)';
@@ -76,7 +76,7 @@ function statusStyle(optionId:string):Record<string, string> {
 .database-file-chip{border:1px solid var(--border-default);color:var(--text-secondary);background:var(--bg-surface-hover)}
 .database-file-count{display:inline-flex;align-items:center;gap:5px;color:var(--text-secondary);font-size:12px;font-variant-numeric:tabular-nums}
 .database-primary-text{display:inline-flex;min-width:0;align-items:baseline;gap:7px;overflow:hidden;white-space:nowrap}
-.database-job-id{flex:0 0 auto;color:var(--text-secondary);font-family:var(--font-mono,ui-monospace,SFMono-Regular,monospace);font-size:11px}
+.database-primary-id{flex:0 0 auto;color:var(--text-secondary);font-family:var(--font-mono,ui-monospace,SFMono-Regular,monospace);font-size:11px}
 .database-primary-text>span:last-child{overflow:hidden;text-overflow:ellipsis}
 .database-date-overdue{color:var(--status-error,#dc2626);font-weight:600}
 .database-cell-link{color:var(--accent-primary);text-decoration:underline;text-underline-offset:2px}
