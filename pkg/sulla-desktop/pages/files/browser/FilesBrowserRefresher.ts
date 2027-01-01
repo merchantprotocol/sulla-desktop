@@ -14,7 +14,6 @@ export class FilesBrowserRefresher {
   readonly refresh = async(silent = false, afterMutation = false):Promise<void> => {
     const state = this.browser.state;
 
-    if (state.editorHosted) return this.refreshSidebar(silent, afterMutation);
     if (state.busy.value && !afterMutation) return;
     const generation = ++state.refreshGeneration; const source = state.props.dataSource;
     const isCurrent = () => state.mounted && generation === state.refreshGeneration && source === state.props.dataSource;
@@ -31,27 +30,6 @@ export class FilesBrowserRefresher {
       await this.browser.operations.restore(loaded.collection.id);
       if (!isCurrent()) return;
       state.selectedKeys.value = new Set([...state.selectedKeys.value].filter(key => this.browser.listing.displayedEntryKeys.value.has(key)));
-    } catch (cause) { if (isCurrent()) state.error.value = FilesBrowserState.messageOf(cause) } finally { if (isCurrent()) state.loading.value = false }
-  };
-
-  /** Refresh only the metadata and starred folders needed by the Files sidebar beside an editor. */
-  readonly refreshSidebar = async(silent = false, afterMutation = false):Promise<void> => {
-    const state = this.browser.state;
-
-    if (state.busy.value && !afterMutation) return;
-    const generation = ++state.refreshGeneration; const source = state.props.dataSource;
-    const isCurrent = () => state.mounted && generation === state.refreshGeneration && source === state.props.dataSource;
-
-    if (!silent) state.loading.value = true;
-    try {
-      // Sources without a sidebar-only loader fall back to the full snapshot so the sidebar still renders.
-      const loaded = source.loadSidebar ? await source.loadSidebar() : await source.load();
-
-      if (!isCurrent()) return;
-      const stars = await source.listStars(loaded.collection.id);
-
-      if (!isCurrent()) return;
-      state.snapshot.value = loaded; state.starred.value = new Set(stars.map(star => star.fileId ?? `folder:${ star.folderPath }`)); state.error.value = ''; state.refreshCount.value++;
     } catch (cause) { if (isCurrent()) state.error.value = FilesBrowserState.messageOf(cause) } finally { if (isCurrent()) state.loading.value = false }
   };
 

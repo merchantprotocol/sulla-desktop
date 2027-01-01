@@ -14,6 +14,7 @@ import type {
   SpreadsheetStylePatch, SheetSummary,
 } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import { SpreadsheetChartModelBuilder, type SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
+import { SpreadsheetTextValuePolicy } from '@pkg/shared/spreadsheet/SpreadsheetTextValuePolicy';
 import type { ISheetValueChangedEventParams } from '@univerjs/sheets/lib/types/facade/f-event';
 
 /** Converts the byte-preserving spreadsheet document into a UI-only Univer snapshot and edit stream. */
@@ -26,6 +27,7 @@ export class SpreadsheetDocumentUniverAdapter {
   constructor(
     private readonly document:SpreadsheetDocument,
     private readonly editMapper = new SpreadsheetDocumentUniverEditMapper(),
+    private readonly textValuePolicy = new SpreadsheetTextValuePolicy(),
   ) {}
 
   styleEdit(sheetId:string, bounds:UniverRangeBounds, style:SpreadsheetStylePatch):SpreadsheetEdit {
@@ -102,7 +104,8 @@ export class SpreadsheetDocumentUniverAdapter {
         for (let colOffset = 0; colOffset < row.length; colOffset++) {
           const address = { row:bounds.startRow + rowOffset, col:bounds.startColumn + colOffset };
           const cell = row[colOffset] ?? null;
-          const input = this.inputFrom(cell);
+          const numberFormat = numberFormatAt(address.row, address.col) ?? this.numberFormatFrom(cell);
+          const input = this.inputFrom(cell, numberFormat);
           const previous = this.document.readCell(sheetId, address);
 
           // Effect ranges may contain unchanged cells. Do not re-encode them: their original
@@ -112,8 +115,6 @@ export class SpreadsheetDocumentUniverAdapter {
           }
           // Univer stores styles in cell.s as an interned style id after edits. The raw event
           // snapshot can therefore omit the format pattern even though the live range has it.
-          const numberFormat = numberFormatAt(address.row, address.col) ?? this.numberFormatFrom(cell);
-
           if (numberFormat && numberFormat !== previous.style?.numberFormat) {
             const styleEdit = this.styleEdit(sheetId, {
               startRow:address.row,
@@ -251,7 +252,7 @@ export class SpreadsheetDocumentUniverAdapter {
 
   private valueData(value:CellValue):ICellData {
     if (value.kind === 'empty') return { v:null };
-    if (value.kind === 'text') return { v:value.text, t:CellValueType.FORCE_STRING };
+    if (value.kind === 'text') return { v:value.text, t:this.textValuePolicy.needsQuotePrefix(value.text) ? CellValueType.FORCE_STRING : CellValueType.STRING };
     if (value.kind === 'number') return { v:value.value, t:CellValueType.NUMBER };
     if (value.kind === 'boolean') return { v:value.value, t:CellValueType.BOOLEAN };
     if (value.kind === 'date') return { v:value.serial, t:CellValueType.NUMBER };
@@ -259,11 +260,22 @@ export class SpreadsheetDocumentUniverAdapter {
     return { v:value.code, t:CellValueType.FORCE_STRING };
   }
 
-  private inputFrom(cell:ICellData | null):string {
+  private inputFrom(cell:ICellData | null, numberFormat?:string):string {
     if (typeof cell?.f === 'string' && cell.f) return cell.f.startsWith('=') ? cell.f : `=${ cell.f }`;
     if (cell?.v === null || cell?.v === undefined) return '';
+    if (this.document.format === 'csv' && typeof cell.v === 'number') {
+      const decimals = this.csvDecimalPlaces(numberFormat);
+      if (decimals !== undefined) return cell.v.toFixed(decimals);
+    }
 
     return String(cell.v);
+  }
+
+  private csvDecimalPlaces(numberFormat?:string):number | undefined {
+    if (!numberFormat) return undefined;
+    const match = /^0(?:\.(0+))?$/.exec(numberFormat);
+
+    return match ? match[1]?.length ?? 0 : undefined;
   }
 
   private numberFormatFrom(cell:ICellData | null):string | undefined {

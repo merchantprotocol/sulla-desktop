@@ -43,11 +43,31 @@ export class RichPastePolicy {
   }
 
   private cleanClipboardAttributes(root:ParentNode):void{
+    this.unwrapNormalWeightBoldWrappers(root);
     const allowed=new Set(['href','src','alt','title','start','type','checked']);
     root.querySelectorAll('*').forEach(element=>{
       for(const attribute of Array.from(element.attributes)){
         if(!allowed.has(attribute.name.toLowerCase()))element.removeAttribute(attribute.name);
       }
+    });
+  }
+
+  private unwrapNormalWeightBoldWrappers(root:ParentNode):void{
+    for(const element of Array.from(root.querySelectorAll('b,strong'))){
+      if(!this.hasNormalFontWeight(element))continue;
+      const parent=element.parentNode;
+      if(!parent)continue;
+      while(element.firstChild)parent.insertBefore(element.firstChild,element);
+      parent.removeChild(element);
+    }
+  }
+
+  private hasNormalFontWeight(element:Element):boolean{
+    const inlineWeight=(element as HTMLElement).style?.fontWeight??'';
+    const computedWeight=element.ownerDocument.defaultView?.getComputedStyle(element).fontWeight??'';
+    return [inlineWeight,computedWeight].some(weight=>{
+      const normalized=weight.trim().toLowerCase();
+      return normalized==='normal'||Number(normalized)===400;
     });
   }
 

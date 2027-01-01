@@ -22,6 +22,7 @@ export class RichTableNodeView implements NodeView {
   private readonly addRowButton:HTMLButtonElement;
   private readonly addColumnButton:HTMLButtonElement;
   private readonly tabHint:HTMLElement;
+  private readonly overflowObserver?:ResizeObserver;
   private controlsApp?:App;
   private currentNode:ProseMirrorNode;
   private focusedRow=0;
@@ -67,6 +68,11 @@ export class RichTableNodeView implements NodeView {
     this.tabHint.innerHTML='<kbd>Tab</kbd> next cell <kbd>⇧Tab</kbd> back';
     this.affordancesHost.append(this.addColumnButton,this.addRowButton,this.tabHint);
     this.dom.append(this.controlsHost,this.contentDOM,this.affordancesHost);
+    if(typeof ResizeObserver!=='undefined'){
+      this.overflowObserver=new ResizeObserver(this.syncOverflowCue);
+      this.overflowObserver.observe(this.dom);
+      this.overflowObserver.observe(this.contentDOM);
+    }
     this.addRowButton.addEventListener('mousedown',this.preventAffordanceFocus);
     this.addColumnButton.addEventListener('mousedown',this.preventAffordanceFocus);
     this.addRowButton.addEventListener('click',this.addRowFromAffordance);
@@ -76,7 +82,7 @@ export class RichTableNodeView implements NodeView {
     this.dom.addEventListener('focusin',this.handleFocusIn);
     this.dom.addEventListener('click',this.handleInteraction);
     this.view.dom.addEventListener('keyup',this.handleInteraction);
-    queueMicrotask(()=>this.syncCellAffordances());
+    queueMicrotask(()=>{this.syncCellAffordances();this.syncOverflowCue()});
   }
 
   update(node:ProseMirrorNode):boolean{
@@ -87,6 +93,7 @@ export class RichTableNodeView implements NodeView {
     this.recordShape(node);
     if(shapeChanged&&!this.readOnly)this.mountControls();
     this.syncCellAffordances();
+    this.syncOverflowCue();
     return true;
   }
 
@@ -103,13 +110,16 @@ export class RichTableNodeView implements NodeView {
   ignoreMutation(mutation:ViewMutationRecord):boolean{
     if(!(mutation.target instanceof Node))return false;
     if(this.controlsHost.contains(mutation.target)||this.affordancesHost.contains(mutation.target))return true;
-    return mutation.type==='attributes'&&mutation.attributeName==='class'&&mutation.target instanceof Element&&Boolean(mutation.target.closest('th,td'));
+    return mutation.type==='attributes'&&mutation.attributeName==='class'&&(
+      mutation.target===this.dom||(mutation.target instanceof Element&&Boolean(mutation.target.closest('th,td')))
+    );
   }
 
   destroy():void{
     this.dom.removeEventListener('focusin',this.handleFocusIn);
     this.dom.removeEventListener('click',this.handleInteraction);
     this.view.dom.removeEventListener('keyup',this.handleInteraction);
+    this.overflowObserver?.disconnect();
     this.addRowButton.removeEventListener('mousedown',this.preventAffordanceFocus);
     this.addColumnButton.removeEventListener('mousedown',this.preventAffordanceFocus);
     this.addRowButton.removeEventListener('click',this.addRowFromAffordance);
@@ -132,6 +142,9 @@ export class RichTableNodeView implements NodeView {
   };
 
   private readonly handleInteraction=():void=>this.syncCellAffordances();
+  private readonly syncOverflowCue=():void=>{
+    this.dom.classList.toggle('is-overflowing',this.dom.scrollWidth>this.dom.clientWidth+1);
+  };
   private readonly preventAffordanceFocus=(event:MouseEvent):void=>event.preventDefault();
   private readonly addRowFromAffordance=(event:MouseEvent):void=>{event.preventDefault();this.insertRow('below')};
   private readonly addColumnFromAffordance=(event:MouseEvent):void=>{event.preventDefault();this.insertColumn('right')};
@@ -177,7 +190,7 @@ export class RichTableNodeView implements NodeView {
     this.controlsApp=createApp(RichTableControls,{
       hasHeader,
       canDeleteRow:this.currentNode.childCount>1,
-      canDeleteColumn:this.maxColumnCount(this.currentNode)>1,
+      canDeleteColumn:this.maxColumnCount(this.currentNode)>0,
       onToggleHeader:()=>this.toggleHeader(),
       onRowAbove:()=>this.insertRow('above'),
       onRowBelow:()=>this.insertRow('below'),
@@ -320,7 +333,8 @@ export class RichTableNodeView implements NodeView {
   }
 
   private deleteColumn():void{
-    if(this.readOnly||this.maxColumnCount(this.currentNode)<=1)return;
+    if(this.readOnly)return;
+    if(this.maxColumnCount(this.currentNode)<=1){this.deleteTable();return}
     const tablePosition=this.tablePosition();
     if(tablePosition===undefined)return;
     const active=this.activeCellIndices();
@@ -396,7 +410,23 @@ export class RichTableNodeView implements NodeView {
     const position=this.tablePosition();
     if(position===undefined)return;
     this.markDirty(position,position+this.currentNode.nodeSize);
-    this.view.dispatch(this.view.state.tr.delete(position,position+this.currentNode.nodeSize));
+    const transaction=this.view.state.tr.delete(position,position+this.currentNode.nodeSize);
+    const paragraphPosition=this.nearestParagraphContentPosition(transaction.doc,position);
+    if(paragraphPosition!==undefined){
+      transaction.setSelection(TextSelection.near(transaction.doc.resolve(paragraphPosition),1));
+    }
+    this.view.dispatch(transaction.scrollIntoView());
+    this.view.focus();
+  }
+
+  private nearestParagraphContentPosition(document:ProseMirrorNode,position:number):number|undefined{
+    let nearest:number|undefined,distance=Number.POSITIVE_INFINITY;
+    document.forEach((node,nodePosition)=>{
+      if(node.type.name!=='paragraph')return;
+      const nextDistance=Math.abs(nodePosition-position);
+      if(nextDistance<distance){nearest=nodePosition+1;distance=nextDistance}
+    });
+    return nearest;
   }
 
   private applyChanges(changes:readonly TableChange[],updatedAlign?:Array<string|null>):void{

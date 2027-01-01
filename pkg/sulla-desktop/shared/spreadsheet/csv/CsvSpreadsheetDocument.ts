@@ -12,6 +12,7 @@ import type {
   SpreadsheetEdit,
   SpreadsheetSaveResult,
 } from '../SpreadsheetContracts';
+import { SpreadsheetTextValuePolicy } from '../SpreadsheetTextValuePolicy';
 import { CsvTextEncoding } from './CsvEncoding';
 import { CsvLexer } from './CsvLexer';
 import type { CsvDelimiter, CsvFieldToken, CsvLineTerminator, CsvRowSpan } from './CsvLexer';
@@ -71,7 +72,7 @@ export class CsvSpreadsheetDocument implements SpreadsheetDocument {
   private state: CsvDocumentState;
   private readonly sheetName: string;
 
-  constructor(bytes: Uint8Array, fileName: string) {
+  constructor(bytes: Uint8Array, fileName: string, private readonly textValuePolicy = new SpreadsheetTextValuePolicy()) {
     this.originalBytes = bytes.slice();
     this.textEncoding = new CsvTextEncoding(this.originalBytes);
     this.encoding = this.textEncoding.name;
@@ -483,12 +484,24 @@ export class CsvSpreadsheetDocument implements SpreadsheetDocument {
     if (!column) return { value: { kind: 'empty' } };
 
     const override = this.state.overrides.get(rowId)?.get(column);
-    if (override !== undefined) return { value: { kind: 'text', text: override } };
-    if (rowId < 0 || column.originalIndex === null) return { value: { kind: 'text', text: '' } };
+    if (override !== undefined) return this.cellFromText(override);
+    if (rowId < 0 || column.originalIndex === null) return this.cellFromText('');
 
     const token = tokens[column.originalIndex];
 
-    return token ? { value: { kind: 'text', text: this.lexer.decodeToken(token) } } : { value: { kind: 'empty' } };
+    return token ? this.cellFromText(this.lexer.decodeToken(token)) : { value: { kind: 'empty' } };
+  }
+
+  private cellFromText(text:string):SpreadsheetCell {
+    const number = this.textValuePolicy.parsePlainNumber(text);
+    const numberFormat = number === undefined ? undefined : this.textValuePolicy.numberFormatFor(text);
+
+    return number === undefined
+      ? { value:{ kind:'text', text } }
+      : {
+        value:{ kind:'number', value:number, raw:text },
+        ...(numberFormat ? { style:{ numberFormat } } : {}),
+      };
   }
 
   private initialState(): CsvDocumentState {

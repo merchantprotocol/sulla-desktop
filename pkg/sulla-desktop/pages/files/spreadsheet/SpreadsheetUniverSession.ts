@@ -197,6 +197,11 @@ export class SpreadsheetUniverSession {
     return true;
   }
 
+  setDarkMode(isDark:boolean):void {
+    if (this.disposed) return;
+    this.univerAPI.toggleDarkMode(isDark);
+  }
+
   hasUncommittedEdit():boolean {
     // Univer keeps a focused, hidden contenteditable around to capture keyboard input.
     // Focus therefore does not mean a cell has an in-progress draft; use its own edit
@@ -566,6 +571,14 @@ export class SpreadsheetUniverSession {
     }
 
     return numeric;
+  }
+
+  computedNumberAt(sheetId:string, row:number, col:number):number | undefined {
+    if (this.disposed) return undefined;
+    const sheet = this.workbook.getSheetBySheetId(sheetId);
+    const value = sheet?.getRange(row, col).getCellDataGrid()[0]?.[0]?.v;
+
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
   }
 
   dispose():void {

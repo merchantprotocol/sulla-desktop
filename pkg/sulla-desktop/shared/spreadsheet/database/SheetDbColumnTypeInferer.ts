@@ -24,7 +24,7 @@ export class SheetDbColumnTypeInferer {
       const cell = document.readCell(sheetId, { row, col:columnIndex });
       const next = this.typeOf(cell);
 
-      // Empty or formula-error results cannot determine a column type; other scalar cells can.
+      // Blank/error constants cannot determine a type; uncached formulas are numeric until a result exists.
       if (!next) continue;
       if (next === 'text' || (inferred && inferred !== next)) return 'text';
       inferred = next;
@@ -36,7 +36,15 @@ export class SheetDbColumnTypeInferer {
   private typeOf(cell:SpreadsheetCell):'text' | 'number' | 'date' | 'checkbox' | undefined {
     const value = cell.value;
 
-    if (value.kind === 'empty' || value.kind === 'error') return undefined;
+    if (cell.formula !== undefined) {
+      // An uncached formula still makes this a computed numeric column; errors do not infer a type.
+      if (value.kind === 'empty') return 'number';
+      if (value.kind === 'error') return undefined;
+      if (value.kind !== 'number') return 'text';
+      return this.isDateFormat(cell.style?.numberFormat) ? 'date' : 'number';
+    }
+    if (value.kind === 'empty') return undefined;
+    if (value.kind === 'error') return undefined;
     // Excel stores dates as serial numbers with a date number format (e.g. numFmt 14 "mm-dd-yy").
     if (value.kind === 'number') return this.isDateFormat(cell.style?.numberFormat) ? 'date' : 'number';
     if (value.kind === 'date') return 'date';

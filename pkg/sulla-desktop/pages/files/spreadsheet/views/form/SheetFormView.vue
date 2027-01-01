@@ -103,7 +103,7 @@ const availableColumns = computed(() => {
   void props.revision;
   const hidden = new Set(props.view.hiddenColumnIds ?? []);
   return columnPolicy.visible(props.database.schema().tables.find(table => table.sheetId === props.sheetId)?.columns ?? [])
-    .filter(column => !hidden.has(column.id));
+    .filter(column => !column.readOnly && !hidden.has(column.id));
 });
 const fieldIds = computed(() => {
   const availableIds = new Set(availableColumns.value.map(column => column.id));

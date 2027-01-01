@@ -7,8 +7,25 @@
  * codecs and save scheduler. Only the Desktop Files IPC port is in memory.
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { ref } from 'vue';
 
 import { GridPortHolder, JsdomGridEnvironment, SpreadsheetGridHarness } from '../../Support/Spreadsheets/SpreadsheetGridHarness';
+
+const ipcInvoke = vi.hoisted(() => vi.fn(async(channel?: string): Promise<unknown> => {
+  if (channel === 'files-ui:native-runtime') return { state: 'disabled', ready: false, generation: 0 };
+  if (channel === 'sulla-cloud:get-status') return { signedIn: false };
+  return undefined;
+}));
+vi.mock('@pkg/utils/ipcRenderer', () => ({
+  ipcRenderer: {
+    invoke: ipcInvoke,
+    on: vi.fn(),
+    once: vi.fn(),
+    off: vi.fn(),
+    removeListener: vi.fn(),
+    send: vi.fn(),
+  },
+}));
 
 const holder = vi.hoisted(() => ({ port: undefined as unknown }));
 
@@ -19,7 +36,11 @@ vi.mock('../../../../pages/files/spreadsheet/io/DesktopSpreadsheetFileIoPort', (
     watch(...args: unknown[]) { return (holder.port as { watch: (...a: unknown[]) => unknown }).watch(...args); }
   },
 }));
-vi.mock('@pkg/composables/useBrowserTabs', () => ({ registerBrowserTabCloseGuard: () => () => undefined }));
+vi.mock('@pkg/composables/useBrowserTabs', () => ({
+  openWorkspaceTab: vi.fn(),
+  registerBrowserTabCloseGuard: () => () => undefined,
+}));
+vi.mock('@pkg/composables/useTheme', () => ({ useTheme: () => ({ isDark: ref(false) }) }));
 
 const ports = holder as unknown as GridPortHolder;
 let grid: SpreadsheetGridHarness | undefined;
@@ -83,6 +104,49 @@ describe('S4 · Shell shortcuts: Cmd-Z, Shift-Cmd-Z, Ctrl-Y, Cmd-S (whole Shell 
 
     expect(g.port.saves.length).toBeGreaterThanOrEqual(1);
     expect(new TextDecoder().decode(g.port.currentBytes)).toContain('5,2');
+  });
+
+  // Story: Jonathon's filter arrows follow the sheet header when the formula bar changes the layout.
+  // Asked: 2027-01-01 · Source: PR #5114 (R2-10).
+  // Catches: a layout observer firing without remeasuring the canvas, leaving the filter overlay at its old top.
+  it('remeasures the filter overlay after the sheet canvas moves', async() => {
+    type Observer = { trigger:() => void; disconnect:() => void };
+    const observers: Observer[] = [];
+    class TestResizeObserver {
+      constructor(private readonly callback:ResizeObserverCallback) { observers.push(this); }
+      observe():void {}
+      unobserve():void {}
+      disconnect():void {}
+      trigger():void { this.callback([], this as unknown as ResizeObserver); }
+    }
+    vi.stubGlobal('ResizeObserver', TestResizeObserver);
+
+    const g = grid = await SpreadsheetGridHarness.csv('a,b\n1,2\n', ports).mountShell();
+    const root = g.wrapper!.get('.spreadsheet-grid').element;
+    const canvases = [...root.querySelectorAll('canvas')];
+    let canvasTop = 180;
+    vi.spyOn(root, 'getBoundingClientRect').mockReturnValue({ top:40, left:0, width:800, height:600 } as DOMRect);
+    canvases.forEach((canvas, index) => vi.spyOn(canvas, 'getBoundingClientRect').mockImplementation(() => ({
+      top: index === canvases.length - 1 ? canvasTop : 0,
+      left:0,
+      width:index === canvases.length - 1 ? 800 : 100,
+      height:index === canvases.length - 1 ? 600 : 20,
+    } as DOMRect)));
+
+    // Mounting measures before the test can install its geometry spies. Re-run the shell's
+    // observer-driven measurement with the mocked geometry so the first assertion is meaningful.
+    observers.forEach(observer => observer.trigger());
+    await g.settle();
+
+    await g.wrapper!.get('button[aria-label="Filter"]').trigger('click');
+    await g.settle();
+    const overlay = () => g.wrapper!.get('[aria-label="Column filters"]').attributes('style');
+    expect(overlay()).toContain('top: 140px');
+
+    canvasTop = 260;
+    observers.forEach(observer => observer.trigger());
+    await g.settle();
+    expect(overlay()).toContain('top: 220px');
   });
 
 });

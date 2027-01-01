@@ -696,7 +696,7 @@ export class MarkdownSourceSplicer {
       const atomRange = node.attrs.sourceRange as MarkdownSourceRange | null | undefined;
       const atomText = atomRange
         ? sourceMap.source.slice(atomRange.from, atomRange.to)
-        : this.serializeInlineAtom(node, eol);
+        : this.serializeInlineAtom(node, eol, tableCell);
       segments.push({ text: atomText, marks: node.marks });
     });
 
@@ -707,26 +707,42 @@ export class MarkdownSourceSplicer {
       else compact.push({ text: segment.text, marks: segment.marks });
     }
 
-    return compact.map(segment => {
-      let output = segment.text;
-      for (const mark of [...segment.marks].reverse()) {
+    let output = '';
+    let openMarks: ProseMirrorNode['marks'] = [];
+    for (const segment of compact) {
+      const marks = segment.marks.filter(mark => {
         const markRange = mark.attrs.sourceRange as MarkdownSourceRange | null | undefined;
-        if (markRange && !(markRange.from >= sourceFrom && markRange.to <= sourceTo)) continue;
-        if (mark.type.name === 'link') {
-          const title = mark.attrs.title ? ` "${ String(mark.attrs.title).replace(/"/g, '\\"') }"` : '';
-          output = `[${ output }](${ String(mark.attrs.href ?? '') }${ title })`;
-        } else {
-          const delimiter = String(mark.attrs.delimiter ?? (mark.type.name === 'strong' ? '**' : mark.type.name === 'em' ? '*' : mark.type.name === 'strike' ? '~~' : '`'));
-          if (delimiter) output = `${ delimiter }${ output }${ delimiter }`;
-        }
-      }
-      return output;
-    }).join('');
+        return !markRange || (markRange.from >= sourceFrom && markRange.to <= sourceTo);
+      });
+      let shared = 0;
+      while (shared < openMarks.length && shared < marks.length && openMarks[shared].eq(marks[shared])) shared += 1;
+      for (let index = openMarks.length - 1; index >= shared; index--) output += this.closeInlineMark(openMarks[index]);
+      for (let index = shared; index < marks.length; index++) output += this.openInlineMark(marks[index]);
+      output += segment.text;
+      openMarks = marks;
+    }
+    for (let index = openMarks.length - 1; index >= 0; index--) output += this.closeInlineMark(openMarks[index]);
+    return output;
   }
 
-  private serializeInlineAtom(node: ProseMirrorNode, eol: string): string {
+  private openInlineMark(mark: ProseMirrorNode['marks'][number]): string {
+    if (mark.type.name === 'link') return '[';
+    return String(mark.attrs.delimiter ?? (mark.type.name === 'strong' ? '**' : mark.type.name === 'em' ? '*' : mark.type.name === 'strike' ? '~~' : '`'));
+  }
+
+  private closeInlineMark(mark: ProseMirrorNode['marks'][number]): string {
+    if (mark.type.name === 'link') {
+      const title = mark.attrs.title ? ` "${ String(mark.attrs.title).replace(/"/g, '\\"') }"` : '';
+      return `](${ String(mark.attrs.href ?? '') }${ title })`;
+    }
+    return String(mark.attrs.delimiter ?? (mark.type.name === 'strong' ? '**' : mark.type.name === 'em' ? '*' : mark.type.name === 'strike' ? '~~' : '`'));
+  }
+
+  private serializeInlineAtom(node: ProseMirrorNode, eol: string, tableCell = false): string {
     switch (node.type.name) {
       case 'hardBreak':
+        // A GFM table row is one line, so a break inside a cell is written as <br>.
+        if (tableCell || node.attrs.style === 'html') return '<br>';
         return node.attrs.style === 'backslash' ? `\\${ eol }` : `  ${ eol }`;
       case 'image': {
         const title = node.attrs.title ? ` "${ String(node.attrs.title).replace(/"/g, '\\"') }"` : '';

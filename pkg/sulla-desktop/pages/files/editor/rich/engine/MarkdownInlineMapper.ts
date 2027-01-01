@@ -73,6 +73,13 @@ export class MarkdownInlineMapper {
         position += mapped.nodeSize;
         continue;
       }
+      if (node.type === 'html' && /^<br\s*\/?>$/i.test(raw.trim())) {
+        const mapped = this.schema.node('hardBreak', { sourceRange: range, style: 'html' });
+        sourceMap.add({ kind: 'opaque', nodeType: 'break', sourceRange: range, pmFrom: position, pmTo: position + 1, raw });
+        output.push(mapped);
+        position += mapped.nodeSize;
+        continue;
+      }
       const opaque = this.mapOpaqueInline(node, position, source, sourceMap, range, raw);
       output.push(opaque);
       position += opaque.nodeSize;

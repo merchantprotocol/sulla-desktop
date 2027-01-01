@@ -90,8 +90,8 @@ export class FilesBrowserController {
   readonly uploads:FilesBrowserUploads;
   readonly lifecycle:FilesBrowserLifecycle;
 
-  constructor(props:FilesBrowserProps, emit:FilesBrowserEmit, readonly explorer:FilesExplorer, readonly operations:FilesOperations, editorHosted = false) {
-    this.state = new FilesBrowserState(props, emit, editorHosted);
+  constructor(props:FilesBrowserProps, emit:FilesBrowserEmit, readonly explorer:FilesExplorer, readonly operations:FilesOperations) {
+    this.state = new FilesBrowserState(props, emit);
     this.presenter = new FilesEntryPresenter(this.state, this.format);
     this.factory = new FilesEntryFactory(this.format, this.presenter);
     this.location = new FilesBrowserLocation(this.state);

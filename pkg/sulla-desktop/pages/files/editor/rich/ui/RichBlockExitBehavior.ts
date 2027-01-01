@@ -24,9 +24,10 @@ export class RichBlockExitBehavior {
 
   private enter(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
     if(!this.canEdit())return false;
+    if(this.startCodeBlockFromFence(state,dispatch,view))return true;
     const {$from,$to}=state.selection;
     if(state.selection.empty&&this.isCodeBlock($from.parent)&&$from.parentOffset===$from.parent.content.size&&$from.parent.textContent.endsWith('\n')){
-      return this.exitCodeBlock(state,dispatch,view);
+      return this.exitCodeAfterBlankLine(state,dispatch,view);
     }
     if(state.selection.empty&&$from.parent.isTextblock&&$from.parent.content.size===0&&this.hasAncestor($from,node=>this.isQuote(node))){
       const range=$from.blockRange($to);
@@ -50,7 +51,8 @@ export class RichBlockExitBehavior {
   private lineBreak(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
     if(!this.canEdit())return false;
     const {$from,$to}=state.selection;
-    if(!$from.sameParent($to)||!$from.parent.isTextblock)return false;
+    if(!$from.sameParent($to))return false;
+    if(!this.isCodeBlock($from.parent)&&!$from.parent.isTextblock&&!this.isTableCell($from.parent))return false;
     let transaction=state.tr;
     if(this.isCodeBlock($from.parent))transaction=transaction.insertText('\n',$from.pos,$to.pos);
     else{
@@ -66,12 +68,67 @@ export class RichBlockExitBehavior {
   private exitCodeAtEnd(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
     const {$from}=state.selection;
     if(!state.selection.empty||!this.isCodeBlock($from.parent)||$from.parentOffset!==$from.parent.content.size)return false;
+    if(this.isLastDocumentBlock(state))return this.moveIntoTrailingPlaceholder(state,dispatch,view);
     return this.exitCodeBlock(state,dispatch,view);
+  }
+
+  /** Moves the caret into the trailing placeholder paragraph below a last code block without changing the document. */
+  private moveIntoTrailingPlaceholder(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
+    if(!this.canEdit())return false;
+    const $from=state.selection.$from,after=$from.after($from.depth);
+    if(after>=state.doc.content.size)return true;
+    const target=TextSelection.findFrom(state.doc.resolve(after),1,true);
+    if(!target)return true;
+    dispatch?.(state.tr.setSelection(target).scrollIntoView());
+    view?.focus();
+    return true;
+  }
+
+  private isLastDocumentBlock(state:EditorState):boolean{
+    const $from=state.selection.$from;
+    for(let depth=$from.depth;depth>0;depth--){
+      const parent=$from.node(depth-1),currentIndex=$from.index(depth-1);
+      for(let index=currentIndex+1;index<parent.childCount;index++){
+        const sibling=parent.child(index);
+        if(depth===1&&sibling.attrs.trailingPlaceholder===true)continue;
+        return false;
+      }
+    }
+    return true;
   }
 
   private exitCodeBlock(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
     if(!this.canEdit()||!this.isCodeBlock(state.selection.$from.parent))return false;
     return exitCode(state,dispatch,view);
+  }
+
+  private exitCodeAfterBlankLine(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
+    if(!this.canEdit()||!this.isCodeBlock(state.selection.$from.parent))return false;
+    const {$from}=state.selection;
+    if(!$from.parent.textContent.endsWith('\n'))return exitCode(state,dispatch,view);
+
+    const trimTransaction=state.tr.delete($from.end()-1,$from.end());
+    const trimmedState=state.apply(trimTransaction);
+    let exitTransaction:Transaction|undefined;
+    if(!exitCode(trimmedState,transaction=>{exitTransaction=transaction})||!exitTransaction)return false;
+    exitTransaction.steps.forEach(step=>trimTransaction.step(step));
+    trimTransaction.setSelection(TextSelection.create(trimTransaction.doc,exitTransaction.selection.anchor,exitTransaction.selection.head));
+    dispatch?.(trimTransaction.scrollIntoView());
+    view?.focus();
+    return true;
+  }
+
+  private startCodeBlockFromFence(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
+    const {$from}=state.selection;
+    const codeBlock=state.schema.nodes.codeBlock??state.schema.nodes.code_block;
+    if(!state.selection.empty||!codeBlock||!$from.parent.isTextblock||$from.parent.type.name!=='paragraph'||$from.parentOffset!==$from.parent.content.size)return false;
+    const match=/^```([^\s`]*)$/.exec($from.parent.textContent);
+    if(!match)return false;
+    const start=$from.start(),end=$from.end();
+    const transaction=state.tr.delete(start,end).setBlockType(start,start,codeBlock,{fenced:true,fenceChar:'`',fenceLength:3,fenceInfo:match[1]??'',indent:'',sourceRange:null});
+    dispatch?.(transaction.scrollIntoView());
+    view?.focus();
+    return true;
   }
 
   private exitCodeFromAnywhere(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
@@ -83,6 +140,10 @@ export class RichBlockExitBehavior {
 
   private isCodeBlock(node:ProseMirrorNode):boolean{return node.type.spec.code===true||node.type.name==='codeBlock'||node.type.name==='code_block'}
   private isQuote(node:ProseMirrorNode):boolean{return node.type.name==='blockquote'||node.type.name==='blockQuote'}
+  private isTableCell(node:ProseMirrorNode):boolean{
+    const name=node.type.name.toLowerCase();
+    return name.includes('cell')||(name.includes('table')&&name.includes('header'));
+  }
 
   private hasAncestor($position:import('prosemirror-model').ResolvedPos,predicate:(node:ProseMirrorNode)=>boolean):boolean{
     for(let depth=$position.depth;depth>0;depth--)if(predicate($position.node(depth)))return true;

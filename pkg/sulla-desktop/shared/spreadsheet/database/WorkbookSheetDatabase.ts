@@ -56,7 +56,10 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     this.schemaValue = this.schemaStore.read();
     this.activityValue = this.activityStore.read(this.schemaStore.sheetIdRemappings());
     this.reconcileColumnMappings();
+    this.rowIndexCache = new Map(this.schemaValue.tables.map(item => [item.sheetId, this.scanRowIndex(item)]));
+    this.markFormulaColumnsReadOnly();
     this.loadLinkCompanionCache();
+    this.rowIndexCache = null;
   }
 
   schema(): SheetDbSchema {
@@ -345,6 +348,22 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
     if (lastHeader < 0) return this.refused('Add a header row before creating a database table');
     if (header.slice(0, lastHeader + 1).some(cell => this.cellText(cell.value).trim() === SHEET_DB_ROW_ID_HEADER)) return this.refused('This sheet contains an orphaned row-id column; reopen its database metadata before making it a table again');
+    const rowIdCol = Math.max(sheet.colCount, lastHeader + 1);
+    let dataEnd = sheet.rowCount;
+
+    for (let row = headerRow + 1; row < sheet.rowCount; row++) {
+      if (!this.hasRowData(sheetId, row, rowIdCol)) {
+        dataEnd = row;
+        break;
+      }
+    }
+    const formulaColumns = new Set<number>();
+
+    for (let row = headerRow + 1; row < dataEnd; row++) {
+      for (let col = 0; col <= lastHeader; col++) {
+        if (this.document.readCell(sheetId, { row, col }).formula !== undefined) formulaColumns.add(col);
+      }
+    }
     const columns: SheetDbColumn[] = [];
     const edits: SpreadsheetEdit[] = [];
 
@@ -353,19 +372,21 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const name = existingName || `Column ${ col + 1 }`;
 
       const primary = columns.length === 0;
-      const type = this.columnTypeInferer.infer(this.document, sheetId, headerRow, col, sheet.rowCount, primary);
+      const type = this.columnTypeInferer.infer(this.document, sheetId, headerRow, col, dataEnd, primary);
 
-      columns.push({ id: this.idFactory.create('col'), name, type, options: {}, ...(primary ? { primary: true } : {}) });
+      columns.push({
+        id: this.idFactory.create('col'), name, type, options:{}, lastKnownIndex:col,
+        ...(formulaColumns.has(col) ? { readOnly:true } : {}),
+        ...(primary ? { primary:true } : {}),
+      });
       if (!existingName) edits.push(this.textEdit(sheetId, { row: headerRow, col }, name));
     }
-    const rowIdCol = Math.max(sheet.colCount, lastHeader + 1);
     edits.push(this.textEdit(sheetId, { row: headerRow, col: rowIdCol }, SHEET_DB_ROW_ID_HEADER));
     edits.push({ op: 'set-col-hidden', sheetId, col: rowIdCol, hidden: true });
     const table: SheetDbTable = { sheetId, sheetName: sheet.name, headerRow, columns };
     const seen = new Set<string>();
 
-    for (let row = headerRow + 1; row < sheet.rowCount; row++) {
-      if (!this.hasRowData(sheetId, row, rowIdCol)) continue;
+    for (let row = headerRow + 1; row < dataEnd; row++) {
       let rowId = this.cellText(this.document.readCell(sheetId, { row, col: rowIdCol }).value).trim();
 
       if (!rowId || seen.has(rowId)) rowId = this.idFactory.create('row');
@@ -603,7 +624,12 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const indexes = this.rowIndex(table);
     const row = Math.max(table.headerRow, ...indexes.values()) + 1;
     const rowId = this.idFactory.create('row');
-    const edits: SpreadsheetEdit[] = [this.textEdit(sheetId, { row, col: rowIdCol }, rowId)];
+    // Keep the blank gap before any detached block below (e.g. a totals footer) so it never joins the table.
+    const keepGap = row + 1 < sheet.rowCount && this.hasTableRowData(table, row + 1);
+    const edits: SpreadsheetEdit[] = [
+      ...(keepGap ? [{ op: 'insert-rows' as const, sheetId, index: row, count: 1 }] : []),
+      this.textEdit(sheetId, { row, col: rowIdCol }, rowId),
+    ];
 
     for (const item of planned.values) {
       if (item.column.type === 'link') continue;
@@ -901,6 +927,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const sheet = this.sheet(table.sheetId);
 
       if (!sheet) continue;
+      const recordRows = this.tableRecordRows(table, this.rowIdColumn(table));
       let rowIdCol = this.rowIdColumn(table);
       const movedIds = new Map<number, string>();
 
@@ -929,7 +956,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       else edits.push({ op: 'set-col-hidden', sheetId: table.sheetId, col: rowIdCol, hidden: true });
       const seen = new Set<string>();
 
-      for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
+      for (const row of recordRows) {
         const moved = movedIds.get(row);
 
         const current = moved ?? this.cellText(this.document.readCell(table.sheetId, { row, col: rowIdCol }).value).trim();
@@ -1483,6 +1510,29 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     }
   }
 
+  private markFormulaColumnsReadOnly():void {
+    for (const table of this.schemaValue.tables) {
+      const sheet = this.sheet(table.sheetId);
+
+      if (!sheet) continue;
+      const rows = [...this.rowIndex(table).values()];
+      for (const column of table.columns) {
+        const col = this.columnIndex(table, column);
+        let formulaFound = false;
+
+        if (col >= 0) {
+          for (const row of rows) {
+            if (this.document.readCell(table.sheetId, { row, col }).formula !== undefined) {
+              formulaFound = true;
+              break;
+            }
+          }
+        }
+        column.readOnly = formulaFound;
+      }
+    }
+  }
+
   private columnCompatible(table: SheetDbTable, column: SheetDbColumn, physicalIndex: number): boolean {
     if (column.type === 'link') return true;
     const sheet = this.sheet(table.sheetId);
@@ -1579,7 +1629,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const loaded: SheetDbSchema['links'] = [];
 
     for (const table of this.schemaValue.tables) {
-      const rowIds = this.scanRowIndex(table);
+      const rowIds = this.rowIndex(table);
 
       for (const column of table.columns) {
         if (column.type !== 'link' || column.options.linkBacklink) continue;
@@ -1612,26 +1662,71 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const output = new Map<string, number>();
 
     if (!sheet) return output;
+    const dataColumns = this.tableColumnIndexes(table);
     const seen = new Set<string>();
+    let attached = true;
 
     for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
       const id = idColumn < 0 ? '' : this.cellText(this.document.readCell(table.sheetId, { row, col: idColumn }).value).trim();
 
-      if (id && !seen.has(id)) {
-        output.set(id, row);
-        seen.add(id);
+      if (id) {
+        attached = true;
+        if (!seen.has(id)) {
+          output.set(id, row);
+          seen.add(id);
+        }
+        else output.set(this.provisionalRowId(table, row), row);
+        continue;
       }
-      else if (id || this.hasTableRowData(table, row)) output.set(this.provisionalRowId(table, row), row);
+      const hasData = this.hasTableRowDataAtColumns(table, row, dataColumns);
+      if (!hasData) {
+        attached = false;
+        continue;
+      }
+      if (attached) output.set(this.provisionalRowId(table, row), row);
     }
 
     return output;
   }
 
-  private hasTableRowData(table: SheetDbTable, row: number): boolean {
-    for (const column of table.columns) {
-      const index = this.columnIndex(table, column);
+  /**
+   * Physical rows that are table records. A row with a row id is always a record, wherever it sits, so
+   * deleting a middle record or a legacy blank row never hides the rows below. A row with data but no id is
+   * a record only while it is contiguous with the records above; a blank row detaches what follows, so a
+   * totals block below a blank row stays out of the table.
+   */
+  private tableRecordRows(table: SheetDbTable, idColumn: number): number[] {
+    const sheet = this.sheet(table.sheetId);
+    const rows: number[] = [];
 
-      if (index < 0) continue;
+    if (!sheet) return rows;
+    const dataColumns = this.tableColumnIndexes(table);
+    let attached = true;
+
+    for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
+      const id = idColumn < 0 ? '' : this.cellText(this.document.readCell(table.sheetId, { row, col: idColumn }).value).trim();
+
+      if (id) {
+        rows.push(row);
+        attached = true;
+      }
+      else if (!this.hasTableRowDataAtColumns(table, row, dataColumns)) attached = false;
+      else if (attached) rows.push(row);
+    }
+
+    return rows;
+  }
+
+  private hasTableRowData(table: SheetDbTable, row: number): boolean {
+    return this.hasTableRowDataAtColumns(table, row, this.tableColumnIndexes(table));
+  }
+
+  private tableColumnIndexes(table: SheetDbTable): number[] {
+    return table.columns.map(column => this.columnIndex(table, column)).filter(index => index >= 0);
+  }
+
+  private hasTableRowDataAtColumns(table: SheetDbTable, row: number, columns: readonly number[]): boolean {
+    for (const index of columns) {
       const cell = this.document.readCell(table.sheetId, { row, col: index });
 
       if (cell.value.kind !== 'empty' || cell.formula !== undefined) return true;
