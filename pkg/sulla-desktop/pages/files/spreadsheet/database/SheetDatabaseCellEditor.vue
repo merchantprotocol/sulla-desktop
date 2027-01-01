@@ -5,13 +5,13 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <div class="database-cell-editor">
+  <div ref="editorRoot" class="database-cell-editor" @keydown.esc.stop.prevent="cancel" @focusout="onFocusout">
     <template v-if="column.type === 'text' || column.type === 'person' || column.type === 'url' || column.type === 'contact'">
-      <input v-model="textDraft" :type="column.type === 'url' ? 'url' : 'text'" :aria-label="column.name" @change="commitText" @keyup.enter="commitText" />
-      <label v-if="column.type === 'person'" class="database-agent-toggle"><input v-model="agentAssignee" type="checkbox" @change="commitText" /> Agent</label>
+      <input v-model="textDraft" :type="column.type === 'url' ? 'url' : 'text'" :aria-label="column.name" @change="commitDraft" @keydown.enter.prevent="commitDraft" />
+      <label v-if="column.type === 'person'" class="database-agent-toggle"><input v-model="agentAssignee" type="checkbox" @change="commitDraft" /> Agent</label>
     </template>
-    <input v-else-if="column.type === 'number' || column.type === 'currency'" v-model="textDraft" type="number" step="any" :aria-label="column.name" @change="commitNumber" @keyup.enter="commitNumber" />
-    <input v-else-if="column.type === 'date'" v-model="textDraft" :type="column.options.withTime ? 'datetime-local' : 'date'" :aria-label="column.name" @change="commitDate" />
+    <input v-else-if="column.type === 'number' || column.type === 'currency'" v-model="textDraft" type="number" step="any" :aria-label="column.name" @change="commitDraft" @keydown.enter.prevent="commitDraft" />
+    <input v-else-if="column.type === 'date'" v-model="textDraft" :type="column.options.withTime ? 'datetime-local' : 'date'" :aria-label="column.name" @change="commitDraft" />
     <select v-else-if="column.type === 'status'" :value="statusId" :aria-label="column.name" @change="commitStatus">
       <option value="">Choose status…</option>
       <option v-for="option in column.options.statusOptions || []" :key="option.id" :value="option.id">{{ option.label }}</option>
@@ -32,25 +32,28 @@
       <option value="">No linked row</option>
       <option v-for="row in targetRows" :key="row.rowId" :value="row.rowId">{{ targetLabel(row.rowId) }}</option>
     </select>
-    <textarea v-else-if="column.type === 'files'" v-model="textDraft" :aria-label="column.name" placeholder="One Sulla Files path per line" @change="commitFiles" />
+    <textarea v-else-if="column.type === 'files'" v-model="textDraft" :aria-label="column.name" placeholder="One Sulla Files path per line" @change="commitDraft" />
     <output v-else-if="column.type === 'rollup'" class="database-rollup-value">{{ presenter.text(value, column, database) || 'Calculated from linked rows' }}</output>
     <span v-else class="database-invalid-editor" role="status">Invalid value: {{ presenter.text(value, column) }}</span>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { SheetDatabaseCellPresenter } from './SheetDatabaseCellPresenter';
 import type { SheetDatabase, SheetDbCellValue, SheetDbColumn } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 const props = defineProps<{ column:SheetDbColumn; value?:SheetDbCellValue; database:SheetDatabase }>();
-const emit = defineEmits<{ commit:[value:SheetDbCellValue] }>();
+const emit = defineEmits<{ commit:[value:SheetDbCellValue]; cancel:[] }>();
 const presenter = new SheetDatabaseCellPresenter();
+const editorRoot = ref<HTMLElement>();
 const textDraft = ref('');
+const initialDraft = ref('');
 const selectedLinkIds = ref<string[]>([]);
 const singleLinkId = ref('');
 const agentAssignee = ref(false);
+let cancelled = false;
 const value = computed(() => props.value);
 const statusId = computed(() => value.value?.type === 'status' ? value.value.optionId : '');
 const checked = computed(() => value.value?.type === 'checkbox' && value.value.checked);
@@ -59,7 +62,11 @@ const targetRows = computed(() => {
   return targetSheetId ? props.database.listRows(targetSheetId) : [];
 });
 
+onMounted(() => document.addEventListener('pointerdown', onOutsidePointerDown, true));
+onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutsidePointerDown, true));
+
 watch(() => [props.value, props.column.id], () => {
+  cancelled = false;
   const current = props.value;
   textDraft.value = current?.type === 'invalid' ? String(current.raw ?? '')
     : current?.type === 'text' || current?.type === 'url' || current?.type === 'contact' || current?.type === 'person' ? current.text
@@ -69,35 +76,86 @@ watch(() => [props.value, props.column.id], () => {
   selectedLinkIds.value = current?.type === 'link' ? [...current.rowIds] : [];
   singleLinkId.value = current?.type === 'link' ? current.rowIds[0] ?? '' : '';
   agentAssignee.value = presenter.isAgent(current);
+  initialDraft.value = draftFingerprint();
 }, { immediate:true });
 
-function commitText():void {
-  if (!textDraft.value.trim()) { emit('commit', { type:'empty' }); return; }
-  if (props.column.type === 'person') emit('commit', { type:'person', text:`${agentAssignee.value ? 'agent:' : ''}${textDraft.value.replace(/^agent:/i, '')}` });
-  else if (props.column.type === 'url') emit('commit', { type:'url', text:textDraft.value });
-  else if (props.column.type === 'contact') emit('commit', { type:'contact', text:textDraft.value });
-  else emit('commit', { type:'text', text:textDraft.value });
+function commitDraft():void {
+  if (cancelled) return;
+  if (draftFingerprint() === initialDraft.value) { cancel(); return; }
+  const nextValue = draftValue();
+  if (!nextValue) return;
+  if (sameValue(nextValue, props.value)) { cancel(); return; }
+  emit('commit', nextValue);
 }
 
-function commitNumber():void {
-  const input = String(textDraft.value);
-  if (!input.trim()) { emit('commit', { type:'empty' }); return; }
-  const number = Number(input);
-  if (!Number.isFinite(number)) return;
-  emit('commit', props.column.type === 'currency' ? { type:'currency', value:number } : { type:'number', value:number });
+function draftFingerprint():string {
+  return JSON.stringify({ text:textDraft.value, selectedLinkIds:selectedLinkIds.value, singleLinkId:singleLinkId.value, agent:agentAssignee.value });
 }
 
-function commitDate():void {
-  const input = String(textDraft.value);
-  if (!input) { emit('commit', { type:'empty' }); return; }
-  if (!props.column.options.withTime) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(input)) return;
-    emit('commit', { type:'date', iso:input });
-    return;
+function draftValue():SheetDbCellValue | undefined {
+  if (props.column.type === 'text' || props.column.type === 'person' || props.column.type === 'url' || props.column.type === 'contact') {
+    if (!textDraft.value.trim()) return { type:'empty' };
+    if (props.column.type === 'person') return { type:'person', text:`${agentAssignee.value ? 'agent:' : ''}${textDraft.value.replace(/^agent:/i, '')}` };
+    if (props.column.type === 'url') return { type:'url', text:textDraft.value };
+    if (props.column.type === 'contact') return { type:'contact', text:textDraft.value };
+    return { type:'text', text:textDraft.value };
   }
-  const parsed = new Date(input);
-  if (Number.isNaN(parsed.getTime())) return;
-  emit('commit', { type:'date', iso:parsed.toISOString() });
+  if (props.column.type === 'number' || props.column.type === 'currency') {
+    const input = String(textDraft.value);
+    if (!input.trim()) return { type:'empty' };
+    const number = Number(input);
+    if (!Number.isFinite(number)) return undefined;
+    return props.column.type === 'currency' ? { type:'currency', value:number } : { type:'number', value:number };
+  }
+  if (props.column.type === 'date') {
+    const input = String(textDraft.value);
+    if (!input) return { type:'empty' };
+    if (!props.column.options.withTime) return /^\d{4}-\d{2}-\d{2}$/.test(input) ? { type:'date', iso:input } : undefined;
+    const parsed = new Date(input);
+    return Number.isNaN(parsed.getTime()) ? undefined : { type:'date', iso:parsed.toISOString() };
+  }
+  if (props.column.type === 'status') {
+    const option = props.column.options.statusOptions?.find(candidate => candidate.id === statusId.value);
+    return option ? { type:'status', optionId:option.id, label:option.label } : { type:'empty' };
+  }
+  if (props.column.type === 'checkbox') return { type:'checkbox', checked:checked.value };
+  if (props.column.type === 'link') {
+    const rowIds = props.column.options.allowMultiple ? selectedLinkIds.value : singleLinkId.value ? [singleLinkId.value] : [];
+    return { type:'link', rowIds:[...rowIds], labels:rowIds.map(rowId => targetLabel(rowId)) };
+  }
+  if (props.column.type === 'files') return { type:'files', paths:textDraft.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) };
+  return undefined;
+}
+
+function sameValue(left:SheetDbCellValue, right:SheetDbCellValue | undefined):boolean {
+  const existing = right ?? { type:'empty' as const };
+  if (existing.type === 'empty') {
+    return left.type === 'empty'
+      || left.type === 'checkbox' && !left.checked
+      || left.type === 'link' && left.rowIds.length === 0
+      || left.type === 'files' && left.paths.length === 0;
+  }
+  if (left.type === 'empty') return existing.type === 'empty';
+  if (left.type === 'link' && existing.type === 'link') return JSON.stringify(left.rowIds) === JSON.stringify(existing.rowIds);
+  return JSON.stringify(left) === JSON.stringify(existing);
+}
+
+function cancel():void {
+  cancelled = true;
+  emit('cancel');
+}
+
+function onOutsidePointerDown(event:PointerEvent):void {
+  const root = editorRoot.value;
+  const target = event.target;
+  if (root && target instanceof Node && !root.contains(target)) commitDraft();
+}
+
+function onFocusout(event:FocusEvent):void {
+  const root = editorRoot.value;
+  const target = event.relatedTarget;
+  if (root && target instanceof Node && root.contains(target)) return;
+  commitDraft();
 }
 
 function localDateTimeInput(iso:string):string {
@@ -121,10 +179,6 @@ function commitCheckbox(event:Event):void {
 function commitLinks():void {
   const rowIds = props.column.options.allowMultiple ? selectedLinkIds.value : singleLinkId.value ? [singleLinkId.value] : [];
   emit('commit', { type:'link', rowIds, labels:rowIds.map(rowId => targetLabel(rowId)) });
-}
-
-function commitFiles():void {
-  emit('commit', { type:'files', paths:textDraft.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) });
 }
 
 function targetLabel(rowId:string):string {

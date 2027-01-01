@@ -11,6 +11,7 @@ import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFacto
 import { SpreadsheetLiveRefreshController, type SpreadsheetRemoteUpdate } from './SpreadsheetLiveRefreshController';
 import type { SpreadsheetFilterValue, SpreadsheetSortDirection, SpreadsheetSortFilterSnapshot } from './SpreadsheetSortFilterController';
 import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvider';
+import { SheetDatabaseCellEditHistory, type SheetDatabaseCellEdit } from './database/SheetDatabaseCellEditHistory';
 import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
 
 import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch, SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
@@ -42,6 +43,7 @@ export class SpreadsheetEditorController {
   private grid:ReturnType<SpreadsheetUniverSessionFactory['create']> | undefined;
   private gridContainer:HTMLElement | undefined;
   private database:SheetDatabase | undefined;
+  private readonly databaseCellEditHistory = new SheetDatabaseCellEditHistory();
   private databaseActor:SheetDbActor = { kind:'person', id:'local-person', name:'You' };
   private readonly liveRefresh:SpreadsheetLiveRefreshController;
   private reloadInProgress = false;
@@ -274,6 +276,10 @@ export class SpreadsheetEditorController {
     }
   }
 
+  recordDatabaseCellEdit(edit:SheetDatabaseCellEdit):void {
+    this.databaseCellEditHistory.record(edit);
+  }
+
   private async replayDatabaseConflict(
     conflict:{ currentVersion:string | null },
     description:string,
@@ -336,10 +342,16 @@ export class SpreadsheetEditorController {
   }
 
   undo():boolean {
+    if (this.database?.isTable(this.stateValue.activeSheetId) && this.databaseCellEditHistory.canUndo) {
+      return this.databaseCellEditHistory.undo(operation => this.applyDatabaseOperations([operation]));
+    }
     return this.grid?.undo() ?? false;
   }
 
   redo():boolean {
+    if (this.database?.isTable(this.stateValue.activeSheetId) && this.databaseCellEditHistory.canRedo) {
+      return this.databaseCellEditHistory.redo(operation => this.applyDatabaseOperations([operation]));
+    }
     return this.grid?.redo() ?? false;
   }
 

@@ -208,6 +208,7 @@
           :actor="controller.sheetDatabaseActor"
           :revision="state.databaseRevision"
           :apply-operations="controller.applyDatabaseOperations.bind(controller)"
+          @cell-edit="controller.recordDatabaseCellEdit.bind(controller)"
         />
         <component
           :is="activeDatabaseViewComponent"
@@ -366,6 +367,7 @@ const activeDatabaseView = computed(() => {
 });
 const activeDatabaseViewComponent = computed(() => activeDatabaseView.value ? databaseViewRegistry.resolve(activeDatabaseView.value.kind) : undefined);
 const databaseForGridView = computed(() => {
+  void state.value.databaseRevision;
   const database = controller.sheetDatabase;
   const view = activeDatabaseView.value?.kind === 'grid' ? activeDatabaseView.value : undefined;
   return database ? new SheetDatabaseViewDataSource(database, view) : undefined;
@@ -581,6 +583,7 @@ function onKeydown(event:KeyboardEvent):void {
     return;
   }
   if (key === 'z') {
+    if (isEditingTextOrDatabaseCell(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
     if (event.shiftKey) controller.redo();
@@ -588,10 +591,16 @@ function onKeydown(event:KeyboardEvent):void {
     return;
   }
   if (key === 'y' && event.ctrlKey) {
+    if (isEditingTextOrDatabaseCell(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
     controller.redo();
   }
+}
+
+function isEditingTextOrDatabaseCell(target:EventTarget | null):boolean {
+  if (!(target instanceof Element)) return false;
+  return target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], .database-cell-editor') !== null;
 }
 
 function toggleFilter():void {

@@ -30,6 +30,7 @@
                 :value="row?.values[column.id]"
                 :database="database"
                 @commit="saveCell(column, $event)"
+                @cancel="editingColumnId = ''"
               />
               <button v-else type="button" class="database-row-value-button" @click="editingColumnId = column.id">
                 <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row?.values[column.id]" @open-row="openRow" />

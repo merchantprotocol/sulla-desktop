@@ -12,6 +12,7 @@ import type {
   SheetDbRow,
 } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import { SheetViewColumnPolicy } from '../views/SheetViewColumnPolicy';
+import type { SheetDatabaseCellEdit } from './SheetDatabaseCellEditHistory';
 
 export type SheetDatabaseOperationRunner = (operations:readonly SheetDbOperation[]) => boolean;
 
@@ -24,6 +25,7 @@ export class SheetDatabaseUiController {
     private readonly sheetId:string,
     readonly actor:SheetDbActor,
     private readonly run:SheetDatabaseOperationRunner,
+    private readonly onCellEdit?:(edit:SheetDatabaseCellEdit) => void,
   ) {}
 
   columns():readonly SheetDbColumn[] {
@@ -59,12 +61,14 @@ export class SheetDatabaseUiController {
   }
 
   updateCell(rowId:string, column:SheetDbColumn, value:SheetDbCellValue):boolean {
-    if (column.type === 'link') {
-      if (value.type !== 'link') return false;
-      return this.apply([{ op:'set-links', sheetId:this.sheetId, columnId:column.id, rowId, toRowIds:value.rowIds }]);
-    }
-    if (column.type === 'rollup') return false;
-    return this.apply([{ op:'update-row', sheetId:this.sheetId, rowId, values:{ [column.id]:this.inputValue(value) } }]);
+    const previousValue = this.database.getRow(this.sheetId, rowId)?.values[column.id] ?? { type:'empty' as const };
+    const redo = this.cellOperation(rowId, column, value);
+    const undo = this.cellOperation(rowId, column, previousValue);
+
+    if (!redo || !undo) return false;
+    const saved = this.apply([redo]);
+    if (saved && JSON.stringify(undo) !== JSON.stringify(redo)) this.onCellEdit?.({ undo, redo });
+    return saved;
   }
 
   setLinks(rowId:string, column:SheetDbColumn, rowIds:readonly string[]):boolean {
@@ -104,5 +108,15 @@ export class SheetDatabaseUiController {
     if (value.type === 'files') return value.paths;
     if (value.type === 'rollup') return value.value;
     return null;
+  }
+
+  private cellOperation(rowId:string, column:SheetDbColumn, value:SheetDbCellValue):SheetDbOperation | undefined {
+    if (column.type === 'link') {
+      if (value.type === 'link') return { op:'set-links', sheetId:this.sheetId, columnId:column.id, rowId, toRowIds:[...value.rowIds] };
+      if (value.type === 'empty') return { op:'set-links', sheetId:this.sheetId, columnId:column.id, rowId, toRowIds:[] };
+      return undefined;
+    }
+    if (column.type === 'rollup') return undefined;
+    return { op:'update-row', sheetId:this.sheetId, rowId, values:{ [column.id]:this.inputValue(value) } };
   }
 }
