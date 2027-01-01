@@ -10,20 +10,25 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const surfaces = vi.hoisted(() => ({ closed: [] as string[], fail: false }));
+const surfaces = vi.hoisted(() => ({ closed: [] as string[], fail: false, absent: false }));
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/agent/services/AgentTabOpener', () => ({ sendAgentCommand: vi.fn(() => false) }));
-vi.mock('@pkg/main/filesSurface/FilesSurfaceService', () => ({
-  FilesSurfaceService: {
-    getInstance: () => ({
-      closeCaller: (callerId: string) => {
-        surfaces.closed.push(callerId);
-        if (surfaces.fail) throw new Error('renderer already gone');
-        return 1;
-      },
-    }),
-  },
-}));
+vi.mock('@pkg/main/filesSurface/FilesSurfaceService', () => {
+  const recorder = {
+    closeCaller: (callerId: string) => {
+      surfaces.closed.push(callerId);
+      if (surfaces.fail) throw new Error('renderer already gone');
+      return 1;
+    },
+  };
+  return {
+    FilesSurfaceService: {
+      // Teardown must never construct the Electron-backed service (#5077); it only closes an existing one.
+      getInstance: () => { throw new Error('teardown constructed FilesSurfaceService') },
+      existingInstance: () => (surfaces.absent ? undefined : recorder),
+    },
+  };
+});
 
 import { PostgresConnection } from '@sulla/foundation/postgres';
 import { SystemClock } from '@sulla/foundation';
@@ -70,7 +75,7 @@ function harness() {
   return { service, store };
 }
 
-beforeEach(() => { surfaces.closed.length = 0; surfaces.fail = false; });
+beforeEach(() => { surfaces.closed.length = 0; surfaces.fail = false; surfaces.absent = false; });
 
 // Story: S5 a surface lives only as long as the agent task that opened it
 // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): surfaces survive failed/finished tasks
@@ -103,5 +108,14 @@ describe('AgentJobService closes hidden Files surfaces at terminal transitions',
     const { service, store } = harness();
     await expect(service.failJob('job-7', 'boom')).resolves.toMatchObject({ recorded: true, jobTerminal: true });
     expect(store.durable.get('job-7')!.status).toBe('failed');
+  });
+
+  it('settles normally when no surface was ever opened, without constructing the surface service', async() => {
+    // risk: data accuracy (job stuck running because teardown tried to build an Electron service, #5077)
+    surfaces.absent = true;
+    const { service, store } = harness();
+    await expect(service.failJob('job-7', 'boom')).resolves.toMatchObject({ recorded: true, jobTerminal: true });
+    expect(store.durable.get('job-7')!.status).toBe('failed');
+    expect(surfaces.closed).toEqual([]);
   });
 });

@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/agent/services/AgentTabOpener', () => ({ sendAgentCommand: vi.fn(() => false) }));
 const surfaces = vi.hoisted(() => ({ closeCaller: vi.fn(() => 0) }));
-vi.mock('@pkg/main/filesSurface/FilesSurfaceService', () => ({ FilesSurfaceService: { getInstance: () => surfaces } }));
+vi.mock('@pkg/main/filesSurface/FilesSurfaceService', () => ({ FilesSurfaceService: { getInstance: () => surfaces, existingInstance: () => surfaces } }));
 
 import { AgentChatTabCloser } from '@pkg/agent/services/AgentChatTabCloser';
 import { AgentForegroundTabLease } from '@pkg/agent/services/AgentForegroundTabLease';
