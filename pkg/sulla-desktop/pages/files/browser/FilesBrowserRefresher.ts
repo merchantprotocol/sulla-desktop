@@ -44,8 +44,8 @@ export class FilesBrowserRefresher {
 
     if (!silent) state.loading.value = true;
     try {
-      if (!source.loadSidebar) throw new Error('This Files source cannot load sidebar metadata without loading the main listing.');
-      const loaded = await source.loadSidebar();
+      // Sources without a sidebar-only loader fall back to the full snapshot so the sidebar still renders.
+      const loaded = source.loadSidebar ? await source.loadSidebar() : await source.load();
 
       if (!isCurrent()) return;
       const stars = await source.listStars(loaded.collection.id);
