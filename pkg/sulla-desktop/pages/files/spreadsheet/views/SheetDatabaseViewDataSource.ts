@@ -76,7 +76,9 @@ export class SheetDatabaseViewDataSource implements SheetDatabase {
   lastEdits():readonly SpreadsheetEdit[] { return this.source.lastEdits(); }
 
   private withComputedFormulaValues(sheetId:string, rows:SheetDbRow[]):SheetDbRow[] {
-    if (!this.computedNumberAt || rows.length === 0) return rows;
+    const computedNumberAt = this.computedNumberAt;
+
+    if (!computedNumberAt || rows.length === 0) return rows;
     const columns = this.source.schema().tables.find(table => table.sheetId === sheetId)?.columns.filter(column => column.readOnly) ?? [];
 
     if (!columns.length) return rows;
@@ -89,7 +91,7 @@ export class SheetDatabaseViewDataSource implements SheetDatabase {
 
         if (col === undefined || col < 0) continue;
         if (this.source.document.readCell(sheetId, { row:row.rowIndex, col }).formula === undefined) continue;
-        const value = this.computedNumberAt(sheetId, row.rowIndex, col);
+        const value = computedNumberAt(sheetId, row.rowIndex, col);
 
         if (value === undefined) continue;
         values[column.id] = { type:'number', value };
