@@ -133,6 +133,11 @@ describe('S4 · Shell shortcuts: Cmd-Z, Shift-Cmd-Z, Ctrl-Y, Cmd-S (whole Shell 
       height:index === canvases.length - 1 ? 600 : 20,
     } as DOMRect)));
 
+    // Mounting measures before the test can install its geometry spies. Re-run the shell's
+    // observer-driven measurement with the mocked geometry so the first assertion is meaningful.
+    observers.forEach(observer => observer.trigger());
+    await g.settle();
+
     await g.wrapper!.get('button[aria-label="Filter"]').trigger('click');
     await g.settle();
     const overlay = () => g.wrapper!.get('[aria-label="Column filters"]').attributes('style');
