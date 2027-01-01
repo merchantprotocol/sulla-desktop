@@ -51,7 +51,8 @@ export class RichBlockExitBehavior {
   private lineBreak(state:EditorState,dispatch:((transaction:Transaction)=>void)|undefined,view?:EditorView):boolean{
     if(!this.canEdit())return false;
     const {$from,$to}=state.selection;
-    if(!$from.sameParent($to)||!$from.parent.isTextblock)return false;
+    if(!$from.sameParent($to))return false;
+    if(!this.isCodeBlock($from.parent)&&!$from.parent.isTextblock&&!this.isTableCell($from.parent))return false;
     let transaction=state.tr;
     if(this.isCodeBlock($from.parent))transaction=transaction.insertText('\n',$from.pos,$to.pos);
     else{
@@ -109,6 +110,10 @@ export class RichBlockExitBehavior {
 
   private isCodeBlock(node:ProseMirrorNode):boolean{return node.type.spec.code===true||node.type.name==='codeBlock'||node.type.name==='code_block'}
   private isQuote(node:ProseMirrorNode):boolean{return node.type.name==='blockquote'||node.type.name==='blockQuote'}
+  private isTableCell(node:ProseMirrorNode):boolean{
+    const name=node.type.name.toLowerCase();
+    return name.includes('cell')||(name.includes('table')&&name.includes('header'));
+  }
 
   private hasAncestor($position:import('prosemirror-model').ResolvedPos,predicate:(node:ProseMirrorNode)=>boolean):boolean{
     for(let depth=$position.depth;depth>0;depth--)if(predicate($position.node(depth)))return true;
