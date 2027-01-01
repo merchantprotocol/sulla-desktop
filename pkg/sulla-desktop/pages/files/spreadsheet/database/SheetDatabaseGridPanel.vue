@@ -54,7 +54,7 @@
                 v-if="!column.readOnly && isEditing(row.rowId, column.id)"
                 :column="column"
                 :value="row.values[column.id]"
-                :database="database"
+                :database="rawDatabase"
                 @commit="saveCell(row.rowId, column, $event)"
                 @cancel="cancelCell"
               />
@@ -162,7 +162,7 @@
 
     <SheetDatabaseRowCard
       v-if="openedRowId"
-      :database="database"
+      :database="rawDatabase"
       :sheet-id="openedSheetId"
       :row-id="openedRowId"
       :collection-id="collectionId"
@@ -179,7 +179,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, toRaw, watch } from 'vue';
 
 import SheetDatabaseCellEditor from './SheetDatabaseCellEditor.vue';
 import SheetDatabaseCellView from './SheetDatabaseCellView.vue';
@@ -256,15 +256,16 @@ const selectedCell = ref<{ rowId:string; columnId:string }>();
 const openedSheetId = ref('');
 const openedRowId = ref('');
 
+const rawDatabase = computed(() => toRaw(props.database));
 const ui = computed(() => {
   void props.revision;
-  return new SheetDatabaseUiController(props.database, props.sheetId, props.actor, props.applyOperations, edit => emit('cell-edit', edit));
+  return new SheetDatabaseUiController(rawDatabase.value, props.sheetId, props.actor, props.applyOperations, edit => emit('cell-edit', edit));
 });
-const table = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === props.sheetId); });
+const table = computed(() => { void props.revision; return rawDatabase.value.schema().tables.find(candidate => candidate.sheetId === props.sheetId); });
 const columns = computed(() => ui.value.columns());
 const presenter = new SheetDatabaseCellPresenter();
 const selectionPresenter = new SpreadsheetDatabaseSelectionPresenter();
-const displayColumns = computed(() => new Map(columns.value.map(column => [column.id, presenter.displayColumn(props.database, column)] as const)));
+const displayColumns = computed(() => new Map(columns.value.map(column => [column.id, presenter.displayColumn(rawDatabase.value, column)] as const)));
 const rows = computed(() => ui.value.rows());
 const targetSheets = computed(() => props.sheets.filter(sheet => sheet.id !== props.sheetId && !sheet.readOnly && !sheet.name.startsWith('_sulla_')));
 const currentSheetName = computed(() => props.sheets.find(sheet => sheet.id === props.sheetId)?.name ?? 'this sheet');
@@ -273,7 +274,7 @@ const linkPrompt = 'Link each row to a row in';
 const linkColumns = computed(() => columns.value.filter(column => column.type === 'link'));
 const rollupTargetColumns = computed(() => {
   const link = linkColumns.value.find(column => column.id === rollupLinkColumnId.value);
-  const target = props.database.schema().tables.find(candidate => candidate.sheetId === link?.options.linkTargetSheetId);
+  const target = rawDatabase.value.schema().tables.find(candidate => candidate.sheetId === link?.options.linkTargetSheetId);
   return target?.columns ?? [];
 });
 const effectiveType = computed(() => configColumn.value ? configType.value : newColumnType.value);
@@ -306,7 +307,7 @@ function closeEditor():void {
   void nextTick(() => panelRoot.value?.focus({ preventScroll:true }));
 }
 function openRow(sheetId:string, rowId:string):void {
-  if (!sheetId || !rowId || !props.database.getRow(sheetId, rowId)) return;
+  if (!sheetId || !rowId || !rawDatabase.value.getRow(sheetId, rowId)) return;
   openedSheetId.value = sheetId;
   openedRowId.value = rowId;
   activeEdit.value = undefined;
@@ -400,7 +401,7 @@ function saveDialog():void {
   const options = columnOptions(effectiveType.value);
   const name = newColumnName.value.trim();
   const needsTargetTable = effectiveType.value === 'link'
-    && !props.database.schema().tables.some(table => table.sheetId === linkTargetSheetId.value);
+    && !rawDatabase.value.schema().tables.some(table => table.sheetId === linkTargetSheetId.value);
   if (needsTargetTable) {
     const linkColumn = { name, type:effectiveType.value, options };
     const linkOperation:SheetDbOperation = configColumn.value

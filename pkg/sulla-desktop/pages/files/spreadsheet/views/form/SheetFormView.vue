@@ -32,7 +32,7 @@
         <div v-for="column in visibleFields" :key="column.id" class="sheet-form-question">
           <span class="sheet-form-question-icon" :class="`type-${column.type}`" aria-hidden="true"><SheetDatabaseTypeIcon :type="column.type" :size="14" /></span>
           <div class="sheet-form-question-copy">
-            <label :for="`sheet-form-${column.id}`">{{ column.name }}<span v-if="column.primary" aria-label="required"> *</span></label>
+            <label :for="`sheet-form-${column.id}`">{{ column.name }}</label>
             <small>{{ formController.fieldControlLabel(column) }}</small>
           </div>
           <div class="sheet-form-question-control">
@@ -42,7 +42,6 @@
               :type="inputType(column)"
               :value="textValue(column.id)"
               :placeholder="column.type === 'person' ? 'Name' : ''"
-              :aria-required="Boolean(column.primary)"
               :aria-invalid="Boolean(errors[column.id])"
               :aria-describedby="errors[column.id] ? `sheet-form-error-${column.id}` : undefined"
               @input="setText(column.id, $event)"

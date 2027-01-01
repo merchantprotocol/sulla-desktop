@@ -36,7 +36,7 @@
                   v-if="editingColumnId === column.id"
                   :column="column"
                   :value="row?.values[column.id]"
-                  :database="database"
+                  :database="rawDatabase"
                   @commit="saveCell(column, $event)"
                   @cancel="editingColumnId = ''"
                 />
@@ -144,7 +144,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, ref, toRaw, watch } from 'vue';
 
 import SheetDatabaseCellEditor from './SheetDatabaseCellEditor.vue';
 import SheetDatabaseCellView from './SheetDatabaseCellView.vue';
@@ -182,9 +182,10 @@ const props = defineProps<{
   workbookPath?:string;
 }>();
 const emit = defineEmits<{ close:[]; 'open-sheet':[sheetId:string, rowId:string] }>();
+const rawDatabase = computed(() => toRaw(props.database));
 const presenterCell = new SheetDatabaseCellPresenter();
-const presenter = new SheetDatabaseRowCardPresenter(props.database, props.sheets, presenterCell);
-const activityPresenter = computed(() => new SheetDatabaseActivityPresenter(props.database, presenterCell));
+const presenter = new SheetDatabaseRowCardPresenter(toRaw(props.database), props.sheets, presenterCell);
+const activityPresenter = computed(() => new SheetDatabaseActivityPresenter(rawDatabase.value, presenterCell));
 const filesProvider = computed(() => props.filesDataSource ? new SheetDatabaseRowCardFilesProvider(props.filesDataSource) : null);
 const linkController = computed(() => new SheetDatabaseRowCardLinkController(props.applyOperations));
 const columnPolicy = new SheetViewColumnPolicy();
@@ -198,12 +199,12 @@ const commentError = ref('');
 const filesLoading = ref(false);
 const filesError = ref('');
 const attachments = ref<SheetDatabaseRowCardAttachment[]>([]);
-const controller = computed(() => new SheetDatabaseUiController(props.database, activeSheetId.value, props.actor, props.applyOperations));
-const row = computed(() => { void props.revision; return props.database.getRow(activeSheetId.value, activeRowId.value); });
-const table = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === activeSheetId.value); });
+const controller = computed(() => new SheetDatabaseUiController(rawDatabase.value, activeSheetId.value, props.actor, props.applyOperations));
+const row = computed(() => { void props.revision; return rawDatabase.value.getRow(activeSheetId.value, activeRowId.value); });
+const table = computed(() => { void props.revision; return rawDatabase.value.schema().tables.find(candidate => candidate.sheetId === activeSheetId.value); });
 const columns = computed(() => columnPolicy.visible(table.value?.columns ?? []));
 const fields = computed(() => presenter.fieldColumns(columns.value));
-const displayColumns = computed(() => new Map(columns.value.map(column => [column.id, presenterCell.displayColumn(props.database, column)] as const)));
+const displayColumns = computed(() => new Map(columns.value.map(column => [column.id, presenterCell.displayColumn(rawDatabase.value, column)] as const)));
 const titleParts = computed(() => presenter.titleParts(row.value, columns.value));
 const rowTitle = computed(() => titleParts.value.title);
 const rowIdentifier = computed(() => titleParts.value.identifier);
@@ -214,7 +215,7 @@ const linkGroups = computed(() => { void props.revision; return row.value ? pres
 const isDocked = computed(() => dockedByLink.value || linkGroups.value.length > 0);
 const activity = computed(() => {
   void props.revision;
-  return activityPresenter.value.visibleEntries(props.database.activity(activeSheetId.value, activeRowId.value));
+  return activityPresenter.value.visibleEntries(rawDatabase.value.activity(activeSheetId.value, activeRowId.value));
 });
 const detailsColumn = computed(() => presenter.longTextColumn(columns.value));
 const detailsText = computed(() => presenter.longText(row.value, detailsColumn.value));
@@ -243,7 +244,7 @@ watch(() => [props.sheetId, props.rowId] as const, () => {
 });
 watch(() => `${activeSheetId.value}:${activeRowId.value}:${props.collectionId ?? ''}:${props.workbookPath ?? ''}:${Boolean(props.filesDataSource)}:${filesPaths.value.join('\u0000')}`, () => { void loadAttachments(); }, { immediate:true });
 watch(() => props.revision, () => {
-  if (!props.database.getRow(activeSheetId.value, activeRowId.value)) emit('close');
+  if (!rawDatabase.value.getRow(activeSheetId.value, activeRowId.value)) emit('close');
 });
 
 function lookupFieldsFor(sourceColumnId:string):ReturnType<SheetDatabaseRowCardPresenter['lookupFields']> {
@@ -251,7 +252,7 @@ function lookupFieldsFor(sourceColumnId:string):ReturnType<SheetDatabaseRowCardP
 }
 
 function sourceColumns(sheetId:string):SheetDbColumn[] {
-  return columnPolicy.visible(props.database.schema().tables.find(candidate => candidate.sheetId === sheetId)?.columns ?? []);
+  return columnPolicy.visible(rawDatabase.value.schema().tables.find(candidate => candidate.sheetId === sheetId)?.columns ?? []);
 }
 
 function linkCandidates(group:SheetDatabaseRowCardLinkGroup):SheetDbRow[] {
@@ -272,7 +273,7 @@ function saveCell(column:SheetDbColumn, value:SheetDbCellValue):void {
 }
 
 function openRow(sheetId:string, rowId:string):void {
-  if (!sheetId || !rowId || !props.database.getRow(sheetId, rowId)) return;
+  if (!sheetId || !rowId || !rawDatabase.value.getRow(sheetId, rowId)) return;
   activeSheetId.value = sheetId;
   activeRowId.value = rowId;
   editingColumnId.value = '';
@@ -360,7 +361,7 @@ async function addAttachment():Promise<void> {
       throw new Error('Files accepted the upload, but their paths could not be resolved for this row.');
     }
     if (result.uploadedPaths.length > 0) {
-      const latestValue = props.database.getRow(targetSheetId, targetRowId)?.values[targetColumn.id];
+      const latestValue = rawDatabase.value.getRow(targetSheetId, targetRowId)?.values[targetColumn.id];
       const latestPaths = latestValue?.type === 'files' ? latestValue.paths : targetPaths;
       const nextPaths = [...new Set([...latestPaths, ...result.uploadedPaths])];
       const saved = targetController.updateCell(targetRowId, targetColumn, { type:'files', paths:nextPaths });

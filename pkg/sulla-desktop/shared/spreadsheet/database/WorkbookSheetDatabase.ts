@@ -48,6 +48,8 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     private readonly columnTypeInferer = new SheetDbColumnTypeInferer(),
   ) {
     this.document = document;
+    // Mark non-reactive for Vue so reactive boundaries never proxy transient read caches.
+    Object.defineProperty(this, '__v_skip', { value: true, configurable: true });
     this.valueCodec = valueCodec;
     this.idFactory = idFactory;
     this.activityFactory = activityFactory;
