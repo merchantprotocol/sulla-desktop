@@ -165,6 +165,7 @@
       :database="database"
       :sheet-id="openedSheetId"
       :row-id="openedRowId"
+      :collection-id="collectionId"
       :sheets="sheets"
       :actor="actor"
       :revision="revision"
@@ -204,6 +205,7 @@ import type { SpreadsheetDatabaseSelection } from '../SpreadsheetEditorControlle
 const props = defineProps<{
   database:SheetDatabase;
   sheetId:string;
+  collectionId?:string;
   sheets:readonly SheetSummary[];
   actor:SheetDbActor;
   revision:number;
