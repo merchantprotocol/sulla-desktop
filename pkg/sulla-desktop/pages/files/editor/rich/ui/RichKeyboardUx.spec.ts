@@ -244,13 +244,13 @@ describe('D8 · Markdown typing shortcuts', () => {
     expect(suite.reopened(editor.saved)).toEqual(['paragraph:Intro', `${ ancestry[ancestry.length - 1] }:x`]);
   });
 
-  // risk: data accuracy — ``` converts the line into a code block.
-  it('D8 typing ``` converts the line into a code block', () => {
+  // risk: data accuracy — ``` + space converts the line into a code block.
+  it('D8 typing ``` + space converts the line into a code block', () => {
     const editor = suite.editor('Intro\n\nx\n');
     editor.caretAt('x', true);
     editor.view.dispatch(editor.view.state.tr.delete(editor.findText('x'), editor.findText('x') + 1));
 
-    editor.type('```');
+    editor.type('``` ');
 
     expect(editor.ancestry()).toEqual(['codeBlock']);
   });
