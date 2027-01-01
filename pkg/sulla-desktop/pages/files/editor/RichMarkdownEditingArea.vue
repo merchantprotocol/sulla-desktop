@@ -21,6 +21,7 @@
     <div class="rich-agent-banner-slot"><slot name="agent-edit-banner" /></div>
     <div ref="canvas" class="rich-editor-canvas" :class="{'has-handle-gutter':!readOnly&&!sourceMode}" @pointermove="updateHoveredBlock" @pointerleave="clearHoveredBlock">
       <div ref="pmHost" v-show="!sourceMode" class="rich-prose-host" aria-label="Markdown document" @contextmenu.prevent="openContextMenu" />
+      <div ref="tableOverflowCueLayer" class="rich-table-overflow-cue-layer" aria-hidden="true" />
       <TextEditingArea v-if="sourceMode" ref="sourceEditor" :key="sourceGeneration" :model-value="sourceValue" :read-only="readOnly" :live="activeBinding" markdown-source />
       <RichBlockInsertHandle v-if="!readOnly && !sourceMode" :top="hoveredBlockTop ?? uiState.blockTop" :visible="hoveredBlockTop!==null || blockMenuOpen" @pointer-enter="blockHandleHover.pointerEnteredHandle()" @pointer-leave="blockHandleHover.pointerLeftHandle()" @insert="openBlockMenuAtHandle" />
       <RichBlockMenu v-if="!sourceMode" ref="blockMenu" :open="blockMenuOpen" :initial-query="blockMenuInitialQuery" :style="{left:`${blockMenuPoint.left}px`,top:`${blockMenuPoint.top}px`}" @insert="insertMenuItem" @close="closeBlockMenu" />
@@ -80,6 +81,107 @@ import { LinkTargetPolicy } from './rich/ui/LinkTargetPolicy';
 import { RichDocumentSession, type RichDocumentSessionCallbacks, type RichEditorUiState, type RichLinkRequest } from './rich/ui/RichDocumentSession';
 import RichSelectionToolbar from './rich/ui/RichSelectionToolbar.vue';
 
+class RichTableOverflowCueController {
+  private host:HTMLElement | undefined;
+  private layer:HTMLElement | undefined;
+  private mutationObserver:MutationObserver | undefined;
+  private resizeObserver:ResizeObserver | undefined;
+  private readonly cues=new Map<HTMLElement,HTMLDivElement>();
+  private readonly observed=new Set<Element>();
+
+  attach(host:HTMLElement,layer:HTMLElement | undefined):void {
+    this.dispose();
+    if(!layer)return;
+    this.host=host;
+    this.layer=layer;
+    host.addEventListener('scroll',this.handleScroll,true);
+    this.mutationObserver=new MutationObserver(records=>{
+      if(records.some(record=>this.tableStructureChanged(record)))this.refresh();
+    });
+    this.mutationObserver.observe(host,{childList:true,subtree:true});
+    if(typeof ResizeObserver!=='undefined')this.resizeObserver=new ResizeObserver(()=>this.refresh());
+    this.refresh();
+  }
+
+  dispose():void {
+    this.host?.removeEventListener('scroll',this.handleScroll,true);
+    this.mutationObserver?.disconnect();
+    this.resizeObserver?.disconnect();
+    for(const cue of this.cues.values())cue.remove();
+    this.cues.clear();
+    this.observed.clear();
+    this.host=undefined;
+    this.layer=undefined;
+    this.mutationObserver=undefined;
+    this.resizeObserver=undefined;
+  }
+
+  private readonly handleScroll=(event:Event):void=>{
+    const target=event.target;
+    if(!(target instanceof Element))return;
+    const wrapper=target.closest<HTMLElement>('.rich-table-wrap');
+    if(wrapper&&this.host?.contains(wrapper))this.refresh();
+  };
+
+  private tableStructureChanged(record:MutationRecord):boolean {
+    for(const node of [...record.addedNodes,...record.removedNodes]){
+      if(!(node instanceof Element))continue;
+      if(node.matches('.rich-table-wrap,.rich-table')||node.querySelector('.rich-table-wrap,.rich-table'))return true;
+    }
+    return false;
+  }
+
+  private refresh():void {
+    const host=this.host,layer=this.layer;
+    if(!host||!layer)return;
+    const wrappers=new Set(Array.from(host.querySelectorAll<HTMLElement>('.rich-table-wrap')));
+    const nextObserved=new Set<Element>([host,layer]);
+    const layerBounds=layer.getBoundingClientRect();
+
+    for(const wrapper of wrappers){
+      const table=wrapper.querySelector<HTMLElement>('.rich-table');
+      if(!table)continue;
+      nextObserved.add(wrapper);
+      nextObserved.add(table);
+      let cue=this.cues.get(wrapper);
+      if(!cue){
+        cue=document.createElement('div');
+        cue.className='rich-table-overflow-cue';
+        cue.setAttribute('aria-hidden','true');
+        layer.append(cue);
+        this.cues.set(wrapper,cue);
+      }
+
+      const overflowing=wrapper.scrollWidth>wrapper.clientWidth+1;
+      const atEnd=wrapper.scrollLeft+wrapper.clientWidth>=wrapper.scrollWidth-1;
+      cue.hidden=!overflowing||atEnd;
+      if(!cue.hidden){
+        const wrapperBounds=wrapper.getBoundingClientRect();
+        const tableBounds=table.getBoundingClientRect();
+        cue.style.left=`${wrapperBounds.right-layerBounds.left-18}px`;
+        cue.style.top=`${tableBounds.top-layerBounds.top}px`;
+        cue.style.height=`${tableBounds.height}px`;
+      }
+    }
+
+    for(const [wrapper,cue] of this.cues){
+      if(wrappers.has(wrapper))continue;
+      cue.remove();
+      this.cues.delete(wrapper);
+    }
+    for(const element of this.observed){
+      if(nextObserved.has(element))continue;
+      this.resizeObserver?.unobserve(element);
+      this.observed.delete(element);
+    }
+    for(const element of nextObserved){
+      if(this.observed.has(element))continue;
+      this.resizeObserver?.observe(element);
+      this.observed.add(element);
+    }
+  }
+}
+
 class RichQuoteAttributionDecorations{
   private readonly attributionPattern=/(?:^|[\s.!?])((?:[—–-]\s*)?(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}\b[^.!?]*(?:[.!?])?)$/i;
 
@@ -111,7 +213,7 @@ const props=withDefaults(defineProps<{
   onOpenExternal?:(href:string)=>void;
 }>(),{live:null,filePath:'',files:()=>[]});
 const emit=defineEmits<{ 'update:modelValue':[value:string] }>();
-const canvas=ref<HTMLElement>(),pmHost=ref<HTMLElement>();
+const canvas=ref<HTMLElement>(),pmHost=ref<HTMLElement>(),tableOverflowCueLayer=ref<HTMLElement>();
 const sourceMode=ref(false),sourceValue=ref(props.modelValue),sourceGeneration=ref(0);
 const sourceEditor=ref<{selectRange(from:number,to:number):void}>();
 const activeBinding=shallowRef<EditorCollaboration|null>(null);
@@ -163,6 +265,7 @@ const hiddenTitleGuard=new RichHiddenTitleGuard();
 
 let localCollaboration:RichLocalCollaboration|undefined;
 let session:RichDocumentSession|undefined;
+const tableOverflowCues=new RichTableOverflowCueController();
 
 function resolveCollaboration():EditorCollaboration{
   if(props.live){localCollaboration?.destroy();localCollaboration=undefined;return props.live}
@@ -232,6 +335,7 @@ function onInsertImage():void{
 
 function createSession():void{
   if(!pmHost.value)return;
+  tableOverflowCues.dispose();
   session?.destroy();
   const binding=resolveCollaboration();
   activeBinding.value=binding;
@@ -246,6 +350,7 @@ function createSession():void{
   };
   session=new RichDocumentSession(new RichDocumentEngine(new RichMarkdownSchemaFactory().create()),binding,sourceValue.value,props.readOnly,callbacks);
   session.mount(pmHost.value);
+  tableOverflowCues.attach(pmHost.value,tableOverflowCueLayer.value);
   refreshEditorDecorations();
 }
 
@@ -260,7 +365,7 @@ watch(blockMenuOpen,open=>{blockHandleHover.setMenuOpen(open,open?blockMenuAncho
 watch(linkOpen,refreshEditorDecorations);
 watch(()=>props.files,()=>undefined);
 onMounted(()=>{blockHandleHover.attachDocument(document,()=>canvas.value);createSession()});
-onBeforeUnmount(()=>{session?.destroy();localCollaboration?.destroy();blockHandleHover.dispose()});
+onBeforeUnmount(()=>{tableOverflowCues.dispose();session?.destroy();localCollaboration?.destroy();blockHandleHover.dispose()});
 
 function executeCommand(command:RichToolbarCommand):void{
   if(command==='image'){session?.execute(command);return}
@@ -425,8 +530,9 @@ defineExpose({addProperty,revealProperties,updateDocumentTitle,sourceMode});
 .rich-prose-host :deep(.ProseMirror li){margin:1.5px 0;line-height:1.65}.rich-prose-host :deep(.ProseMirror li>p){margin:0}
 .rich-prose-host :deep(.ProseMirror li.rich-task-item){margin-left:-24px}
 .rich-prose-host :deep(.rich-table-wrap){position:relative;overflow-x:auto;margin:14px -26px 18px -26px;padding:56px 26px 58px 26px}.rich-prose-host :deep(.rich-table-controls-host){opacity:0;visibility:hidden;pointer-events:none;transition:opacity 120ms ease,visibility 120ms ease}.rich-prose-host :deep(.rich-table-wrap:hover .rich-table-controls-host),.rich-prose-host :deep(.rich-table-wrap:focus-within .rich-table-controls-host),.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table-controls-host){opacity:1;visibility:inherit;pointer-events:auto}.rich-prose-host :deep(.rich-table){width:100%;min-width:480px;border:1px solid var(--editor-line,var(--border-default));border-collapse:separate;border-spacing:0;border-radius:10px;background:var(--editor-card,var(--bg-surface));font-size:14px}.rich-prose-host :deep(.rich-table th),.rich-prose-host :deep(.rich-table td){position:relative;padding:8px 12px;border-right:1px solid var(--editor-line,var(--border-default));border-bottom:1px solid var(--editor-line,var(--border-default));text-align:left;vertical-align:top;outline:none}.rich-prose-host :deep(.rich-table th){background:var(--bg-surface-alt);color:var(--editor-muted,var(--text-secondary));font-size:12px;font-weight:600}.rich-prose-host :deep(.rich-table tr:last-child td){border-bottom:0}.rich-prose-host :deep(.rich-table th:last-child),.rich-prose-host :deep(.rich-table td:last-child){border-right:0}.rich-prose-host :deep(.rich-table tr:first-child th:first-child){border-top-left-radius:9px}.rich-prose-host :deep(.rich-table tr:first-child th:last-child){border-top-right-radius:9px}.rich-prose-host :deep(.rich-table tr:last-child td:first-child){border-bottom-left-radius:9px}.rich-prose-host :deep(.rich-table tr:last-child td:last-child){border-bottom-right-radius:9px}
-.rich-prose-host :deep(.rich-table-wrap.is-overflowing){box-shadow:inset -14px 0 12px -12px color-mix(in srgb,var(--editor-text,var(--text-primary)) 42%,transparent)}
 .rich-prose-host :deep(.rich-table-wrap){padding-top:64px;padding-bottom:58px}
+.rich-table-overflow-cue-layer{position:absolute;inset:0;z-index:32;overflow:hidden;pointer-events:none}
+.rich-table-overflow-cue-layer :deep(.rich-table-overflow-cue){position:absolute;z-index:1;width:18px;box-sizing:border-box;background:linear-gradient(to left,color-mix(in srgb,var(--editor-text,var(--text-primary)) 42%,transparent),transparent);pointer-events:none}
 .rich-prose-host :deep(.rich-table-affordances-host){position:absolute;inset:0;z-index:31;opacity:0;visibility:hidden;pointer-events:none;transition:opacity 120ms ease,visibility 120ms ease}
 .rich-prose-host :deep(.rich-table-wrap:hover .rich-table-affordances-host),.rich-prose-host :deep(.rich-table-wrap:focus-within .rich-table-affordances-host),.rich-prose-host :deep(.rich-table-wrap.is-active .rich-table-affordances-host){opacity:1;visibility:inherit;pointer-events:none}
 .rich-prose-host :deep(.rich-table-add-row),.rich-prose-host :deep(.rich-table-add-column){position:absolute;display:grid;place-items:center;padding:0;border:1px dashed var(--border-strong,#cbd5e1);border-radius:6px;background:transparent;color:var(--editor-dim,var(--text-muted));font:500 15px/1 var(--font-body,system-ui,sans-serif);cursor:pointer;pointer-events:auto}

@@ -61,5 +61,5 @@ function cancelOnBackdrop(event:MouseEvent):void {
 .spreadsheet-confirm-dialog p{margin:10px 0 0;color:var(--text-secondary);font-size:13px;line-height:1.5}
 .spreadsheet-confirm-dialog footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px;border-top:1px solid var(--border-default);padding-top:12px}
 .spreadsheet-confirm-dialog footer button{border:1px solid var(--border-default);border-radius:7px;padding:6px 10px;color:var(--text-primary);background:var(--bg-surface);font-size:12px;cursor:pointer}
-.spreadsheet-confirm-dialog footer .spreadsheet-confirm-danger{border-color:var(--status-error);color:var(--text-on-accent,#fff);background:var(--status-error);font-weight:600}
+.spreadsheet-confirm-dialog footer .spreadsheet-confirm-danger{border-color:color-mix(in srgb,var(--status-error) 35%,transparent);color:color-mix(in srgb,var(--status-error) 75%,var(--text-primary) 25%);background:var(--bg-surface);font-weight:600}
 </style>

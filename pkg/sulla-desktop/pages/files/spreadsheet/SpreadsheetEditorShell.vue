@@ -346,6 +346,7 @@ const state = ref<SpreadsheetEditorSnapshot>({
 let unregisterCloseGuard:(() => void) | undefined;
 let resizeObserver:ResizeObserver | undefined;
 let gridLayoutObserver:MutationObserver | undefined;
+let gridMountObserver:MutationObserver | undefined;
 let gridMeasureFrame:number | undefined;
 let toastTimer:number | undefined;
 const databaseProvider = new SheetDatabaseProvider(new WorkbookSheetDatabaseOpener());
@@ -436,9 +437,9 @@ onMounted(() => {
     resizeObserver = new ResizeObserver(scheduleGridFrameMeasurement);
     resizeObserver.observe(root);
     controller.setDarkMode(isDark.value);
+    observeGridMount(root);
     void controller.open(root).then(() => {
       if (root !== gridRoot.value) return;
-      observeFormulaBarLayout(root);
       scheduleGridFrameMeasurement();
       const firstVisibleSheet = visibleSheets.value[0];
       if (firstVisibleSheet && firstVisibleSheet.id !== state.value.activeSheetId) controller.activateSheet(firstVisibleSheet.id);
@@ -451,6 +452,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', scheduleGridFrameMeasurement);
   resizeObserver?.disconnect();
   gridLayoutObserver?.disconnect();
+  gridMountObserver?.disconnect();
   if (gridMeasureFrame !== undefined) window.cancelAnimationFrame(gridMeasureFrame);
   gridMeasureFrame = undefined;
   if (toastTimer !== undefined) window.clearTimeout(toastTimer);
@@ -459,30 +461,62 @@ onBeforeUnmount(() => {
 });
 
 let observedGridCanvas:HTMLElement | null = null;
-let gridMeasureRetries = 0;
+let observedFormulaBar:HTMLElement | null = null;
 
-function observeFormulaBarLayout(root:HTMLElement):void {
-  const formulaBar = root.querySelector<HTMLElement>(
+function observeGridMount(root:HTMLElement):void {
+  if (!gridMountObserver) {
+    gridMountObserver = new MutationObserver(() => attachGridLayoutObservers(root));
+    // Univer can mount well after the editor shell. Watch only insertions until
+    // both layout targets exist, then switch to the narrow observers below.
+    gridMountObserver.observe(root, { childList:true, subtree:true });
+  }
+  attachGridLayoutObservers(root);
+}
+
+function findFormulaBar(root:HTMLElement):HTMLElement | null {
+  return root.querySelector<HTMLElement>(
     '[data-u-comp="formula-bar"], [data-u-comp="formulaBar"], [class*="formula-bar"], [class*="formulaBar"]',
   );
+}
 
-  if (!formulaBar) return;
-  resizeObserver?.observe(formulaBar);
-  gridLayoutObserver = new MutationObserver(scheduleGridFrameMeasurement);
-  gridLayoutObserver.observe(formulaBar, {
-    attributes:true,
-    attributeFilter:['aria-hidden', 'class', 'hidden', 'style'],
-    childList:true,
-  });
+function attachGridLayoutObservers(root:HTMLElement):void {
+  const formulaBar = findFormulaBar(root);
+  const canvas = findSheetCanvas(root);
+
+  if (!formulaBar || !canvas) {
+    scheduleGridFrameMeasurement();
+    return;
+  }
+
+  if (observedFormulaBar !== formulaBar) {
+    if (observedFormulaBar) resizeObserver?.unobserve(observedFormulaBar);
+    gridLayoutObserver?.disconnect();
+    observedFormulaBar = formulaBar;
+    resizeObserver?.observe(formulaBar);
+    gridLayoutObserver = new MutationObserver(scheduleGridFrameMeasurement);
+    gridLayoutObserver.observe(formulaBar, {
+      attributes:true,
+      attributeFilter:['aria-hidden', 'class', 'hidden', 'style'],
+      childList:true,
+    });
+  }
+
+  gridMountObserver?.disconnect();
+  gridMountObserver = undefined;
+  scheduleGridFrameMeasurement();
 }
 
 // The sheet canvas (column headers + cells) is the largest canvas Univer renders; the formula bar has its own,
 // smaller canvas above it. Filter arrows sit on the sheet canvas's top edge, which is the column-header row.
 function findSheetCanvas(root:HTMLElement):HTMLElement | null {
+  const formulaBar = findFormulaBar(root);
   let best:HTMLElement | null = null;
   let bestArea = 0;
+  let firstCandidate:HTMLElement | null = null;
 
   for (const canvas of Array.from(root.querySelectorAll<HTMLElement>('canvas'))) {
+    if (formulaBar?.contains(canvas)) continue;
+    firstCandidate ??= canvas;
     const rect = canvas.getBoundingClientRect();
     const area = rect.width * rect.height;
 
@@ -492,7 +526,7 @@ function findSheetCanvas(root:HTMLElement):HTMLElement | null {
     }
   }
 
-  return best;
+  return best ?? firstCandidate;
 }
 
 function scheduleGridFrameMeasurement():void {
@@ -513,10 +547,6 @@ function measureGridFrame():void {
     if (observedGridCanvas) resizeObserver?.unobserve(observedGridCanvas);
     if (canvas) resizeObserver?.observe(canvas);
     observedGridCanvas = canvas;
-  }
-  if (!canvas && root && gridMeasureRetries < 20) {
-    gridMeasureRetries += 1;
-    window.requestAnimationFrame(() => { measureGridFrame(); });
   }
   gridHeaderTop.value = canvas && root ? Math.max(0, canvas.getBoundingClientRect().top - root.getBoundingClientRect().top) : 0;
 }
