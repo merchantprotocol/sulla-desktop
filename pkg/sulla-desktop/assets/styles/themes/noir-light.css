@@ -1544,7 +1544,9 @@
   color: #6a7d94 !important;
 }
 
-.theme-noir-light header,
+/* Spreadsheet surfaces use <header> for in-canvas toolbars and card headings; they must keep their own
+   stacking so row cards, docks and popovers can sit above them (Epic C mockup fidelity C-12/C-27). */
+.theme-noir-light header:not(:is(.spreadsheet-editor-shell, .database-add-column-popover, .sheet-view-menu, .database-name-dialog-backdrop) header),
 .theme-noir-light .top-bar,
 .theme-noir-light .app-header {
   z-index: 9999 !important;
