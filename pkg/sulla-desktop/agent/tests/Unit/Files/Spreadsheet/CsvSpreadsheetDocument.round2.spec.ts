@@ -50,11 +50,12 @@ it('R2-17 quotes only numeric-like and formula-like text', () => {
   expect(policy.needsQuotePrefix('=A1')).toBe(true);
 });
 
-// Story: Jonathon's CSV importer keeps fixed-precision text while typing ordinary decimals as numbers.
-// Asked: 2027-01-01 · Source: round-two review regression.
-// Catches: lexical decimal strings such as 10.00 losing their intended text representation.
-it('keeps 10.00 as text but types 746.07 as a number', () => {
+// Story: Jonathon's CSV importer keeps fixed-precision decimals as numbers with their display format.
+// Asked: 2027-01-01 · Source: approved PR #5124 behavior.
+// Catches: lexical decimal strings such as 10.00 losing numeric usability or their precision format.
+it('types 10.00 as a number with a 0.00 format and types 746.07 as a number', () => {
   const document = new CsvSpreadsheetDocument(new TextEncoder().encode('Fixed,Rate\n10.00,746.07\n'), 'precision.csv');
-  expect(document.readCell('csv', { row:1, col:0 }).value).toEqual({ kind:'text', text:'10.00' });
+  expect(document.readCell('csv', { row:1, col:0 }).value).toMatchObject({ kind:'number', value:10, raw:'10.00' });
+  expect(document.readCell('csv', { row:1, col:0 }).style?.numberFormat).toBe('0.00');
   expect(document.readCell('csv', { row:1, col:1 }).value).toMatchObject({ kind:'number', value:746.07, raw:'746.07' });
 });
