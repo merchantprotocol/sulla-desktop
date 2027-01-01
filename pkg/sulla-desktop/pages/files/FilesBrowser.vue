@@ -8,11 +8,10 @@
   <div
     ref="browserSurface"
     class="files-browser"
-    :class="{ 'files-browser-editor': editorHosted }"
-    @dragenter.prevent="!editorHosted && onBrowserDragEnter($event)"
-    @dragover.prevent="!editorHosted && onBrowserDragOver($event)"
-    @dragleave="!editorHosted && onDragLeave($event)"
-    @drop.prevent="!editorHosted && onDrop($event)"
+    @dragenter.prevent="onBrowserDragEnter($event)"
+    @dragover.prevent="onBrowserDragOver($event)"
+    @dragleave="onDragLeave($event)"
+    @drop.prevent="onDrop($event)"
   >
     <FilesBrowserSidebar />
     <div v-if="navigationError" class="navigation-error" role="alert">
@@ -21,20 +20,7 @@
     </div>
 
     <main
-      v-if="editorHosted"
-      ref="mainSurface"
-      class="main editor-main"
-      tabindex="-1"
-      @dragenter.stop
-      @dragover.stop
-      @dragleave.stop
-      @drop.stop
-    >
-      <slot name="editor" />
-    </main>
-
-    <main
-      v-else-if="!selected"
+      v-if="!selected"
       ref="mainSurface"
       class="main"
       tabindex="-1"
@@ -129,7 +115,7 @@
 <script setup lang="ts">
 // The Files screen. A thin shell: FilesBrowserController (browser/) owns the state and behaviour, and the
 // regions render in browser/components/. Props and emits are this component's public API; keep them stable.
-import { computed, useSlots } from 'vue';
+import { computed } from 'vue';
 
 import FileDetail from './FileDetail.vue';
 import SharedByMe from './SharedByMe.vue';
@@ -147,8 +133,7 @@ import type { FilesDataSource, FilesItem } from './types';
 
 const props = defineProps<{ dataSource: FilesDataSource; tabId: string; navigation?: FilesNavigationPayload }>();
 const emit = defineEmits<{ 'navigation-consumed': []; 'navigation-result': [result:FilesNavigationResult]; 'open-editor': [item:FilesItem, collectionId?:string] }>();
-const editorHosted = Boolean(useSlots().editor);
-const browser = useFilesBrowser(props, emit, editorHosted);
+const browser = useFilesBrowser(props, emit);
 const { icons } = browser;
 const dataSource = computed(() => props.dataSource);
 const { snapshot, loading, error, section, selected, detailTab, detailVersion, navigationError, browserSurface, mainSurface } = browser.state;
@@ -166,6 +151,5 @@ const { onTrashDetailOutcome } = browser.trash;
 
 <style scoped>
 .navigation-error{position:absolute;z-index:45;top:8px;right:16px;max-width:calc(100% - 32px);padding:8px 12px;border:1px solid var(--border-default);border-radius:8px;background:var(--bg-surface);color:var(--status-error)}
-.editor-main{display:flex;min-width:0;overflow:hidden}
 </style>
 <style scoped src="./browser/components/FilesBrowser.css"></style>

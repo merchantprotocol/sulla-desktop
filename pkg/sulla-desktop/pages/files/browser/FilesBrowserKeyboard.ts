@@ -56,8 +56,6 @@ export class FilesBrowserKeyboard {
     const browser = this.browser; const state = browser.state; const quickLook = browser.quickLook; const menus = browser.menus;
 
     if (!quickLook.quickLookDialog.value?.contains(event.target as Node) && !state.browserSurface.value?.contains(event.target as Node) && !menus.actionMenu.value?.contains(event.target as Node) && !menus.backgroundActionMenu.value?.contains(event.target as Node)) return;
-    // An embedded document editor owns its own keys; never run file shortcuts (trash, select all, undo) from it.
-    if ((event.target as HTMLElement | null)?.closest?.('.editor-main')) return;
     const target = event.target as HTMLElement | null; const editable = target?.matches('input,textarea,select,[contenteditable="true"]'); const modifier = event.metaKey || event.ctrlKey; const key = event.key.toLowerCase();
 
     if (event.key === 'Escape' && browser.dragDrop.dragging.value) { browser.dragDrop.cancelExternalDrag(); return }
