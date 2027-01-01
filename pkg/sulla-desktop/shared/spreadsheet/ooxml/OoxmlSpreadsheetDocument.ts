@@ -57,6 +57,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
   private readonly chartPackage: OoxmlChartPackage;
   private readonly saver: OoxmlSpreadsheetPackageSaver;
   private readonly dependencies = new OoxmlFormulaDependency();
+  private readonly staleCacheDependencies = new OoxmlFormulaDependency(false);
   private readonly sortFormulaReferences = new OoxmlFormulaReferenceMapper();
   private readonly xmlTextCodec = new XmlTextCodec();
   private state: OoxmlDocumentState;
@@ -198,7 +199,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       const result = this.applyOne(candidate, edit, prior, downstreamFormulaCells);
 
       if (result.blocked) blocked.push(result.blocked);
-      else if (result.changed) accepted.push(edit);
+      else if (result.changed || this.confirmsStaleFormulaResult(edit, downstreamFormulaCells)) accepted.push(edit);
     }
     if (blocked.length) return blocked;
     this.state = candidate;
@@ -221,6 +222,14 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     this.editLog = nextLog;
   }
 
+  // An evaluator result equal to the cached value changes no cell, but when an input edit invalidated that
+  // formula it still proves the cache fresh, so it is logged for the stale-cache pass to keep <v>.
+  private confirmsStaleFormulaResult(edit:SpreadsheetEdit, downstream?:ReadonlySet<string>):boolean {
+    if (edit.op !== 'set-cell-result' || edit.unevaluated || !downstream) return false;
+
+    return downstream.has(this.cellIdentity(edit.sheetId, edit.address));
+  }
+
   save(): SpreadsheetSaveResult {
     return this.saver.save(this.state, this.editLog, this.formulaCellsWithStaleCachedValues());
   }
@@ -235,7 +244,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       lastInputEdit = index;
     }
     if (!inputEdits.length) return new Set<string>();
-    const stale = new Set(this.dependencies.downstreamFormulaCells(
+    const stale = new Set(this.staleCacheDependencies.downstreamFormulaCells(
       this.state,
       inputEdits,
       this.index.definedNames,
