@@ -248,9 +248,9 @@ export class SpreadsheetUniverSession {
     this.restoreScrollPositions(snapshot.scrollPositions);
   }
 
-  applyStyle(style:SpreadsheetStylePatch):boolean {
+  applyStyle(style:SpreadsheetStylePatch, target?:{ row:number; col:number }):boolean {
     const sheet = this.workbook.getActiveSheet();
-    const selected = this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
+    const selected = target ? sheet.getRange(target.row, target.col) : this.workbook.getActiveRange() ?? this.workbook.getActiveCell();
     const bounds = selected?.getRange();
 
     if (!selected || !bounds) {

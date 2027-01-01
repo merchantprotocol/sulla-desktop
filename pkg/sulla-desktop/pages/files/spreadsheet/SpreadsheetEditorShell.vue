@@ -5,19 +5,56 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <main class="spreadsheet-editor-shell">
+  <main class="spreadsheet-editor-shell" :class="{ 'spreadsheet-database-active':databaseTableActive }">
     <header class="spreadsheet-editor-toolbar">
       <button type="button" class="spreadsheet-editor-back" @click="backToFiles">
-        <span aria-hidden="true" v-html="backIcon" /> Files
+        <span aria-hidden="true" v-html="backIcon" />{{ parentFolderName || 'Files' }}
       </button>
       <div class="spreadsheet-editor-breadcrumbs">
-        <span v-if="breadcrumbPath" class="spreadsheet-editor-path">{{ breadcrumbPath }} /</span>
         <strong class="spreadsheet-editor-file-name" :title="breadcrumbFileName">{{ breadcrumbFileName }}</strong>
+        <span class="spreadsheet-file-type-chip" title="This is a normal Excel workbook">
+          <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3 1.75h6l4 4v8.5H3zM9 1.75v4h4M5.5 9h5M5.5 11.5h5" /></svg>
+          Excel file · {{ visibleSheets.length }} sheets
+        </span>
       </div>
-      <span role="status" aria-live="polite" class="spreadsheet-save-status">{{ state.save.label }}</span>
-      <button type="button" class="spreadsheet-save-button" :disabled="state.loading" @click="saveNow">
-        Save
-      </button>
+      <span class="spreadsheet-header-spacer" />
+      <div class="spreadsheet-save-status" role="status" aria-live="polite">
+        <span class="spreadsheet-save-indicator" :class="`is-${state.save.status}`" />
+        <span><strong>{{ state.save.label }}</strong><span class="spreadsheet-version-long"> · version {{ fileVersionLabel }}</span></span>
+        <button type="button" class="spreadsheet-restore-button" :disabled="state.loading || !state.save.versionId" @click="restorePreviousVersion">Restore</button>
+      </div>
+      <span class="spreadsheet-user-avatar" :title="actorName">{{ actorInitial }}</span>
+      <div class="spreadsheet-header-actions" role="toolbar" aria-label="File actions">
+        <button type="button" class="spreadsheet-header-action" :class="{ active:activeDock === 'sites' }" aria-label="Sites" title="Connected sites" :aria-pressed="activeDock === 'sites'" @click="toggleDock('sites')">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" /><path d="M2.7 10h14.6M10 2.5c2 2.1 3 4.6 3 7.5s-1 5.4-3 7.5c-2-2.1-3-4.6-3-7.5s1-5.4 3-7.5z" /></svg>
+        </button>
+        <button type="button" class="spreadsheet-header-action" :class="{ active:activeDock === 'info' }" aria-label="File info" title="File info" :aria-pressed="activeDock === 'info'" @click="toggleDock('info')">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" /><path d="M10 9v5M10 6.5h.01" /></svg>
+        </button>
+        <button type="button" class="spreadsheet-header-action" aria-label="Version history" title="History" @click="openFileSection('versions')">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 9a7 7 0 1 1 2.2 5.1M3 4v5h5M10 6v4l2.5 1.5" /></svg>
+        </button>
+        <button type="button" class="spreadsheet-header-action" aria-label="Share file" title="Share" @click="openFileSection('share-review')">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M4 9v7h12V9M10 13V3M6.5 6.5 10 3l3.5 3.5" /></svg>
+        </button>
+        <button type="button" class="spreadsheet-header-action spreadsheet-more-button" aria-label="More" title="More" :aria-expanded="headerMoreOpen" @click="headerMoreOpen = !headerMoreOpen">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="4" cy="10" r="1" /><circle cx="10" cy="10" r="1" /><circle cx="16" cy="10" r="1" /></svg>
+        </button>
+      </div>
+      <div v-if="headerMoreOpen" class="spreadsheet-more-menu" role="menu">
+        <button type="button" role="menuitem" @click="toggleDock('sites'); headerMoreOpen = false">Connected sites</button>
+        <button type="button" role="menuitem" @click="toggleDock('info'); headerMoreOpen = false">File info</button>
+        <button type="button" role="menuitem" @click="openFileSection('versions'); headerMoreOpen = false">Version history</button>
+        <button type="button" role="menuitem" @click="openFileSection('share-review'); headerMoreOpen = false">Share file</button>
+        <template v-if="supportsSheetStructure && activeSheet">
+          <span class="spreadsheet-more-divider" />
+          <button type="button" role="menuitem" :disabled="state.loading" @click="controller.addSheet(); headerMoreOpen = false">Add sheet</button>
+          <button type="button" role="menuitem" :disabled="state.loading" @click="renameActiveSheet(); headerMoreOpen = false">Rename {{ activeSheet.name }}</button>
+          <button type="button" role="menuitem" :disabled="state.loading || state.sheets.length <= 1" @click="requestDeleteActiveSheet(); headerMoreOpen = false">Delete {{ activeSheet.name }}</button>
+          <button type="button" role="menuitem" :disabled="activeVisibleSheetIndex <= 0" @click="moveActiveSheet(-1); headerMoreOpen = false">Move sheet left</button>
+          <button type="button" role="menuitem" :disabled="activeVisibleSheetIndex >= visibleSheets.length - 1" @click="moveActiveSheet(1); headerMoreOpen = false">Move sheet right</button>
+        </template>
+      </div>
     </header>
 
     <div v-if="!databaseTableActive" class="spreadsheet-format-toolbar" role="toolbar" aria-label="Cell formatting and sheet layout">
@@ -110,28 +147,6 @@
       {{ state.error }}
     </p>
 
-    <nav v-if="visibleSheets.length > 1 || supportsSheetStructure" aria-label="Workbook sheets" class="spreadsheet-sheet-picker">
-      <div class="spreadsheet-sheet-tabs">
-        <button
-          v-for="sheet in visibleSheets"
-          :key="sheet.id"
-          type="button"
-          :aria-pressed="state.activeSheetId === sheet.id"
-          :class="{ active: state.activeSheetId === sheet.id }"
-          @click="activateSheet(sheet.id)"
-        >
-          {{ sheet.name }}
-        </button>
-      </div>
-      <div v-if="supportsSheetStructure" class="spreadsheet-sheet-actions" role="toolbar" aria-label="Workbook sheet actions">
-        <button type="button" :disabled="state.loading || !state.activeSheetId" @click="controller.addSheet()">Add sheet</button>
-        <button type="button" :disabled="state.loading || !activeSheet" @click="renameActiveSheet">Rename</button>
-        <button type="button" :disabled="state.loading || !activeSheet || state.sheets.length <= 1" @click="requestDeleteActiveSheet">Delete</button>
-        <button type="button" :disabled="state.loading || !activeSheet || activeVisibleSheetIndex <= 0" @click="moveActiveSheet(-1)">Move left</button>
-        <button type="button" :disabled="state.loading || !activeSheet || activeVisibleSheetIndex >= visibleSheets.length - 1" @click="moveActiveSheet(1)">Move right</button>
-      </div>
-    </nav>
-
     <div v-if="state.databaseAvailable && !databaseTableActive" class="spreadsheet-database-upgrade" role="status">
       <span>Turn this sheet into a typed database to add status, people, dates and linked records.</span>
       <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="useColumnTypes">Use column types</button>
@@ -146,35 +161,57 @@
       :apply-operations="controller.applyDatabaseOperations.bind(controller)"
       @select="selectDatabaseView"
     />
-    <SheetDbConnectedPageView
-      v-if="databaseTableActive && controller.sheetDatabase && props.documentFile.collectionId"
-      :data-source="filesDataSource"
-      :database="controller.sheetDatabase"
-      :sheet-id="state.activeSheetId"
-      :revision="state.databaseRevision"
-      :collection-id="props.documentFile.collectionId"
-      :committed-revision="committedRevision"
-      @grant-updated="savePageGrant"
-    />
 
-    <div class="spreadsheet-grid-frame" :class="{ 'spreadsheet-database-mode':databaseTableActive }" @wheel.capture="onGridWheel">
-      <div ref="gridRoot" class="spreadsheet-grid" />
-      <SpreadsheetFilterHeaderOverlay
-        v-if="!databaseTableActive"
-        :key="state.activeSheetId"
-        :enabled="state.sortFilter.enabled"
-        :columns="state.sortFilter.columns"
-        :controller="controller"
-        :grid-width="gridWidth"
-        :scroll-left="headerScrollLeft"
-        :header-top="gridHeaderTop"
-        @sort="sortFromFilter"
-        @apply="applyFilterSelection"
-        @clear="clearFilterSelection"
-      />
-      <div v-if="toastMessage && !databaseTableActive" class="spreadsheet-sort-toast" role="status" aria-live="polite">{{ toastMessage }}</div>
-      <SpreadsheetChartOverlay v-if="!databaseTableActive" :charts="state.charts" :active-sheet-id="state.activeSheetId" />
-      <section v-if="chartPanelOpen && !databaseTableActive" class="spreadsheet-chart-panel" aria-label="Create a chart">
+    <div v-if="databaseGridViewActive" class="spreadsheet-database-format-toolbar" role="toolbar" aria-label="Cell formatting and spreadsheet tools">
+      <button type="button" aria-label="Undo" title="Undo" :disabled="state.loading" @click="controller.undo()"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 14 3 9l5-5M3 9h9a5 5 0 0 1 0 10h-2" /></svg></button>
+      <button type="button" aria-label="Redo" title="Redo" :disabled="state.loading" @click="controller.redo()"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 14 5-5-5-5m5 5H8a5 5 0 0 0 0 10h2" /></svg></button>
+      <span class="spreadsheet-tool-separator" />
+      <label class="spreadsheet-db-format-select"><span class="sr-only">Number format</span><select v-model="numberFormat" aria-label="Number format" @change="applyStyle({ numberFormat })"><option value="$#,##0.00">Currency</option><option value="0%">Percent</option><option value="yyyy-mm-dd">Date</option></select><span aria-hidden="true">⌄</span></label>
+      <button type="button" class="spreadsheet-db-text-button" aria-label="Currency format" title="Currency" @click="applyStyle({ numberFormat:'$#,##0.00' })">$</button>
+      <button type="button" class="spreadsheet-db-text-button" aria-label="Percent format" title="Percent" @click="applyStyle({ numberFormat:'0%' })">%</button>
+      <span class="spreadsheet-tool-separator" />
+      <button type="button" aria-label="Bold" title="Bold" @click="applyStyle({ bold:true })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3h6a4 4 0 0 1 0 8H5zM5 11h7a4 4 0 0 1 0 8H5z" /></svg></button>
+      <button type="button" aria-label="Italic" title="Italic" @click="applyStyle({ italic:true })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15 3H8M12 17H5M13 3 7 17" /></svg></button>
+      <button type="button" aria-label="Freeze" title="Freeze top row" @click="controller.applyFreeze(1, 0)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M6 3v14M4 4l12 12" /></svg><span class="spreadsheet-tool-label">Freeze</span><span aria-hidden="true">⌄</span></button>
+      <button type="button" aria-label="Sort" title="Sort selected typed column" @click="sortDatabaseSelection"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 4v12M2.5 13 5 16l2.5-3M15 16V4m-2.5 3L15 4l2.5 3" /></svg><span class="spreadsheet-tool-label">Sort</span></button>
+      <button type="button" aria-label="Filter" title="Filter" @click="toggleFilter"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14l-5.5 6v5l-3 1v-6z" /></svg><span class="spreadsheet-tool-label">Filter</span></button>
+      <span class="spreadsheet-tool-separator" />
+      <button type="button" aria-label="Chart" title="Chart" :aria-pressed="chartPanelOpen" @click="toggleChartPanel"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17h14M5 15V9M10 15V4M15 15v-6" /></svg><span class="spreadsheet-tool-label">Chart</span></button>
+      <div class="spreadsheet-functions-anchor">
+        <button type="button" aria-label="Functions" title="Functions" :aria-expanded="functionsMenuOpen" @click="functionsMenuOpen = !functionsMenuOpen"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M5 6v11m0-6h8m2-5v11" /><path d="M3 3h14" /></svg><span class="spreadsheet-tool-label">Functions</span><span aria-hidden="true">⌄</span></button>
+        <div v-if="functionsMenuOpen" class="spreadsheet-functions-menu" role="menu">
+          <strong>Functions</strong><button v-for="formula in spreadsheetFunctions" :key="formula.name" type="button" role="menuitem" @click="insertFunctionHint(formula.name)">{{ formula.name }}<small>{{ formula.description }}</small></button>
+        </div>
+      </div>
+    </div>
+    <div v-if="databaseGridViewActive" class="spreadsheet-database-formula-bar" aria-label="Selected typed cell">
+      <span class="spreadsheet-database-name-box">{{ state.databaseSelection?.address || '—' }}</span>
+      <span class="spreadsheet-database-fx" aria-hidden="true">fx</span>
+      <span class="spreadsheet-database-formula-value">{{ state.databaseSelection ? state.databaseSelection.value : 'Select a typed cell' }}</span>
+      <span v-if="state.databaseSelection" class="spreadsheet-database-formula-hint">{{ state.databaseSelection.columnName }} · {{ state.databaseSelection.typeHint }}</span>
+    </div>
+
+    <section class="spreadsheet-editor-content">
+      <div class="spreadsheet-editor-workarea">
+        <div class="spreadsheet-grid-workspace">
+          <div class="spreadsheet-grid-frame" :class="{ 'spreadsheet-database-mode':databaseTableActive }" @wheel.capture="onGridWheel" @click.capture="selectDatabaseCell">
+            <div ref="gridRoot" class="spreadsheet-grid" />
+            <SpreadsheetFilterHeaderOverlay
+              v-if="!databaseTableActive"
+              :key="state.activeSheetId"
+              :enabled="state.sortFilter.enabled"
+              :columns="state.sortFilter.columns"
+              :controller="controller"
+              :grid-width="gridWidth"
+              :scroll-left="headerScrollLeft"
+              :header-top="gridHeaderTop"
+              @sort="sortFromFilter"
+              @apply="applyFilterSelection"
+              @clear="clearFilterSelection"
+            />
+            <div v-if="toastMessage && !databaseTableActive" class="spreadsheet-sort-toast" role="status" aria-live="polite">{{ toastMessage }}</div>
+            <SpreadsheetChartOverlay v-if="!databaseTableActive" :charts="state.charts" :active-sheet-id="state.activeSheetId" />
+            <section v-if="chartPanelOpen && (!databaseTableActive || databaseGridViewActive)" class="spreadsheet-chart-panel" aria-label="Create a chart">
         <header class="spreadsheet-chart-panel-header">
           <h2>Chart</h2>
           <button type="button" aria-label="Close chart panel" @click="chartPanelOpen = false">×</button>
@@ -202,8 +239,8 @@
           <p class="spreadsheet-chart-hint">Select a table with a header row, category labels, and values. The chart stays linked to those cells.</p>
           <button type="button" class="spreadsheet-chart-insert" @click="insertChart">Insert chart</button>
         </div>
-      </section>
-      <div v-if="databaseTableActive && controller.sheetDatabase" class="spreadsheet-database-overlay">
+            </section>
+            <div v-if="databaseTableActive && controller.sheetDatabase" class="spreadsheet-database-overlay">
         <SheetDatabaseGridPanel
           v-if="!activeDatabaseView || activeDatabaseView.kind === 'grid'"
           :database="databaseForGridView!"
@@ -212,6 +249,7 @@
           :actor="controller.sheetDatabaseActor"
           :revision="state.databaseRevision"
           :apply-operations="controller.applyDatabaseOperations.bind(controller)"
+          v-bind="{ onSelectionChange:captureDatabaseSelection }"
           @cell-edit="edit => controller.recordDatabaseCellEdit(edit)"
         />
         <component
@@ -239,8 +277,55 @@
           :apply-operations="controller.applyDatabaseOperations.bind(controller)"
           @close="closeDatabaseRow"
         />
+            </div>
+            <div v-if="state.loading" class="spreadsheet-loading" role="status">Opening spreadsheet…</div>
+          </div>
+        </div>
+        <aside v-if="activeDock" class="spreadsheet-right-dock" :class="`is-${activeDock}`">
+          <SheetDbConnectedPageView
+            v-if="activeDock === 'sites' && databaseTableActive && controller.sheetDatabase && props.documentFile.collectionId"
+            :data-source="filesDataSource"
+            :database="controller.sheetDatabase"
+            :sheet-id="state.activeSheetId"
+            :revision="state.databaseRevision"
+            :collection-id="props.documentFile.collectionId"
+            :committed-revision="committedRevision"
+            v-bind="{ onClose:closeDock }"
+            @grant-updated="savePageGrant"
+          />
+          <p v-else-if="activeDock === 'sites'" class="spreadsheet-dock-empty">Make this sheet useful on a site. No connected pages yet.</p>
+          <SpreadsheetFileInfoPanel
+            v-else-if="activeDock === 'info'"
+            :file-name="breadcrumbFileName"
+            :version-label="fileVersionLabel"
+            :sheet-names="visibleSheets.map(sheet => sheet.name)"
+            :preview="filePreview"
+            @close="closeDock"
+            @open-excel="openInExcel"
+            @download-plain-copy="downloadPlainCopy"
+          />
+        </aside>
       </div>
-      <div v-if="state.loading" class="spreadsheet-loading" role="status">Opening spreadsheet…</div>
+
+      <nav v-if="visibleSheets.length > 1 || supportsSheetStructure" aria-label="Workbook sheets" class="spreadsheet-sheet-picker">
+        <div class="spreadsheet-sheet-tabs">
+          <button
+            v-for="sheet in visibleSheets"
+            :key="sheet.id"
+            type="button"
+            :aria-pressed="state.activeSheetId === sheet.id"
+            :class="{ active:state.activeSheetId === sheet.id }"
+            @click="activateSheet(sheet.id)"
+          >
+            {{ sheet.name }}<span>{{ sheetRowCount(sheet.id) }}</span>
+          </button>
+          <button v-if="supportsSheetStructure" type="button" class="spreadsheet-add-sheet" aria-label="Add sheet" title="Add sheet" :disabled="state.loading" @click="controller.addSheet()">＋</button>
+        </div>
+      </nav>
+      <footer v-if="databaseTableActive" class="spreadsheet-database-summary" aria-label="Sheet summary">
+        <span>{{ summary.rowCount }} of {{ summary.totalRows }} rows</span>
+        <span v-for="metric in summary.metrics" :key="metric">{{ metric }}</span>
+      </footer>
     </div>
     <SheetDatabaseNameDialog
       :open="sheetNameDialogOpen"
@@ -293,13 +378,18 @@ import SpreadsheetChartOverlay from './SpreadsheetChartOverlay.vue';
 import SpreadsheetFilterHeaderOverlay from './SpreadsheetFilterHeaderOverlay.vue';
 import SpreadsheetSortFilterToolbar from './SpreadsheetSortFilterToolbar.vue';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
+import SpreadsheetFileInfoPanel from './chrome/SpreadsheetFileInfoPanel.vue';
+import { SpreadsheetFileInfoPresenter } from './chrome/SpreadsheetFileInfoPresenter';
+import { SpreadsheetDatabaseSelectionPresenter } from './chrome/SpreadsheetDatabaseSelectionPresenter';
+import { SpreadsheetSummaryPresenter } from './chrome/SpreadsheetSummaryPresenter';
 
-import type { SpreadsheetEditorSnapshot } from './SpreadsheetEditorController';
+import type { SpreadsheetDatabaseSelection, SpreadsheetEditorSnapshot } from './SpreadsheetEditorController';
 import type { SpreadsheetSortDirection } from './SpreadsheetSortFilterController';
 import type { BrowserTab } from '@pkg/composables/useBrowserTabs';
 import type { SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
 import type { SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
+import type { FilesVersion } from '../filesItemTypes';
 
 const props = defineProps<{ tabId:string; documentFile:NonNullable<BrowserTab['documentFile']> }>();
 const { isDark } = useTheme();
@@ -323,10 +413,20 @@ const gridWidth = ref(0);
 const gridHeaderTop = ref(0);
 const toastMessage = ref('');
 const committedRevision = ref(0);
+const activeDock = ref<'sites' | 'info' | null>(null);
+const headerMoreOpen = ref(false);
+const functionsMenuOpen = ref(false);
+const fileVersionLabel = ref('—');
+let historyLookup = 0;
 const chartTypes = [
   { value:'bar', label:'Bar' },
   { value:'line', label:'Line' },
   { value:'pie', label:'Pie' },
+] as const;
+const spreadsheetFunctions = [
+  { name:'SUM', description:'Add values in a range' },
+  { name:'AVERAGE', description:'Find the mean of a range' },
+  { name:'COUNT', description:'Count numeric cells' },
 ] as const;
 const state = ref<SpreadsheetEditorSnapshot>({
   loading:true,
@@ -342,6 +442,7 @@ const state = ref<SpreadsheetEditorSnapshot>({
   remoteUpdateResolving:false,
   databaseAvailable:false,
   databaseRevision:0,
+  databaseSelection:null,
 });
 let unregisterCloseGuard:(() => void) | undefined;
 let resizeObserver:ResizeObserver | undefined;
@@ -351,6 +452,9 @@ let gridMeasureFrame:number | undefined;
 let toastTimer:number | undefined;
 const databaseProvider = new SheetDatabaseProvider(new WorkbookSheetDatabaseOpener());
 const filesDataSource = new DesktopFilesDataSource();
+const summaryPresenter = new SpreadsheetSummaryPresenter();
+const fileInfoPresenter = new SpreadsheetFileInfoPresenter();
+const selectionPresenter = new SpreadsheetDatabaseSelectionPresenter();
 const databaseActorProvider = new SheetDatabaseActorProvider(async () => {
   try {
     const [account, savedName] = await Promise.all([
@@ -410,11 +514,146 @@ const supportsMerges = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFil
 const mergeTooltip = computed(() => supportsMerges.value ? 'Merge or unmerge selected cells' : 'Merging needs an Excel file');
 const fallbackName = computed(() => props.documentFile.path.split('/').at(-1) || 'Spreadsheet');
 const breadcrumbPath = computed(() => props.documentFile.path.split('/').slice(0, -1).filter(Boolean).join(' / '));
+const parentFolderName = computed(() => breadcrumbPath.value.split('/').filter(Boolean).at(-1) ?? '');
 const breadcrumbFileName = computed(() => state.value.fileName || fallbackName.value);
+const actorName = computed(() => controller.sheetDatabaseActor.name || 'You');
+const actorInitial = computed(() => actorName.value.trim().charAt(0).toLocaleUpperCase('en-US') || 'Y');
 const databaseTableActive = computed(() => {
   void state.value.databaseRevision;
   return state.value.databaseAvailable && Boolean(controller.sheetDatabase?.isTable(state.value.activeSheetId));
 });
+const databaseGridViewActive = computed(() => databaseTableActive.value && (!activeDatabaseView.value || activeDatabaseView.value.kind === 'grid'));
+const summary = computed(() => summaryPresenter.present(controller.sheetDatabase, state.value.activeSheetId, activeDatabaseView.value?.id));
+const filePreview = computed(() => fileInfoPresenter.present(controller.sheetDatabase, state.value.activeSheetId));
+
+function sheetRowCount(sheetId:string):number {
+  const database = controller.sheetDatabase;
+  return database?.isTable(sheetId) ? database.countRows(sheetId) : state.value.sheets.find(sheet => sheet.id === sheetId)?.rowCount ?? 0;
+}
+
+function captureDatabaseSelection(selection:SpreadsheetDatabaseSelection | null):void {
+  controller.setDatabaseSelection(selection);
+}
+
+function selectDatabaseCell(event:MouseEvent):void {
+  if (!databaseGridViewActive.value || !(event.target instanceof Element)) return;
+  const cell = event.target.closest<HTMLTableCellElement>('.database-table td.database-cell');
+  const rowElement = cell?.parentElement;
+  const bodyRows = cell?.closest('tbody')?.rows;
+  const rowIndex = bodyRows && rowElement ? Array.from(bodyRows).indexOf(rowElement as HTMLTableRowElement) : -1;
+  const columnIndex = cell ? cell.cellIndex - 1 : -1;
+  const database = databaseForGridView.value;
+  const table = database?.schema().tables.find(candidate => candidate.sheetId === state.value.activeSheetId);
+  const row = rowIndex >= 0 ? database?.listRows(state.value.activeSheetId)[rowIndex] : undefined;
+  const column = table?.columns[columnIndex];
+
+  if (row && column) controller.setDatabaseSelection(selectionPresenter.present(row, column));
+}
+
+function toggleDock(dock:'sites' | 'info'):void {
+  activeDock.value = activeDock.value === dock ? null : dock;
+  headerMoreOpen.value = false;
+}
+
+function closeDock():void {
+  activeDock.value = null;
+}
+
+async function openFileSection(section:'versions' | 'share-review'):Promise<void> {
+  try {
+    await openWorkspaceTab({
+      mode:'files',
+      title:'File Manager',
+      filesNavigation:{
+        fileId:props.documentFile.fileId,
+        path:props.documentFile.path,
+        section,
+        ...(props.documentFile.collectionId ? { collectionId:props.documentFile.collectionId } : {}),
+        ...(state.value.save.versionId ? { versionId:state.value.save.versionId } : {}),
+      },
+    });
+  }
+  catch (error) {
+    showToast(error instanceof Error ? error.message : 'Could not open the file view.');
+  }
+}
+
+async function loadFileVersions():Promise<FilesVersion[]> {
+  const versionId = state.value.save.versionId;
+  const lookup = ++historyLookup;
+  if (!versionId) {
+    fileVersionLabel.value = '—';
+    return [];
+  }
+
+  try {
+    const versions = await filesDataSource.history(props.documentFile.fileId, versionId);
+    if (lookup !== historyLookup || versionId !== state.value.save.versionId) return versions;
+    const current = versions.find(version => version.id === versionId) ?? versions.find(version => version.current);
+    fileVersionLabel.value = current?.versionNumber || String(versions.length || 1);
+    return versions;
+  }
+  catch {
+    if (lookup === historyLookup) fileVersionLabel.value = '—';
+    return [];
+  }
+}
+
+async function restorePreviousVersion():Promise<void> {
+  const currentVersionId = state.value.save.versionId;
+  if (!currentVersionId) return;
+  const versions = await loadFileVersions();
+  const previous = versions.find(version => !version.current && !version.deleted && version.id !== currentVersionId);
+  if (!previous) {
+    showToast('There is no earlier version to restore.');
+    return;
+  }
+
+  try {
+    await filesDataSource.restoreVersion(props.documentFile.fileId, previous.id, currentVersionId);
+    showToast(`Restored version ${previous.versionNumber || previous.id.slice(-6)}.`);
+  }
+  catch (error) {
+    showToast(error instanceof Error ? error.message : 'Could not restore that version.');
+  }
+}
+
+async function openInExcel():Promise<void> {
+  try {
+    const open = filesDataSource.openFileWithDefaultApp ?? filesDataSource.openFile;
+    await open.call(filesDataSource, props.documentFile.fileId, state.value.save.versionId || undefined);
+  }
+  catch (error) {
+    showToast(error instanceof Error ? error.message : 'Could not open this workbook in its default spreadsheet app.');
+  }
+}
+
+async function downloadPlainCopy():Promise<void> {
+  try {
+    const downloaded = await filesDataSource.downloadFile(props.documentFile.fileId, breadcrumbFileName.value, state.value.save.versionId || undefined);
+    if (!downloaded) showToast('The workbook download was canceled.');
+  }
+  catch (error) {
+    showToast(error instanceof Error ? error.message : 'Could not download the workbook.');
+  }
+}
+
+function sortDatabaseSelection():void {
+  const selection = state.value.databaseSelection;
+  const table = controller.sheetDatabase?.schema().tables.find(candidate => candidate.sheetId === state.value.activeSheetId);
+  const column = table?.columns.find(candidate => candidate.name === selection?.columnName);
+  const columnIndex = column?.lastKnownIndex;
+  if (columnIndex === undefined) {
+    showToast('Select a typed cell to choose a sort column.');
+    return;
+  }
+  runSort('ascending', columnIndex);
+}
+
+function insertFunctionHint(name:string):void {
+  functionsMenuOpen.value = false;
+  showToast(`${name} is available in spreadsheet formulas.`);
+}
 
 function useColumnTypes():void {
   if (!state.value.activeSheetId) return;
@@ -556,8 +795,11 @@ watch(isDark, dark => { controller.setDarkMode(dark); });
 watch(() => state.value.activeSheetId, () => {
   headerScrollLeft.value = 0;
   activeDatabaseViewId.value = '';
+  controller.setDatabaseSelection(null);
   closeDatabaseRow();
 });
+
+watch(() => state.value.save.versionId, () => { void loadFileVersions(); }, { immediate:true });
 
 watch(() => state.value.save.versionId, (versionId, previousVersionId) => {
   if (versionId && versionId !== previousVersionId) committedRevision.value += 1;
@@ -568,10 +810,15 @@ watch(() => state.value.databaseRevision, () => {
   if (viewId && !controller.sheetDatabase?.schema().views.some(view => view.id === viewId && view.sheetId === state.value.activeSheetId)) {
     activeDatabaseViewId.value = '';
   }
+  const selection = controller.databaseSelection;
+  if (selection && databaseGridViewActive.value) {
+    controller.setDatabaseSelection(selectionPresenter.presentAddress(databaseForGridView.value, state.value.activeSheetId, selection.address));
+  }
 });
 
 function selectDatabaseView(viewId:string):void {
   activeDatabaseViewId.value = viewId;
+  controller.setDatabaseSelection(null);
   closeDatabaseRow();
 }
 
@@ -664,7 +911,9 @@ function reloadRemote():void {
 }
 
 function applyStyle(style:SpreadsheetStylePatch):void {
-  controller.applyStyle(style);
+  const selected = state.value.databaseSelection;
+  if (databaseGridViewActive.value && selected) controller.applyStyleAtAddress(selected.address, style);
+  else controller.applyStyle(style);
 }
 
 function applyColumnWidth():void {
@@ -1252,14 +1501,10 @@ function onGridWheel(event:WheelEvent):void {
 
 .spreadsheet-database-overlay {
   position:absolute;
-  /* Univer sets an inline z-index of 8 on its canvas layer; the typed table must paint and take clicks above it, below the Univer header (20) and menus (30+). */
-  z-index:12;
-  /* Univer's formula bar occupies the top 28px of the grid frame; keep typed-table controls below it. */
-  top:28px;
-  right:0;
-  bottom:0;
-  left:0;
-  overflow:hidden;
+  /* Do not create a stacking context: row cards and fixed popovers must escape above the grid chrome. */
+  z-index:auto;
+  inset:0;
+  overflow:visible;
   background:var(--bg-surface);
 }
 
@@ -1296,5 +1541,117 @@ function onGridWheel(event:WheelEvent):void {
     border-left: 0;
     border-radius: 18px 18px 0 0;
   }
+}
+
+/* Epic C workbook chrome */
+.spreadsheet-editor-toolbar{position:relative;z-index:200;min-height:50px;flex:none;gap:10px;border-bottom:1px solid var(--border-default);padding:6px 12px;background:var(--bg-chrome,var(--bg-surface))}
+.spreadsheet-editor-back{gap:5px;color:var(--text-secondary)}
+.spreadsheet-editor-breadcrumbs{flex:0 1 auto;gap:9px}
+.spreadsheet-editor-file-name{flex:0 1 auto;font-size:13px}
+.spreadsheet-file-type-chip{display:inline-flex;flex:none;align-items:center;gap:5px;border:1px solid var(--border-default);border-radius:999px;padding:4px 8px;color:var(--text-secondary);background:var(--bg-surface);font-size:10px;font-weight:500}
+.spreadsheet-file-type-chip svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.2;stroke-linecap:round;stroke-linejoin:round}
+.spreadsheet-header-spacer{flex:1 1 auto;min-width:8px}
+.spreadsheet-save-status{display:flex;flex:none;max-width:none;align-items:center;gap:6px;overflow:visible;border:1px solid var(--border-default);border-radius:999px;padding:5px 8px;color:var(--text-secondary);background:var(--bg-surface);font-size:11px;text-overflow:clip}
+.spreadsheet-save-status strong{color:var(--text-primary);font-weight:600}
+.spreadsheet-save-indicator{width:7px;height:7px;flex:none;border-radius:50%;background:var(--status-success)}
+.spreadsheet-save-indicator.is-saving{background:var(--status-warning)}
+.spreadsheet-save-indicator.is-error,.spreadsheet-save-indicator.is-conflict{background:var(--status-error)}
+.spreadsheet-version-long{color:var(--text-muted)}
+.spreadsheet-restore-button{border:0;padding:0 0 0 4px;color:var(--accent-primary);background:transparent;font-size:11px;cursor:pointer}
+.spreadsheet-restore-button:disabled{cursor:not-allowed;opacity:.5}
+.spreadsheet-user-avatar{display:grid;width:24px;height:24px;flex:none;place-items:center;border:1px solid var(--border-default);border-radius:50%;color:var(--text-primary);background:var(--accent-primary);font-size:11px;font-weight:600}
+.spreadsheet-header-actions{display:flex;flex:none;align-items:center;gap:4px}
+.spreadsheet-header-action{display:grid;width:30px;height:30px;flex:none;place-items:center;border:1px solid transparent;border-radius:7px;color:var(--text-secondary);background:transparent;cursor:pointer}
+.spreadsheet-header-action:hover,.spreadsheet-header-action.active{border-color:var(--border-default);color:var(--text-primary);background:var(--bg-surface)}
+.spreadsheet-header-action svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.45;stroke-linecap:round;stroke-linejoin:round}
+.spreadsheet-more-menu{position:absolute;z-index:150;top:calc(100% + 4px);right:10px;display:flex;width:216px;max-height:min(70vh,520px);flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:9px;padding:5px;background:var(--bg-surface);box-shadow:var(--shadow-md,0 8px 24px rgb(15 23 42 / 18%))}
+.spreadsheet-more-menu button{border:0;border-radius:5px;padding:8px 9px;color:var(--text-primary);background:transparent;text-align:left;font-size:12px;cursor:pointer}
+.spreadsheet-more-menu button:hover:not(:disabled){background:var(--bg-surface-hover)}
+.spreadsheet-more-menu button:disabled{color:var(--text-muted);cursor:not-allowed}
+.spreadsheet-more-divider{height:1px;margin:4px 3px;background:var(--border-default)}
+.spreadsheet-editor-content{display:flex;min-height:0;flex:1 1 auto;flex-direction:column;overflow:hidden}
+.spreadsheet-editor-workarea{position:relative;display:flex;min-width:0;min-height:0;flex:1 1 auto;overflow:hidden}
+.spreadsheet-grid-workspace{position:relative;display:flex;min-width:0;min-height:0;flex:1 1 auto}
+.spreadsheet-grid-frame{width:100%;height:100%;min-width:0}
+.spreadsheet-database-format-toolbar{position:relative;z-index:22;display:flex;min-height:34px;flex:none;align-items:center;gap:2px;overflow:visible;border-bottom:1px solid var(--border-default);padding:3px 10px;background:var(--bg-surface);white-space:nowrap}
+.spreadsheet-database-format-toolbar>button,.spreadsheet-functions-anchor>button{display:inline-flex;min-width:28px;height:27px;flex:none;align-items:center;justify-content:center;gap:5px;border:1px solid transparent;border-radius:5px;padding:3px 6px;color:var(--text-primary);background:transparent;font-size:11px;cursor:pointer}
+.spreadsheet-database-format-toolbar>button:hover,.spreadsheet-functions-anchor>button:hover,.spreadsheet-database-format-toolbar>button[aria-pressed="true"]{border-color:var(--border-default);background:var(--bg-surface-hover)}
+.spreadsheet-database-format-toolbar>button:disabled{cursor:not-allowed;opacity:.5}
+.spreadsheet-database-format-toolbar svg,.spreadsheet-functions-anchor svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.45;stroke-linecap:round;stroke-linejoin:round}
+.spreadsheet-tool-label{font-size:11px}
+.spreadsheet-tool-separator{width:1px;height:18px;flex:none;margin:0 4px;background:var(--border-default)}
+.spreadsheet-db-text-button{font-family:var(--font-mono);font-size:12px!important;font-weight:600}
+.spreadsheet-db-format-select{position:relative;display:flex;align-items:center}
+.spreadsheet-db-format-select select{max-width:102px;height:27px;appearance:none;border:1px solid var(--border-default);border-radius:5px;padding:3px 20px 3px 8px;color:var(--text-primary);background:var(--bg-surface);font-size:11px}
+.spreadsheet-db-format-select>span:last-child{position:absolute;right:6px;color:var(--text-muted);font-size:10px;pointer-events:none}
+.spreadsheet-functions-anchor{position:relative;flex:none}
+.spreadsheet-functions-menu{position:absolute;z-index:40;top:calc(100% + 5px);right:0;display:flex;width:220px;flex-direction:column;border:1px solid var(--border-default);border-radius:8px;padding:6px;color:var(--text-primary);background:var(--bg-surface);box-shadow:var(--shadow-md,0 8px 24px rgb(15 23 42 / 18%))}
+.spreadsheet-functions-menu strong{padding:6px 7px;font-size:11px}
+.spreadsheet-functions-menu button{border:0;border-radius:5px;padding:7px;color:var(--text-primary);background:transparent;text-align:left;font-size:12px;cursor:pointer}
+.spreadsheet-functions-menu button:hover{background:var(--bg-surface-hover)}
+.spreadsheet-functions-menu small{display:block;margin-top:2px;color:var(--text-muted);font-size:10px}
+.spreadsheet-database-formula-bar{z-index:21;display:flex;min-height:34px;flex:none;align-items:center;gap:10px;border-bottom:1px solid var(--border-default);padding:0 10px;background:var(--bg-surface);font-size:12px}
+.spreadsheet-database-name-box{min-width:39px;border-right:1px solid var(--border-default);padding:0 10px 0 2px;color:var(--text-primary);font-family:var(--font-mono)}
+.spreadsheet-database-fx{color:var(--text-muted);font-family:var(--font-display);font-style:italic}
+.spreadsheet-database-formula-value{overflow:hidden;flex:1 1 auto;color:var(--text-primary);text-overflow:ellipsis;white-space:nowrap}
+.spreadsheet-database-formula-hint{flex:none;max-width:40%;overflow:hidden;color:var(--text-muted);font-size:11px;text-overflow:ellipsis;white-space:nowrap}
+.spreadsheet-right-dock{display:flex;width:390px;min-width:310px;max-width:44vw;flex:0 0 auto;border-left:1px solid var(--border-default);background:var(--bg-page)}
+.spreadsheet-right-dock.is-sites{width:min(620px,48vw);min-width:420px}
+.spreadsheet-dock-empty{align-self:flex-start;margin:0;padding:20px;color:var(--text-muted);font-size:12px}
+.spreadsheet-sheet-picker{min-height:33px;border-top:1px solid var(--border-default);border-bottom:1px solid var(--border-default);padding:3px 9px;background:var(--bg-surface)}
+.spreadsheet-sheet-tabs{gap:4px}
+.spreadsheet-sheet-picker button{min-height:27px;border:1px solid transparent;border-radius:6px 6px 0 0;padding:4px 10px;color:var(--text-secondary);background:transparent;font-size:11px}
+.spreadsheet-sheet-picker button.active{border-color:var(--border-default);border-bottom-color:var(--bg-surface);color:var(--text-primary);background:var(--bg-page)}
+.spreadsheet-sheet-picker button span{margin-left:6px;color:var(--text-muted);font-family:var(--font-mono);font-size:10px}
+.spreadsheet-sheet-picker button.spreadsheet-add-sheet{width:28px;padding:3px;font-size:17px}
+.spreadsheet-database-summary{display:flex;min-height:28px;flex:none;align-items:center;gap:14px;overflow:auto;border-top:1px solid var(--border-default);padding:0 11px;color:var(--text-secondary);background:var(--bg-surface);font-size:10.5px;white-space:nowrap}
+.spreadsheet-database-summary span:not(:first-child){color:var(--text-muted)}
+.spreadsheet-database-summary span:first-child{font-variant-numeric:tabular-nums}
+.spreadsheet-database-active .spreadsheet-grid :deep([data-u-comp="formula-bar"]),.spreadsheet-database-active .spreadsheet-grid :deep([data-u-comp="formulaBar"]),.spreadsheet-database-active .spreadsheet-grid :deep([class*="formula-bar"]),.spreadsheet-database-active .spreadsheet-grid :deep([class*="formulaBar"]){display:none!important}
+.spreadsheet-database-active .spreadsheet-database-overlay{top:0}
+.spreadsheet-database-active :deep(.database-grid-panel){min-height:0}
+.spreadsheet-database-active :deep(.database-table thead tr){counter-reset:spreadsheet-column}
+.spreadsheet-database-active :deep(.database-table thead tr th:not(:first-child):not(.database-add-head)){counter-increment:spreadsheet-column}
+.spreadsheet-database-active :deep(.database-table thead tr th:not(:first-child):not(.database-add-head)::before){display:block;margin-bottom:4px;color:var(--text-muted);content:counter(spreadsheet-column,upper-alpha);font-family:var(--font-mono);font-size:10px;font-weight:500}
+
+@media (max-width:900px){.spreadsheet-right-dock{width:340px;min-width:300px}.spreadsheet-right-dock.is-sites{width:48vw;min-width:340px}.spreadsheet-version-long{display:none}}
+@media (max-width:480px){
+  .spreadsheet-editor-toolbar{min-height:46px;gap:6px;padding:5px 8px}
+  .spreadsheet-editor-back{width:25px;padding:4px 2px;font-size:0}
+  .spreadsheet-editor-back span{width:20px;height:20px}
+  .spreadsheet-editor-breadcrumbs{flex:1 1 0;gap:5px}
+  .spreadsheet-editor-file-name{flex:1 1 auto;font-size:12px}
+  .spreadsheet-file-type-chip,.spreadsheet-header-spacer,.spreadsheet-user-avatar{display:none}
+  .spreadsheet-save-status{gap:4px;border:0;padding:0;background:transparent;font-size:10px}
+  .spreadsheet-version-long,.spreadsheet-restore-button{display:none}
+  .spreadsheet-header-actions{gap:0}
+  .spreadsheet-header-action{width:28px;height:28px}
+  .spreadsheet-header-action:not(.spreadsheet-more-button){display:none}
+  .spreadsheet-more-menu{right:5px}
+  .spreadsheet-database-format-toolbar,.spreadsheet-database-formula-bar{display:none}
+  .spreadsheet-editor-content,.spreadsheet-editor-workarea,.spreadsheet-grid-workspace{min-height:0}
+  .spreadsheet-right-dock,.spreadsheet-right-dock.is-sites{position:absolute;z-index:180;top:0;right:0;bottom:0;left:0;width:auto;min-width:0;max-width:none;border-left:0;box-shadow:var(--shadow-lg,0 12px 35px rgb(15 23 42 / 18%))}
+  .spreadsheet-sheet-picker{min-height:32px;padding:2px 6px}
+  .spreadsheet-sheet-tabs{gap:2px}
+  .spreadsheet-sheet-picker button{padding:4px 7px;font-size:10px}
+  .spreadsheet-sheet-picker button span{margin-left:4px;font-size:9px}
+  .spreadsheet-database-summary{min-height:25px;gap:10px;padding:0 7px;font-size:9.5px}
+  .spreadsheet-database-summary span:nth-child(n+3){display:none}
+  :deep(.sheet-view-bar){min-height:40px;flex-direction:row;align-items:center;gap:3px;overflow:hidden;padding:3px 5px}
+  :deep(.sheet-view-tabs){min-width:0;flex:1 1 auto;gap:2px;overflow:auto;scrollbar-width:none}
+  :deep(.sheet-view-tabs button){padding:5px 6px;font-size:10px}
+  :deep(.sheet-view-actions){flex:none;gap:0}
+  :deep(.sheet-view-actions button:not(:first-child)){display:none}
+  :deep(.sheet-view-actions button:first-child){padding:5px 6px;font-size:10px}
+  :deep(.database-grid-toolbar){min-height:33px;flex-direction:row;align-items:center;gap:5px;padding:4px 7px}
+  :deep(.database-grid-heading){gap:5px;font-size:10px}
+  :deep(.database-grid-actions){width:auto;margin-left:auto}
+  :deep(.database-grid-actions button){min-height:25px;flex:none;padding:4px 6px;font-size:10px}
+  :deep(.sheet-board-toolbar){min-height:28px;gap:6px;padding:3px 8px}
+  :deep(.sheet-board-toolbar label){gap:4px;font-size:10px}
+  :deep(.sheet-board-toolbar select){max-width:125px;padding:4px 6px;font-size:10px}
+  :deep(.database-dialog-backdrop){top:46px;z-index:160}
+  :deep(.database-card-backdrop){top:46px;z-index:150}
+  :deep(.database-row-card){top:46px;bottom:0}
 }
 </style>

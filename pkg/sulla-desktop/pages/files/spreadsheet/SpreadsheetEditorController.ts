@@ -38,6 +38,15 @@ export interface SpreadsheetEditorSnapshot {
   remoteUpdateResolving:boolean;
   databaseAvailable:boolean;
   databaseRevision:number;
+  databaseSelection:SpreadsheetDatabaseSelection | null;
+}
+
+/** The typed cell currently selected by the database grid. */
+export interface SpreadsheetDatabaseSelection {
+  address:string;
+  value:string;
+  columnName:string;
+  typeHint:string;
 }
 
 interface SpreadsheetDocumentEditHistoryEntry {
@@ -93,6 +102,7 @@ export class SpreadsheetEditorController {
     remoteUpdateResolving:false,
     databaseAvailable:false,
     databaseRevision:0,
+    databaseSelection:null,
   };
 
   constructor(
@@ -240,6 +250,16 @@ export class SpreadsheetEditorController {
 
   get sheetDatabaseActor():SheetDbActor {
     return this.databaseActor;
+  }
+
+  get databaseSelection():SpreadsheetDatabaseSelection | null {
+    return this.stateValue.databaseSelection;
+  }
+
+  setDatabaseSelection(selection:SpreadsheetDatabaseSelection | null):void {
+    if (this.disposed) return;
+    if (selection && !selection.address.trim()) return;
+    this.publish({ databaseSelection:selection ? { ...selection } : null });
   }
 
   applyDatabaseOperations(operations:readonly SheetDbOperation[]):boolean {
@@ -396,6 +416,14 @@ export class SpreadsheetEditorController {
     if (!this.grid || this.disposed) return false;
 
     return this.grid.applyStyle(style);
+  }
+
+  applyStyleAtAddress(address:string, style:SpreadsheetStylePatch):boolean {
+    if (!this.grid || this.disposed) return false;
+    const coordinates = this.parseCellAddress(address);
+    if (!coordinates) return false;
+
+    return this.grid.applyStyle(style, coordinates);
   }
 
   applyColumnWidth(width:number):boolean {
@@ -1057,6 +1085,14 @@ export class SpreadsheetEditorController {
 
   private errorMessage(error:unknown):string {
     return error instanceof Error ? error.message : String(error);
+  }
+
+  private parseCellAddress(address:string):{ row:number; col:number } | undefined {
+    const match = /^([A-Z]+)([1-9]\d*)$/i.exec(address.trim());
+    if (!match) return undefined;
+    let col = 0;
+    for (const character of match[1].toLocaleUpperCase('en-US')) col = col * 26 + character.charCodeAt(0) - 64;
+    return { row:Number(match[2]) - 1, col:col - 1 };
   }
 
   private chartViews():readonly SpreadsheetChartViewModel[] {
