@@ -276,6 +276,7 @@
           :revision="state.databaseRevision"
           :apply-operations="controller.applyDatabaseOperations.bind(controller)"
           @close="closeDatabaseRow"
+          @open-sheet="openDatabaseSheetRow"
         />
             </div>
             <div v-if="state.loading" class="spreadsheet-loading" role="status">Opening spreadsheet…</div>
