@@ -10,8 +10,6 @@ export class SheetDbConnectedPagePresenter {
   pageTitle(path:string):string {
     const leaf = path.split(/[\\/]/).filter(Boolean).at(-1)?.replace(/\.html?$/iu, '') ?? '';
     const normalized = leaf.replace(/[-_]+/gu, ' ').trim().toLowerCase();
-    if (/\b(track|tracking)\b/u.test(normalized)) return 'Track a job';
-    if (/\b(quote|request)\b/u.test(normalized)) return 'Request a quote';
     return normalized.replace(/\b\p{L}/gu, letter => letter.toUpperCase()) || 'Connected page';
   }
 
@@ -31,12 +29,8 @@ export class SheetDbConnectedPagePresenter {
   }
 
   tryHint(grant:SheetDbPageGrant, sheetName:string):string {
-    const path = grant.pagePath.toLowerCase();
     if (grant.access === 'read-add') {
       return `Try it: send the form. A new row appears in ${sheetName}, and the page never sees anyone else’s rows.`;
-    }
-    if (/track|status/u.test(path)) {
-      return `Try it: change the Status of job 1041 in the grid. The page updates as soon as the sheet saves.`;
     }
     return `Try it: change a granted value in the grid. The page updates as soon as ${sheetName} saves.`;
   }
