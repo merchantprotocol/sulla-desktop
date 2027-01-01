@@ -26,7 +26,7 @@ interface TimelineSnapshot {
   endColumn: SheetDbColumn | undefined;
   axisStart: string;
   axisDays: readonly string[];
-  groups: readonly { id: string; label: string; items: readonly { row: SheetDbRow; startDay: string; endDay: string; startOffset: number; duration: number }[] }[];
+  groups: readonly { id: string; label: string; items: readonly { row: SheetDbRow; startDay: string; endDay: string; startOffset: number; duration: number; stackIndex:number }[]; stackCount:number }[];
 }
 interface DateController {
   moveDate(rowId: string, column: SheetDbColumn, targetDay: string): boolean;
@@ -234,6 +234,23 @@ describe.skipIf(!s5Built)('Timeline lays out date ranges (C3)', () => {
       ['Done', 'r-heater', '2027-01-12', '2027-01-14', 3],
       ['No status', 'r-fence', '2027-01-05', '2027-01-05', 1],
     ]);
+  });
+
+  // Story: Jonathon can read overlapping Timeline jobs without bars occupying the same stack lane.
+  // Asked: 2026-12-30 · Source: Feature Brief C (C23) and approved mockup Timeline view
+  // Catches: overlapping items sharing a stack index, which makes one job disappear behind another.
+  it('assigns collision-free stack indexes and reports the lane count', () => {
+    const database = scheduleDatabase()
+      .addVisit('r-overlap-a', 'Overlap A', '2027-01-05', '2027-01-07', 'opt-scheduled')
+      .addVisit('r-overlap-b', 'Overlap B', '2027-01-06', '2027-01-08', 'opt-scheduled');
+    const snapshot = views.make('SheetTimelineRowsProvider').load(database, VISITS, visitsView('timeline', {
+      dateColumnId: 'col-start', endDateColumnId: 'col-end', groupByColumnId: 'col-status',
+    })) as TimelineSnapshot;
+    const scheduled = snapshot.groups.find(group => group.label === 'Scheduled')!;
+    const overlap = scheduled.items.filter(item => item.row.rowId.startsWith('r-overlap'));
+
+    expect(overlap.map(item => item.stackIndex)).toEqual([0, 1]);
+    expect(scheduled.stackCount).toBeGreaterThanOrEqual(2);
   });
 
   it('applies the view filter to the Timeline', () => {

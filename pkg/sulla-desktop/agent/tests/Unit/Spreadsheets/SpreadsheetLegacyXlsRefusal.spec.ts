@@ -53,6 +53,39 @@ class AgentToolBench {
   }
 }
 
+// Story: Jonathon's spreadsheet shell receives the current database actor in its reactive snapshot.
+// Asked: 2026-12-30 · Source: Feature Brief C (C28) and approved spreadsheet shell behavior
+// Catches: the database actor being available only internally, leaving edits with stale or missing identity.
+it('publishes the database actor after opening a workbook', async() => {
+  const actor = { kind:'agent' as const, id:'sulla-agent', name:'Sulla' };
+  const bytes = new OoxmlSpreadsheetCodec().create('xlsx');
+  const port: SpreadsheetFileIoPort = {
+    read: async() => ({ bytes, version:'v1', name:'Jobs.xlsx', size:bytes.byteLength, mime:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+    save: async() => ({ version:'v2' }),
+    watch: () => ({ ready:Promise.resolve(), dispose:() => undefined }),
+  };
+  const grid = {
+    setDarkMode: () => undefined,
+    filterSnapshot: () => ({ enabled:false, active:false, visibleRows:0, totalRows:0, selectedColumn:0, selectedColumnLabel:'Column A', selectedColumnNumeric:false, columns:[] }),
+    dispose: () => undefined,
+  };
+  const controller = new SpreadsheetEditorController(
+    { fileId:'file-1', collectionId:'collection-1', path:'Jobs.xlsx', name:'Jobs.xlsx' },
+    new SpreadsheetFileGateway(port),
+    new SpreadsheetCodecRegistry([new CsvSpreadsheetCodec(), new OoxmlSpreadsheetCodec()]),
+    { create:() => grid } as unknown as SpreadsheetUniverSessionFactory,
+    new SpreadsheetSaveSchedulerFactory(),
+    () => undefined,
+    undefined,
+    { current:async() => actor } as never,
+  );
+
+  await controller.open(document.createElement('div'));
+
+  expect(controller.snapshot.databaseActor).toEqual(actor);
+  controller.dispose();
+});
+
 describe('D3 · old .xls refusal names the file and gives a plain reason', () => {
   // risk: data accuracy — an agent reports an opaque id instead of what to do
   it.each([

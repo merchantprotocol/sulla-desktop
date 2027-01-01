@@ -23,6 +23,7 @@ export interface ColumnPolicy { visible(columns: readonly SheetDbColumn[]): Shee
 export interface ViewController {
   views(): readonly SheetDbView[];
   create(kind: SheetDbViewKind, name?: string): SheetDbView;
+  resolveKind(kind: SheetDbViewKind, activeViewId?: string): { saved:boolean; view?:SheetDbView };
   save(view: SheetDbView): boolean;
   rename(view: SheetDbView, name: string): boolean;
   remove(viewId: string): boolean;

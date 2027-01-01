@@ -7,6 +7,8 @@ import { BrightlineJobsWorkbook } from '../../../Support/Spreadsheets/Database/B
 import { SheetDatabaseLocator } from '../../../Support/Spreadsheets/Database/SheetDatabaseLocator';
 import { InMemorySheetDatabase, JOBS, LANES } from '../../../Support/Spreadsheets/Database/InMemorySheetDatabase';
 import { SheetViewsLocator } from '../../../Support/Spreadsheets/Database/SheetViewsLocator';
+import SheetDatabaseGridPanel from '../../../../../pages/files/spreadsheet/database/SheetDatabaseGridPanel.vue';
+import SheetDatabaseRowCard from '../../../../../pages/files/spreadsheet/database/SheetDatabaseRowCard.vue';
 
 import type { SheetDbActor, SheetDbOperation, SheetDbView } from '../../../../../shared/spreadsheet/database/SheetDatabaseContracts';
 
@@ -56,6 +58,34 @@ function jobsDatabase(): InMemorySheetDatabase {
     .addJob('r-roof', 'Roof inspection', 'opt-scheduled')
     .addJob('r-new', 'Unsorted lead');
 }
+
+// Story: Jonathon can click a linked-record chip in the typed grid to inspect the linked row in the docked card.
+// Asked: 2026-12-30 · Source: Feature Brief C (C2/C26) and approved mockup linked-record navigation
+// Catches: a chip that opens only a visual placeholder, or loses either the linked sheet or row id.
+it.skipIf(!core.built)('opens the linked row card with both linked sheet and row ids', async() => {
+  let workbook = BrightlineJobsWorkbook.typed(core);
+  const customer = workbook.addRow('Customers', { Customer: 'Rosa Delgado' }, PERSON);
+  const job = workbook.addRow('Jobs', { Job: 'Water heater replacement' }, PERSON);
+  workbook.applyOk([{
+    op: 'set-links', sheetId: workbook.sheetId('Jobs'), columnId: workbook.columnId('Jobs', 'Customer'), rowId: job, toRowIds: [customer],
+  }], PERSON);
+  workbook = workbook.reopen();
+  const jobs = workbook.sheetId('Jobs');
+  const customers = workbook.sheetId('Customers');
+  const wrapper = mount(SheetDatabaseGridPanel, {
+    props: {
+      database: workbook.db, sheetId: jobs,
+      sheets: [{ id: jobs, name: 'Jobs' }, { id: customers, name: 'Customers' }],
+      actor: PERSON, revision: 0, applyOperations: () => true,
+    },
+  });
+
+  await wrapper.find('.database-link-chip').trigger('click');
+  const card = wrapper.findComponent(SheetDatabaseRowCard);
+  expect(card.exists()).toBe(true);
+  expect(card.props('sheetId')).toBe(customers);
+  expect(card.props('rowId')).toBe(customer);
+});
 
 describe.skipIf(!views.built)('Board moves go through the database layer (C4)', () => {
   let database: InMemorySheetDatabase;
@@ -230,6 +260,23 @@ describe.skipIf(!views.built)('Saved views keep their own filters and sorts (C5)
     expect(source.schema().tables[0].columns.map(column => column.id)).toEqual(['col-job', 'col-status', 'col-crew']);
     expect(database.schema().tables[0].columns.map(column => column.id)).toContain('col-notes');
   });
+});
+
+// Story: Jonathon can preview Calendar, Timeline, or Form without silently saving a view; saving is explicit.
+// Asked: 2026-12-30 · Source: Feature Brief C (C29) and approved mockup view switching
+// Catches: a view-bar click dispatching save-view before the user chooses Save view.
+it.each(['calendar', 'timeline', 'form'] as const)('resolves %s without dispatching save-view', kind => {
+  const database = jobsDatabase();
+  const runner = new RecordingRunner(database);
+  const controller = views.viewController(database, JOBS, runner.run, { next: () => 'view-preview' });
+
+  const resolved = controller.resolveKind(kind);
+
+  expect(resolved.saved).toBe(false);
+  expect(resolved.view).toMatchObject({ kind, sheetId: JOBS });
+  expect(runner.calls).toEqual([]);
+  expect(controller.save(resolved.view!)).toBe(true);
+  expect(runner.calls.flat().map(operation => operation.op)).toEqual(['save-view']);
 });
 
 describe.skipIf(!views.built || !core.built)('Linked row navigation (C2)', () => {
