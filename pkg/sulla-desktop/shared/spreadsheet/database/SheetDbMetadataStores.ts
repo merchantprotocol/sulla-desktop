@@ -129,18 +129,45 @@ export class SheetDbSchemaStore {
   private rebindSheetIdentities(schema: SheetDbSchema): SheetDbSchema {
     this.sheetIdRemappingsValue.clear();
     const claimedSheetIds = new Set<string>();
-    for (const table of schema.tables) {
-      const byName = table.sheetName
-        ? this.document.sheets.find(sheet => sheet.name === table.sheetName && !claimedSheetIds.has(sheet.id))
-        : undefined;
-      const byId = this.document.sheets.find(sheet => sheet.id === table.sheetId && !claimedSheetIds.has(sheet.id));
-      const bySignature = this.findMatchingTableSheet(table, claimedSheetIds);
-      const sheet = byName ?? (byId && this.matchesTableHeaders(table, byId.id) ? byId : undefined) ?? bySignature
-        // Old schemas have no sheet name. Preserve their pre-existing ID behavior when no safe signature match exists.
-        ?? (!table.sheetName ? byId : undefined);
-
-      if (!sheet) continue;
+    const bound = new Map<SheetDbTable, SpreadsheetDocument['sheets'][number]>();
+    const claim = (table: SheetDbTable, sheet: SpreadsheetDocument['sheets'][number] | undefined): void => {
+      if (!sheet || bound.has(table) || claimedSheetIds.has(sheet.id)) return;
+      bound.set(table, sheet);
       claimedSheetIds.add(sheet.id);
+    };
+
+    // Pass 1: the stored sheet name (stable across apps that renumber sheetIds).
+    for (const table of schema.tables) {
+      if (!table.sheetName) continue;
+      claim(table, this.document.sheets.find(sheet => sheet.name === table.sheetName));
+    }
+    // Pass 2: the stored sheet id, when that sheet carries this table's headers.
+    for (const table of schema.tables) {
+      if (bound.has(table)) continue;
+      claim(table, this.document.sheets.find(sheet => sheet.id === table.sheetId && !claimedSheetIds.has(sheet.id) && this.matchesTableHeaders(table, sheet.id)));
+    }
+    // Pass 3: a unique sheet carrying every typed header (the sheet was renamed and renumbered elsewhere).
+    for (const table of schema.tables) {
+      if (!bound.has(table)) claim(table, this.findMatchingTableSheet(table, claimedSheetIds));
+    }
+    // Legacy schemas without names keep their old id when it is still free; anything else stays unbound
+    // rather than drawing this table over a different sheet.
+    for (const table of schema.tables) {
+      if (bound.has(table)) continue;
+      const legacy = !table.sheetName ? this.document.sheets.find(sheet => sheet.id === table.sheetId && !claimedSheetIds.has(sheet.id)) : undefined;
+
+      if (legacy) claim(table, legacy);
+      else if (this.document.sheets.some(sheet => sheet.id === table.sheetId)) this.sheetIdRemappingsValue.set(table.sheetId, `unbound:${ table.sheetId }`);
+    }
+    for (const table of schema.tables) {
+      const sheet = bound.get(table);
+
+      if (!sheet) {
+        const unbound = this.sheetIdRemappingsValue.get(table.sheetId);
+
+        if (unbound) table.sheetId = unbound;
+        continue;
+      }
       if (table.sheetId !== sheet.id) this.sheetIdRemappingsValue.set(table.sheetId, sheet.id);
       table.sheetId = sheet.id;
       table.sheetName = sheet.name;
@@ -179,7 +206,7 @@ export class SheetDbSchemaStore {
     const hasRowId = headerNames.includes(SHEET_DB_ROW_ID_HEADER);
     const matchedColumns = table.columns.filter(column => headerNames.includes(column.name.trim())).length;
 
-    return hasRowId && matchedColumns > 0;
+    return hasRowId && table.columns.length > 0 && matchedColumns === table.columns.length;
   }
 
   private cellText(value: CellValue): string {

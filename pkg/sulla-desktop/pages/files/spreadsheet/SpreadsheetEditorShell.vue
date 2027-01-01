@@ -600,6 +600,8 @@ function onKeydown(event:KeyboardEvent):void {
 
 function isEditingTextOrDatabaseCell(target:EventTarget | null):boolean {
   if (!(target instanceof Element)) return false;
+  // Typed sheets draw the database overlay over Univer; focus parked in Univer's hidden editor there is not a text edit.
+  if (gridRoot.value?.contains(target) && controller.sheetDatabase?.isTable(state.value.activeSheetId)) return false;
   return target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], .database-cell-editor') !== null;
 }
 

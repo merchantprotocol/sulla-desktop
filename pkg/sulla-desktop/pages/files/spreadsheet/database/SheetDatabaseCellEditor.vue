@@ -63,7 +63,11 @@ const targetRows = computed(() => {
   return targetSheetId ? props.database.listRows(targetSheetId) : [];
 });
 
-onMounted(() => document.addEventListener('pointerdown', onOutsidePointerDown, true));
+onMounted(() => {
+  document.addEventListener('pointerdown', onOutsidePointerDown, true);
+  // Focus the editor's first control so typing, Enter and Escape work right after the cell is clicked.
+  editorRoot.value?.querySelector<HTMLElement>('input, select, textarea')?.focus({ preventScroll:true });
+});
 onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutsidePointerDown, true));
 
 watch(() => [props.value, props.column.id], () => {
