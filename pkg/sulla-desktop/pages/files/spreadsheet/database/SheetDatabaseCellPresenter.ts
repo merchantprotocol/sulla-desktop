@@ -6,14 +6,6 @@
 import type { CellValue } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SheetDatabase, SheetDbCellValue, SheetDbColumn, SheetDbRow } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
-/** Payload emitted by SheetDatabaseGridPanel when a typed cell becomes selected. */
-export interface SheetDatabaseCellSelection {
-  address:string;
-  displayValue:string;
-  columnName:string;
-  typeHint:string;
-}
-
 /** Formats a typed database cell for compact grid and row-card display. */
 export class SheetDatabaseCellPresenter {
   isAgent(value:SheetDbCellValue | undefined):boolean {
@@ -62,15 +54,6 @@ export class SheetDatabaseCellPresenter {
       checkbox:'Checkbox · Yes or no', url:'Web link · A URL', contact:'Phone or email · Tap to call or write',
     };
     return hints[column.type] ?? column.type;
-  }
-
-  selection(address:string, column:SheetDbColumn, value:SheetDbCellValue | undefined, database:SheetDatabase):SheetDatabaseCellSelection {
-    return {
-      address,
-      displayValue:this.displayValue(value, column, database),
-      columnName:column.name,
-      typeHint:this.typeHint(column, database),
-    };
   }
 
   displayValue(value:SheetDbCellValue | undefined, column:SheetDbColumn, database?:SheetDatabase):string {

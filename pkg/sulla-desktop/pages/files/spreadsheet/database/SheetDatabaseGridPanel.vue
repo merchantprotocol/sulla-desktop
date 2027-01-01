@@ -184,8 +184,8 @@ import SheetDatabaseRowCard from './SheetDatabaseRowCard.vue';
 import SheetDatabaseTypeIcon from './SheetDatabaseTypeIcon.vue';
 import type { SheetDatabaseCellEdit } from './SheetDatabaseCellEditHistory';
 import { SheetDatabaseCellPresenter } from './SheetDatabaseCellPresenter';
-import type { SheetDatabaseCellSelection } from './SheetDatabaseCellPresenter';
 import { SheetDatabaseUiController } from './SheetDatabaseUiController';
+import { SpreadsheetDatabaseSelectionPresenter } from '../chrome/SpreadsheetDatabaseSelectionPresenter';
 
 import type {
   SheetDatabase,
@@ -199,6 +199,7 @@ import type {
   SheetDbStatusOption,
 } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { SpreadsheetDatabaseSelection } from '../SpreadsheetEditorController';
 
 const props = defineProps<{
   database:SheetDatabase;
@@ -210,7 +211,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   'cell-edit':[edit:SheetDatabaseCellEdit];
-  'selection-change':[selection:SheetDatabaseCellSelection];
+  'selection-change':[selection:SpreadsheetDatabaseSelection];
   'open-sheet':[sheetId:string, rowId:string];
 }>();
 const columnTypes:readonly { type:SheetDbColumnType; label:string; hint:string }[] = [
@@ -255,6 +256,7 @@ const ui = computed(() => {
 const table = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === props.sheetId); });
 const columns = computed(() => ui.value.columns());
 const presenter = new SheetDatabaseCellPresenter();
+const selectionPresenter = new SpreadsheetDatabaseSelectionPresenter();
 const displayColumns = computed(() => new Map(columns.value.map(column => [column.id, presenter.displayColumn(props.database, column)] as const)));
 const rows = computed(() => ui.value.rows());
 const targetSheets = computed(() => props.sheets.filter(sheet => sheet.id !== props.sheetId && !sheet.readOnly && !sheet.name.startsWith('_sulla_')));
@@ -279,19 +281,7 @@ function isEditing(rowId:string, columnId:string):boolean { return activeEdit.va
 function isSelectedCell(rowId:string, columnId:string):boolean { return selectedCell.value?.rowId === rowId && selectedCell.value.columnId === columnId; }
 function selectCell(row:SheetDbRow, column:SheetDbColumn):void {
   selectedCell.value = { rowId:row.rowId, columnId:column.id };
-  const columnIndex = columns.value.findIndex(candidate => candidate.id === column.id);
-  const address = `${columnAddress(columnIndex + 1)}${row.rowIndex + 1}`;
-  emit('selection-change', presenter.selection(address, column, row.values[column.id], props.database));
-}
-function columnAddress(index:number):string {
-  let remainder = index;
-  let address = '';
-  while (remainder > 0) {
-    const digit = (remainder - 1) % 26;
-    address = String.fromCharCode(65 + digit) + address;
-    remainder = Math.floor((remainder - 1) / 26);
-  }
-  return address;
+  emit('selection-change', selectionPresenter.present(row, column));
 }
 function openCellRow(row:SheetDbRow, column:SheetDbColumn, sheetId:string, rowId:string):void {
   selectCell(row, column);

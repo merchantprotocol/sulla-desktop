@@ -194,7 +194,7 @@
     <section class="spreadsheet-editor-content">
       <div class="spreadsheet-editor-workarea">
         <div class="spreadsheet-grid-workspace">
-          <div class="spreadsheet-grid-frame" :class="{ 'spreadsheet-database-mode':databaseTableActive }" @wheel.capture="onGridWheel" @click.capture="selectDatabaseCell">
+          <div class="spreadsheet-grid-frame" :class="{ 'spreadsheet-database-mode':databaseTableActive }" @wheel.capture="onGridWheel">
             <div ref="gridRoot" class="spreadsheet-grid" />
             <SpreadsheetFilterHeaderOverlay
               v-if="!databaseTableActive"
@@ -249,7 +249,8 @@
           :actor="controller.sheetDatabaseActor"
           :revision="state.databaseRevision"
           :apply-operations="controller.applyDatabaseOperations.bind(controller)"
-          v-bind="{ onSelectionChange:captureDatabaseSelection, onOpenSheet:openDatabaseSheetRow }"
+          @selection-change="captureDatabaseSelection"
+          @open-sheet="openDatabaseSheetRow"
           @cell-edit="edit => controller.recordDatabaseCellEdit(edit)"
         />
         <component
@@ -532,23 +533,8 @@ function sheetRowCount(sheetId:string):number {
   return database?.isTable(sheetId) ? database.countRows(sheetId) : state.value.sheets.find(sheet => sheet.id === sheetId)?.rowCount ?? 0;
 }
 
-function captureDatabaseSelection(selection:SpreadsheetDatabaseSelection | null):void {
+function captureDatabaseSelection(selection:SpreadsheetDatabaseSelection):void {
   controller.setDatabaseSelection(selection);
-}
-
-function selectDatabaseCell(event:MouseEvent):void {
-  if (!databaseGridViewActive.value || !(event.target instanceof Element)) return;
-  const cell = event.target.closest<HTMLTableCellElement>('.database-table td.database-cell');
-  const rowElement = cell?.parentElement;
-  const bodyRows = cell?.closest('tbody')?.rows;
-  const rowIndex = bodyRows && rowElement ? Array.from(bodyRows).indexOf(rowElement as HTMLTableRowElement) : -1;
-  const columnIndex = cell ? cell.cellIndex - 1 : -1;
-  const database = databaseForGridView.value;
-  const table = database?.schema().tables.find(candidate => candidate.sheetId === state.value.activeSheetId);
-  const row = rowIndex >= 0 ? database?.listRows(state.value.activeSheetId)[rowIndex] : undefined;
-  const column = table?.columns[columnIndex];
-
-  if (row && column) controller.setDatabaseSelection(selectionPresenter.present(row, column));
 }
 
 function toggleDock(dock:'sites' | 'info'):void {
