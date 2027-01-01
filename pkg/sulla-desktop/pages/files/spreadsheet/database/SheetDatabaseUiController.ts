@@ -61,6 +61,7 @@ export class SheetDatabaseUiController {
   }
 
   updateCell(rowId:string, column:SheetDbColumn, value:SheetDbCellValue):boolean {
+    if (column.readOnly) return false;
     const previousValue = this.database.getRow(this.sheetId, rowId)?.values[column.id] ?? { type:'empty' as const };
     const redo = this.cellOperation(rowId, column, value);
     const undo = this.cellOperation(rowId, column, previousValue);

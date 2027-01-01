@@ -71,6 +71,8 @@ export interface SheetDbColumn {
   options: SheetDbColumnOptions;
   /** The column whose text names a row (shown in link chips, cards, calendar). One per sheet. */
   primary?: boolean;
+  /** Formula-backed cells are display-only in typed views. */
+  readOnly?: boolean;
   /** Last physical index matched against the header, used only after name matching. */
   lastKnownIndex?: number;
   /** True when no safe physical column mapping can be found in the current workbook. */

@@ -72,6 +72,7 @@ export class SheetDbValueCodec {
   }
 
   write(column: SheetDbColumn, input: unknown): SheetDbWriteValue {
+    if (column.readOnly) return this.refuse('Formula-backed columns are read-only');
     if (column.type === 'link' && this.emptyLinkInput(input)) {
       return { ok: true, typed: { type: 'empty' }, cell: { kind: 'empty' } };
     }

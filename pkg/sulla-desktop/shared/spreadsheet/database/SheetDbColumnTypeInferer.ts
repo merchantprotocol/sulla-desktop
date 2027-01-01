@@ -36,7 +36,8 @@ export class SheetDbColumnTypeInferer {
   private typeOf(cell:SpreadsheetCell):'text' | 'number' | 'date' | 'checkbox' | undefined {
     const value = cell.value;
 
-    if (value.kind === 'empty' || value.kind === 'error') return undefined;
+    if (value.kind === 'empty') return cell.formula === undefined ? undefined : 'number';
+    if (value.kind === 'error') return undefined;
     // Excel stores dates as serial numbers with a date number format (e.g. numFmt 14 "mm-dd-yy").
     if (value.kind === 'number') return this.isDateFormat(cell.style?.numberFormat) ? 'date' : 'number';
     if (value.kind === 'date') return 'date';

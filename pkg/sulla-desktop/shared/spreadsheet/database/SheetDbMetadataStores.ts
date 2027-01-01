@@ -242,6 +242,7 @@ export class SheetDbSchemaStore {
     const options = value.options;
 
     return (value.primary === undefined || typeof value.primary === 'boolean')
+      && (value.readOnly === undefined || typeof value.readOnly === 'boolean')
       && (options.statusOptions === undefined || (Array.isArray(options.statusOptions) && options.statusOptions.every(option => this.isRecord(option)
         && typeof option.id === 'string' && typeof option.label === 'string' && typeof option.color === 'string')))
       && (options.currency === undefined || typeof options.currency === 'string')

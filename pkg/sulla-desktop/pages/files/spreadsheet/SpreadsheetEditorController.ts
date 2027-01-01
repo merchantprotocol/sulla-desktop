@@ -222,6 +222,10 @@ export class SpreadsheetEditorController {
     return this.grid?.isNumericColumn(column) ?? false;
   }
 
+  computedNumberAt(sheetId:string, row:number, col:number):number | undefined {
+    return this.grid?.computedNumberAt(sheetId, row, col);
+  }
+
   applyFilter(column:number, values:readonly string[]):boolean {
     return this.changeFilter(() => this.grid?.applyFilter(column, values) ?? false);
   }

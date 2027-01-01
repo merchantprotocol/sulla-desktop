@@ -51,14 +51,14 @@
             </td>
             <td v-for="column in columns" :key="column.id" class="database-cell" :class="{ 'database-cell-editing':isEditing(row.rowId, column.id) }">
               <SheetDatabaseCellEditor
-                v-if="isEditing(row.rowId, column.id)"
+                v-if="!column.readOnly && isEditing(row.rowId, column.id)"
                 :column="column"
                 :value="row.values[column.id]"
                 :database="database"
                 @commit="saveCell(row.rowId, column, $event)"
                 @cancel="cancelCell"
               />
-              <button v-else type="button" class="database-cell-hit-area" @click="editCell(row.rowId, column.id)">
+              <button v-else type="button" class="database-cell-hit-area" :disabled="column.readOnly" @click="editCell(row.rowId, column.id)">
                 <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row.values[column.id]" @open-row="openRow" />
               </button>
             </td>
@@ -226,7 +226,10 @@ const dialogValid = computed(() => {
 
 function typeIcon(type:SheetDbColumnType):string { return columnTypes.find(item => item.type === type)?.icon ?? 'T'; }
 function isEditing(rowId:string, columnId:string):boolean { return activeEdit.value?.rowId === rowId && activeEdit.value.columnId === columnId; }
-function editCell(rowId:string, columnId:string):void { activeEdit.value = { rowId, columnId }; }
+function editCell(rowId:string, columnId:string):void {
+  if (columns.value.find(column => column.id === columnId)?.readOnly) return;
+  activeEdit.value = { rowId, columnId };
+}
 function saveCell(rowId:string, column:SheetDbColumn, value:SheetDbCellValue):void { if (ui.value.updateCell(rowId, column, value)) closeEditor(); }
 function cancelCell():void { closeEditor(); }
 function closeEditor():void {
