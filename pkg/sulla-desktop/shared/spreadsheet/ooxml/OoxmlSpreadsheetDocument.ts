@@ -222,7 +222,36 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
   }
 
   save(): SpreadsheetSaveResult {
-    return this.saver.save(this.state, this.editLog);
+    return this.saver.save(this.state, this.editLog, this.formulaCellsWithStaleCachedValues());
+  }
+
+  private formulaCellsWithStaleCachedValues():ReadonlySet<string> {
+    const inputEdits:SpreadsheetEdit[] = [];
+    let lastInputEdit = -1;
+
+    for (const [index, edit] of this.editLog.entries()) {
+      if (edit.op !== 'set-cell') continue;
+      inputEdits.push(edit);
+      lastInputEdit = index;
+    }
+    if (!inputEdits.length) return new Set<string>();
+    const stale = new Set(this.dependencies.downstreamFormulaCells(
+      this.state,
+      inputEdits,
+      this.index.definedNames,
+      this.index.tables,
+    ));
+
+    // A later evaluator result supersedes the invalidation; a subsequent input does not.
+    for (const edit of this.editLog.slice(lastInputEdit + 1)) {
+      if (edit.op !== 'set-cell-result') continue;
+      const identity = this.cellIdentity(edit.sheetId, edit.address);
+
+      if (edit.unevaluated) stale.add(identity);
+      else stale.delete(identity);
+    }
+
+    return stale;
   }
 
   private createBaseState(): OoxmlDocumentState {

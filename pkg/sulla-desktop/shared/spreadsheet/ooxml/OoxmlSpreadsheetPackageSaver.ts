@@ -26,11 +26,16 @@ export class OoxmlSpreadsheetPackageSaver {
     this.originalBytes = new Uint8Array(bytes);
   }
 
-  save(state: OoxmlDocumentState, edits: readonly SpreadsheetEdit[]): SpreadsheetSaveResult {
+  save(
+    state:OoxmlDocumentState,
+    edits:readonly SpreadsheetEdit[],
+    staleFormulaCells:ReadonlySet<string>,
+  ):SpreadsheetSaveResult {
     if (!edits.length) return { ok: true, bytes: new Uint8Array(this.originalBytes), unchanged: true };
     let changed = new Map<string, Uint8Array>();
     const removed = new Set<string>();
     const currentIds = new Set(state.sheets.map(sheet => sheet.info.id));
+    const staleFormulaRefsBySheet = this.formulaRefsBySheet(state, staleFormulaCells);
 
     try {
       for (const sheet of state.sheets) {
@@ -42,6 +47,7 @@ export class OoxmlSpreadsheetPackageSaver {
           sheet.freeze,
           sheet.columnWidths,
           sheet.mergeChanged ? sheet.mergeRanges : undefined,
+          staleFormulaRefsBySheet.get(sheet.info.id) ?? new Set<string>(),
         );
         const original = this.zip.hasPart(sheet.info.partName) ? this.zip.readPart(sheet.info.partName) : null;
 
@@ -70,7 +76,10 @@ export class OoxmlSpreadsheetPackageSaver {
           if (!this.sameBytes(contentTypes, this.index.parts.contentTypesBytes)) changed.set(this.index.parts.contentTypesName, contentTypes);
         }
       }
-      if (state.fullCalcOnLoadRequired) {
+      const formulasChanged = this.hasFormulaChanges(state);
+      const fullCalculationRequired = state.fullCalcOnLoadRequired || staleFormulaCells.size > 0 || formulasChanged;
+
+      if (fullCalculationRequired) {
         const currentWorkbook = changed.get(this.index.parts.workbookName) ?? this.index.parts.workbookBytes;
         const workbook = this.index.writeFullCalcOnLoad(currentWorkbook);
 
@@ -86,7 +95,7 @@ export class OoxmlSpreadsheetPackageSaver {
           return { ok: false, blocked: [{ edit, reason: error instanceof Error ? error.message : 'Unable to safely write the chart package' }] };
         }
       }
-      if (this.hasDeletedSheet(currentIds) || this.hasFormulaChanges(state) || state.fullCalcOnLoadRequired) this.removeCalcChain(changed, removed);
+      if (this.hasDeletedSheet(currentIds) || formulasChanged || fullCalculationRequired) this.removeCalcChain(changed, removed);
       if (!changed.size && !removed.size) return { ok: true, bytes: new Uint8Array(this.originalBytes), unchanged: true };
 
       return { ok: true, bytes: this.zip.write(changed, removed), unchanged: false };
@@ -99,6 +108,32 @@ export class OoxmlSpreadsheetPackageSaver {
 
   private hasDeletedSheet(currentIds: ReadonlySet<string>): boolean {
     return this.baseState.sheets.some(sheet => !currentIds.has(sheet.info.id));
+  }
+
+  private formulaRefsBySheet(
+    state:OoxmlDocumentState,
+    formulaCells:ReadonlySet<string>,
+  ):ReadonlyMap<string, ReadonlySet<string>> {
+    const sheets = new Map<string, OoxmlSheetState>(state.sheets.map(sheet => [sheet.info.id, sheet] as const));
+    const refs = new Map<string, Set<string>>();
+
+    for (const identity of formulaCells) {
+      const [sheetId, rowText, columnText] = identity.split(':');
+      const sheet = sheets.get(sheetId ?? '');
+      const row = Number(rowText);
+      const col = Number(columnText);
+
+      if (!sheet || !Number.isInteger(row) || !Number.isInteger(col)) continue;
+      let sheetRefs = refs.get(sheetId ?? '');
+
+      if (!sheetRefs) {
+        sheetRefs = new Set<string>();
+        refs.set(sheetId ?? '', sheetRefs);
+      }
+      sheetRefs.add(sheet.part.ref({ row, col }));
+    }
+
+    return refs;
   }
 
   private hasFormulaChanges(state: OoxmlDocumentState): boolean {
