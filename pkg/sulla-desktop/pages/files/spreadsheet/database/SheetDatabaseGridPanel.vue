@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <section class="database-grid-panel" aria-label="Typed spreadsheet grid">
+  <section ref="panelRoot" class="database-grid-panel" tabindex="-1" aria-label="Typed spreadsheet grid">
     <header class="database-grid-toolbar">
       <div class="database-grid-heading">
         <span class="database-live-dot" />
@@ -140,7 +140,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 
 import SheetDatabaseCellEditor from './SheetDatabaseCellEditor.vue';
 import SheetDatabaseCellView from './SheetDatabaseCellView.vue';
@@ -196,6 +196,7 @@ const statusOptionsDraft = ref<SheetDbStatusOption[]>([]);
 const configColumn = ref<SheetDbColumn | undefined>();
 const configType = ref<SheetDbColumnType>('text');
 const activeEdit = ref<{ rowId:string; columnId:string } | undefined>();
+const panelRoot = ref<HTMLElement>();
 const openedSheetId = ref('');
 const openedRowId = ref('');
 
@@ -226,8 +227,13 @@ const dialogValid = computed(() => {
 function typeIcon(type:SheetDbColumnType):string { return columnTypes.find(item => item.type === type)?.icon ?? 'T'; }
 function isEditing(rowId:string, columnId:string):boolean { return activeEdit.value?.rowId === rowId && activeEdit.value.columnId === columnId; }
 function editCell(rowId:string, columnId:string):void { activeEdit.value = { rowId, columnId }; }
-function saveCell(rowId:string, column:SheetDbColumn, value:SheetDbCellValue):void { if (ui.value.updateCell(rowId, column, value)) activeEdit.value = undefined; }
-function cancelCell():void { activeEdit.value = undefined; }
+function saveCell(rowId:string, column:SheetDbColumn, value:SheetDbCellValue):void { if (ui.value.updateCell(rowId, column, value)) closeEditor(); }
+function cancelCell():void { closeEditor(); }
+function closeEditor():void {
+  activeEdit.value = undefined;
+  // Keep keyboard focus on the typed grid so Cmd+Z reaches the typed-cell history instead of Univer's hidden editor.
+  void nextTick(() => panelRoot.value?.focus({ preventScroll:true }));
+}
 function openRow(sheetId:string, rowId:string):void {
   if (!sheetId || !rowId || !props.database.getRow(sheetId, rowId)) return;
   openedSheetId.value = sheetId;
@@ -306,7 +312,7 @@ function closeDialog():void { showAddColumn.value = false; configColumn.value = 
 .database-table th,.database-table td{position:relative;min-width:150px;max-width:280px;border-right:1px solid var(--border-default);border-bottom:1px solid var(--border-default);padding:8px 10px;text-align:left;vertical-align:middle}
 .database-table th{position:sticky;z-index:2;top:0;background:var(--bg-surface-hover);font-weight:600}.database-table th:first-child,.database-table td:first-child{position:sticky;z-index:1;left:0;min-width:48px;max-width:48px;background:var(--bg-surface)}.database-table th:first-child{z-index:3;background:var(--bg-surface-hover)}
 .database-expand-head,.database-expand-cell{width:48px}.database-expand-cell{display:flex;align-items:center;gap:5px;color:var(--text-secondary);font-size:10px}.database-expand-cell button{padding:2px 5px}.database-column-heading{position:relative;display:flex;align-items:center;gap:7px;min-width:125px}.database-column-icon{display:inline-grid;width:19px;height:19px;flex:0 0 auto;place-items:center;border-radius:5px;color:var(--text-secondary);background:var(--bg-surface);font-size:10px}.database-column-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.database-column-heading>button{margin-left:auto;padding:1px 5px;color:var(--text-secondary)}.database-add-head,.database-add-cell{min-width:42px!important;width:42px}.database-column-menu{position:absolute;z-index:10;top:calc(100% + 7px);left:0;display:flex;width:224px;max-height:360px;flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:9px;padding:5px;background:var(--bg-surface);box-shadow:var(--shadow-md,0 8px 28px rgb(15 23 42 / 16%))}.database-column-menu button{border:0;border-radius:5px;padding:7px 8px;color:var(--text-primary);background:transparent;text-align:left;font-size:12px;cursor:pointer}.database-column-menu button:hover{background:var(--bg-surface-hover)}.database-menu-label{padding:6px 8px;color:var(--text-secondary);font-size:10px;text-transform:uppercase;letter-spacing:.08em}.database-column-menu .database-danger{margin-top:4px;border-top:1px solid var(--border-default);color:var(--status-error)}
-.database-cell{padding:5px 8px!important}.database-cell-hit-area{display:block;width:100%;min-height:28px;border:0;border-radius:5px;padding:4px 5px;color:inherit;background:transparent;text-align:left;cursor:text}.database-cell-hit-area:hover{background:var(--bg-surface-hover)}.database-cell-editing{min-width:190px!important;background:var(--bg-surface-hover)}.database-empty-row td{text-align:center;color:var(--text-secondary);padding:25px}
+.database-grid-panel:focus{outline:none}.database-cell{padding:5px 8px!important}.database-cell-hit-area{display:block;width:100%;min-height:28px;border:0;border-radius:5px;padding:4px 5px;color:inherit;background:transparent;text-align:left;cursor:text}.database-cell-hit-area:hover{background:var(--bg-surface-hover)}.database-cell-editing{min-width:190px!important;background:var(--bg-surface-hover)}.database-empty-row td{text-align:center;color:var(--text-secondary);padding:25px}
 .database-dialog-backdrop{position:absolute;z-index:20;inset:0;display:grid;place-items:center;padding:18px;background:rgb(18 25 36 / 28%);backdrop-filter:blur(4px)}.database-column-dialog{display:flex;width:min(560px,100%);max-height:min(760px,calc(100% - 20px));flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:14px;padding:18px;background:var(--bg-surface);box-shadow:var(--shadow-lg,0 24px 70px rgb(15 23 42 / 25%))}.database-dialog-header{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px}.database-dialog-header h2{margin:5px 0 0;font-size:20px;font-weight:600}.database-dialog-header>button{border:1px solid var(--border-default);border-radius:8px;padding:4px 10px;color:var(--text-secondary);background:var(--bg-surface);font-size:22px;cursor:pointer}.database-eyebrow{color:var(--text-secondary);font-size:10px;font-weight:700;letter-spacing:.13em}.database-form-field{display:flex;flex-direction:column;gap:6px;margin:10px 0;color:var(--text-secondary);font-size:12px}.database-form-field input,.database-form-field select,.database-status-option-editor input:not([type=color]){min-width:0;border:1px solid var(--border-default);border-radius:7px;padding:8px;color:var(--text-primary);background:var(--bg-surface);font:inherit}.database-form-field small{color:var(--text-secondary)}.database-check-line{display:flex;align-items:center;gap:7px;margin-top:6px}.database-type-picker{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin:8px 0}.database-type-picker button{display:flex;align-items:center;gap:10px;border:1px solid transparent;border-radius:8px;padding:9px;color:var(--text-primary);background:transparent;text-align:left;cursor:pointer}.database-type-picker button:hover,.database-type-picker button.selected{border-color:var(--border-focus);background:var(--bg-surface-hover)}.database-type-picker button>span{display:grid;width:26px;height:26px;place-items:center;border:1px solid var(--border-default);border-radius:7px;background:var(--bg-surface)}.database-type-picker b{font-size:12px;font-weight:500}.database-config-box{margin-top:10px;border:1px solid var(--border-default);border-radius:9px;padding:11px}.database-config-box h3{margin:0 0 9px;font-size:13px}.database-status-option-editor{display:flex;align-items:center;gap:8px;margin:6px 0}.database-status-option-editor input:not([type=color]){flex:1}.database-status-option-editor input[type=color]{width:30px;height:30px;border:0;background:transparent}.database-status-option-editor button,.database-add-option{border:0;border-radius:6px;padding:6px;color:var(--text-secondary);background:var(--bg-surface-hover);cursor:pointer}.database-add-option{margin-top:6px}.database-dialog-footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px;border-top:1px solid var(--border-default);padding-top:12px}.database-dialog-footer button{border:1px solid var(--border-default);border-radius:7px;padding:7px 11px;color:var(--text-primary);background:var(--bg-surface);cursor:pointer}.database-dialog-footer .database-primary{border-color:var(--accent-primary);color:var(--text-on-accent,white);background:var(--accent-primary);font-weight:600}
 
 @media (max-width:650px){.database-grid-toolbar{align-items:flex-start;flex-direction:column;gap:8px;padding:9px 10px}.database-grid-actions{width:100%}.database-grid-actions button{flex:1}.database-table th,.database-table td{min-width:130px;padding:7px 8px}.database-table th:first-child,.database-table td:first-child{min-width:42px;max-width:42px}.database-dialog-backdrop{position:fixed;z-index:100;padding:10px;background:rgb(18 25 36 / 30%)}.database-column-dialog{max-height:calc(100% - 12px);padding:14px}.database-type-picker{grid-template-columns:1fr 1fr}}
