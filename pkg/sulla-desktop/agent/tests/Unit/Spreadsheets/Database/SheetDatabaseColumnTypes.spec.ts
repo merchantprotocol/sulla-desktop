@@ -107,8 +107,7 @@ describe.skipIf(!core.built)('Sheet database column types (C1)', () => {
       { op:'set-cell', sheetId:jobs, address:{ row:1, col:2 }, input:'=B2*5' },
       { op:'set-cell', sheetId:jobs, address:{ row:2, col:1 }, input:'199' },
       { op:'set-cell', sheetId:jobs, address:{ row:2, col:2 }, input:'=B3*5' },
-    ]);
-    workbook = workbook.editOutsideSulla([
+      // Seed the cached formula values in the same import batch as the formulas.
       { op:'set-cell-result', sheetId:jobs, address:{ row:1, col:2 }, value:{ kind:'number', value:25 } },
       { op:'set-cell-result', sheetId:jobs, address:{ row:2, col:2 }, value:{ kind:'number', value:995 } },
     ]);
