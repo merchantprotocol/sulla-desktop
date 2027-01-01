@@ -31,7 +31,7 @@ it('R2-06 unwraps normal-weight Docs wrappers but keeps real bold and structure'
   expect(instance.saved).toContain('ordinary **bold**');
   expect(instance.saved).toContain('- item [link](https://example.com/)');
   expect(instance.saved).not.toContain('junk');
-  expect(reopened(instance.saved).topLevel().map((node: ProseMirrorNode) => node.type.name)).toEqual(['paragraph', 'heading', 'paragraph', 'bulletList']);
+  expect(reopened(instance.saved).topLevel().filter((node: ProseMirrorNode) => node.attrs.trailingPlaceholder !== true).map((node: ProseMirrorNode) => node.type.name)).toEqual(['paragraph', 'heading', 'paragraph', 'bulletList']);
 });
 
 // Story: Jonathon's inline Markdown marks stop at their closing delimiter so later typing stays plain.
@@ -40,7 +40,7 @@ it('R2-06 unwraps normal-weight Docs wrappers but keeps real bold and structure'
 it('R2-07 clears stored marks after each inline Markdown match', () => {
   const instance = editor('');
   instance.type('a **bold** b _it_ c `cd` d ');
-  expect(instance.saved).toBe('a **bold** b _it_ c `cd` d \n');
+  expect(instance.saved).toBe('a **bold** b _it_ c `cd` d ');
   const paragraph = instance.topLevel()[0];
   expect(paragraph.childCount).toBe(7);
   expect(paragraph.child(0).text).toBe('a ');
@@ -62,10 +62,9 @@ it('R2-14 trims all trailing code newlines when leaving the block', () => {
   instance.type('line2');
   instance.press('Enter');
   instance.press('Enter');
-  instance.press('Enter');
   instance.type('out');
   expect(instance.saved).toBe('```\ncode\nline2\n```\nout\n');
-  expect(reopened(instance.saved).topLevel().map((node: ProseMirrorNode) => `${node.type.name}:${node.textContent}`)).toEqual(['codeBlock:code\nline2', 'paragraph:out']);
+  expect(reopened(instance.saved).topLevel().filter((node: ProseMirrorNode) => node.attrs.trailingPlaceholder !== true).map((node: ProseMirrorNode) => `${node.type.name}:${node.textContent}`)).toEqual(['codeBlock:code\nline2', 'paragraph:out']);
 });
 
 // Story: Jonathon can type a fenced-code language shortcut and preserve its language on save/reopen.

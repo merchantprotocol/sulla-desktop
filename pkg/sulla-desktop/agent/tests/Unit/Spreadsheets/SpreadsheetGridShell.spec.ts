@@ -7,6 +7,7 @@
  * codecs and save scheduler. Only the Desktop Files IPC port is in memory.
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { ref } from 'vue';
 
 import { GridPortHolder, JsdomGridEnvironment, SpreadsheetGridHarness } from '../../Support/Spreadsheets/SpreadsheetGridHarness';
 
@@ -19,7 +20,11 @@ vi.mock('../../../../pages/files/spreadsheet/io/DesktopSpreadsheetFileIoPort', (
     watch(...args: unknown[]) { return (holder.port as { watch: (...a: unknown[]) => unknown }).watch(...args); }
   },
 }));
-vi.mock('@pkg/composables/useBrowserTabs', () => ({ registerBrowserTabCloseGuard: () => () => undefined }));
+vi.mock('@pkg/composables/useBrowserTabs', () => ({
+  openWorkspaceTab: vi.fn(),
+  registerBrowserTabCloseGuard: () => () => undefined,
+}));
+vi.mock('@pkg/composables/useTheme', () => ({ useTheme: () => ({ isDark: ref(false) }) }));
 
 const ports = holder as unknown as GridPortHolder;
 let grid: SpreadsheetGridHarness | undefined;
