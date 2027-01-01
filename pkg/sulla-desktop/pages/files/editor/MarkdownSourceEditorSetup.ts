@@ -6,7 +6,8 @@
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
-import { EditorView, lineNumbers, type Extension } from '@codemirror/view';
+import { type Extension } from '@codemirror/state';
+import { EditorView, lineNumbers } from '@codemirror/view';
 
 /** CodeMirror extensions and syntax palette for Markdown's editable source view. */
 export class MarkdownSourceEditorSetup {

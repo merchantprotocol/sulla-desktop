@@ -14,7 +14,7 @@ export class RichMarkdownSchemaFactory {
   create():Schema{
     const nodes:Record<string,NodeSpec>={},marks:Record<string,MarkSpec>={};
     this.engineSchema.spec.nodes.forEach((name,spec)=>{
-      const adapted={...spec,parseDOM:spec.parseDOM??this.nodeParseRules(name),toDOM:spec.toDOM??(node=>this.nodeSpec(name,node))};
+      const adapted={...spec,parseDOM:spec.parseDOM??this.nodeParseRules(name),toDOM:spec.toDOM??(node=>this.nodeSpec(name,node))} as NodeSpec;
       nodes[name]=name==='frontMatter'?{...adapted,selectable:false}:adapted;
     });
     this.engineSchema.spec.marks.forEach((name,spec)=>{

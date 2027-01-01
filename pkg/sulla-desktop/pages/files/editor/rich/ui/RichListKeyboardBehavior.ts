@@ -30,7 +30,7 @@ export class RichListKeyboardBehavior {
     const itemType=this.itemType(state);
     if(!itemType)return false;
     if(this.isEmptyItem(item.node))return liftListItem(itemType)(state,dispatch,view);
-    const attrs={...item.node.attrs,sourceRange:null,checkboxRange:null};
+    const attrs:Record<string,unknown>={...item.node.attrs,sourceRange:null,checkboxRange:null};
     if(typeof item.node.attrs.checked==='boolean')attrs.checked=false;
     return splitListItem(itemType,attrs)(state,dispatch,view);
   }
