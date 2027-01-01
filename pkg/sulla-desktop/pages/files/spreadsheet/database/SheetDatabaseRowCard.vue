@@ -15,7 +15,7 @@
             <span v-if="rowIdentifier" class="database-row-identifier">{{ rowIdentifier }}</span>
             <template v-for="(column, index) in summaryColumns" :key="column.id">
               <span v-if="rowIdentifier || index > 0" class="database-summary-divider">·</span>
-              <span v-if="column.type === 'date'" class="database-summary-due">Due {{ row ? presenter.dateMeta(row.values[column.id], column) : '' }}</span>
+              <span v-if="column.type === 'date'" class="database-summary-date">{{ row ? presenter.dateMeta(row.values[column.id], column) : '' }}</span>
               <SheetDatabaseCellView v-else :column="displayColumns.get(column.id) ?? column" :value="row?.values[column.id]" @open-row="openRow" />
             </template>
           </div>
@@ -81,33 +81,15 @@
             <small v-if="filesError" class="database-attachments-error">{{ filesError }}</small>
           </section>
 
-          <section class="database-row-notes">
-            <h3>Notes</h3>
-            <div>{{ notesText || '—' }}</div>
-          </section>
-
-          <section v-if="secondaryLinkFields.length" class="database-row-secondary-links">
-            <div v-for="column in secondaryLinkFields" :key="column.id" class="database-row-field">
-              <span class="database-row-field-label"><span>{{ typeIcon(column.type) }}</span>{{ column.name }}</span>
-              <div class="database-row-field-value">
-                <SheetDatabaseCellView
-                  v-if="editingColumnId !== column.id && row?.values[column.id]?.type === 'link'"
-                  :column="displayColumns.get(column.id) ?? column"
-                  :value="row?.values[column.id]"
-                  @open-row="openRow"
-                />
-                <button v-else-if="editingColumnId !== column.id" type="button" class="database-row-value-button" @click="editingColumnId = column.id">
-                  <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row?.values[column.id]" @open-row="openRow" />
-                </button>
-                <SheetDatabaseCellEditor v-else :column="column" :value="row?.values[column.id]" :database="database" @commit="saveCell(column, $event)" @cancel="editingColumnId = ''" />
-              </div>
-            </div>
+          <section v-if="detailsColumn" class="database-row-details">
+            <h3>{{ detailsColumn.name }}</h3>
+            <div>{{ detailsText || '—' }}</div>
           </section>
 
           <section v-for="group in linkGroups" :key="`${group.sheetId}:${group.column.id}`" class="database-related-records">
             <header class="database-related-heading">
               <div><b>{{ group.sheetName }}</b><small>{{ group.rows.length }} linked · from {{ group.sheetName }} › {{ group.column.name }}</small></div>
-              <button type="button" class="database-related-add" @click="toggleLinkPicker(group)">＋ Link {{ group.sheetName === 'Jobs' ? 'a job' : 'a row' }}</button>
+              <button type="button" class="database-related-add" @click="toggleLinkPicker(group)">＋ Link a row</button>
             </header>
             <div v-if="openLinkGroupId === group.column.id" class="database-link-picker">
               <button v-for="candidate in linkCandidates(group)" :key="candidate.rowId" type="button" @click="linkRow(group, candidate)">
@@ -126,7 +108,7 @@
                   <template v-if="linkedRow.ownerColumn">{{ cellText(linkedRow.ownerValue, linkedRow.ownerColumn) }}</template>
                 </small>
               </span>
-              <span v-if="linkedRow.priceColumn" class="database-related-price">{{ cellText(linkedRow.priceValue, linkedRow.priceColumn) }}</span>
+              <span v-if="linkedRow.amountColumn" class="database-related-amount">{{ cellText(linkedRow.amountValue, linkedRow.amountColumn) }}</span>
             </button>
             <div v-if="group.rows.length === 0" class="database-related-empty">No linked {{ group.sheetName.toLowerCase() }} yet.</div>
           </section>
@@ -218,8 +200,6 @@ const row = computed(() => { void props.revision; return props.database.getRow(a
 const table = computed(() => { void props.revision; return props.database.schema().tables.find(candidate => candidate.sheetId === activeSheetId.value); });
 const columns = computed(() => columnPolicy.visible(table.value?.columns ?? []));
 const fields = computed(() => presenter.fieldColumns(columns.value));
-const secondaryLinkFields = computed(() => columns.value.filter(column => column.type === 'link'
-  && !column.options.linkBacklink && column.name.trim().toLowerCase() !== 'customer'));
 const displayColumns = computed(() => new Map(columns.value.map(column => [column.id, presenterCell.displayColumn(props.database, column)] as const)));
 const titleParts = computed(() => presenter.titleParts(row.value, columns.value));
 const rowTitle = computed(() => titleParts.value.title);
@@ -233,8 +213,8 @@ const activity = computed(() => {
   void props.revision;
   return activityPresenter.value.visibleEntries(props.database.activity(activeSheetId.value, activeRowId.value));
 });
-const notesColumn = computed(() => presenter.notesColumn(columns.value));
-const notesText = computed(() => presenter.notesText(row.value, notesColumn.value));
+const detailsColumn = computed(() => presenter.longTextColumn(columns.value));
+const detailsText = computed(() => presenter.longText(row.value, detailsColumn.value));
 const filesColumn = computed(() => columns.value.find(column => column.type === 'files'));
 const filesPaths = computed(() => {
   const value = filesColumn.value ? row.value?.values[filesColumn.value.id] : undefined;

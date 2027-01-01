@@ -34,8 +34,8 @@ export class SheetBoardRowsProvider {
     const columns = this.columnPolicy.visible(table?.columns ?? []);
     const statusColumn = columns.find(column => column.id === view.groupByColumnId && column.type === 'status')
       ?? columns.find(column => column.type === 'status');
-    const valueColumn = columns.find(column => column.type === 'currency' && /price|value|amount|total/i.test(column.name))
-      ?? columns.find(column => column.type === 'currency');
+    const valueColumn = columns.find(column => column.type === 'currency')
+      ?? columns.find(column => column.type === 'number');
     if (!statusColumn) return { statusColumn:undefined, valueColumn, lanes:[], unassigned:[] };
 
     const rows = database.listRows(sheetId, { viewId:view.id, filters:view.filters });

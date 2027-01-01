@@ -13,7 +13,7 @@
 .database-row-card-summary{display:flex;min-height:20px;flex-wrap:wrap;align-items:center;gap:6px;color:var(--text-secondary);font-size:12px}
 .database-row-identifier{font-family:var(--font-mono,ui-monospace,monospace);font-size:11px;color:var(--text-secondary)}
 .database-summary-divider{color:var(--text-muted)}
-.database-summary-due{color:var(--text-secondary)}
+.database-summary-date{color:var(--text-secondary)}
 .database-row-card-body{display:grid;min-height:0;flex:1;grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr);overflow:hidden}
 .database-row-card-body.is-docked{display:flex;flex-direction:column;overflow:hidden}
 .database-row-fields{min-width:0;overflow:auto;padding:14px 22px}
@@ -26,7 +26,7 @@
 .database-row-value-button:hover{background:var(--bg-surface-hover)}
 .database-row-field-value>small{display:block;margin-top:3px;color:var(--text-secondary);font-size:11px}
 .database-row-attachments{margin-top:14px}
-.database-row-attachments h3,.database-row-notes h3{display:flex;align-items:center;gap:7px;margin:0 0 8px;font-size:13px;font-weight:600}
+.database-row-attachments h3,.database-row-details h3{display:flex;align-items:center;gap:7px;margin:0 0 8px;font-size:13px;font-weight:600}
 .database-row-attachments h3>span{font-size:16px}
 .database-row-attachments h3 small{color:var(--text-secondary);font-size:11px;font-weight:400}
 .database-attachment-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}
@@ -46,8 +46,8 @@
 .database-attachment-add:disabled{cursor:wait;opacity:.55}
 .database-attachments-loading,.database-attachments-error{display:block;padding:2px 0;color:var(--text-secondary);font-size:10px}
 .database-attachments-error,.database-comment-error{color:var(--status-error)}
-.database-row-notes{margin-top:16px}
-.database-row-notes>div{border-radius:8px;padding:10px 11px;color:var(--text-primary);background:var(--bg-surface-hover);font-size:12px;line-height:1.5;white-space:pre-wrap}
+.database-row-details{margin-top:16px}
+.database-row-details>div{border-radius:8px;padding:10px 11px;color:var(--text-primary);background:var(--bg-surface-hover);font-size:12px;line-height:1.5;white-space:pre-wrap}
 .database-related-records{margin-top:16px}
 .database-related-heading{display:flex;align-items:center;gap:8px;margin:0 0 8px}
 .database-related-heading>div{min-width:0}
@@ -61,7 +61,7 @@
 .database-related-main b,.database-related-main small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .database-related-main b{font-size:11.5px;font-weight:550}
 .database-related-main small{margin-top:3px;color:var(--text-secondary);font-size:10px}
-.database-related-price{font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.database-related-amount{font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .database-related-empty{padding:10px 2px;color:var(--text-secondary);font-size:11px}
 .database-link-picker{display:grid;max-height:180px;overflow:auto;margin:3px 0 7px;border:1px solid var(--border-default);border-radius:8px;background:var(--bg-surface)}
 .database-link-picker button{display:flex;justify-content:space-between;gap:8px;border:0;border-bottom:1px solid var(--border-subtle);padding:8px 10px;color:var(--text-primary);background:transparent;text-align:left;cursor:pointer}
