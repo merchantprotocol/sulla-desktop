@@ -12,9 +12,9 @@
       </button>
       <div class="spreadsheet-editor-breadcrumbs">
         <strong class="spreadsheet-editor-file-name" :title="breadcrumbFileName">{{ breadcrumbFileName }}</strong>
-        <span class="spreadsheet-file-type-chip" title="This is a normal Excel workbook">
+        <span class="spreadsheet-file-type-chip" :title="`This is a normal ${fileDescription.kindLabel}`">
           <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3 1.75h6l4 4v8.5H3zM9 1.75v4h4M5.5 9h5M5.5 11.5h5" /></svg>
-          Excel file · {{ visibleSheets.length }} sheets
+          {{ fileDescription.kindLabel }} · {{ sheetCountLabel }}
         </span>
       </div>
       <span class="spreadsheet-header-spacer" />
@@ -301,11 +301,14 @@
           <SpreadsheetFileInfoPanel
             v-else-if="activeDock === 'info'"
             :file-name="breadcrumbFileName"
+            :file-kind="fileDescription.kindLabel"
+            :file-extension="fileDescription.extensionLabel"
             :version-label="fileVersionLabel"
             :sheet-names="visibleSheets.map(sheet => sheet.name)"
+            :sheet-count-label="sheetCountLabel"
             :preview="filePreview"
             @close="closeDock"
-            @open-excel="openInExcel"
+            @open-file="openInDefaultApp"
             @download-plain-copy="downloadPlainCopy"
           />
         </aside>
@@ -520,6 +523,8 @@ const fallbackName = computed(() => props.documentFile.path.split('/').at(-1) ||
 const breadcrumbPath = computed(() => props.documentFile.path.split('/').slice(0, -1).filter(Boolean).join(' / '));
 const parentFolderName = computed(() => breadcrumbPath.value.split('/').filter(Boolean).at(-1) ?? '');
 const breadcrumbFileName = computed(() => state.value.fileName || fallbackName.value);
+const fileDescription = computed(() => fileInfoPresenter.describeFile(breadcrumbFileName.value));
+const sheetCountLabel = computed(() => fileInfoPresenter.sheetCountLabel(visibleSheets.value.length));
 const actorName = computed(() => controller.sheetDatabaseActor.name || 'You');
 const actorInitial = computed(() => actorName.value.trim().charAt(0).toLocaleUpperCase('en-US') || 'Y');
 const databaseTableActive = computed(() => {
@@ -607,7 +612,7 @@ async function restorePreviousVersion():Promise<void> {
   }
 }
 
-async function openInExcel():Promise<void> {
+async function openInDefaultApp():Promise<void> {
   try {
     const open = filesDataSource.openFileWithDefaultApp ?? filesDataSource.openFile;
     await open.call(filesDataSource, props.documentFile.fileId, state.value.save.versionId || undefined);

@@ -49,7 +49,7 @@ export class SheetDatabaseCellPresenter {
     }
     const hints:Readonly<Record<string, string>> = {
       text:'Text · Names, notes, anything', number:'Number · Counts, hours, measurements',
-      person:'Person or agent · Someone from Crew, or Sulla', date:'Date · Due dates; shows on Calendar and Timeline',
+      person:'Person or agent · A person or agent from your workspace', date:'Date · Due dates; shows on Calendar and Timeline',
       rollup:'Rollup · Sum or count from linked rows', files:'Files · Photos and PDFs from your Files',
       checkbox:'Checkbox · Yes or no', url:'Web link · A URL', contact:'Phone or email · Tap to call or write',
     };

@@ -218,9 +218,9 @@ const emit = defineEmits<{
 }>();
 const columnTypes:readonly { type:SheetDbColumnType; label:string; hint:string }[] = [
   { type:'text', label:'Text', hint:'Names, notes, anything' }, { type:'number', label:'Number', hint:'Counts, hours, measurements' },
-  { type:'currency', label:'Currency', hint:'Prices and totals, in USD' }, { type:'status', label:'Status', hint:'Coloured options, like Quoted or Done' },
-  { type:'person', label:'Person or agent', hint:'Someone from Crew, or Sulla' }, { type:'date', label:'Date', hint:'Due dates; shows on Calendar and Timeline' },
-  { type:'link', label:'Link to another sheet', hint:'Point at a row in Customers or Crew' }, { type:'rollup', label:'Rollup', hint:'Sum or count from linked rows' },
+  { type:'currency', label:'Currency', hint:'Prices and totals, in USD' }, { type:'status', label:'Status', hint:'Colour-coded choices defined for this column' },
+  { type:'person', label:'Person or agent', hint:'A person or agent from your workspace' }, { type:'date', label:'Date', hint:'Due dates; shows on Calendar and Timeline' },
+  { type:'link', label:'Link to another sheet', hint:'Point at a row in another sheet' }, { type:'rollup', label:'Rollup', hint:'Sum or count from linked rows' },
   { type:'files', label:'Files', hint:'Photos and PDFs from your Files' }, { type:'checkbox', label:'Checkbox', hint:'Yes or no' },
   { type:'url', label:'Web link', hint:'A URL' }, { type:'contact', label:'Phone or email', hint:'Tap to call or write' },
 ];
@@ -229,7 +229,7 @@ const currencyCodes = ['USD', 'CAD', 'EUR', 'GBP', 'AUD', 'NZD', 'JPY'];
 const showAddColumn = ref(false);
 const menuColumnId = ref('');
 const newColumnName = ref('');
-const newColumnType = ref<SheetDbColumnType>('link');
+const newColumnType = ref<SheetDbColumnType>('text');
 const linkTargetSheetId = ref('');
 const allowMultiple = ref(true);
 const currency = ref('USD');
@@ -264,7 +264,7 @@ const rows = computed(() => ui.value.rows());
 const targetSheets = computed(() => props.sheets.filter(sheet => sheet.id !== props.sheetId && !sheet.readOnly && !sheet.name.startsWith('_sulla_')));
 const currentSheetName = computed(() => props.sheets.find(sheet => sheet.id === props.sheetId)?.name ?? 'this sheet');
 const selectedTargetName = computed(() => targetSheets.value.find(sheet => sheet.id === linkTargetSheetId.value)?.name ?? 'the selected sheet');
-const linkPrompt = computed(() => currentSheetName.value === 'Jobs' ? 'Link each job to a row in' : 'Link each row to a row in');
+const linkPrompt = 'Link each row to a row in';
 const linkColumns = computed(() => columns.value.filter(column => column.type === 'link'));
 const rollupTargetColumns = computed(() => {
   const link = linkColumns.value.find(column => column.id === rollupLinkColumnId.value);
@@ -317,8 +317,8 @@ function openAddColumnFromClick(event:Event):void {
 function openAddColumn(anchor:HTMLElement):void {
   configColumn.value = undefined;
   addColumnAnchor.value = anchor;
-  newColumnName.value = 'Site contact';
-  newColumnType.value = 'link';
+  newColumnName.value = '';
+  newColumnType.value = 'text';
   linkTargetSheetId.value = targetSheets.value[0]?.id ?? '';
   allowMultiple.value = true;
   showAddColumn.value = true;

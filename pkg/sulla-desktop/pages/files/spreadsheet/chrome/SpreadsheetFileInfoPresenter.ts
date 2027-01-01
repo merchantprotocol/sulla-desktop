@@ -10,8 +10,31 @@ export interface SpreadsheetFilePreview {
   rows:readonly (readonly string[])[];
 }
 
+export interface SpreadsheetFileDescription {
+  kindLabel:string;
+  extensionLabel:string;
+}
+
 /** Converts a real typed table into the small plain-workbook preview shown in File info. */
 export class SpreadsheetFileInfoPresenter {
+  describeFile(fileName:string):SpreadsheetFileDescription {
+    const name = fileName.trim().split(/[\\/]/).at(-1) ?? '';
+    const extension = name.includes('.') ? name.split('.').at(-1)?.toLocaleLowerCase('en-US') ?? '' : '';
+    const extensionLabel = extension ? extension.toLocaleUpperCase('en-US') : 'FILE';
+
+    if (extension === 'xlsx') return { kindLabel:'Excel workbook', extensionLabel };
+    if (extension === 'xlsm') return { kindLabel:'Excel macro-enabled workbook', extensionLabel };
+    if (extension === 'xls') return { kindLabel:'legacy Excel workbook', extensionLabel };
+    if (extension === 'csv') return { kindLabel:'CSV file', extensionLabel };
+    if (extension === 'ods') return { kindLabel:'OpenDocument spreadsheet', extensionLabel };
+    if (extension === 'xlsb') return { kindLabel:'Excel binary workbook', extensionLabel };
+    return { kindLabel:extension ? `${extensionLabel} spreadsheet file` : 'spreadsheet file', extensionLabel };
+  }
+
+  sheetCountLabel(count:number):string {
+    return `${count} ${count === 1 ? 'sheet' : 'sheets'}`;
+  }
+
   present(database:SheetDatabase | undefined, sheetId:string):SpreadsheetFilePreview {
     const table = database?.schema().tables.find(candidate => candidate.sheetId === sheetId);
     if (!database || !table) return { columns:[], rows:[] };
