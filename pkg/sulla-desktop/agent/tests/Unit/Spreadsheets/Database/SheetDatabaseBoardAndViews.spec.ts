@@ -3,10 +3,15 @@
 import { mount } from '@vue/test-utils';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { BrightlineJobsWorkbook } from '../../../Support/Spreadsheets/Database/BrightlineJobsWorkbook';
+import { SheetDatabaseLocator } from '../../../Support/Spreadsheets/Database/SheetDatabaseLocator';
 import { InMemorySheetDatabase, JOBS, LANES } from '../../../Support/Spreadsheets/Database/InMemorySheetDatabase';
 import { SheetViewsLocator } from '../../../Support/Spreadsheets/Database/SheetViewsLocator';
 
 import type { SheetDbActor, SheetDbOperation, SheetDbView } from '../../../../../shared/spreadsheet/database/SheetDatabaseContracts';
+
+// @ts-ignore -- import.meta.glob is provided by Vitest
+const core = new SheetDatabaseLocator(import.meta.glob('../../../../../shared/spreadsheet/database/**/!(*.spec|*.d|SheetDatabaseContracts).ts', { eager: true }));
 
 // @ts-ignore -- import.meta.glob is provided by Vitest
 const views = new SheetViewsLocator(import.meta.glob([
@@ -224,6 +229,40 @@ describe.skipIf(!views.built)('Saved views keep their own filters and sorts (C5)
 
     expect(source.schema().tables[0].columns.map(column => column.id)).toEqual(['col-job', 'col-status', 'col-crew']);
     expect(database.schema().tables[0].columns.map(column => column.id)).toContain('col-notes');
+  });
+});
+
+describe.skipIf(!views.built || !core.built)('Linked row navigation (C2)', () => {
+  // Story: Jonathon can open a linked record, then use “Open in <sheet> sheet” to return to that sheet and row.
+  // Asked: 2026-12-30 · Source: Feature Brief C (C2) and approved mockup linked-record navigation
+  // Catches: linked-record navigation changing only the docked card, or emitting the wrong sheet/row target.
+  it('emits the linked sheet and row when Open in sheet is chosen', async() => {
+    let workbook = BrightlineJobsWorkbook.typed(core);
+    const customer = workbook.addRow('Customers', { Customer: 'Rosa Delgado' }, PERSON);
+    const job = workbook.addRow('Jobs', { Job: 'Water heater replacement' }, PERSON);
+    workbook.applyOk([{
+      op: 'set-links', sheetId: workbook.sheetId('Jobs'), columnId: workbook.columnId('Jobs', 'Customer'), rowId: job, toRowIds: [customer],
+    }], PERSON);
+    workbook = workbook.reopen();
+
+    const jobs = workbook.sheetId('Jobs');
+    const customers = workbook.sheetId('Customers');
+    const wrapper = mount(views.component('SheetDatabaseRowCard', 'SheetDatabaseViewRowCard') as any, {
+      props: {
+        database: workbook.db, sheetId: jobs, rowId: job,
+        sheets: [{ id: jobs, name: 'Jobs' }, { id: customers, name: 'Customers' }],
+        actor: PERSON, revision: 0, applyOperations: () => true,
+      },
+    });
+
+    await wrapper.find('.database-link-chip').trigger('click');
+    const open = wrapper.find('.database-row-card-footer button');
+    expect(open.exists()).toBe(true);
+    expect(open.text()).toContain('Open in Customers sheet');
+    await open.trigger('click');
+
+    expect(wrapper.emitted('open-sheet')).toEqual([[customers, customer]]);
+    expect(wrapper.emitted('close')).toHaveLength(1);
   });
 });
 
