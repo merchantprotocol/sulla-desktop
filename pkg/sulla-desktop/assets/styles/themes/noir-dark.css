@@ -61,6 +61,7 @@
   --bg-header: rgba(1, 3, 10, 0.85);
   --bg-input: #01030a;           /* Level 0 — recessed inputs, inset feel */
   --bg-overlay: rgba(0, 0, 0, 0.7);
+  --bg-editor-canvas: #0f172a;   /* Slate canvas shared by Files editor chrome and sidebar. */
 
   /* Text — design guide gray ramp hierarchy */
   --text-primary: #f3f5f8;       /* Level 900 — headings, key values */
