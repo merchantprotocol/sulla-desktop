@@ -1055,7 +1055,11 @@ function onGridWheel(event:WheelEvent):void {
   position:absolute;
   /* Univer sets an inline z-index of 8 on its canvas layer; the typed table must paint and take clicks above it, below the Univer header (20) and menus (30+). */
   z-index:12;
-  inset:0;
+  /* Univer's formula bar occupies the top 28px of the grid frame; keep typed-table controls below it. */
+  top:28px;
+  right:0;
+  bottom:0;
+  left:0;
   overflow:hidden;
   background:var(--bg-surface);
 }
