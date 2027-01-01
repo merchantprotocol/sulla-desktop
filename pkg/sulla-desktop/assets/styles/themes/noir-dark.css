@@ -428,7 +428,14 @@
 .theme-noir-dark .document-editor-shell > .editor-bar,
 .theme-noir-dark .document-editor-shell > .editor-toolbar-host,
 .theme-noir-dark .document-editor-shell > .editor-toolbar-host .rich-toolbar-scroll {
-  background-color: var(--bg-editor-canvas, #0f172a);
+  /* !important + higher specificity beats the global `.theme-noir-dark header` rule below; .editor-bar is a <header>. */
+  background-color: var(--bg-editor-canvas, #0f172a) !important;
+}
+
+/* The link editor's inputs sit on the slate card, so keep them transparent instead of the near-black input surface. */
+.theme-noir-dark .rich-link-popover .rich-link-field,
+.theme-noir-dark .rich-link-popover .rich-link-label input {
+  background-color: transparent;
 }
 
 .theme-noir-dark ::selection {
