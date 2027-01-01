@@ -16,7 +16,7 @@
       </button>
     </header>
 
-    <div class="spreadsheet-format-toolbar" role="toolbar" aria-label="Cell formatting and sheet layout">
+    <div v-if="!databaseTableActive" class="spreadsheet-format-toolbar" role="toolbar" aria-label="Cell formatting and sheet layout">
       <button type="button" @click="applyStyle({ bold: true })">Bold</button>
       <button type="button" @click="applyStyle({ bold: false })">Clear bold</button>
       <button type="button" @click="applyStyle({ italic: true })">Italic</button>
@@ -70,6 +70,7 @@
     </div>
 
     <SpreadsheetSortFilterToolbar
+      v-if="!databaseTableActive"
       :state="state.sortFilter"
       :disabled="state.loading || !activeSheet || activeSheetReadOnly"
       @sort="runSort"
@@ -77,7 +78,7 @@
       @refresh="controller.refreshSortFilter()"
     />
 
-    <div class="spreadsheet-structure-toolbar" role="toolbar" aria-label="Insert or remove spreadsheet rows and columns">
+    <div v-if="!databaseTableActive" class="spreadsheet-structure-toolbar" role="toolbar" aria-label="Insert or remove spreadsheet rows and columns">
       <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.insertRows()">Insert row above</button>
       <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.deleteRows()">Delete selected row(s)</button>
       <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.insertColumns()">Insert column left</button>
@@ -90,14 +91,14 @@
     <section v-if="state.remoteUpdate" class="spreadsheet-remote-update" role="status">
       <div class="spreadsheet-remote-update-copy">
         <b>Sulla updated this file</b>
-        <span v-if="state.remoteUpdate.hasLocalEdits"> while you had it open. Your unsaved edits are still here.</span>
+        <span v-if="state.remoteUpdate.hasLocalEdits"> while you had it open. Your unsaved edits are still here; choose Keep mine to save them over that version, or Use Sulla’s version to discard them.</span>
         <span v-else-if="state.remoteUpdate.refreshed"> while you had it open. The grid now shows the latest workbook.</span>
         <span v-else> while you had it open. The latest version could not be loaded; the current grid is unchanged.</span>
       </div>
       <div class="spreadsheet-remote-update-actions">
-        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" @click="keepMine">Keep mine</button>
-        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" class="primary" @click="reloadRemote">Use Sulla’s version</button>
-        <button v-else-if="!state.remoteUpdate.refreshed" type="button" class="primary" @click="reloadRemote">Retry refresh</button>
+        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" :disabled="state.remoteUpdateResolving" @click="keepMine">Keep mine</button>
+        <button v-if="state.remoteUpdate.hasLocalEdits" type="button" class="primary" :disabled="state.remoteUpdateResolving" @click="reloadRemote">Use Sulla’s version</button>
+        <button v-else-if="!state.remoteUpdate.refreshed" type="button" class="primary" :disabled="state.remoteUpdateResolving" @click="reloadRemote">Retry refresh</button>
         <button v-else type="button" @click="controller.dismissRemoteUpdate()">Dismiss</button>
       </div>
     </section>
@@ -127,9 +128,35 @@
       </div>
     </nav>
 
-    <div class="spreadsheet-grid-frame" @wheel.capture="onGridWheel">
+    <div v-if="state.databaseAvailable && !databaseTableActive" class="spreadsheet-database-upgrade" role="status">
+      <span>Turn this sheet into a typed database to add status, people, dates and linked records.</span>
+      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="useColumnTypes">Use column types</button>
+    </div>
+
+    <SheetDatabaseViewBar
+      v-if="databaseTableActive && controller.sheetDatabase"
+      :database="controller.sheetDatabase!"
+      :sheet-id="state.activeSheetId"
+      :revision="state.databaseRevision"
+      :active-view-id="activeDatabaseViewId"
+      :apply-operations="controller.applyDatabaseOperations.bind(controller)"
+      @select="selectDatabaseView"
+    />
+    <SheetDbConnectedPageView
+      v-if="databaseTableActive && controller.sheetDatabase && props.documentFile.collectionId"
+      :data-source="filesDataSource"
+      :database="controller.sheetDatabase"
+      :sheet-id="state.activeSheetId"
+      :revision="state.databaseRevision"
+      :collection-id="props.documentFile.collectionId"
+      :committed-revision="committedRevision"
+      @grant-updated="savePageGrant"
+    />
+
+    <div class="spreadsheet-grid-frame" :class="{ 'spreadsheet-database-mode':databaseTableActive }" @wheel.capture="onGridWheel">
       <div ref="gridRoot" class="spreadsheet-grid" />
       <SpreadsheetFilterHeaderOverlay
+        v-if="!databaseTableActive"
         :key="state.activeSheetId"
         :enabled="state.sortFilter.enabled"
         :columns="state.sortFilter.columns"
@@ -141,9 +168,9 @@
         @apply="applyFilterSelection"
         @clear="clearFilterSelection"
       />
-      <div v-if="toastMessage" class="spreadsheet-sort-toast" role="status" aria-live="polite">{{ toastMessage }}</div>
-      <SpreadsheetChartOverlay :charts="state.charts" :active-sheet-id="state.activeSheetId" />
-      <section v-if="chartPanelOpen" class="spreadsheet-chart-panel" aria-label="Create a chart">
+      <div v-if="toastMessage && !databaseTableActive" class="spreadsheet-sort-toast" role="status" aria-live="polite">{{ toastMessage }}</div>
+      <SpreadsheetChartOverlay v-if="!databaseTableActive" :charts="state.charts" :active-sheet-id="state.activeSheetId" />
+      <section v-if="chartPanelOpen && !databaseTableActive" class="spreadsheet-chart-panel" aria-label="Create a chart">
         <header class="spreadsheet-chart-panel-header">
           <h2>Chart</h2>
           <button type="button" aria-label="Close chart panel" @click="chartPanelOpen = false">×</button>
@@ -172,8 +199,52 @@
           <button type="button" class="spreadsheet-chart-insert" @click="insertChart">Insert chart</button>
         </div>
       </section>
+      <div v-if="databaseTableActive && controller.sheetDatabase" class="spreadsheet-database-overlay">
+        <SheetDatabaseGridPanel
+          v-if="!activeDatabaseView || activeDatabaseView.kind === 'grid'"
+          :database="databaseForGridView!"
+          :sheet-id="state.activeSheetId"
+          :sheets="state.sheets"
+          :actor="controller.sheetDatabaseActor"
+          :revision="state.databaseRevision"
+          :apply-operations="controller.applyDatabaseOperations.bind(controller)"
+          @cell-edit="edit => controller.recordDatabaseCellEdit(edit)"
+        />
+        <component
+          :is="activeDatabaseViewComponent"
+          v-else-if="activeDatabaseView && activeDatabaseViewComponent"
+          :database="controller.sheetDatabase!"
+          :sheet-id="state.activeSheetId"
+          :view="activeDatabaseView"
+          :actor="controller.sheetDatabaseActor"
+          :revision="state.databaseRevision"
+          :apply-operations="controller.applyDatabaseOperations.bind(controller)"
+          @open-row="openDatabaseRow"
+        />
+        <div v-else class="spreadsheet-database-view-unavailable" role="status">
+          This view type is not registered in this build yet.
+        </div>
+        <SheetDatabaseRowCard
+          v-if="openDatabaseRowId && controller.sheetDatabase"
+          :database="controller.sheetDatabase!"
+          :sheet-id="openDatabaseSheetId"
+          :row-id="openDatabaseRowId"
+          :sheets="state.sheets"
+          :actor="controller.sheetDatabaseActor"
+          :revision="state.databaseRevision"
+          :apply-operations="controller.applyDatabaseOperations.bind(controller)"
+          @close="closeDatabaseRow"
+        />
+      </div>
       <div v-if="state.loading" class="spreadsheet-loading" role="status">Opening spreadsheet…</div>
     </div>
+    <SheetDatabaseNameDialog
+      :open="sheetNameDialogOpen"
+      title="Rename sheet"
+      :initial-name="sheetNameDialogInitialName"
+      @cancel="cancelRenameSheet"
+      @confirm="confirmRenameSheet"
+    />
   </main>
 </template>
 
@@ -184,20 +255,36 @@ import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetC
 import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
 import { registerBrowserTabCloseGuard } from '@pkg/composables/useBrowserTabs';
 import { SpreadsheetEditorController } from './SpreadsheetEditorController';
+import { DesktopFilesDataSource } from '../DesktopFilesDataSource';
+import SheetDbConnectedPageView from '../sheet-pages/SheetDbConnectedPageView.vue';
+import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvider';
+import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
+import { WorkbookSheetDatabaseOpener } from '@pkg/shared/spreadsheet/database/WorkbookSheetDatabaseOpener';
+import SheetDatabaseGridPanel from './database/SheetDatabaseGridPanel.vue';
+import SheetDatabaseNameDialog from './database/SheetDatabaseNameDialog.vue';
+import SheetDatabaseViewBar from './views/SheetDatabaseViewBar.vue';
+import SheetDatabaseRowCard from './database/SheetDatabaseRowCard.vue';
+import SheetBoardView from './views/SheetBoardView.vue';
+import { SheetCalendarTimelineFormRegistrar } from './views/SheetCalendarTimelineFormRegistrar';
+import { SheetDatabaseViewDataSource } from './views/SheetDatabaseViewDataSource';
+import { SheetViewRegistry } from './views/SheetViewRegistry';
 import { SpreadsheetCodecRegistry } from './SpreadsheetCodecRegistry';
 import { DesktopSpreadsheetFileIoPort } from './io/DesktopSpreadsheetFileIoPort';
 import { SpreadsheetFileGateway } from './io/SpreadsheetFileGateway';
 import { SpreadsheetSaveSchedulerFactory } from './io/SpreadsheetSaveSchedulerFactory';
 import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFactory';
+import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import SpreadsheetChartOverlay from './SpreadsheetChartOverlay.vue';
 import SpreadsheetFilterHeaderOverlay from './SpreadsheetFilterHeaderOverlay.vue';
 import SpreadsheetSortFilterToolbar from './SpreadsheetSortFilterToolbar.vue';
+import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 
 import type { SpreadsheetEditorSnapshot } from './SpreadsheetEditorController';
 import type { SpreadsheetSortDirection } from './SpreadsheetSortFilterController';
 import type { BrowserTab } from '@pkg/composables/useBrowserTabs';
 import type { SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
+import type { SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 const props = defineProps<{ tabId:string; documentFile:NonNullable<BrowserTab['documentFile']> }>();
 const gridRoot = ref<HTMLElement | null>(null);
@@ -217,6 +304,7 @@ const headerScrollLeft = ref(0);
 const gridWidth = ref(0);
 const gridHeaderTop = ref(0);
 const toastMessage = ref('');
+const committedRevision = ref(0);
 const chartTypes = [
   { value:'bar', label:'Bar' },
   { value:'line', label:'Line' },
@@ -233,10 +321,32 @@ const state = ref<SpreadsheetEditorSnapshot>({
   error:'',
   notice:'',
   remoteUpdate:null,
+  remoteUpdateResolving:false,
+  databaseAvailable:false,
+  databaseRevision:0,
 });
 let unregisterCloseGuard:(() => void) | undefined;
 let resizeObserver:ResizeObserver | undefined;
 let toastTimer:number | undefined;
+const databaseProvider = new SheetDatabaseProvider(new WorkbookSheetDatabaseOpener());
+const filesDataSource = new DesktopFilesDataSource();
+const databaseActorProvider = new SheetDatabaseActorProvider(async () => {
+  try {
+    const [account, savedName] = await Promise.all([
+      ipcRenderer.invoke('sulla-cloud:get-status'),
+      SullaSettingsModel.get('primaryUserName', 'You'),
+    ]);
+    const configuredName = typeof savedName === 'string' ? savedName.trim() : '';
+    return {
+      kind:'person',
+      id:account.signedIn && account.userId ? account.userId : 'local-person',
+      name:account.signedIn && account.name.trim() ? account.name.trim() : configuredName || 'You',
+    };
+  }
+  catch {
+    return { kind:'person', id:'local-person', name:'You' };
+  }
+});
 const controller = new SpreadsheetEditorController(
   props.documentFile,
   new SpreadsheetFileGateway(new DesktopSpreadsheetFileIoPort()),
@@ -244,8 +354,30 @@ const controller = new SpreadsheetEditorController(
   new SpreadsheetUniverSessionFactory(),
   new SpreadsheetSaveSchedulerFactory(),
   snapshot => { state.value = snapshot; },
+  databaseProvider,
+  databaseActorProvider,
 );
-const visibleSheets = computed(() => state.value.sheets.filter(sheet => !sheet.hidden));
+const databaseViewRegistry = new SheetViewRegistry();
+databaseViewRegistry.register('board', SheetBoardView);
+new SheetCalendarTimelineFormRegistrar().register(databaseViewRegistry);
+const activeDatabaseViewId = ref('');
+const activeDatabaseView = computed(() => {
+  void state.value.databaseRevision;
+  return controller.sheetDatabase?.schema().views.find(view => view.id === activeDatabaseViewId.value && view.sheetId === state.value.activeSheetId);
+});
+const activeDatabaseViewComponent = computed(() => activeDatabaseView.value ? databaseViewRegistry.resolve(activeDatabaseView.value.kind) : undefined);
+const databaseForGridView = computed(() => {
+  void state.value.databaseRevision;
+  const database = controller.sheetDatabase;
+  const view = activeDatabaseView.value?.kind === 'grid' ? activeDatabaseView.value : undefined;
+  return database ? new SheetDatabaseViewDataSource(database, view) : undefined;
+});
+const openDatabaseSheetId = ref('');
+const openDatabaseRowId = ref('');
+const sheetNameDialogOpen = ref(false);
+const sheetNameDialogInitialName = ref('');
+const sheetNameDialogTargetId = ref('');
+const visibleSheets = computed(() => state.value.sheets.filter(sheet => !sheet.hidden && !/^_sulla_/i.test(sheet.name.trim())));
 const activeSheet = computed(() => state.value.sheets.find(sheet => sheet.id === state.value.activeSheetId));
 const activeVisibleSheetIndex = computed(() => visibleSheets.value.findIndex(sheet => sheet.id === state.value.activeSheetId));
 const activeSheetReadOnly = computed(() => activeSheet.value?.readOnly ?? false);
@@ -253,6 +385,15 @@ const supportsSheetStructure = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.doc
 const supportsMerges = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFile.path));
 const mergeTooltip = computed(() => supportsMerges.value ? 'Merge or unmerge selected cells' : 'Merging needs an Excel file');
 const fallbackName = computed(() => props.documentFile.path.split('/').at(-1) || 'Spreadsheet');
+const databaseTableActive = computed(() => {
+  void state.value.databaseRevision;
+  return state.value.databaseAvailable && Boolean(controller.sheetDatabase?.isTable(state.value.activeSheetId));
+});
+
+function useColumnTypes():void {
+  if (!state.value.activeSheetId) return;
+  controller.applyDatabaseOperations([{ op:'make-table', sheetId:state.value.activeSheetId }]);
+}
 onMounted(() => {
   window.addEventListener('keydown', onKeydown, true);
   unregisterCloseGuard = registerBrowserTabCloseGuard(props.tabId, () => controller.saveNow());
@@ -260,7 +401,11 @@ onMounted(() => {
     gridWidth.value = gridRoot.value.clientWidth;
     resizeObserver = new ResizeObserver(() => { measureGridFrame(); });
     resizeObserver.observe(gridRoot.value);
-    void controller.open(gridRoot.value).then(() => { measureGridFrame(); });
+    void controller.open(gridRoot.value).then(() => {
+      measureGridFrame();
+      const firstVisibleSheet = visibleSheets.value[0];
+      if (firstVisibleSheet && firstVisibleSheet.id !== state.value.activeSheetId) controller.activateSheet(firstVisibleSheet.id);
+    });
   }
 });
 
@@ -314,7 +459,42 @@ function measureGridFrame():void {
 
 watch(() => state.value.activeSheetId, () => {
   headerScrollLeft.value = 0;
+  activeDatabaseViewId.value = '';
+  closeDatabaseRow();
 });
+
+watch(() => state.value.save.versionId, (versionId, previousVersionId) => {
+  if (versionId && versionId !== previousVersionId) committedRevision.value += 1;
+}, { immediate:true });
+
+watch(() => state.value.databaseRevision, () => {
+  const viewId = activeDatabaseViewId.value;
+  if (viewId && !controller.sheetDatabase?.schema().views.some(view => view.id === viewId && view.sheetId === state.value.activeSheetId)) {
+    activeDatabaseViewId.value = '';
+  }
+});
+
+function selectDatabaseView(viewId:string):void {
+  activeDatabaseViewId.value = viewId;
+  closeDatabaseRow();
+}
+
+function savePageGrant(grant:SheetDbPageGrant):void {
+  if (!controller.applyDatabaseOperations([{ op:'save-page-grant', grant }])) {
+    toastMessage.value = 'The page sharing update could not be saved to this workbook.';
+  }
+}
+
+function openDatabaseRow(sheetId:string, rowId:string):void {
+  if (!controller.sheetDatabase?.getRow(sheetId, rowId)) return;
+  openDatabaseSheetId.value = sheetId;
+  openDatabaseRowId.value = rowId;
+}
+
+function closeDatabaseRow():void {
+  openDatabaseSheetId.value = '';
+  openDatabaseRowId.value = '';
+}
 
 function activateSheet(sheetId:string):void {
   controller.activateSheet(sheetId);
@@ -324,9 +504,21 @@ function renameActiveSheet():void {
   const sheet = activeSheet.value;
 
   if (!sheet) return;
-  const name = window.prompt('Rename sheet', sheet.name);
+  sheetNameDialogTargetId.value = sheet.id;
+  sheetNameDialogInitialName.value = sheet.name;
+  sheetNameDialogOpen.value = true;
+}
 
-  if (name !== null) controller.renameSheet(sheet.id, name);
+function confirmRenameSheet(name:string):void {
+  const sheetId = sheetNameDialogTargetId.value;
+  sheetNameDialogOpen.value = false;
+  sheetNameDialogTargetId.value = '';
+  if (sheetId) controller.renameSheet(sheetId, name);
+}
+
+function cancelRenameSheet():void {
+  sheetNameDialogOpen.value = false;
+  sheetNameDialogTargetId.value = '';
 }
 
 function deleteActiveSheet():void {
@@ -351,12 +543,10 @@ function saveNow():void {
 }
 
 function keepMine():void {
-  if (!window.confirm('Save your version over Sulla’s update? Sulla’s version stays in this file’s history.')) return;
   void controller.keepMine();
 }
 
 function reloadRemote():void {
-  if (state.value.remoteUpdate?.hasLocalEdits && !window.confirm('Use Sulla’s version and discard your unsaved spreadsheet edits?')) return;
   void controller.reloadRemote();
 }
 
@@ -405,6 +595,7 @@ function onKeydown(event:KeyboardEvent):void {
   // While an actual cell/formula-bar edit is active, keep the text editor's native history.
   if (controller.hasUncommittedEdit()) return;
   if (key === 'z') {
+    if (isEditingTextOrDatabaseCell(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
     if (event.shiftKey) controller.redo();
@@ -412,10 +603,18 @@ function onKeydown(event:KeyboardEvent):void {
     return;
   }
   if (key === 'y' && event.ctrlKey) {
+    if (isEditingTextOrDatabaseCell(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
     controller.redo();
   }
+}
+
+function isEditingTextOrDatabaseCell(target:EventTarget | null):boolean {
+  if (!(target instanceof Element)) return false;
+  // Typed sheets draw the database overlay over Univer; focus parked in Univer's hidden editor there is not a text edit.
+  if (gridRoot.value?.contains(target) && controller.sheetDatabase?.isTable(state.value.activeSheetId)) return false;
+  return target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], .database-cell-editor') !== null;
 }
 
 function toggleFilter():void {
@@ -826,6 +1025,54 @@ function onGridWheel(event:WheelEvent):void {
   min-height: 280px;
 }
 
+.spreadsheet-database-upgrade {
+  display:flex;
+  flex:0 0 auto;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  border-bottom:1px solid var(--border-default);
+  padding:8px 12px;
+  color:var(--text-secondary);
+  background:var(--bg-surface-hover);
+  font-size:12px;
+}
+
+.spreadsheet-database-upgrade button {
+  flex:0 0 auto;
+  border:1px solid var(--accent-primary);
+  border-radius:7px;
+  padding:6px 10px;
+  color:var(--text-on-accent,#fff);
+  background:var(--accent-primary);
+  font-size:12px;
+  font-weight:600;
+}
+
+.spreadsheet-database-upgrade button:disabled { opacity:.6; }
+
+.spreadsheet-database-overlay {
+  position:absolute;
+  /* Univer sets an inline z-index of 8 on its canvas layer; the typed table must paint and take clicks above it, below the Univer header (20) and menus (30+). */
+  z-index:12;
+  /* Univer's formula bar occupies the top 28px of the grid frame; keep typed-table controls below it. */
+  top:28px;
+  right:0;
+  bottom:0;
+  left:0;
+  overflow:hidden;
+  background:var(--bg-surface);
+}
+
+.spreadsheet-database-view-unavailable {
+  display: grid;
+  height: 100%;
+  place-items: center;
+  padding: 20px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
 .spreadsheet-loading {
   position: absolute;
   inset: 0;
@@ -837,6 +1084,8 @@ function onGridWheel(event:WheelEvent):void {
 }
 
 @media (max-width: 560px) {
+  .spreadsheet-database-upgrade { align-items:flex-start; flex-direction:column; }
+  .spreadsheet-database-upgrade button { width:100%; }
   .spreadsheet-chart-panel {
     top: auto;
     right: 0;

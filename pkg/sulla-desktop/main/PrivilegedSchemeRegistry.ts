@@ -33,6 +33,15 @@ export class PrivilegedSchemeRegistry {
       }),
     }),
     Object.freeze({
+      scheme:     'sulla-sheet',
+      privileges: Object.freeze({
+        secure:          true,
+        standard:        true,
+        supportFetchAPI: true,
+        corsEnabled:     true,
+      }),
+    }),
+    Object.freeze({
       scheme:     'x-sulla-extension',
       privileges: Object.freeze({
         standard:            true,

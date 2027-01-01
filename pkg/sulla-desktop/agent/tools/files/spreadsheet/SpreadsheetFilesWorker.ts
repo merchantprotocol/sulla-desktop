@@ -6,7 +6,9 @@
 import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetCodec';
 import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
 import { SpreadsheetCodecRegistry } from '@pkg/pages/files/spreadsheet/SpreadsheetCodecRegistry';
+import { WorkbookSheetDatabaseOpener } from '@pkg/shared/spreadsheet/database/WorkbookSheetDatabaseOpener';
 import { FilesTool } from '../common';
+import { SheetDatabaseOpenerRegistry } from './database/SheetDatabaseOpenerRegistry';
 import { SpreadsheetA1RangeParser } from './SpreadsheetA1RangeParser';
 import { SpreadsheetAgentService, type SpreadsheetFilesPort } from './SpreadsheetAgentService';
 import { UniverSpreadsheetFormulaEvaluator } from './UniverSpreadsheetFormulaEvaluator';
@@ -29,12 +31,12 @@ export abstract class SpreadsheetFilesWorker extends FilesTool {
 
   protected spreadsheetService():SpreadsheetAgentService {
     const codecs = new SpreadsheetCodecRegistry([new CsvSpreadsheetCodec(), new OoxmlSpreadsheetCodec()]);
-    return new SpreadsheetAgentService(
-      this as unknown as SpreadsheetFilesPort,
-      codecs,
-      new SpreadsheetA1RangeParser(),
-      new UniverSpreadsheetFormulaEvaluator(),
-    );
+    return new SpreadsheetAgentService(this as unknown as SpreadsheetFilesPort, codecs, new SpreadsheetA1RangeParser(), new UniverSpreadsheetFormulaEvaluator(), this.sheetDatabaseOpenerRegistry());
+  }
+
+  /** Uses the same database core as the typed renderer grid. */
+  protected sheetDatabaseOpenerRegistry():SheetDatabaseOpenerRegistry {
+    return new SheetDatabaseOpenerRegistry(new WorkbookSheetDatabaseOpener());
   }
 
   protected result(value:unknown, success = true):ToolResponse {

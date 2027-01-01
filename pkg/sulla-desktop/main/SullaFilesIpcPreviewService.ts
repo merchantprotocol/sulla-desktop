@@ -92,7 +92,7 @@ export class SullaFilesIpcPreviewService {
 
   private buildPreviewCsp(token:string):string {
     const origin = `sulla-files-preview://${ token }`;
-    return `default-src 'none'; script-src 'unsafe-inline' ${ origin }; style-src 'unsafe-inline' ${ origin }; img-src ${ origin } data: blob:; font-src ${ origin } data:; connect-src ${ origin }; media-src ${ origin } blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors app: file:;`;
+    return `default-src 'none'; script-src 'unsafe-inline' ${ origin } sulla-sheet://sdk.js; style-src 'unsafe-inline' ${ origin }; img-src ${ origin } data: blob:; font-src ${ origin } data:; connect-src ${ origin }; media-src ${ origin } blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors app: file:;`;
   }
 
   private async serve(request:Request, injectNavigationBridge:boolean):Promise<Response> {

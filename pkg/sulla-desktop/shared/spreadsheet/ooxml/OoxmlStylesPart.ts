@@ -44,6 +44,12 @@ export class OoxmlStylesPart {
     this.numFormats = this.elements('numFmts');
   }
 
+  static createDefault(): OoxmlStylesPart {
+    const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="0"/><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
+
+    return new OoxmlStylesPart(new TextEncoder().encode(xml));
+  }
+
   get changed(): boolean {
     return this.fonts.length !== this.elements('fonts').length
       || this.fills.length !== this.elements('fills').length
@@ -503,6 +509,13 @@ export class OoxmlStylesPart {
 
     if (section) {
       const openTag = this.setAttribute(section.openTag, 'count', String(entries.length));
+
+      if (/\/\s*>$/.test(section.openTag)) {
+        const expandedOpenTag = openTag.replace(/\/\s*>$/, '>');
+        const containerName = this.elementName(name);
+
+        return `${ xml.slice(0, section.start) }${ expandedOpenTag }${ added.join('') }</${ containerName }>${ xml.slice(section.end) }`;
+      }
       const patches = [
         { start: section.start, end: section.openEnd, replacement: openTag },
         { start: section.closeStart, end: section.closeStart, replacement: added.join('') },

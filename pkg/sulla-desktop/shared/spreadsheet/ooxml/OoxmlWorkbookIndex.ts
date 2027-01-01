@@ -15,6 +15,7 @@ export interface OoxmlSheetInfo {
   relationshipId: string;
   partName: string;
   hidden: boolean;
+  visibility: 'visible' | 'hidden' | 'veryHidden';
   readOnly: boolean;
   originalTag: string;
   isNew: boolean;
@@ -98,9 +99,16 @@ export class OoxmlWorkbookIndex {
     const oldToNewIndex = this.sheetIndexMapping(sheets);
     const relationshipAttribute = this.relationshipAttributeName();
     const tags = sheets.map(sheet => {
-      if (sheet.isNew) return `<sheet name="${ StreamingXmlTokenizer.escapeAttribute(sheet.name) }" sheetId="${ StreamingXmlTokenizer.escapeAttribute(sheet.sheetId) }" ${ relationshipAttribute }="${ StreamingXmlTokenizer.escapeAttribute(sheet.relationshipId) }"/>`;
+      if (sheet.isNew) return `<sheet name="${ StreamingXmlTokenizer.escapeAttribute(sheet.name) }" sheetId="${ StreamingXmlTokenizer.escapeAttribute(sheet.sheetId) }" ${ relationshipAttribute }="${ StreamingXmlTokenizer.escapeAttribute(sheet.relationshipId) }"${ sheet.visibility === 'visible' ? '' : ` state="${ sheet.visibility }"` }/>`;
 
-      return this.setAttribute(sheet.originalTag, 'name', sheet.name);
+      let tag = this.setAttribute(sheet.originalTag, 'name', sheet.name);
+      const originalState = /\sstate\s*=\s*(["'])(.*?)\1/.exec(sheet.originalTag)?.[2] ?? 'visible';
+
+      if (originalState !== sheet.visibility) {
+        tag = sheet.visibility === 'visible' ? this.removeAttribute(tag, 'state') : this.setAttribute(tag, 'state', sheet.visibility);
+      }
+
+      return tag;
     });
     const patches = [
       { start: container.openEnd, end: container.closeStart, replacement: tags.join('') },
@@ -161,12 +169,19 @@ export class OoxmlWorkbookIndex {
     this.sheetPositionPatches(oldToNewIndex, sheets.length);
   }
 
-  writeRelationships(sheets: readonly OoxmlSheetInfo[]): Uint8Array {
+  writeRelationships(sheets: readonly OoxmlSheetInfo[], includeStyles = false): Uint8Array {
     const oldIds = new Set(this.initialSheets.map(sheet => sheet.relationshipId));
     const retainedIds = new Set(sheets.map(sheet => sheet.relationshipId));
     const removedIds = new Set([...oldIds].filter(id => !retainedIds.has(id)));
-    const additions = sheets.filter(sheet => sheet.isNew).map(sheet =>
+    let additions = sheets.filter(sheet => sheet.isNew).map(sheet =>
       `<Relationship Id="${ StreamingXmlTokenizer.escapeAttribute(sheet.relationshipId) }" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${ StreamingXmlTokenizer.escapeAttribute(sheet.partName.slice('xl/'.length)) }"/>`).join('');
+    if (includeStyles && !this.parts.stylesName) {
+      const used = new Set([...this.relationshipIds, ...sheets.map(sheet => sheet.relationshipId)]);
+      let number = 1;
+
+      while (used.has(`rId${ number }`)) number++;
+      additions += `<Relationship Id="rId${ number }" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`;
+    }
     const patches: Array<{ start: number; end: number; replacement: string }> = [];
     const tokenizer = new StreamingXmlTokenizer(this.parts.relationshipsXml);
     let token;
@@ -186,12 +201,15 @@ export class OoxmlWorkbookIndex {
     return this.encodeXml(xml, this.parts.relationshipsBytes);
   }
 
-  writeContentTypes(sheets: readonly OoxmlSheetInfo[]): Uint8Array {
+  writeContentTypes(sheets: readonly OoxmlSheetInfo[], includeStyles = false): Uint8Array {
     const oldParts = new Set(this.initialSheets.map(sheet => `/${ sheet.partName }`));
     const retainedParts = new Set(sheets.map(sheet => `/${ sheet.partName }`));
     const removedParts = new Set([...oldParts].filter(part => !retainedParts.has(part)));
-    const additions = sheets.filter(sheet => sheet.isNew).map(sheet =>
+    let additions = sheets.filter(sheet => sheet.isNew).map(sheet =>
       `<Override PartName="/${ StreamingXmlTokenizer.escapeAttribute(sheet.partName) }" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('');
+    if (includeStyles && !/PartName=["']\/xl\/styles\.xml["']/.test(this.parts.contentTypesXml)) {
+      additions += '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>';
+    }
     const patches: Array<{ start: number; end: number; replacement: string }> = [];
     const tokenizer = new StreamingXmlTokenizer(this.parts.contentTypesXml);
     let token;
@@ -405,6 +423,7 @@ export class OoxmlWorkbookIndex {
       output.push({
         id: sheetId, name, sheetId, relationshipId, partName,
         hidden: token.attributes.state === 'hidden' || token.attributes.state === 'veryHidden',
+        visibility: token.attributes.state === 'hidden' || token.attributes.state === 'veryHidden' ? token.attributes.state : 'visible',
         readOnly: relation.type.endsWith('/chartsheet'), originalTag: token.raw, isNew: false,
       });
     }
@@ -496,6 +515,10 @@ export class OoxmlWorkbookIndex {
     const close = /\s*\/?>$/.exec(tag)?.[0] ?? '>';
 
     return `${ tag.slice(0, -close.length) } ${ name }="${ escaped }"${ close }`;
+  }
+
+  private removeAttribute(tag: string, name: string): string {
+    return tag.replace(new RegExp(`\\s${ name }\\s*=\\s*(["']).*?\\1`), '');
   }
 
   private sheetIndexMapping(sheets: readonly OoxmlSheetInfo[]): Map<number, number> {

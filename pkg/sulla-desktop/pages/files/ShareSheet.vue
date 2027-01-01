@@ -8,7 +8,7 @@
   <div class="share-backdrop" @mousedown.self="emit('close')">
     <section class="share-sheet" role="dialog" aria-modal="true" :aria-label="`Share ${target.name}`">
       <header>
-        <div class="title"><span class="share-glyph">↗</span><div><h2>Share {{ target.name }}</h2><p>{{ target.folder ? 'Manage member and group access.' : 'Manage access and a public Sulla Cloud link for the file, not a specific version.' }}</p></div></div>
+        <div class="title"><span class="share-glyph">↗</span><div><h2>Share {{ target.name }}</h2><p>{{ target.folder ? 'Manage member and group access.' : sheetPage ? 'Manage access and the filtered public page copy.' : 'Manage access and a public Sulla Cloud link for the file, not a specific version.' }}</p></div></div>
         <button class="icon-button" type="button" aria-label="Close" @click="emit('close')">×</button>
       </header>
 
@@ -39,7 +39,19 @@
           </div>
         </section>
 
-        <section v-if="!target.folder" class="block public-block">
+        <section v-if="sheetPage" class="block">
+          <SheetDbPageSharePanel
+            :data-source="dataSource"
+            :database="sheetPage.database"
+            :grant="sheetPage.grant"
+            :collection-id="sheetPage.collectionId"
+            :page-title="sheetPage.pageTitle"
+            :committed-revision="sheetPage.committedRevision"
+            @grant-updated="emit('sheet-page-grant-updated', $event)"
+          />
+        </section>
+
+        <section v-if="!target.folder && !sheetPage" class="block public-block">
           <div class="public-heading"><div><b>Public link</b><span>Served through Sulla Cloud</span></div><label class="switch"><input v-model="publicEnabled" type="checkbox" aria-label="Enable public link" :disabled="busy || Boolean(link?.revokedAt)"><i /></label></div>
           <p v-if="!publicEnabled && !link" class="explain">Off. Nothing is public until you enable this.</p>
           <template v-else-if="link || publicEnabled">
@@ -74,12 +86,15 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 
 import type { FileShare, FilesDataSource, FolderShare, InheritedFileShare, ShareActivity, ShareLink, SharePrincipal, SharePrincipalType } from './types';
+import SheetDbPageSharePanel from './sheet-pages/share/SheetDbPageSharePanel.vue';
+import type { SheetDatabase, SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 const props = defineProps<{
   dataSource: FilesDataSource;
   target: { id: string; name: string; folder: boolean; path: string; collectionId: string; orgId?: string; ownerUserId?: string; assetKind?:'file' | 'capture' | 'artifact' };
+  sheetPage?: { database:SheetDatabase; grant:SheetDbPageGrant; collectionId:string; pageTitle:string; committedRevision:number };
 }>();
-const emit = defineEmits<{ close: []; updated: [link?:ShareLink] }>();
+const emit = defineEmits<{ close: []; updated: [link?:ShareLink]; 'sheet-page-grant-updated':[grant:SheetDbPageGrant] }>();
 
 type DisplayShare = (FileShare | FolderShare | InheritedFileShare) & { inherited?:boolean; owner?:boolean };
 

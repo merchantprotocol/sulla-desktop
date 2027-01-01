@@ -78,6 +78,8 @@ export interface SheetSummary {
   rowCount: number;
   colCount: number;
   hidden: boolean;
+  /** OOXML visibility state; `veryHidden` is not exposed by Excel's Unhide dialog. */
+  visibility?: 'visible' | 'hidden' | 'veryHidden';
   /** True for sheets Sulla shows read-only (for example pivot sheets: tab tagged "kept as is"). */
   readOnly: boolean;
   frozen?: { rows: number; cols: number };
@@ -101,6 +103,7 @@ export interface SpreadsheetWorkbookView {
 /** Every edit the grid or an agent can ask for. Codecs apply them as one transaction on save. */
 export type SpreadsheetEdit =
   | { op: 'set-cell'; sheetId: string; address: CellAddress; input: string /* what the user typed; '=' starts a formula */ }
+  | { op: 'set-cell-value'; sheetId: string; address: CellAddress; value: CellValue; numberFormat?: string }
   | { op: 'set-cell-result'; sheetId: string; address: CellAddress; value: CellValue /* engine-computed cache for a formula cell */; unevaluated?: boolean }
   | { op: 'insert-rows' | 'delete-rows'; sheetId: string; index: number; count: number }
   | { op: 'insert-cols' | 'delete-cols'; sheetId: string; index: number; count: number }
@@ -114,6 +117,10 @@ export type SpreadsheetEdit =
   | { op: 'set-col-width'; sheetId: string; col: number; width: number }
   | { op: 'merge' | 'unmerge'; sheetId: string; range: CellRange }
   | { op: 'set-freeze'; sheetId: string; rows: number; cols: number }
+  | { op: 'set-sheet-visibility'; sheetId: string; visibility: 'visible' | 'hidden' | 'veryHidden' }
+  /** @deprecated Use set-sheet-visibility. Kept while older Epic B callers migrate. */
+  | { op: 'set-sheet-state'; sheetId: string; state: 'visible' | 'hidden' | 'veryHidden' }
+  | { op: 'set-col-hidden'; sheetId: string; col: number; hidden: boolean }
   | { op: 'add-chart'; sheetId: string; chart: SpreadsheetChartSpec };
 
 export interface SpreadsheetStylePatch {

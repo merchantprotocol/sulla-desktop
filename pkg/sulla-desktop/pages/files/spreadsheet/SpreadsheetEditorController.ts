@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { SpreadsheetFileGateway, type SpreadsheetFileRef } from './io/SpreadsheetFileGateway';
+import { SpreadsheetFileGateway, type SpreadsheetFileRef, type SpreadsheetFileSaveResult } from './io/SpreadsheetFileGateway';
 import { SpreadsheetSaveScheduler, type SpreadsheetSaveSnapshot } from './io/SpreadsheetSaveScheduler';
 import { SpreadsheetSaveSchedulerFactory } from './io/SpreadsheetSaveSchedulerFactory';
 import { SpreadsheetCodecRegistry } from './SpreadsheetCodecRegistry';
@@ -15,8 +15,12 @@ import type {
   SpreadsheetSortDirection,
   SpreadsheetSortFilterSnapshot,
 } from './SpreadsheetSortFilterController';
+import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvider';
+import { SheetDatabaseCellEditHistory, type SheetDatabaseCellEdit } from './database/SheetDatabaseCellEditHistory';
+import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
 
 import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch, SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { SheetDatabase, SheetDbActor, SheetDbOperation } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import { SpreadsheetChartModelBuilder, type SpreadsheetChartType, type SpreadsheetChartViewModel } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
 import type { WorkspaceDocumentFile } from '@pkg/shared/workspaceTabRequest';
 
@@ -31,6 +35,9 @@ export interface SpreadsheetEditorSnapshot {
   error:string;
   notice:string;
   remoteUpdate:SpreadsheetRemoteUpdate | null;
+  remoteUpdateResolving:boolean;
+  databaseAvailable:boolean;
+  databaseRevision:number;
 }
 
 interface SpreadsheetDocumentEditHistoryEntry {
@@ -57,6 +64,9 @@ export class SpreadsheetEditorController {
   private saveSubscription:(() => void) | undefined;
   private grid:ReturnType<SpreadsheetUniverSessionFactory['create']> | undefined;
   private gridContainer:HTMLElement | undefined;
+  private database:SheetDatabase | undefined;
+  private readonly databaseCellEditHistory = new SheetDatabaseCellEditHistory();
+  private databaseActor:SheetDbActor = { kind:'person', id:'local-person', name:'You' };
   private readonly liveRefresh:SpreadsheetLiveRefreshController;
   private readonly undoHistory:SpreadsheetHistoryEntry[] = [];
   private readonly redoHistory:SpreadsheetHistoryEntry[] = [];
@@ -64,6 +74,9 @@ export class SpreadsheetEditorController {
   private unsavedSaveFailure = false;
   private rollbackFailed = false;
   private lastSavedEditCount = 0;
+  private pendingDatabaseOperations:Array<{ generation:number; operation:SheetDbOperation }> = [];
+  private readonly pendingNonDatabaseSaveGenerations = new Set<number>();
+  private databaseReplayAttempts = 0;
   private disposed = false;
   private stateValue:SpreadsheetEditorSnapshot = {
     loading:true,
@@ -76,6 +89,9 @@ export class SpreadsheetEditorController {
     error:'',
     notice:'',
     remoteUpdate:null,
+    remoteUpdateResolving:false,
+    databaseAvailable:false,
+    databaseRevision:0,
   };
 
   constructor(
@@ -85,12 +101,17 @@ export class SpreadsheetEditorController {
     private readonly gridFactory:SpreadsheetUniverSessionFactory,
     private readonly saveSchedulerFactory:SpreadsheetSaveSchedulerFactory,
     private readonly onSnapshot:(snapshot:SpreadsheetEditorSnapshot) => void,
+    private readonly databaseProvider:SheetDatabaseProvider = new SheetDatabaseProvider(),
+    private readonly databaseActorProvider:SheetDatabaseActorProvider = new SheetDatabaseActorProvider(async () => ({ kind:'person', id:'local-person', name:'You' })),
   ) {
     this.liveRefresh = new SpreadsheetLiveRefreshController(this.gateway, {
       currentVersionId:() => this.scheduler?.snapshot.versionId ?? '',
       hasUnsavedEdits:() => this.hasUnsavedLocalEdits(),
       reloadLatest:(versionId, discardLocalEdits) => this.reloadLatestFromFiles(versionId, discardLocalEdits),
-      setRemoteUpdate:update => this.publish({ remoteUpdate:update }),
+      // A successful automatic refresh is intentionally silent. Publishing a transient
+      // "refreshed" banner after the save scheduler is replaced makes the conflict UI
+      // bounce back into view while the grid is being recreated.
+      setRemoteUpdate:update => this.publish({ remoteUpdate:update?.refreshed ? null : update }),
       setNotice:notice => this.publish({ notice }),
       fileLocationChanged:(path, collectionId) => {
         this.documentFile.path = path;
@@ -120,14 +141,18 @@ export class SpreadsheetEditorController {
 
       if (!opened.ok) throw new Error(opened.refusal.message);
       this.document = opened.document;
+      this.database = this.databaseProvider.open(this.document);
+      this.databaseActor = await this.databaseActorProvider.current();
       this.unsavedSaveFailure = false;
       this.rollbackFailed = false;
       this.lastSavedEditCount = 0;
+      this.pendingDatabaseOperations = [];
+      this.pendingNonDatabaseSaveGenerations.clear();
       this.undoHistory.length = 0;
       this.redoHistory.length = 0;
-      this.scheduler = this.saveSchedulerFactory.create(this.gateway, fileRef, file.version);
+      this.scheduler = this.saveSchedulerFactory.create(this.gateway, fileRef, file.version, (conflict, description) => this.replayDatabaseConflict(conflict, description));
       this.saveSubscription = this.scheduler.subscribe(save => this.onSaveSnapshot(save));
-      const firstSheet = this.document.sheets.find(sheet => !sheet.hidden) ?? this.document.sheets[0];
+      const firstSheet = this.document.sheets.find(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_')) ?? this.document.sheets.find(sheet => !sheet.hidden) ?? this.document.sheets[0];
 
       this.publish({
         loading:false,
@@ -136,6 +161,8 @@ export class SpreadsheetEditorController {
         charts:this.chartViews(),
         activeSheetId:firstSheet?.id ?? '',
         error:'',
+        databaseAvailable:Boolean(this.database),
+        databaseRevision:this.stateValue.databaseRevision + 1,
       });
       this.gridContainer = container;
       this.grid = this.gridFactory.create(
@@ -159,7 +186,7 @@ export class SpreadsheetEditorController {
     if (!this.document || !this.grid) return;
     const sheet = this.document.sheets.find(candidate => candidate.id === sheetId);
 
-    if (!sheet || sheet.hidden || !this.grid.activateSheet(sheetId)) return;
+    if (!sheet || sheet.hidden || sheet.name.startsWith('_sulla_') || !this.grid.activateSheet(sheetId)) return;
     this.publish({ activeSheetId:sheetId, sortFilter:this.grid.filterSnapshot() });
   }
 
@@ -201,11 +228,147 @@ export class SpreadsheetEditorController {
     return this.changeFilter(() => this.grid?.clearFilter(column) ?? false);
   }
 
+  get sheetDatabase():SheetDatabase | undefined {
+    return this.database;
+  }
+
+  get sheetDatabaseActor():SheetDbActor {
+    return this.databaseActor;
+  }
+
+  applyDatabaseOperations(operations:readonly SheetDbOperation[]):boolean {
+    if (!this.database || !this.document || !this.scheduler || this.disposed || this.reloadInProgress) return false;
+    if (this.rollbackFailed) {
+      this.publish({ error:'The previous edit could not be rolled back safely. Reload this spreadsheet before editing again.' });
+      return false;
+    }
+
+    const beforeEditCount = this.document.editCount;
+    let results:ReturnType<SheetDatabase['apply']>;
+    try {
+      results = this.database.apply(operations, this.databaseActor);
+    }
+    catch (error) {
+      this.publish({ error:this.errorMessage(error) });
+      return false;
+    }
+    const failure = results.find(result => !result.ok);
+    if (failure && !failure.ok) {
+      this.publish({ error:failure.reason });
+      return false;
+    }
+
+    let saved:ReturnType<SpreadsheetDocument['save']>;
+    try {
+      saved = this.document.save();
+    }
+    catch (error) {
+      return this.rollbackUnsavedEdits(error);
+    }
+    if (!saved.ok) return this.rollbackUnsavedEdits(saved.blocked.map(issue => issue.reason).join(' ') || 'The database edit cannot be saved safely.');
+    if (saved.unchanged) return true;
+
+    try {
+      const generation = this.scheduler.schedule(saved.bytes, 'Edited spreadsheet database');
+      this.pendingDatabaseOperations.push(...operations.map(operation => ({ generation, operation })));
+      this.unsavedSaveFailure = false;
+      this.rollbackFailed = false;
+      this.lastSavedEditCount = this.document.editCount;
+      // Typed-table edits move the document edit log; grid undo positions recorded before them no longer apply.
+      this.undoHistory.length = 0;
+      this.redoHistory.length = 0;
+      this.publish({
+        save:this.scheduler.snapshot,
+        error:'',
+        notice:'',
+        sheets:this.document.sheets,
+        databaseAvailable:true,
+        databaseRevision:this.stateValue.databaseRevision + 1,
+      });
+      this.refreshGrid(this.stateValue.activeSheetId);
+      return true;
+    }
+    catch (error) {
+      return this.rollbackUnsavedEdits(error);
+    }
+  }
+
+  recordDatabaseCellEdit(edit:SheetDatabaseCellEdit):void {
+    this.databaseCellEditHistory.record(edit);
+  }
+
+  private async replayDatabaseConflict(
+    conflict:{ currentVersion:string | null },
+    description:string,
+  ):Promise<SpreadsheetFileSaveResult | undefined> {
+    const scheduler = this.scheduler;
+    if (!scheduler) return { conflict };
+    const savedGeneration = scheduler.snapshot.savedGeneration ?? 0;
+    const pendingOperations = this.pendingDatabaseOperations.filter(item => item.generation > savedGeneration);
+    if (!pendingOperations.length) return { conflict };
+    if ([...this.pendingNonDatabaseSaveGenerations].some(generation => generation > (scheduler.snapshot.savedGeneration ?? 0))) return { conflict };
+    if (this.databaseReplayAttempts >= 3) {
+      this.databaseReplayAttempts = 0;
+      this.publish({ error:'The workbook kept changing while the typed edit was being replayed. Your edit remains unsaved; review the latest version and try again.' });
+      return { conflict };
+    }
+    this.databaseReplayAttempts++;
+    this.reloadInProgress = true;
+    try {
+      const file = await this.gateway.read(this.fileReference());
+      if (this.disposed) return { conflict };
+      const codec = this.codecs.forFileName(file.name || this.documentFile.path);
+      const opened = codec.open(file.bytes, file.name || this.documentFile.path);
+      if (!opened.ok) throw new Error(opened.refusal.message);
+      const database = this.databaseProvider.open(opened.document);
+      if (!database) throw new Error('The latest workbook no longer contains a typed database table.');
+      const results = database.apply(pendingOperations.map(item => item.operation), this.databaseActor);
+      const failure = results.find(result => !result.ok);
+      if (failure && !failure.ok) {
+        this.publish({ error:`The latest workbook could not accept the pending typed edit: ${ failure.reason }` });
+        return { conflict:{ currentVersion:file.version } };
+      }
+      const saved = opened.document.save();
+      if (!saved.ok) throw new Error(saved.blocked.map(issue => issue.reason).join(' ') || 'The replayed database edit cannot be saved safely.');
+
+      if (file.path) this.documentFile.path = file.path;
+      if (file.collectionId) this.documentFile.collectionId = file.collectionId;
+      this.document = opened.document;
+      this.database = database;
+      this.publish({
+        fileName:file.name,
+        sheets:opened.document.sheets,
+        databaseAvailable:true,
+        databaseRevision:this.stateValue.databaseRevision + 1,
+        error:'',
+      });
+      if (!this.refreshGrid(this.stateValue.activeSheetId)) throw new Error(this.stateValue.error || 'The replayed workbook could not be displayed.');
+      const replayed = await scheduler.rebase(file.version, saved.bytes, description || 'Reapplied typed database edit');
+      if (replayed && 'version' in replayed) {
+        this.databaseReplayAttempts = 0;
+      }
+      return replayed;
+    }
+    catch (error) {
+      this.publish({ error:this.errorMessage(error) });
+      return { conflict };
+    }
+    finally {
+      this.reloadInProgress = false;
+    }
+  }
+
   undo():boolean {
+    if (this.database?.isTable(this.stateValue.activeSheetId) && this.databaseCellEditHistory.canUndo) {
+      return this.databaseCellEditHistory.undo(operation => this.applyDatabaseOperations([operation]));
+    }
     return this.replayEditHistory('undo');
   }
 
   redo():boolean {
+    if (this.database?.isTable(this.stateValue.activeSheetId) && this.databaseCellEditHistory.canRedo) {
+      return this.databaseCellEditHistory.redo(operation => this.applyDatabaseOperations([operation]));
+    }
     return this.replayEditHistory('redo');
   }
 
@@ -346,7 +509,8 @@ export class SpreadsheetEditorController {
   async keepMine():Promise<void> {
     const remoteVersionId = this.stateValue.remoteUpdate?.versionId;
 
-    if (!remoteVersionId || !this.document || !this.scheduler || this.disposed || this.reloadInProgress) return;
+    if (!remoteVersionId || !this.document || !this.scheduler || this.disposed || this.reloadInProgress || this.stateValue.remoteUpdateResolving) return;
+    this.publish({ remoteUpdateResolving:true });
     try {
       await this.scheduler.flush();
       const local = this.document.save();
@@ -354,7 +518,7 @@ export class SpreadsheetEditorController {
       if (!local.ok) throw new Error('Your edits could not be packaged for saving.');
       // A save on the stale base surfaces the conflict; the rebase then writes these bytes on the newer version.
       if (this.scheduler.snapshot.status !== 'conflict') {
-        this.scheduler.schedule(local.bytes, 'Kept local spreadsheet edits');
+        this.scheduleNonDatabaseSave(this.scheduler, local.bytes, 'Kept local spreadsheet edits');
         await this.scheduler.flush();
       }
       const result = this.scheduler.snapshot.status === 'conflict'
@@ -376,10 +540,20 @@ export class SpreadsheetEditorController {
       this.liveRefresh.keepMine();
       this.publish({ error:this.errorMessage(error) });
     }
+    finally {
+      this.publish({ remoteUpdateResolving:false });
+    }
   }
 
   async reloadRemote():Promise<void> {
-    await this.liveRefresh.reloadRemote();
+    if (this.disposed || this.reloadInProgress || this.stateValue.remoteUpdateResolving) return;
+    this.publish({ remoteUpdateResolving:true });
+    try {
+      await this.liveRefresh.reloadRemote();
+    }
+    finally {
+      this.publish({ remoteUpdateResolving:false });
+    }
   }
 
   dismissRemoteUpdate():void {
@@ -390,6 +564,10 @@ export class SpreadsheetEditorController {
     if (!this.document || !this.scheduler || this.disposed || this.reloadInProgress) return false;
     if (this.rollbackFailed) {
       this.publish({ error:'The previous edit could not be rolled back safely. Reload this spreadsheet before editing again.' });
+      return false;
+    }
+    if (edits.some(edit => (edit.op === 'set-cell' || edit.op === 'set-cell-result') && this.database?.isTable(edit.sheetId))) {
+      this.publish({ error:'Typed records must be edited in the database grid so their values and activity are saved together.' });
       return false;
     }
 
@@ -434,7 +612,7 @@ export class SpreadsheetEditorController {
       const label = edits.some(edit => edit.op === 'add-chart') ? 'Inserted spreadsheet chart'
         : edits.some(edit => this.isStructureEdit(edit)) ? 'Changed spreadsheet structure' : 'Edited spreadsheet cells';
 
-      this.scheduler.schedule(saved.bytes, label);
+      this.scheduleNonDatabaseSave(this.scheduler, saved.bytes, label);
       this.unsavedSaveFailure = false;
       this.rollbackFailed = false;
       this.recordEditHistory(beforeEditCount);
@@ -517,7 +695,7 @@ export class SpreadsheetEditorController {
       // `unchanged` compares with the document's original bytes, not the latest Files version.
       // Undoing an edit that was already saved can recreate those original bytes, which still
       // need to replace the newer saved version on disk.
-      scheduler.schedule(saved.bytes, direction === 'undo' ? 'Undid spreadsheet edit' : 'Redid spreadsheet edit');
+      this.scheduleNonDatabaseSave(scheduler, saved.bytes, direction === 'undo' ? 'Undid spreadsheet edit' : 'Redid spreadsheet edit');
     }
     catch (error) {
       try {
@@ -589,6 +767,13 @@ export class SpreadsheetEditorController {
 
   private onSaveSnapshot(save:SpreadsheetSaveSnapshot):void {
     this.liveRefresh.onSaveSnapshot(save);
+    const savedGeneration = save.savedGeneration ?? 0;
+    const pendingDatabaseCount = this.pendingDatabaseOperations.length;
+    this.pendingDatabaseOperations = this.pendingDatabaseOperations.filter(item => item.generation > savedGeneration);
+    for (const generation of this.pendingNonDatabaseSaveGenerations) {
+      if (generation <= savedGeneration) this.pendingNonDatabaseSaveGenerations.delete(generation);
+    }
+    if (this.pendingDatabaseOperations.length < pendingDatabaseCount || save.status === 'saved') this.databaseReplayAttempts = 0;
     if (!this.unsavedSaveFailure) {
       this.publish({ save });
       return;
@@ -626,6 +811,10 @@ export class SpreadsheetEditorController {
     return false;
   }
 
+  private scheduleNonDatabaseSave(scheduler:SpreadsheetSaveScheduler, bytes:Uint8Array, description:string):void {
+    this.pendingNonDatabaseSaveGenerations.add(scheduler.schedule(bytes, description));
+  }
+
   private markSaveFailure(message:string, rollbackFailed = false):false {
     this.unsavedSaveFailure = true;
     this.rollbackFailed = rollbackFailed;
@@ -656,6 +845,8 @@ export class SpreadsheetEditorController {
     this.scheduler = undefined;
     this.grid?.dispose();
     this.grid = undefined;
+    this.database = undefined;
+    this.publish({ databaseAvailable:false });
     this.gridContainer = undefined;
   }
 
@@ -685,7 +876,8 @@ export class SpreadsheetEditorController {
         message => this.publish({ error:message }),
         sheetId => this.refreshGrid(sheetId),
       );
-      const active = this.document.sheets.find(sheet => sheet.id === activeSheetId && !sheet.hidden)
+      const active = this.document.sheets.find(sheet => sheet.id === activeSheetId && !sheet.hidden && !sheet.name.startsWith('_sulla_'))
+        ?? this.document.sheets.find(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_'))
         ?? this.document.sheets.find(sheet => !sheet.hidden)
         ?? this.document.sheets[0];
 
@@ -711,6 +903,7 @@ export class SpreadsheetEditorController {
     if (!discardLocalEdits && this.hasUnsavedLocalEdits()) return false;
     const startingVersion = this.scheduler.snapshot.versionId;
     const previousDocument = this.document;
+    const previousDatabase = this.database;
     const previousScheduler = this.scheduler;
     const previousFileName = this.stateValue.fileName;
     const previousActiveSheetId = this.stateValue.activeSheetId;
@@ -744,15 +937,18 @@ export class SpreadsheetEditorController {
       }
 
       replaced = true;
+      this.pendingDatabaseOperations = [];
+      this.pendingNonDatabaseSaveGenerations.clear();
       this.saveSubscription?.();
       this.saveSubscription = undefined;
       previousScheduler.dispose();
       this.grid?.dispose();
       this.grid = undefined;
       this.document = opened.document;
+      this.database = this.databaseProvider.open(this.document);
       this.undoHistory.length = 0;
       this.redoHistory.length = 0;
-      this.scheduler = this.saveSchedulerFactory.create(this.gateway, this.fileReference(), file.version);
+      this.scheduler = this.saveSchedulerFactory.create(this.gateway, this.fileReference(), file.version, (conflict, description) => this.replayDatabaseConflict(conflict, description));
       this.saveSubscription = this.scheduler.subscribe(save => this.onSaveSnapshot(save));
       this.unsavedSaveFailure = false;
       this.rollbackFailed = false;
@@ -767,6 +963,8 @@ export class SpreadsheetEditorController {
         activeSheetId,
         error:'',
         notice:'',
+        databaseAvailable:Boolean(this.database),
+        databaseRevision:this.stateValue.databaseRevision + 1,
       });
       if (!this.refreshGrid(activeSheetId)) throw new Error(this.stateValue.error || 'The refreshed workbook could not be displayed.');
       this.currentGrid()?.restoreViewport(previousViewport, activeSheetId);
@@ -778,7 +976,8 @@ export class SpreadsheetEditorController {
         this.scheduler?.dispose();
         this.grid?.dispose();
         this.document = previousDocument;
-        this.scheduler = this.saveSchedulerFactory.create(this.gateway, this.fileReference(), previousScheduler.snapshot.versionId);
+        this.database = previousDatabase;
+        this.scheduler = this.saveSchedulerFactory.create(this.gateway, this.fileReference(), previousScheduler.snapshot.versionId, (conflict, description) => this.replayDatabaseConflict(conflict, description));
         this.saveSubscription = this.scheduler.subscribe(save => this.onSaveSnapshot(save));
         this.unsavedSaveFailure = previousSaveFailure;
         this.rollbackFailed = previousRollbackFailure;
@@ -788,10 +987,10 @@ export class SpreadsheetEditorController {
         this.grid = undefined;
         if (previousHadLocalEdits) {
           const recovered = previousDocument.save();
-          if (recovered.ok && !recovered.unchanged) this.scheduler.schedule(recovered.bytes, 'Preserved local edits after refresh failure');
+          if (recovered.ok && !recovered.unchanged) this.scheduleNonDatabaseSave(this.scheduler, recovered.bytes, 'Preserved local edits after refresh failure');
         }
         const previousActive = this.usableSheetId(previousActiveSheetId, previousActiveIndex);
-        this.publish({ fileName:previousFileName, sheets:previousDocument.sheets, charts:this.chartViews(), activeSheetId:previousActive });
+        this.publish({ fileName:previousFileName, sheets:previousDocument.sheets, charts:this.chartViews(), activeSheetId:previousActive, databaseAvailable:Boolean(previousDatabase), databaseRevision:this.stateValue.databaseRevision + 1 });
         if (this.refreshGrid(previousActive)) this.currentGrid()?.restoreViewport(previousViewport, previousActive);
       }
       this.publish({ loading:false, error:this.errorMessage(error) });
@@ -813,7 +1012,7 @@ export class SpreadsheetEditorController {
 
   private usableSheetId(sheetId?:string, preferredIndex?:number):string {
     if (!this.document) return '';
-    const visible = this.document.sheets.filter(sheet => !sheet.hidden);
+    const visible = this.document.sheets.filter(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_'));
     const preferred = visible.find(sheet => sheet.id === sheetId);
 
     if (preferred) return preferred.id;

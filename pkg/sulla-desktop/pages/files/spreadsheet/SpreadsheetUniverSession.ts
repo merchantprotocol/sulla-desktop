@@ -5,7 +5,7 @@
 /// <reference path="./UniverLocaleTypes.d.ts" />
 
 import { SheetValueChangeType } from '@univerjs/preset-sheets-core';
-import { CustomCommandExecutionError, ICommandService, Direction } from '@univerjs/core';
+import { CustomCommandExecutionError, EDITOR_ACTIVATED, IContextService, ICommandService, Direction } from '@univerjs/core';
 import {
   ClearSelectionAllCommand, ClearSelectionContentCommand, ClearSelectionFormatCommand, DeltaColumnWidthCommand, DeleteRangeMoveLeftCommand, DeleteRangeMoveUpCommand,
   InsertColBeforeCommand, InsertColCommand, InsertRowBeforeCommand, InsertRowCommand, InsertRangeMoveDownCommand, InsertRangeMoveRightCommand,
@@ -137,6 +137,7 @@ export class SpreadsheetUniverSession {
   private readonly workbook:UniverWorkbook;
   private readonly adapter:SpreadsheetDocumentUniverAdapter;
   private readonly commandService:ICommandService;
+  private readonly contextService:IContextService;
   private readonly sortFilter = new SpreadsheetSortFilterController();
   private readonly changeSubscription:{ dispose():void };
   private readonly commandSubscription:{ dispose():void };
@@ -172,9 +173,11 @@ export class SpreadsheetUniverSession {
     });
     this.univer = created.univer;
     this.univerAPI = created.univerAPI;
-    this.commandService = this.univer.__getInjector().get(ICommandService);
+    const injector = this.univer.__getInjector();
+    this.commandService = injector.get(ICommandService);
+    this.contextService = injector.get(IContextService);
     this.workbook = this.univerAPI.createWorkbook(this.adapter.workbookData(fileName));
-    const firstVisible = document.sheets.find(sheet => !sheet.hidden) ?? document.sheets[0];
+    const firstVisible = document.sheets.find(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_')) ?? document.sheets.find(sheet => !sheet.hidden) ?? document.sheets[0];
 
     if (firstVisible) this.workbook.setActiveSheet(firstVisible.id);
     this.changeSubscription = this.univerAPI.addEvent(this.univerAPI.Event.SheetValueChanged, (event:ISheetValueChangedEventParams) => this.onSheetValueChanged(event));
@@ -187,14 +190,18 @@ export class SpreadsheetUniverSession {
   activateSheet(sheetId:string):boolean {
     if (this.disposed) return false;
     const sheet = this.workbook.getSheetBySheetId(sheetId);
+    const summary = this.document.sheets.find(candidate => candidate.id === sheetId);
 
-    if (!sheet) return false;
+    if (!sheet || !summary || summary.hidden || summary.name.startsWith('_sulla_')) return false;
     this.workbook.setActiveSheet(sheet);
     return true;
   }
 
   hasUncommittedEdit():boolean {
-    return Boolean(this.univerAPI.getActiveWorkbook()?.isCellEditing?.());
+    // Univer keeps a focused, hidden contenteditable around to capture keyboard input.
+    // Focus therefore does not mean a cell has an in-progress draft; use its own edit
+    // lifecycle flag so an open cell editor is protected without blocking live refreshes.
+    return !this.disposed && this.contextService.getContextValue(EDITOR_ACTIVATED);
   }
 
   captureViewport():SpreadsheetGridViewportSnapshot {

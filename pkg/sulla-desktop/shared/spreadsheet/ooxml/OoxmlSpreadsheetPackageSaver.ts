@@ -35,6 +35,7 @@ export class OoxmlSpreadsheetPackageSaver {
     let changed = new Map<string, Uint8Array>();
     const removed = new Set<string>();
     const currentIds = new Set(state.sheets.map(sheet => sheet.info.id));
+    const includeStyles = Boolean(state.styles?.changed && !this.index.parts.stylesName);
     const staleFormulaRefsBySheet = this.formulaRefsBySheet(state, staleFormulaCells);
 
     try {
@@ -47,14 +48,23 @@ export class OoxmlSpreadsheetPackageSaver {
           sheet.freeze,
           sheet.columnWidths,
           sheet.mergeChanged ? sheet.mergeRanges : undefined,
+          sheet.columnHidden,
           staleFormulaRefsBySheet.get(sheet.info.id) ?? new Set<string>(),
         );
         const original = this.zip.hasPart(sheet.info.partName) ? this.zip.readPart(sheet.info.partName) : null;
 
         if (!this.sameBytes(bytes, original)) changed.set(sheet.info.partName, bytes);
       }
-      if (state.styles?.changed && this.index.parts.stylesName) {
-        changed.set(this.index.parts.stylesName, state.styles.write());
+      if (state.styles?.changed) {
+        const stylesName = this.index.parts.stylesName ?? 'xl/styles.xml';
+
+        changed.set(stylesName, state.styles.write());
+        if (includeStyles) {
+          const sheets = state.sheets.map(sheet => sheet.info);
+
+          changed.set(this.index.parts.relationshipsName, this.index.writeRelationships(sheets, includeStyles));
+          changed.set(this.index.parts.contentTypesName, this.index.writeContentTypes(sheets, includeStyles));
+        }
       }
       for (const initial of this.baseState.sheets) {
         if (currentIds.has(initial.info.id)) continue;
@@ -69,8 +79,8 @@ export class OoxmlSpreadsheetPackageSaver {
 
         if (!this.sameBytes(workbook, this.index.parts.workbookBytes)) changed.set(this.index.parts.workbookName, workbook);
         if (state.structureChanged) {
-          const relationships = this.index.writeRelationships(infos);
-          const contentTypes = this.index.writeContentTypes(infos);
+          const relationships = this.index.writeRelationships(infos, includeStyles);
+          const contentTypes = this.index.writeContentTypes(infos, includeStyles);
 
           if (!this.sameBytes(relationships, this.index.parts.relationshipsBytes)) changed.set(this.index.parts.relationshipsName, relationships);
           if (!this.sameBytes(contentTypes, this.index.parts.contentTypesBytes)) changed.set(this.index.parts.contentTypesName, contentTypes);
@@ -248,7 +258,8 @@ export class OoxmlSpreadsheetPackageSaver {
 
       return sheet.info.id !== original.info.id || sheet.info.name !== original.info.name
         || sheet.info.sheetId !== original.info.sheetId || sheet.info.relationshipId !== original.info.relationshipId
-        || sheet.info.partName !== original.info.partName || sheet.info.hidden !== original.info.hidden;
+        || sheet.info.partName !== original.info.partName || sheet.info.hidden !== original.info.hidden
+        || sheet.info.visibility !== original.info.visibility;
     });
   }
 
