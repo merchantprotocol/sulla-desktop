@@ -166,6 +166,8 @@
       :sheet-id="openedSheetId"
       :row-id="openedRowId"
       :collection-id="collectionId"
+      :workbook-path="workbookPath"
+      :files-data-source="filesDataSource"
       :sheets="sheets"
       :actor="actor"
       :revision="revision"
@@ -201,11 +203,14 @@ import type {
 } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SpreadsheetDatabaseSelection } from '../SpreadsheetEditorController';
+import type { FilesDataSource } from '../../types';
 
 const props = defineProps<{
   database:SheetDatabase;
   sheetId:string;
   collectionId?:string;
+  workbookPath?:string;
+  filesDataSource?:FilesDataSource;
   sheets:readonly SheetSummary[];
   actor:SheetDbActor;
   revision:number;
