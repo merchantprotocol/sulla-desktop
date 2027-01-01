@@ -29,14 +29,14 @@
         @click="toggleSavedViewMenu"
       ><span class="sheet-view-bookmark" aria-hidden="true">▣</span>{{ activeViewName }}<span class="sheet-view-chevron" aria-hidden="true">⌄</span></button>
     </div>
-    <span v-for="(filter, index) in activeFilters" :key="`${selectedView?.id}:${index}`" class="sheet-view-filter-chip">
+    <span v-for="(filter, index) in activeFilters" :key="`${currentView?.id ?? 'all'}:${index}`" class="sheet-view-filter-chip">
       <span>{{ filterLabel(filter) }}</span>
       <button type="button" :aria-label="`Remove ${filterLabel(filter)} filter`" @click="removeFilter(index)">×</button>
     </span>
     <button type="button" class="sheet-view-filter-action" @click="openEditor">＋ Filter</button>
     <label v-if="activeKind === 'board' && statusColumns.length" class="sheet-view-group">
       <span aria-hidden="true">▦</span><span>Group:</span>
-      <select :value="selectedView?.groupByColumnId || statusColumns[0]?.id" aria-label="Group Board by status" @change="changeGroupColumn">
+      <select :value="currentView?.groupByColumnId || statusColumns[0]?.id" aria-label="Group Board by status" @change="changeGroupColumn">
         <option v-for="column in statusColumns" :key="column.id" :value="column.id">{{ column.name }}</option>
       </select>
     </label>
@@ -65,7 +65,7 @@
       <div v-if="editorOpen" class="sheet-view-dialog-backdrop" @click.self="editorOpen = false">
         <section class="sheet-view-dialog" role="dialog" aria-modal="true" aria-labelledby="sheet-view-dialog-title">
           <header>
-            <div><span class="sheet-view-eyebrow">VIEW SETTINGS</span><h2 id="sheet-view-dialog-title">{{ editingView?.name || 'Grid' }} · filters and fields</h2></div>
+            <div><span class="sheet-view-eyebrow">VIEW SETTINGS</span><h2 id="sheet-view-dialog-title">{{ editingView?.name || titleFor(editingKind) }} · filters and fields</h2></div>
             <button type="button" aria-label="Close view settings" @click="editorOpen = false">×</button>
           </header>
 
@@ -142,9 +142,10 @@ const props = defineProps<{
   sheetId:string;
   revision:number;
   activeViewId:string;
+  ephemeralView?:SheetDbView | null;
   applyOperations:SheetViewOperationRunner;
 }>();
-const emit = defineEmits<{ select:[viewId:string] }>();
+const emit = defineEmits<{ select:[viewId:string]; 'select-ephemeral':[view:SheetDbView | null] }>();
 const viewKinds:readonly SheetDbViewKind[] = ['grid', 'board', 'calendar', 'timeline', 'form'];
 const savedViewMenuOpen = ref(false);
 const savedViewButton = ref<HTMLButtonElement | null>(null);
@@ -158,6 +159,8 @@ const pendingCreateKind = ref<SheetDbViewKind | null>(null);
 const pendingRenameViewId = ref('');
 const pendingCreateSourceViewId = ref('');
 const editingViewId = ref('');
+const editingKind = ref<SheetDbViewKind>('grid');
+const editingGroupByColumnId = ref<string | undefined>(undefined);
 const draftFilters = ref<SheetDbFilter[]>([]);
 const draftSort = ref<NonNullable<SheetDbView['sort']>>([]);
 const draftHidden = ref<string[]>([]);
@@ -165,10 +168,11 @@ const columnPolicy = new SheetViewColumnPolicy();
 const controller = computed(() => new SheetViewController(props.database, props.sheetId, props.applyOperations));
 const views = computed(() => { void props.revision; return controller.value.views(); });
 const selectedView = computed(() => views.value.find(view => view.id === props.activeViewId));
+const currentView = computed(() => selectedView.value ?? (props.ephemeralView?.sheetId === props.sheetId ? props.ephemeralView : undefined));
 const editingView = computed(() => views.value.find(view => view.id === editingViewId.value));
-const activeKind = computed(() => selectedView.value?.kind ?? 'grid');
+const activeKind = computed(() => currentView.value?.kind ?? 'grid');
 const activeViewName = computed(() => selectedView.value?.name ?? 'All rows');
-const activeFilters = computed(() => selectedView.value?.filters ?? []);
+const activeFilters = computed(() => currentView.value?.filters ?? []);
 const columns = computed(() => {
   void props.revision;
   const sheetColumns = props.database.schema().tables.find(table => table.sheetId === props.sheetId)?.columns ?? [];
@@ -216,12 +220,19 @@ function positionSavedViewMenu():void {
 
 function selectKind(kind:SheetDbViewKind):void {
   savedViewMenuOpen.value = false;
-  const view = controller.value.openKind(kind, props.activeViewId);
-  emit('select', view?.id ?? '');
+  const resolved = controller.value.resolveKind(kind, props.activeViewId);
+  if (resolved.saved && resolved.view) {
+    emit('select-ephemeral', null);
+    emit('select', resolved.view.id);
+    return;
+  }
+  emit('select-ephemeral', resolved.view ?? null);
+  emit('select', '');
 }
 
 function selectSavedView(viewId:string):void {
   savedViewMenuOpen.value = false;
+  emit('select-ephemeral', null);
   emit('select', viewId);
 }
 
@@ -252,11 +263,15 @@ function saveNamedView(name:string):void {
   const kind = pendingCreateKind.value;
   if (kind) {
     const view = controller.value.create(kind, name);
-    const source = views.value.find(candidate => candidate.id === pendingCreateSourceViewId.value);
+    const source = views.value.find(candidate => candidate.id === pendingCreateSourceViewId.value)
+      ?? (props.ephemeralView?.sheetId === props.sheetId && props.ephemeralView.kind === kind ? props.ephemeralView : undefined);
     const next = source?.kind === kind
       ? { ...view, filters:source.filters.map(filter => ({ ...filter })), sort:(source.sort ?? []).map(sort => ({ ...sort })), hiddenColumnIds:[...(source.hiddenColumnIds ?? [])], ...(source.groupByColumnId ? { groupByColumnId:source.groupByColumnId } : {}) }
       : view;
-    if (controller.value.save(next)) emit('select', next.id);
+    if (controller.value.save(next)) {
+      emit('select-ephemeral', null);
+      emit('select', next.id);
+    }
   }
   else {
     const view = views.value.find(candidate => candidate.id === pendingRenameViewId.value);
@@ -280,10 +295,11 @@ function deleteView():void {
 }
 
 function changeGroupColumn(event:Event):void {
-  const view = selectedView.value;
+  const view = currentView.value;
   const groupByColumnId = (event.target as HTMLSelectElement).value;
   if (!view || !groupByColumnId || groupByColumnId === view.groupByColumnId) return;
-  controller.value.save({ ...view, groupByColumnId });
+  if (selectedView.value) controller.value.save({ ...selectedView.value, groupByColumnId });
+  else emit('select-ephemeral', { ...view, groupByColumnId });
 }
 
 function removeFilter(filterIndex:number):void {
@@ -318,8 +334,10 @@ function filterValueLabel(filter:SheetDbFilter):string {
 }
 
 function openEditor():void {
-  const view = selectedView.value ?? controller.value.create('grid', 'Grid');
+  const view = currentView.value ?? controller.value.create(activeKind.value, titleFor(activeKind.value));
   editingViewId.value = selectedView.value?.id ?? '';
+  editingKind.value = activeKind.value;
+  editingGroupByColumnId.value = currentView.value?.groupByColumnId;
   draftFilters.value = view.filters.map(filter => ({ ...filter }));
   draftSort.value = (view.sort ?? []).map(sort => ({ ...sort }));
   draftHidden.value = [...(view.hiddenColumnIds ?? [])];
@@ -327,9 +345,16 @@ function openEditor():void {
 }
 
 function saveEditor():void {
-  const view = editingView.value ?? controller.value.create('grid', 'Grid view');
-  const next = { ...view, filters:draftFilters.value.map(filter => ({ ...filter })), sort:draftSort.value.map(sort => ({ ...sort })), hiddenColumnIds:[...draftHidden.value] };
+  const view = editingView.value ?? controller.value.create(editingKind.value, `${titleFor(editingKind.value)} view`);
+  const next = {
+    ...view,
+    ...(editingGroupByColumnId.value ? { groupByColumnId:editingGroupByColumnId.value } : {}),
+    filters:draftFilters.value.map(filter => ({ ...filter })),
+    sort:draftSort.value.map(sort => ({ ...sort })),
+    hiddenColumnIds:[...draftHidden.value],
+  };
   if (controller.value.save(next)) {
+    emit('select-ephemeral', null);
     emit('select', next.id);
     editorOpen.value = false;
   }

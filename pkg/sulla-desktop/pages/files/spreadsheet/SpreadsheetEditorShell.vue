@@ -158,8 +158,10 @@
       :sheet-id="state.activeSheetId"
       :revision="state.databaseRevision"
       :active-view-id="activeDatabaseViewId"
+      :ephemeral-view="ephemeralDatabaseView"
       :apply-operations="controller.applyDatabaseOperations.bind(controller)"
       @select="selectDatabaseView"
+      @select-ephemeral="selectEphemeralDatabaseView"
     />
 
     <div v-if="databaseGridViewActive" class="spreadsheet-database-format-toolbar" role="toolbar" aria-label="Cell formatting and spreadsheet tools">
@@ -415,7 +417,7 @@ import type { SpreadsheetSortDirection } from './SpreadsheetSortFilterController
 import type { BrowserTab } from '@pkg/composables/useBrowserTabs';
 import type { SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
-import type { SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
+import type { SheetDbPageGrant, SheetDbView } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { FilesVersion } from '../filesItemTypes';
 
 const props = defineProps<{ tabId:string; documentFile:NonNullable<BrowserTab['documentFile']> }>();
@@ -514,9 +516,12 @@ const databaseViewRegistry = new SheetViewRegistry();
 databaseViewRegistry.register('board', SheetBoardView);
 new SheetCalendarTimelineFormRegistrar().register(databaseViewRegistry);
 const activeDatabaseViewId = ref('');
+const ephemeralDatabaseView = ref<SheetDbView | null>(null);
 const activeDatabaseView = computed(() => {
   void state.value.databaseRevision;
-  return controller.sheetDatabase?.schema().views.find(view => view.id === activeDatabaseViewId.value && view.sheetId === state.value.activeSheetId);
+  const saved = controller.sheetDatabase?.schema().views.find(view => view.id === activeDatabaseViewId.value && view.sheetId === state.value.activeSheetId);
+  if (saved) return saved;
+  return ephemeralDatabaseView.value?.sheetId === state.value.activeSheetId ? ephemeralDatabaseView.value : undefined;
 });
 const activeDatabaseViewComponent = computed(() => activeDatabaseView.value ? databaseViewRegistry.resolve(activeDatabaseView.value.kind) : undefined);
 const databaseForGridView = computed(() => {
@@ -817,6 +822,7 @@ watch(isDark, dark => { controller.setDarkMode(dark); });
 watch(() => state.value.activeSheetId, () => {
   headerScrollLeft.value = 0;
   activeDatabaseViewId.value = '';
+  ephemeralDatabaseView.value = null;
   controller.setDatabaseSelection(null);
   closeDatabaseRow();
 });
@@ -832,6 +838,11 @@ watch(() => state.value.databaseRevision, () => {
   if (viewId && !controller.sheetDatabase?.schema().views.some(view => view.id === viewId && view.sheetId === state.value.activeSheetId)) {
     activeDatabaseViewId.value = '';
   }
+  const ephemeralId = ephemeralDatabaseView.value?.id;
+  if (ephemeralId && controller.sheetDatabase?.schema().views.some(view => view.id === ephemeralId && view.sheetId === state.value.activeSheetId)) {
+    activeDatabaseViewId.value = ephemeralId;
+    ephemeralDatabaseView.value = null;
+  }
   const selection = controller.databaseSelection;
   if (selection && databaseGridViewActive.value) {
     controller.setDatabaseSelection(selectionPresenter.presentAddress(databaseForGridView.value, state.value.activeSheetId, selection.address));
@@ -840,6 +851,14 @@ watch(() => state.value.databaseRevision, () => {
 
 function selectDatabaseView(viewId:string):void {
   activeDatabaseViewId.value = viewId;
+  if (viewId) ephemeralDatabaseView.value = null;
+  controller.setDatabaseSelection(null);
+  closeDatabaseRow();
+}
+
+function selectEphemeralDatabaseView(view:SheetDbView | null):void {
+  ephemeralDatabaseView.value = view;
+  if (view) activeDatabaseViewId.value = '';
   controller.setDatabaseSelection(null);
   closeDatabaseRow();
 }
