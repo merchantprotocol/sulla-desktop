@@ -19,10 +19,19 @@ export class SheetDatabaseActivityPresenter {
     private readonly cells = new SheetDatabaseCellPresenter(),
   ) {}
 
+  visibleEntries(entries:readonly SheetDbActivityEntry[]):SheetDbActivityEntry[] {
+    return entries.filter(entry => {
+      if (entry.action !== 'update') return true;
+      const column = this.column(entry);
+      return column?.type !== 'rollup' && !column?.readOnly;
+    });
+  }
+
   text(entry:SheetDbActivityEntry):string {
     const actor = entry.actor.name.trim() || entry.actor.id;
     const column = this.column(entry);
     const label = column?.name ?? 'row';
+    if (entry.action === 'comment') return entry.after ?? '';
     if (entry.action === 'schema') return `${actor} changed the ${label} column.`;
     if (entry.action === 'add-row') return `${actor} added this row.`;
     if (entry.action === 'delete-row') return `${actor} deleted this row.`;
