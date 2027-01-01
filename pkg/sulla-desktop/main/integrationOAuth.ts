@@ -685,6 +685,10 @@ export function initIntegrationOAuthEvents(): void {
           const failure = flushed.failures[integrationId] ?? classifyIntegrationSaveFailure(new Error('The account could not be saved.'));
           return { success: false, error: integrationSaveFailureMessage(integration.name, failure) };
         }
+        // The isolated Vault owns the values, so the legacy IntegrationService
+        // write callbacks do not run. Publish property names only after the
+        // broker-backed save is confirmed; the Slack listener never sees secrets.
+        getIntegrationService().notifyCredentialChanges(integrationId, accountId, Object.keys(values));
       } else {
         const service = getIntegrationService();
         await service.setAccountLabel(integrationId, accountId, label);

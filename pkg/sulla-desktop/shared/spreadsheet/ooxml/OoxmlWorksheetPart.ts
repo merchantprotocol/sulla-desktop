@@ -32,6 +32,7 @@ interface MutableCell {
   formulaType?: string;
   formulaSharedIndex?: string;
   value: string;
+  hasValue: boolean;
   inlineText: string;
   target: 'formula' | 'value' | 'inline' | null;
 }
@@ -284,14 +285,14 @@ export class OoxmlWorksheetPart {
 
     for (const node of this.cells.values()) {
       if (removedCells.has(this.cellKey(node.address)) || node.cell.formula === undefined) continue;
-      if (shiftCells && node.cell.unevaluated) {
+      if (shiftCells && (node.cell.formulaSharedIndex !== undefined || node.cell.formulaRepresentation !== undefined)) {
         return { bytes:new Uint8Array(this.originalBytes), changed:false, blocked:'This worksheet has a shared or array formula that cannot be shifted safely.' };
       }
       const mapped = this.formulaReferences.rewrite(node.cell.formula, formulaSheetName, targetSheetName, edit);
 
       if (mapped.blocked) return { bytes:new Uint8Array(this.originalBytes), changed:false, blocked:mapped.blocked };
       if (mapped.formula === node.cell.formula) continue;
-      if (node.cell.unevaluated) {
+      if (node.cell.formulaSharedIndex !== undefined || node.cell.formulaRepresentation !== undefined) {
         return { bytes:new Uint8Array(this.originalBytes), changed:false, blocked:'A shared or array formula reference cannot be shifted safely.' };
       }
       const formulaPatch = this.formulaPatch(node, mapped.formula);
@@ -564,7 +565,7 @@ export class OoxmlWorksheetPart {
           }
           nextCellColumn = Math.max(nextCellColumn, address.col + 1);
         }
-        currentCell = { token, address, formula: '', hasFormula: false, value: '', inlineText: '', target: null };
+        currentCell = { token, address, formula: '', hasFormula: false, value: '', hasValue: false, inlineText: '', target: null };
         if (token.selfClosing) {
           this.finishCell(currentCell, token.end, token.name);
           currentCell = null;
@@ -577,7 +578,10 @@ export class OoxmlWorksheetPart {
         currentCell.formulaType = token.attributes.t;
         currentCell.formulaSharedIndex = token.attributes.t === 'shared' ? token.attributes.si : undefined;
         currentCell.target = 'formula';
-      } else if (token.kind === 'start' && token.localName === 'v') currentCell.target = 'value';
+      } else if (token.kind === 'start' && token.localName === 'v') {
+        currentCell.hasValue = true;
+        currentCell.target = 'value';
+      }
       else if (token.kind === 'start' && token.localName === 't') currentCell.target = 'inline';
       else if (token.kind === 'text') {
         const text = StreamingXmlTokenizer.decodeEntities(token.raw);
@@ -617,7 +621,10 @@ export class OoxmlWorksheetPart {
       value,
       ...(source.hasFormula ? { formula: this.formulas.toDisplay(source.formula) } : {}),
       ...(source.formulaSharedIndex !== undefined ? { formulaSharedIndex: source.formulaSharedIndex } : {}),
-      ...(source.hasFormula && source.formulaType && source.formulaType !== 'normal' ? { unevaluated: true } : {}),
+      ...(source.hasFormula && source.formulaType && source.formulaType !== 'normal' ? {
+        unevaluated: true,
+        formulaRepresentation: source.formulaType === 'shared' ? 'shared' : source.formulaType === 'array' ? 'array' : 'data-table',
+      } : source.hasFormula && (!source.hasValue || (value.kind === 'error' && value.code === '#NAME?')) ? { unevaluated: true } : {}),
       ...(source.token.attributes.s !== undefined ? { styleRef: Number(source.token.attributes.s) } : {}),
     };
     const node: OoxmlCellNode = {

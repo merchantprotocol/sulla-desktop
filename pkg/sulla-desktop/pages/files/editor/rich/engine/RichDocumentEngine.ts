@@ -11,6 +11,7 @@ import { MarkdownAstAdapter } from './MarkdownAstAdapter';
 import { MarkdownSchema } from './MarkdownSchema';
 import { MarkdownSourceMap, type MarkdownSourceKind } from './MarkdownSourceMap';
 import { MarkdownSourceSplicer, type DirtyRange } from './MarkdownSourceSplicer';
+import { TrailingEditableLinePolicy } from './TrailingEditableLinePolicy';
 
 export interface RichDocumentLoadResult {
   doc: ProseMirrorNode;
@@ -25,6 +26,7 @@ export class RichDocumentEngine {
   private readonly parser: MarkdownAstAdapter;
   private readonly splicer: MarkdownSourceSplicer;
   private readonly dirtyKey = new PluginKey<DirtyPluginState>('sullaMarkdownDirtyRanges');
+  private readonly trailingEditableLinePolicy: TrailingEditableLinePolicy;
   private readonly remoteMeta = 'sullaMarkdownRemoteSource';
   private source = '';
   private sourceMap: MarkdownSourceMap | null = null;
@@ -37,6 +39,7 @@ export class RichDocumentEngine {
   ) {
     this.parser = parser ?? new MarkdownAstAdapter(schema);
     this.splicer = splicer;
+    this.trailingEditableLinePolicy = new TrailingEditableLinePolicy(schema);
   }
 
   load(source: string, kind: MarkdownSourceKind = 'markdown'): RichDocumentLoadResult {
@@ -81,6 +84,14 @@ export class RichDocumentEngine {
         apply: (transaction, previous) => this.applyDirtyTransaction(transaction, previous),
       },
     });
+  }
+
+  trailingEditableLinePlugin(): Plugin {
+    return this.trailingEditableLinePolicy.plugin();
+  }
+
+  ensureTrailingEditableLines(state: EditorState): EditorState {
+    return this.trailingEditableLinePolicy.ensure(state);
   }
 
   applyRemote(prevSource: string, nextSource: string, state: EditorState): Transaction {
@@ -133,6 +144,12 @@ export class RichDocumentEngine {
 
   private applyDirtyTransaction(transaction: Transaction, previous: DirtyPluginState): DirtyPluginState {
     if (transaction.getMeta(this.remoteMeta)) return { mapping: new Mapping(), ranges: [] };
+    if (this.trailingEditableLinePolicy.isMaintenanceTransaction(transaction)) {
+      const mapping = new Mapping();
+      mapping.appendMapping(previous.mapping);
+      mapping.appendMapping(transaction.mapping);
+      return { mapping, ranges: [...previous.ranges] };
+    }
     const ranges = [...previous.ranges];
     const before = previous.mapping.invert();
     transaction.mapping.maps.forEach((stepMap, index) => {
@@ -169,7 +186,7 @@ export class RichDocumentEngine {
     const merged: DirtyRange[] = [];
     for (const range of ordered) {
       const previous = merged.at(-1);
-      if (previous && (range.from < previous.to || (range.from === previous.from && range.to === previous.to))) {
+      if (previous && range.from <= previous.to + 1) {
         previous.to = Math.max(previous.to, range.to);
       } else {
         merged.push({ ...range });

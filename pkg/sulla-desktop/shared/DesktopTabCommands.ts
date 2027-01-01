@@ -34,6 +34,8 @@ export interface DesktopTabSnapshot {
   agentJobId?:   string;
   /** Exact contract id of an agent chat tab (jobId, or jobId#taskIndex for a promoted task). */
   agentContractId?: string;
+  /** Per-task caller (jobId#taskIndex, else thread) whose files/open created a Files tab; only it may close that tab. */
+  openedByCallerId?: string;
   /** Agent running in an agent chat tab. Agent browser tabs don't record their opener. */
   agentId?:      string;
   /** ms since epoch; null when the renderer never recorded a use. */
@@ -60,6 +62,7 @@ export interface DesktopTabDescriptor {
   assetId?:        string;
   lastAccessedAt?: number;
   agentChat?:      { contractId?: string; agentId?: string; openedByAgent?: boolean };
+  agentOpener?:    { callerId?: string };
 }
 
 /** Turns a renderer tab into the snapshot agents see. Pure; no Vue or Electron. */
@@ -79,6 +82,7 @@ export class DesktopTabDescriptorClassifier {
     const contractId = tab.agentChat?.contractId?.trim() || '';
     // A human "Open in tab" click sets openedByAgent: false while keeping contractId bound to the thread.
     const agentChat = kind === 'chat' && !!contractId && tab.agentChat?.openedByAgent !== false;
+    const filesOpener = kind === 'files' ? tab.agentOpener?.callerId?.trim() || '' : '';
     return {
       id:            tab.id,
       kind,
@@ -86,7 +90,8 @@ export class DesktopTabDescriptorClassifier {
       title:         String(tab.customTitle || tab.title || ''),
       ...(kind === 'browser' && tab.url ? { url: tab.url } : {}),
       active:        tab.id === activeTabId,
-      openedByAgent: agentBrowser || agentChat,
+      openedByAgent: agentBrowser || agentChat || !!filesOpener,
+      ...(filesOpener ? { openedByCallerId: filesOpener } : {}),
       ...(agentChat ? { agentJobId: contractId.split('#')[0], agentContractId: contractId, agentId: tab.agentChat?.agentId || undefined } : {}),
       lastUsedAt:    typeof tab.lastAccessedAt === 'number' ? tab.lastAccessedAt : null,
     };

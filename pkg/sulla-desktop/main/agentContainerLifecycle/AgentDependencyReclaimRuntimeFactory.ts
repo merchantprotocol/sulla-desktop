@@ -14,6 +14,7 @@ import { AgentDependencyIdleReclaimScheduler } from './AgentDependencyIdleReclai
 import { AgentDependencyReclaimer } from './AgentDependencyReclaimer';
 import type { DependencyReclaimClock, DependencyReclaimLogger } from './AgentDependencyReclaimTypes';
 import { DependencyReclaimBeforeStopHook, type ContainerBeforeStopHook, type DependencyReclaimSettingsPort } from './ContainerBeforeStopHook';
+import { ContainerYarnCacheSweepHook, SequentialContainerBeforeStopHook } from './ContainerYarnCacheSweepHook';
 import { PruneDependencyReclaimerAdapter } from './PruneDependencyReclaimerAdapter';
 
 /** Main-process composition root for dependency reclaim; behaviour stays injectable in the classes. */
@@ -47,7 +48,10 @@ export class AgentDependencyReclaimRuntimeFactory {
 
   /** C2/C4 immediate: the launcher calls this before a container stops (park, close, stop). */
   createBeforeStopHook(): ContainerBeforeStopHook {
-    return new DependencyReclaimBeforeStopHook(this.createReclaimer(), this.createLocator(), this.settings, this.logger);
+    return new SequentialContainerBeforeStopHook([
+      new DependencyReclaimBeforeStopHook(this.createReclaimer(), this.createLocator(), this.settings, this.logger),
+      new ContainerYarnCacheSweepHook(new GuestDockerContainerExec((args, input, timeoutMs) => this.guestCommand(args, input, timeoutMs)), this.logger),
+    ]);
   }
 
   /** C6: the prune pass's low-disk deps step, gated like the idle pass. */

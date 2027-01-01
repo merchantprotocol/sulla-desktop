@@ -21,7 +21,7 @@ export class RichLocalCollaboration {
     this.lineEndingInfo=this.lineEndings.inspect(source);
     const editorSource=this.lineEndings.toEditor(source,this.lineEndingInfo);
     if(editorSource)this.ydoc.transact(()=>this.ytext.insert(0,editorSource),AUTOMERGE_ORIGIN);
-    this.undoManager=new Y.UndoManager(this.ytext,{trackedOrigins:new Set([LOCAL_ORIGIN])});
+    this.undoManager=new Y.UndoManager(this.ytext,{trackedOrigins:new Set([LOCAL_ORIGIN]),captureTimeout:500});
     this.binding={ytext:this.ytext,undoManager:this.undoManager};
   }
 

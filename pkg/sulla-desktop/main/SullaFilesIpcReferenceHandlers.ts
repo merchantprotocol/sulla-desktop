@@ -74,11 +74,11 @@ export class SullaFilesIpcReferenceHandlers {
 
   registerLocal(ipc:SullaFilesIpcRegistrar):void {
     const { copies, reveal, downloads, desktop, chatImport, logger } = this.deps;
-    ipc.handle('files-ui:open-file', (_event, input:{ fileId:string; versionId?:string }) => copies.open(input));
-    ipc.handle('files-ui:open-default', (_event, input:{ fileId:string; versionId?:string }) => copies.open(input));
+    ipc.handle('files-ui:open-file', (event, input:{ fileId:string; versionId?:string }) => copies.open(input, event.sender));
+    ipc.handle('files-ui:open-default', (event, input:{ fileId:string; versionId?:string }) => copies.open(input, event.sender));
     ipc.handle('files-ui:open-with', (event, input:{ fileId:string; versionId?:string; application?:string }) => downloads.openWithApplication(event, input));
     ipc.handle('files-ui:recent-apps', async(_event, input:{ name:string }) => (await downloads.recentApplications())[downloads.fileExtension(input.name)] ?? []);
-    ipc.handle('files-ui:reveal-file', (_event, input:{ fileId:string; versionId?:string }) => reveal.reveal(input));
+    ipc.handle('files-ui:reveal-file', (event, input:{ fileId:string; versionId?:string }) => reveal.reveal(input, event.sender));
     ipc.handle('files-ui:download-file', (event, input:{ fileId:string; versionId?:string; name:string }) => downloads.downloadReference(event, input));
     ipc.handle('files-ui:download-files', (event, input:{ fileId:string; versionId?:string; name:string }[]) => downloads.downloadReferences(event, input));
     ipc.handle('files-ui:pick-upload-references', async(event) => {

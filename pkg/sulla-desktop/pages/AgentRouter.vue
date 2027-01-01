@@ -186,7 +186,7 @@ const filesOpenCommandHandler = new FilesOpenCommandHandler({
   hasWindow: () => typeof window !== 'undefined',
   openDocumentTab,
   findFilesTab: () => browserTabs.find(tab => tab.mode === 'files'),
-  createFilesTab: navigation => createTab('about:blank', { mode: 'files', title: 'File Manager', filesNavigation: navigation }),
+  createFilesTab: (navigation, agentOpener) => createTab('about:blank', { mode: 'files', title: 'File Manager', filesNavigation: navigation, agentOpener }),
   updateFilesTab: (tabId, navigation) => updateTab(tabId, { filesNavigation: navigation }),
   ensureTabMounted: tabId => { openedTabIds.add(tabId); },
   focusFilesTab: tabId => {

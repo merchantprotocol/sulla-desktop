@@ -80,6 +80,12 @@ export class OoxmlSpreadsheetPackageSaver {
           if (!this.sameBytes(contentTypes, this.index.parts.contentTypesBytes)) changed.set(this.index.parts.contentTypesName, contentTypes);
         }
       }
+      if (state.fullCalcOnLoadRequired) {
+        const currentWorkbook = changed.get(this.index.parts.workbookName) ?? this.index.parts.workbookBytes;
+        const workbook = this.index.writeFullCalcOnLoad(currentWorkbook);
+
+        if (!this.sameBytes(workbook, this.index.parts.workbookBytes)) changed.set(this.index.parts.workbookName, workbook);
+      }
       if (state.addedCharts.length) {
         try {
           changed = this.chartPackage.writeNewCharts(state.addedCharts, state.sheets.map(sheet => sheet.info), changed);
@@ -90,7 +96,7 @@ export class OoxmlSpreadsheetPackageSaver {
           return { ok: false, blocked: [{ edit, reason: error instanceof Error ? error.message : 'Unable to safely write the chart package' }] };
         }
       }
-      if (this.hasDeletedSheet(currentIds) || this.hasFormulaChanges(state)) this.removeCalcChain(changed, removed);
+      if (this.hasDeletedSheet(currentIds) || this.hasFormulaChanges(state) || state.fullCalcOnLoadRequired) this.removeCalcChain(changed, removed);
       if (!changed.size && !removed.size) return { ok: true, bytes: new Uint8Array(this.originalBytes), unchanged: true };
 
       return { ok: true, bytes: this.zip.write(changed, removed), unchanged: false };

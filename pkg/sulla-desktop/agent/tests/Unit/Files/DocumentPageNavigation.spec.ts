@@ -111,6 +111,8 @@ beforeEach(() => {
   harness.shellMounts = 0;
   harness.shellUnmounts = 0;
   vi.mocked(ipcRenderer.invoke).mockClear();
+  // jsdom has no ResizeObserver; FilesBrowserLifecycle.mount needs one for the grid.
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   for (const tab of [...store.tabs]) store.releaseTab(tab.id);
 });
 
@@ -120,6 +122,7 @@ afterEach(() => {
   WorkspaceTabLauncher.resetShared();
   window.history.replaceState({}, '', '/');
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('DocumentPage single-pass direct load, relative link navigation, Back/Forward & race resilience', () => {
@@ -128,6 +131,7 @@ describe('DocumentPage single-pass direct load, relative link navigation, Back/F
   // Catches: syncTabDocument backfilling collectionId triggering the documentFile watcher to clear item, unmount the shell, or re-fetch collections/metadata
   it('backfills collectionId on initial load without double-loading or remounting DocumentEditorShell', async() => {
     const loadSpy = vi.spyOn(DesktopFilesDataSource.prototype, 'load');
+    const sidebarSpy = vi.spyOn(DesktopFilesDataSource.prototype, 'loadSidebar');
     const pageA = htmlRecord('file-a', 'Dashboards/morning.html', COL_A);
     harness.metadata.set('file-a', () => Promise.resolve(pageA));
 
@@ -150,7 +154,10 @@ describe('DocumentPage single-pass direct load, relative link navigation, Back/F
     await flushPromises();
 
     expect(loadSpy).not.toHaveBeenCalled();
-    expect(vi.mocked(ipcRenderer.invoke).mock.calls.filter(([ch]) => ch === 'sulla-files:collections')).toHaveLength(1);
+    // The editor-hosted FilesBrowser loads the sidebar exactly once (#5088); that is its only
+    // collections fetch, so DocumentPage itself must still fetch collections only once.
+    expect(sidebarSpy).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(ipcRenderer.invoke).mock.calls.filter(([ch]) => ch === 'sulla-files:collections')).toHaveLength(2);
     expect(vi.mocked(ipcRenderer.invoke).mock.calls.filter(([ch]) => ch === 'sulla-files:metadata')).toHaveLength(1);
     expect(harness.shellMounts).toBe(1);
     expect(harness.shellUnmounts).toBe(0);
@@ -161,6 +168,7 @@ describe('DocumentPage single-pass direct load, relative link navigation, Back/F
   // Catches: relative link navigation or Back/Forward remounting the editor shell, cold-booting File Manager, or failing to keep canBack/canForward reactive
   it('navigates A -> B -> C and Back/Forward in-place with zero shell unmounts and zero File Manager load() calls', async() => {
     const loadSpy = vi.spyOn(DesktopFilesDataSource.prototype, 'load');
+    const sidebarSpy = vi.spyOn(DesktopFilesDataSource.prototype, 'loadSidebar');
     const pageA = htmlRecord('file-a', 'Reports/a.html');
     const pageB = htmlRecord('file-b', 'Reports/b.html');
     const pageC = htmlRecord('file-c', 'Reports/sub/c.html');
@@ -238,6 +246,8 @@ describe('DocumentPage single-pass direct load, relative link navigation, Back/F
     expect(shell().props('canForward')).toBe(false);
 
     expect(loadSpy).not.toHaveBeenCalled();
+    // In-place navigation must not re-run the sidebar load either.
+    expect(sidebarSpy).toHaveBeenCalledTimes(1);
     expect(harness.shellMounts).toBe(1);
     expect(harness.shellUnmounts).toBe(0);
   });

@@ -9,24 +9,47 @@ import { keymap } from 'prosemirror-keymap';
 import { EditorState, Selection, TextSelection, type Command, type Transaction } from 'prosemirror-state';
 import { findWrapping, liftTarget } from 'prosemirror-transform';
 import { EditorView, type NodeViewConstructor } from 'prosemirror-view';
+import { liftListItem } from 'prosemirror-schema-list';
 import type { EditorCollaboration } from '../../codeMirror';
 import { LOCAL_ORIGIN } from '../../automergeYjsBridge';
 import type { RichDocumentEngine } from '../engine/RichDocumentEngine';
 import type { RichToolbarCommand } from './RichEditorActions';
 import { RichTableNodeView } from './RichTableNodeView';
+import { ActiveTableTracker } from './ActiveTableTracker';
 import { RichTaskItemNodeView } from './RichTaskItemNodeView';
 import { RichMarkdownNodeView, type RichSourceRange } from './RichMarkdownNodeView';
 import { RichPastePolicy } from './RichPastePolicy';
 import { LinkTargetPolicy } from './LinkTargetPolicy';
+import { RichListKeyboardBehavior } from './RichListKeyboardBehavior';
+import { RichBlockExitBehavior } from './RichBlockExitBehavior';
+import { RichMarkdownInputRules } from './RichMarkdownInputRules';
 
 export interface RichEditorUiState {
   active:Partial<Record<'bold'|'italic'|'strike'|'code'|'link'|'bulletList'|'orderedList'|'checklist'|'quote'|'codeBlock',boolean>>;
   styleLabel:string;
   selectedText:string;
-  selectionBox:{left:number;top:number}|null;
+  selectionBox:RichSelectionBox|null;
   blockTop:number;
   canUndo:boolean;
   canRedo:boolean;
+}
+
+export interface RichSelectionBox {
+  left:number;
+  top:number;
+  placement:'above'|'below';
+  selectionTop:number;
+  selectionBottom:number;
+  visibleTop:number;
+  visibleBottom:number;
+}
+
+export interface RichLinkAnchor {
+  selectionTop:number;
+  selectionBottom:number;
+  bubblePlacement?:'above'|'below';
+  visibleTop:number;
+  visibleBottom:number;
 }
 
 export interface RichLinkRequest {
@@ -35,6 +58,7 @@ export interface RichLinkRequest {
   label:string;
   left:number;
   top:number;
+  anchor?:RichLinkAnchor;
 }
 
 export interface RichDocumentSessionCallbacks {
@@ -58,6 +82,8 @@ export class RichDocumentSession {
   private expectedViewSource?:string;
   private pendingSource?:PendingSourceChange;
   private pendingCompositionEdit=false;
+  private forcePlainPaste=false;
+  private markdownInputRules?:RichMarkdownInputRules;
   private applyingRemote=false;
   private destroyed=false;
   private readonly remoteOrigin=Symbol('rich-source-change');
@@ -134,15 +160,21 @@ export class RichDocumentSession {
   mount(host:HTMLElement):void{
     const loaded=this.engine.load(this.source);
     this.schema=loaded.doc.type.schema;
-    const state=EditorState.create({
+    this.markdownInputRules=new RichMarkdownInputRules(this.schema);
+    const state=this.engine.ensureTrailingEditableLines(EditorState.create({
       doc:loaded.doc,
       selection:Selection.findFrom(loaded.doc.resolve(0),1,true)??undefined,
       plugins:[
         this.engine.dirtyTrackingPlugin(),
+        new ActiveTableTracker(()=>!this.readOnly).plugin(),
+        this.engine.trailingEditableLinePlugin(),
+        this.markdownInputRules.plugin(),
+        keymap(new RichBlockExitBehavior(()=>!this.readOnly).keymap()),
+        keymap(new RichListKeyboardBehavior(()=>!this.readOnly).keymap()),
         keymap(this.createKeymap()),
         keymap(baseKeymap),
       ],
-    });
+    }));
     this.view=new EditorView(host,{
       state,
       nodeViews:this.createNodeViews(),
@@ -207,11 +239,20 @@ export class RichDocumentSession {
     if(command.startsWith('heading-')){this.setHeading(Number(command.slice('heading-'.length)));return}
     if(command==='bullet-list'){this.toggleList('bulletList','bullet_list');return}
     if(command==='ordered-list'){this.toggleList('orderedList','ordered_list');return}
-    if(command==='checklist'){this.toggleList('taskList','task_list','taskItem','task_item');return}
+    if(command==='checklist'){this.toggleChecklist();return}
     if(command==='quote'){this.toggleBlock('blockquote','blockQuote');return}
     if(command==='code-block'){this.setTextBlock('codeBlock','code_block');return}
     if(command==='table'){this.insertTable();return}
     if(command==='divider'){this.insertNodeType('horizontalRule','thematicBreak','horizontal_rule');return}
+  }
+
+  insertTextAtSelection(text:string):void{
+    const view=this.view;
+    if(this.readOnly||!view||!text)return;
+    const {from,to}=view.state.selection;
+    this.engine.markDirty(from,to);
+    view.dispatch(view.state.tr.insertText(text,from,to).scrollIntoView());
+    view.focus();
   }
 
   applyLink(href:string,label:string):void{
@@ -305,7 +346,9 @@ export class RichDocumentSession {
   private dispatch(transaction:Transaction):void{
     const view=this.view;
     if(!view||this.destroyed)return;
-    const nextState=view.state.apply(transaction);
+    if(transaction.docChanged)this.markdownInputRules?.discardRedo();
+    const applied=view.state.applyTransaction(transaction);
+    const nextState=this.markdownInputRules?.preserveUndoableRule(transaction,applied.transactions,applied.state)??applied.state;
     view.updateState(nextState);
     if(transaction.docChanged&&!this.applyingRemote){
       if(view.composing){this.pendingCompositionEdit=true;this.emitUiState();return}
@@ -371,9 +414,29 @@ export class RichDocumentSession {
       'Mod-k':()=>{this.openLinkEditor();return true},
       'Shift-Mod-7':()=>this.runCommand('ordered-list'),
       'Shift-Mod-8':()=>this.runCommand('bullet-list'),
-      'Mod-z':()=>{this.collaboration.undoManager.undo();return true},
-      'Shift-Mod-z':()=>{this.collaboration.undoManager.redo();return true},
-      'Mod-y':()=>{this.collaboration.undoManager.redo();return true},
+      'Shift-Mod-v':()=>{
+        this.forcePlainPaste=true;
+        window.setTimeout(()=>{this.forcePlainPaste=false},0);
+        return false;
+      },
+      'Mod-z':(state,dispatch)=>{
+        if(this.markdownInputRules?.undo(state,dispatch))return true;
+        this.markdownInputRules?.discardRedo();
+        this.collaboration.undoManager.undo();
+        return true;
+      },
+      'Shift-Mod-z':(state,dispatch)=>{
+        if(this.markdownInputRules?.redo(state,dispatch))return true;
+        this.collaboration.undoManager.redo();
+        return true;
+      },
+      'Mod-y':(state,dispatch)=>{
+        if(this.markdownInputRules?.redo(state,dispatch))return true;
+        this.collaboration.undoManager.redo();
+        return true;
+      },
+      Enter:()=>this.moveOutOfTrailingTable(),
+      ArrowDown:()=>this.moveOutOfTrailingTable(),
       Tab:()=>this.moveTableCell(1),
       'Shift-Tab':()=>this.moveTableCell(-1),
     };
@@ -390,10 +453,34 @@ export class RichDocumentSession {
     return true;
   }
 
-  private handlePaste(_view:EditorView,event:ClipboardEvent):boolean{
+  private handlePaste(view:EditorView,event:ClipboardEvent):boolean{
     if(this.readOnly)return true;
     const plainText=this.pastePolicy.textFrom(event.clipboardData);
     event.preventDefault();
+    if(this.forcePlainPaste){
+      this.forcePlainPaste=false;
+      if(plainText)this.pasteText(plainText);
+      return true;
+    }
+    this.forcePlainPaste=false;
+    if(!view.state.selection.empty&&this.pastePolicy.isUrl(plainText)){
+      this.applyLink(plainText,'');
+      return true;
+    }
+    const richSlice=this.pastePolicy.sliceFromHtml(this.pastePolicy.htmlFrom(event.clipboardData),view.state.schema);
+    if(richSlice){
+      this.engine.markDirty(view.state.selection.from,view.state.selection.to);
+      view.dispatch(view.state.tr.replaceSelection(richSlice).scrollIntoView());
+      view.focus();
+      return true;
+    }
+    const markdownSlice=this.pastePolicy.sliceFromMarkdown(plainText,view.state.schema);
+    if(markdownSlice){
+      this.engine.markDirty(view.state.selection.from,view.state.selection.to);
+      view.dispatch(view.state.tr.replaceSelection(markdownSlice).scrollIntoView());
+      view.focus();
+      return true;
+    }
     if(plainText)this.pasteText(plainText);
     return true;
   }
@@ -438,14 +525,19 @@ export class RichDocumentSession {
       state=view.state;
       selection=state.selection;
     }
-    const rect=view.coordsAtPos(selection.from),host=view.dom.getBoundingClientRect();
+    const rect=view.coordsAtPos(selection.from),end=view.coordsAtPos(selection.to),host=view.dom.getBoundingClientRect();
+    const selectionBox=this.selectionBox(selection.from,selection.to);
+    const bubblePlacement=selection.empty?undefined:selectionBox?.placement;
+    const viewport=this.visibleShellBounds(view,host);
+    const belowBubbleOffset=bubblePlacement==='below'?46:0;
     const activeLink=selection.$from.marks().find(mark=>mark.type===this.markType('link'));
     this.callbacks.onLinkRequest({
       mode:activeLink?'edit':'create',
       href:String(activeLink?.attrs.href??''),
       label:selection.empty?'':state.doc.textBetween(selection.from,selection.to,'\n','\n'),
       left:rect.left-host.left,
-      top:rect.bottom-host.top+8,
+      top:end.bottom-host.top+8+belowBubbleOffset,
+      anchor:{selectionTop:rect.top,selectionBottom:end.bottom,bubblePlacement,visibleTop:selectionBox?.visibleTop??viewport.top,visibleBottom:selectionBox?.visibleBottom??viewport.bottom},
     });
   }
 
@@ -506,6 +598,50 @@ export class RichDocumentSession {
     view.focus();
   }
 
+  private toggleChecklist():void{
+    const view=this.view,itemType=this.nodeType('listItem','list_item'),listType=this.nodeType('bulletList','bullet_list');
+    if(!view||!itemType||!listType)return;
+    const state=view.state,selection=state.selection,range=selection.$from.blockRange(selection.$to);
+    if(!range)return;
+    const items:Array<{position:number;node:ProseMirrorNode}>=[];
+    state.doc.nodesBetween(range.start,range.end,(node,position)=>{
+      if(node.type===itemType)items.push({position,node});
+    });
+    if(items.some(item=>typeof item.node.attrs.checked==='boolean')){
+      liftListItem(itemType)(state,view.dispatch,view);
+      view.focus();
+      return;
+    }
+    if(items.length){
+      const transaction=state.tr;
+      for(const item of items)transaction.setNodeMarkup(item.position,itemType,{...item.node.attrs,checked:false,checkboxRange:null});
+      view.dispatch(transaction);
+      view.focus();
+      return;
+    }
+    const listItems:ProseMirrorNode[]=[];
+    for(let index=range.startIndex;index<range.endIndex;index++){
+      const block=range.parent.child(index),attrs={...block.attrs};
+      if('sourceRange'in attrs)attrs.sourceRange=null;
+      if('prefix'in attrs)attrs.prefix='';
+      if('trailing'in attrs)attrs.trailing='';
+      if('trailingPlaceholder'in attrs)attrs.trailingPlaceholder=false;
+      const cleanBlock=block.type.create(attrs,block.content,block.marks);
+      listItems.push(itemType.create({marker:'-',sourceRange:null,checked:false,checkboxRange:null},cleanBlock));
+    }
+    if(!listItems.length)return;
+    const list=listType.create({marker:'-',tight:true,sourceRange:null},Fragment.fromArray(listItems));
+    const transaction=state.tr.replaceWith(range.start,range.end,list);
+    const listPosition=transaction.mapping.map(range.start,-1);
+    const selectedIndex=Math.max(0,Math.min(listItems.length-1,selection.$from.index(range.depth)-range.startIndex));
+    const precedingSize=listItems.slice(0,selectedIndex).reduce((size,item)=>size+item.nodeSize,0);
+    const target=listPosition+3+precedingSize+Math.min(selection.$from.parentOffset,listItems[selectedIndex]?.firstChild?.content.size??0);
+    try{transaction.setSelection(TextSelection.near(transaction.doc.resolve(Math.min(target,transaction.doc.content.size)),1))}
+    catch{/* The block is an atom and the inserted task remains selected. */}
+    view.dispatch(transaction);
+    view.focus();
+  }
+
   private insertTable():void{
     const tableType=this.nodeType('table'),rowType=this.nodeType('tableRow','table_row'),cellType=this.nodeType('tableCell','table_cell'),headerType=this.nodeType('tableHeader','table_header');
     if(!tableType||!rowType||!cellType)return;
@@ -535,9 +671,40 @@ export class RichDocumentSession {
   private insertNodeValue(node:ProseMirrorNode):void{
     const view=this.view;
     if(!view)return;
-    this.engine.markDirty(view.state.selection.from,view.state.selection.to);
-    view.dispatch(view.state.tr.replaceSelectionWith(node).scrollIntoView());
+    const selectionFrom=view.state.selection.from;
+    this.engine.markDirty(selectionFrom,view.state.selection.to);
+    const transaction=view.state.tr.replaceSelectionWith(node).scrollIntoView();
+    const insertionPosition=this.insertedNodePosition(node,transaction,selectionFrom);
+    view.dispatch(transaction);
+    const target=this.insertionSelectionPosition(node,insertionPosition,view.state.doc);
+    if(target!==undefined){
+      try{view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(Math.min(target,view.state.doc.content.size)),1)).scrollIntoView())}
+      catch{/* Atomic blocks still leave the browser's selection at the insertion boundary. */}
+    }
     view.focus();
+  }
+
+  private insertionSelectionPosition(inserted:ProseMirrorNode,position:number,document:ProseMirrorNode):number|undefined{
+    if(inserted.isTextblock)return position+1;
+    let firstTextblock:number|undefined;
+    inserted.descendants((child,offset)=>{
+      if(firstTextblock!==undefined)return false;
+      if(child.isTextblock){firstTextblock=position+offset+2;return false}
+      return true;
+    });
+    if(firstTextblock!==undefined)return firstTextblock;
+    return Math.min(position+inserted.nodeSize,document.content.size);
+  }
+
+  private insertedNodePosition(inserted:ProseMirrorNode,transaction:Transaction,originalPosition:number):number{
+    const mapped=transaction.mapping.map(originalPosition,-1);
+    let bestPosition=mapped,bestDistance=Number.POSITIVE_INFINITY;
+    transaction.doc.descendants((node,position)=>{
+      if(node.type!==inserted.type||!node.eq(inserted))return;
+      const distance=Math.min(Math.abs(position-mapped),Math.abs(position+node.nodeSize-mapped));
+      if(distance<bestDistance){bestDistance=distance;bestPosition=position}
+    });
+    return bestPosition;
   }
 
   private nodeType(...names:string[]):NodeType|undefined{
@@ -570,6 +737,32 @@ export class RichDocumentSession {
     const innerOffset=next.node.firstChild?.isTextblock?2:1;
     const selectionPosition=Math.min(next.position+innerOffset,state.doc.content.size);
     view.dispatch(state.tr.setSelection(TextSelection.near(state.doc.resolve(selectionPosition))).scrollIntoView());
+    view.focus();
+    return true;
+  }
+
+  private moveOutOfTrailingTable():boolean{
+    const view=this.view;
+    if(!view)return false;
+    const state=view.state,selection=state.selection;
+    let tableDepth=-1,cellDepth=-1;
+    for(let depth=selection.$from.depth;depth>0;depth--){
+      const name=selection.$from.node(depth).type.name.toLowerCase();
+      if(this.isTableCellName(name))cellDepth=depth;
+      if(name==='table'){tableDepth=depth;break}
+    }
+    if(tableDepth<0||cellDepth<0||selection.$from.parentOffset<selection.$from.parent.content.size)return false;
+    const table=selection.$from.node(tableDepth),tablePosition=selection.$from.before(tableDepth);
+    const currentCellPosition=selection.$from.before(cellDepth);
+    let lastCellPosition=-1;
+    table.descendants((node,position)=>{
+      if(this.isTableCellName(node.type.name.toLowerCase()))lastCellPosition=tablePosition+1+position;
+    });
+    if(currentCellPosition!==lastCellPosition)return false;
+    const paragraphPosition=tablePosition+table.nodeSize;
+    const paragraph=state.doc.nodeAt(paragraphPosition);
+    if(paragraph?.type.name!=='paragraph'||paragraph.attrs.trailingPlaceholder!==true)return false;
+    view.dispatch(state.tr.setSelection(TextSelection.near(state.doc.resolve(paragraphPosition+1),1)).scrollIntoView());
     view.focus();
     return true;
   }
@@ -638,14 +831,20 @@ export class RichDocumentSession {
   private emitUiState():void{
     const view=this.view;
     if(!view)return;
-    const state=view.state,selection=state.selection,marks=state.storedMarks||selection.$from.marks();
-    const hasMark=(...names:string[])=>marks.some(mark=>names.includes(mark.type.name));
+    const state=view.state,selection=state.selection,cursorMarks=state.storedMarks??selection.$from.marks();
+    const hasMark=(...names:string[])=>selection.empty
+      ? cursorMarks.some(mark=>names.includes(mark.type.name))
+      : names.some(name=>{
+        const markType=state.schema.marks[name];
+        return Boolean(markType&&state.doc.rangeHasMark(selection.from,selection.to,markType));
+      });
     let styleLabel='Normal text',activeBlock='';
     for(let depth=selection.$from.depth;depth>0;depth--){
       const node=selection.$from.node(depth),name=node.type.name;
       if(name==='heading'){styleLabel=`Heading ${node.attrs.level||1}`;activeBlock='heading';break}
       if(name==='blockquote'||name==='blockQuote'){activeBlock='quote';break}
       if(name==='codeBlock'||name==='code_block'){activeBlock='codeBlock';break}
+      if(name==='listItem'&&typeof node.attrs.checked==='boolean'){activeBlock='checklist';break}
       if(name==='bulletList'||name==='bullet_list'){activeBlock='bulletList';break}
       if(name==='orderedList'||name==='ordered_list'){activeBlock='orderedList';break}
       if(name==='taskList'||name==='task_list'){activeBlock='checklist';break}
@@ -664,15 +863,25 @@ export class RichDocumentSession {
     });
   }
 
-  private selectionBox(from:number,to:number):{left:number;top:number}|null{
+  private selectionBox(from:number,to:number):RichSelectionBox|null{
     const view=this.view;
     if(!view)return null;
     try{
       const start=view.coordsAtPos(from),end=view.coordsAtPos(to),host=view.dom.getBoundingClientRect();
-      const above=start.top-host.top-46;
-      const top=above>=8?above:end.bottom-host.top+8;
-      return{left:(start.left+end.right)/2-host.left,top};
+      const viewport=this.visibleShellBounds(view,host);
+      const placement=start.top-46>=viewport.top+8?'above':'below';
+      const top=placement==='above'?start.top-host.top-46:end.bottom-host.top+8;
+      return{left:(start.left+end.right)/2-host.left,top,placement,selectionTop:start.top,selectionBottom:end.bottom,visibleTop:viewport.top,visibleBottom:viewport.bottom};
     }catch{return null}
+  }
+
+  private visibleShellBounds(view:EditorView,host:DOMRect):{top:number;bottom:number}{
+    const shellElement=view.dom.closest<HTMLElement>('.document-editor-shell');
+    const shell=shellElement?.getBoundingClientRect();
+    const toolbarBottom=shellElement?.querySelector<HTMLElement>('.editor-toolbar-host')?.getBoundingClientRect().bottom;
+    const bottom=Math.min(window.innerHeight,shell?.bottom??window.innerHeight);
+    const top=Math.min(bottom,Math.max(shell?.top??host.top,toolbarBottom??shell?.top??host.top));
+    return{top,bottom};
   }
 
   private blockTop():number{

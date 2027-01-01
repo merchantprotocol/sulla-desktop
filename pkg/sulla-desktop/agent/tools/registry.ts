@@ -76,7 +76,7 @@ export class ToolRegistry {
   /** Native tool definitions that bypass convertToolToLLM (e.g. Anthropic computer use). */
   private nativeToolDefs = new Map<string, Record<string, any>>();
   private categoriesList = [
-    'agents', 'applescript', 'birch', 'desktop', 'desktop_tabs', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'clerk', 'conversation_servers', 'docker', 'extensions', 'files', 'fs', 'function', 'gdrive', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'twilio', 'ui', 'vault', 'video', 'workspace', 'workspaces', 'workflow',
+    'agents', 'applescript', 'birch', 'desktop', 'desktop_tabs', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'clerk', 'conversation_servers', 'docker', 'extensions', 'files', 'files_surface', 'fs', 'function', 'gdrive', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'twilio', 'ui', 'vault', 'video', 'workspace', 'workspaces', 'workflow',
     // Integration catalog categories (AP backed)
     'communication', 'developer_tools', 'productivity', 'project_management', 'crm_sales', 'marketing', 'customer_support', 'social_media', 'finance', 'file_storage', 'ecommerce', 'analytics', 'automation', 'database', 'design', 'hr_recruiting', 'ai_ml',
   ];
@@ -100,6 +100,7 @@ export class ToolRegistry {
     docker:             'Tools for Docker container management.',
     extensions:         'Tools for browsing the extension marketplace catalog, listing installed extensions, installing new extensions, and uninstalling extensions. Extensions are Docker Compose stacks managed by Sulla Desktop.',
     files:              'Versioned shared files, history, restore, links, search, and sharing.',
+    files_surface:      'Drive a hidden copy of the real Sulla Files document editor and spreadsheet. The human never sees its tab or screen, and saves create real Files versions.',
     fs:                 'File system operations tools for creating, reading, writing, moving, copying, and deleting files/directories.',
     gdrive:             'Google Drive (read-only) — list folders, search, read Docs/Sheets/Slides as text, and download PDFs/images/videos to disk. Needs the Google Drive integration connected.',
     github:             'GitHub repository management tools.',

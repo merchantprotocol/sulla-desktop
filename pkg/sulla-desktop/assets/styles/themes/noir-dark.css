@@ -61,6 +61,7 @@
   --bg-header: rgba(1, 3, 10, 0.85);
   --bg-input: #01030a;           /* Level 0 — recessed inputs, inset feel */
   --bg-overlay: rgba(0, 0, 0, 0.7);
+  --bg-editor-canvas: #0f172a;   /* Slate canvas shared by Files editor chrome and sidebar. */
 
   /* Text — design guide gray ramp hierarchy */
   --text-primary: #f3f5f8;       /* Level 900 — headings, key values */
@@ -421,6 +422,20 @@
 /* ── Global: Font smoothing & selection ── */
 .theme-noir-dark {
   -webkit-font-smoothing: antialiased;
+}
+
+/* Keep the document editor's sticky chrome on the slate canvas, not the near-black page surface. */
+.theme-noir-dark .document-editor-shell > .editor-bar,
+.theme-noir-dark .document-editor-shell > .editor-toolbar-host,
+.theme-noir-dark .document-editor-shell > .editor-toolbar-host .rich-toolbar-scroll {
+  /* !important + higher specificity beats the global `.theme-noir-dark header` rule below; .editor-bar is a <header>. */
+  background-color: var(--bg-editor-canvas, #0f172a) !important;
+}
+
+/* The link editor's inputs sit on the slate card, so keep them transparent instead of the near-black input surface. */
+.theme-noir-dark .rich-link-popover .rich-link-field,
+.theme-noir-dark .rich-link-popover .rich-link-label input {
+  background-color: transparent;
 }
 
 .theme-noir-dark ::selection {

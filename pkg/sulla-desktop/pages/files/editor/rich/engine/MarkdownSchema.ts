@@ -23,7 +23,7 @@ export const MarkdownSchema = new Schema({
     paragraph: {
       content: 'inline*',
       group: 'block',
-      attrs: { sourceRange, prefix: { default: '' }, trailing: { default: '' } },
+      attrs: { sourceRange, prefix: { default: '' }, trailing: { default: '' }, trailingPlaceholder: { default: false } },
     },
     heading: {
       content: 'inline*',
@@ -56,7 +56,7 @@ export const MarkdownSchema = new Schema({
       },
     },
     codeBlock: {
-      content: 'text*', group: 'block', marks: '',
+      content: 'text*', group: 'block', marks: '', code: true,
       attrs: {
         sourceRange, fenced: { default: true }, fenceChar: { default: '`' },
         fenceLength: { default: 3 }, fenceInfo: { default: '' }, indent: { default: '' },

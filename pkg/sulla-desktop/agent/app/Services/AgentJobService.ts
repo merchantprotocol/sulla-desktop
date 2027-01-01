@@ -197,7 +197,10 @@ async completeJob(jobId: string, results: AgentJobResult[]): Promise<void> {
           ...(responseModels?.length ? { responseModels } : {}) };
       }) };
   });
-  if (job) void import('../../extensions/HookRegistry').then(({ extensionHooks }) => extensionHooks.runAction('on_agent_job_finish', { jobId, status: job.status, results }));
+  if (job) {
+    await this.closeFilesSurfaces(job);
+    void import('../../extensions/HookRegistry').then(({ extensionHooks }) => extensionHooks.runAction('on_agent_job_finish', { jobId, status: job.status, results }));
+  }
 }
 /** Persist one settled task before its siblings finish. */
 async recordTaskCompletion(jobId: string, taskIndex: number, result: AgentJobResult): Promise<void> {
@@ -360,6 +363,7 @@ async failJob(jobId: string, error: string, taskIndex?: number): Promise<AgentJo
     tasks: current.tasks.map(task => ['running','queued','parked','error'].includes(task.status) ? { ...task,
       status: task.acceptedResult ? task.acceptedResult.status : 'error', finishedAt: task.finishedAt ?? this.clock.now().getTime(),
       completion: task.acceptedResult ?? task.completion ?? { label: task.label ?? task.agentId, status: 'error', output: error, threadId: task.threadId ?? '', contract: task.contract?.name ?? 'result' } } : task) });
+  if (job?.status === 'failed') await this.closeFilesSurfaces(job);
   return { recorded: Boolean(job), jobTerminal: Boolean(job && ['completed', 'failed', 'stopped'].includes(job.status)) };
 }
 
@@ -381,6 +385,7 @@ private async failTask(jobId: string, taskIndex: number, error: string): Promise
     });
   });
   if (!recorded) return { recorded: false, jobTerminal: false };
+  if (job) await this.closeFilesSurfaces(job, taskIndex);
   this.wrapUp.taskSettled(jobId, taskIndex);
   if (job?.status === 'failed' && !job.error) {
     await this.states.mutateJob(jobId, current => current.status === 'failed' && !current.error
@@ -390,6 +395,11 @@ private async failTask(jobId: string, taskIndex: number, error: string): Promise
   const jobTerminal = Boolean(job && ['completed', 'failed', 'stopped'].includes(job.status));
   if (jobTerminal) this.settleFailedJob(jobId);
   return { recorded: true, jobTerminal };
+}
+
+private async closeFilesSurfaces(job: AgentJob, taskIndex?: number): Promise<void> {
+  const { AgentChatTabCloser } = await import('../../services/AgentChatTabCloser');
+  AgentChatTabCloser.closeFilesSurfaces(job, taskIndex);
 }
 
 /** Cancel queued wrap-up notices and release the job's runner scope. */

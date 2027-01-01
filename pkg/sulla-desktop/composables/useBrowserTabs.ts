@@ -88,6 +88,8 @@ export interface BrowserTab {
   supportSession?: { sessionId: string };
   /** Temporary dirty editor state carried only across an in-session transfer. */
   transferState?: { filePath: string; text: string; dirty: boolean };
+  /** Agent that created this Files/Paper tab through files/open; only that agent may close it. */
+  agentOpener?: { callerId: string };
   agentChat?: {
     threadId:        string;
     agentId:         string;
@@ -649,7 +651,7 @@ export function useBrowserTabs() {
     'capture-studio':  'Capture Studio',
   };
 
-  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; initialAgentId?: string; initialPrompt?: string; initialPromptMode?: WorkspaceChatPromptMode; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; supportSession?: BrowserTab['supportSession'] }): BrowserTab {
+  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; initialAgentId?: string; initialPrompt?: string; initialPromptMode?: WorkspaceChatPromptMode; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; supportSession?: BrowserTab['supportSession']; agentOpener?: BrowserTab['agentOpener'] }): BrowserTab {
     const mode: BrowserTabMode = opts?.mode ?? (url === 'about:blank' ? 'welcome' : 'browser');
     const tab: BrowserTab = {
       id:             generateId(),
@@ -670,6 +672,7 @@ export function useBrowserTabs() {
       ...(opts?.studioSection ? { studioSection: opts.studioSection } : {}),
       ...(opts?.section ? { section: opts.section } : {}),
       ...(opts?.supportSession ? { supportSession: opts.supportSession } : {}),
+      ...(opts?.agentOpener?.callerId ? { agentOpener: { callerId: opts.agentOpener.callerId } } : {}),
     };
 
     tabs.push(tab);
@@ -977,7 +980,7 @@ export async function openWorkspaceTab(request: WorkspaceTabRequest): Promise<vo
 }
 
 /** Open one durable Paper tab per Files identity and focus it. */
-export function openDocumentTab(documentFile: WorkspaceDocumentFile, focus = true): BrowserTab {
+export function openDocumentTab(documentFile: WorkspaceDocumentFile, focus = true, agentOpener?: BrowserTab['agentOpener']): BrowserTab {
   const { createTab } = useBrowserTabs();
   const plainInput = internalTabIpcSerializer.serializeDocumentFile(documentFile);
   const existing = tabs.find(tab => tab.mode === 'paper' && tab.documentFile?.fileId === plainInput.fileId);
@@ -985,6 +988,8 @@ export function openDocumentTab(documentFile: WorkspaceDocumentFile, focus = tru
     mode:         'paper',
     title:        plainInput.path.split('/').at(-1) || 'Paper',
     documentFile: plainInput,
+    // Only a tab created here is the agent's; a reused human tab keeps its owner.
+    ...(agentOpener?.callerId ? { agentOpener } : {}),
   });
 
   if (existing) {

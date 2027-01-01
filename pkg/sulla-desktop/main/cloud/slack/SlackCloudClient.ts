@@ -50,6 +50,11 @@ export class SlackCloudClient {
       } : {}),
     });
     if (!response.ok) {
+      const errorBody = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown };
+      const cloudReason = typeof errorBody.error === 'string' ? errorBody.error : typeof errorBody.code === 'string' ? errorBody.code : '';
+      if (['workspace_claimed', 'ownership_mismatch', 'verification_unavailable', 'slack_verification_unavailable', 'registration_failed'].includes(cloudReason)) {
+        throw new Error(cloudReason === 'verification_unavailable' ? 'slack_verification_unavailable' : cloudReason);
+      }
       const cloudErrors: Partial<Record<number, string>> = {
         409: 'workspace_claimed',
         403: 'ownership_mismatch',

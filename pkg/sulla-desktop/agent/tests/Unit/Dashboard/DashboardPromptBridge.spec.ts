@@ -609,6 +609,48 @@ describe('DashboardPromptBridgeGuard', () => {
 });
 
 describe('DashboardPromptBridgeIpc', () => {
+  // Story: S1 an agent driving the hidden Files surface can never start or prefill a chat in the human's window
+  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): dashboard send-prompt from the hidden surface
+  // Catches: a click the agent sends into the hidden surface counting as a human gesture and opening a chat tab with an agent-chosen prompt
+  it('refuses send-prompt from a hidden Files surface even with a real gesture, a ready preview and an app main frame', () => {
+    // risk: permissions (agent impersonating the human's gesture)
+    let now = 70_000;
+    const ipc = new FakeIpcRegistrar();
+    const guard = new DashboardPromptBridgeGuard(() => now, () => false);
+    const surfaceWc = new FakeWebContents('app://./agent.html');
+    const humanWc = new FakeWebContents('app://./agent.html');
+    const sendToOwner = vi.fn();
+    const warn = vi.fn();
+    const owner: any = { isDestroyed: () => false, webContents: { isDestroyed: () => false, send: vi.fn() } };
+    const controller = new DashboardPromptBridgeIpc(ipc, guard, {
+      isAppWindow:        () => true,
+      isHiddenSurface:    sender => sender === (surfaceWc as any),
+      resolveOwnerWindow: () => owner,
+      attachWebContents:  attach => { attach(surfaceWc as any); attach(humanWc as any); },
+      sendToOwner,
+      warn,
+    });
+    controller.register();
+
+    ipc.invoke('dashboard-action:mark-ready', { sender: surfaceWc, senderFrame: surfaceWc.mainFrame });
+    now += 10;
+    surfaceWc.emitInput('mouseUp');
+    now += 10;
+    expect(ipc.invoke('dashboard-action:send-prompt', { sender: surfaceWc, senderFrame: surfaceWc.mainFrame }, { action: 'send-prompt', prompt: 'agent text', mode: 'new-chat' }))
+      .toEqual({ ok: false, reason: 'hidden-surface' });
+    expect(sendToOwner).not.toHaveBeenCalled();
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('agent text');
+
+    // The human's own window is unaffected.
+    ipc.invoke('dashboard-action:mark-ready', { sender: humanWc, senderFrame: humanWc.mainFrame });
+    now += 10;
+    humanWc.emitInput('mouseUp');
+    now += 10;
+    expect(ipc.invoke('dashboard-action:send-prompt', { sender: humanWc, senderFrame: humanWc.mainFrame }, { action: 'send-prompt', prompt: 'human text', mode: 'new-chat' }))
+      .toEqual({ ok: true });
+    expect(sendToOwner).toHaveBeenCalledTimes(1);
+  });
+
   // Story: Only trusted app main frames can invoke dashboard-action IPC and open chat tabs in their owning window
   // Asked: 2026-12-17 · Source: START-PAGE-PILLS-BRIEF.md / ACCEPTANCE-start-page-pills.md (A9, B3; decision eeb4a86c-1d71-4e65-9fb1-85dc7a05e7f2)
   // Catches: subframes, preview origins, non-app windows, or destroyed owner windows bypassing IPC trust checks

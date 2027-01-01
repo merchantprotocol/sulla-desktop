@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { OoxmlZipWriter } from './OoxmlZipWriter';
+import { OoxmlTablePart, type OoxmlTableDefinition } from './OoxmlTablePart';
 import { StreamingXmlTokenizer } from './StreamingXmlTokenizer';
 import { XmlTextCodec } from './XmlTextCodec';
 
@@ -35,10 +36,21 @@ export interface OoxmlWorkbookParts {
   stylesBytes: Uint8Array | null;
 }
 
+export interface OoxmlDefinedName {
+  name:string;
+  formula:string;
+  /** Univer's formula engine scopes names by stable worksheet id, not OOXML index. */
+  localSheetId?:string;
+  /** An invalid localSheetId must not be reinterpreted as a workbook-scoped name. */
+  localSheetScopeUnknown?:boolean;
+}
+
 /** Resolves workbook sheet metadata and OOXML relationships without a DOM. */
 export class OoxmlWorkbookIndex {
   readonly parts: OoxmlWorkbookParts;
   readonly initialSheets: OoxmlSheetInfo[];
+  readonly definedNames:readonly OoxmlDefinedName[];
+  readonly tables:readonly OoxmlTableDefinition[];
   readonly preservedFeatures: Array<{ kind: string; sheet: string | null; detail: string }>;
   readonly relationshipIds: readonly string[];
   private readonly textCodec = new XmlTextCodec();
@@ -71,6 +83,8 @@ export class OoxmlWorkbookIndex {
       stylesBytes: stylesName && zip.hasPart(stylesName) ? zip.readPart(stylesName) : null,
     };
     this.initialSheets = sheets.map(sheet => ({ ...sheet, readOnly: sheet.readOnly || this.hasPivotRelationship(sheet.partName) }));
+    this.definedNames = this.readDefinedNames(workbookXml, this.initialSheets);
+    this.tables = this.readTables(this.initialSheets);
     this.preservedFeatures = this.findPreservedFeatures(workbookXml, sheets);
   }
 
@@ -103,6 +117,50 @@ export class OoxmlWorkbookIndex {
     const xml = this.applyPatches(this.parts.workbookXml, patches);
 
     return this.encodeXml(xml, this.parts.workbookBytes);
+  }
+
+  writeFullCalcOnLoad(workbookBytes:Uint8Array = this.parts.workbookBytes):Uint8Array {
+    const workbookXml = this.textCodec.decode(workbookBytes);
+    const tokenizer = new StreamingXmlTokenizer(workbookXml);
+    const patches:Array<{ start:number; end:number; replacement:string }> = [];
+    const calcPr = [] as Array<{ start:number; end:number; raw:string }>;
+    const beforeCalcPr = new Set([
+      'oleSize', 'customWorkbookViews', 'pivotCaches', 'smartTagPr', 'smartTagTypes', 'webPublishing',
+      'fileRecoveryPr', 'webPublishObjects', 'extLst',
+    ]);
+    let insertionPoint:number | undefined;
+    let prefix = '';
+    let workbookDepth:number | undefined;
+    let depth = 0;
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start') {
+        if (token.localName === 'workbook' && workbookDepth === undefined) {
+          workbookDepth = depth;
+          prefix = token.name.includes(':') ? `${ token.name.split(':')[0] }:` : '';
+        } else if (workbookDepth !== undefined && depth === workbookDepth + 1) {
+          if (token.localName === 'calcPr') calcPr.push({ start:token.start, end:token.end, raw:token.raw });
+          if (beforeCalcPr.has(token.localName) && insertionPoint === undefined) insertionPoint = token.start;
+        }
+        if (!token.selfClosing) depth++;
+      } else if (token.kind === 'end') {
+        if (workbookDepth !== undefined && token.localName === 'workbook' && depth === workbookDepth + 1 && insertionPoint === undefined) {
+          insertionPoint = token.start;
+        }
+        depth--;
+      }
+    }
+
+    if (calcPr.length) {
+      const existing = calcPr[calcPr.length - 1];
+      patches.push({ start:existing.start, end:existing.end, replacement:this.setAttribute(existing.raw, 'fullCalcOnLoad', '1') });
+    } else {
+      const point = insertionPoint ?? workbookXml.length;
+      patches.push({ start:point, end:point, replacement:`<${ prefix }calcPr fullCalcOnLoad="1"/>` });
+    }
+
+    return this.encodeXml(this.applyPatches(workbookXml, patches), workbookBytes);
   }
 
   validateSheetPositions(sheets: readonly OoxmlSheetInfo[]): void {
@@ -189,6 +247,67 @@ export class OoxmlWorkbookIndex {
     }
 
     return path.join('/');
+  }
+
+  private readDefinedNames(xml:string, sheets:readonly OoxmlSheetInfo[]):OoxmlDefinedName[] {
+    const tokenizer = new StreamingXmlTokenizer(xml);
+    const names:OoxmlDefinedName[] = [];
+    let current:{ name:string; localSheetId?:string; localSheetScopeUnknown?:boolean; formula:string } | null = null;
+    let token;
+
+    while ((token = tokenizer.next())) {
+      if (token.kind === 'start' && token.localName === 'definedName') {
+        const name = token.attributes.name;
+        if (!name) continue;
+        const localSheetIndex = token.attributes.localSheetId;
+        const scope = localSheetIndex === undefined ? {} : this.definedNameScope(localSheetIndex, sheets);
+        current = { name, formula:'', ...scope };
+        if (token.selfClosing) {
+          current = null;
+          continue;
+        }
+      } else if (current && token.kind === 'text') {
+        current.formula += StreamingXmlTokenizer.decodeEntities(token.raw);
+      } else if (current && token.kind === 'end' && token.localName === 'definedName') {
+        if (current.formula.trim()) names.push(current);
+        current = null;
+      }
+    }
+
+    return names;
+  }
+
+  private definedNameScope(indexText:string, sheets:readonly OoxmlSheetInfo[]):Pick<OoxmlDefinedName, 'localSheetId' | 'localSheetScopeUnknown'> {
+    if (!/^\d+$/u.test(indexText)) return { localSheetScopeUnknown:true };
+    const index = Number(indexText);
+    const sheet = Number.isSafeInteger(index) ? sheets[index] : undefined;
+
+    return sheet ? { localSheetId:sheet.id } : { localSheetScopeUnknown:true };
+  }
+
+  private readTables(sheets:readonly OoxmlSheetInfo[]):OoxmlTableDefinition[] {
+    const tables:OoxmlTableDefinition[] = [];
+
+    for (const sheet of sheets) {
+      const relationshipsName = this.relationshipTarget(sheet.partName);
+      if (!this.zip.hasPart(relationshipsName)) continue;
+      const relationshipsXml = this.textCodec.decode(this.zip.readPart(relationshipsName));
+
+      for (const relation of this.relationships(relationshipsXml).values()) {
+        if (!relation.type.endsWith('/table')) continue;
+        const tablePartName = this.resolvePart(sheet.partName, relation.target);
+        if (!this.zip.hasPart(tablePartName)) continue;
+
+        try {
+          const definition = new OoxmlTablePart(this.zip.readPart(tablePartName), sheet.id).read();
+          if (definition) tables.push(definition);
+        } catch {
+          // Unsupported table metadata is left untouched; dependent formula results fail closed.
+        }
+      }
+    }
+
+    return tables;
   }
 
   hasPackageReferenceToSheet(name: string): boolean {

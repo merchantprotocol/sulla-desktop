@@ -37,6 +37,7 @@ import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpread
 import { SpreadsheetCodecRegistry } from '@pkg/pages/files/spreadsheet/SpreadsheetCodecRegistry';
 import { SheetDatabaseOpenerRegistry } from '@pkg/agent/tools/files/spreadsheet/database/SheetDatabaseOpenerRegistry';
 import { WorkbookSheetDatabaseOpener } from '@pkg/shared/spreadsheet/database/WorkbookSheetDatabaseOpener';
+import { AgentFilesSurfaceChannelPolicy, isAgentFilesSurfaceSender } from '@pkg/window/agentWindowTrust';
 
 import type { Protocol } from 'electron';
 import type { SullaFilesClient } from './sullaFilesClient';
@@ -63,7 +64,7 @@ export interface SullaFilesIpcProviderDependencies {
   chatImport:SullaFilesChatImport;
   logger:SullaFilesIpcLogger;
   cachePath:() => string;
-  registerUseCaseSuggestions(watcher:ReturnType<SullaFilesIpcServices['watcher']>):void;
+  registerUseCaseSuggestions(watcher:ReturnType<SullaFilesIpcServices['watcher']>, ipc:SullaFilesIpcRegistrar):void;
   filesAppSessionLookup?:FilesAppPreviewSessionLookup;
   registerFilesApp?(context:SullaFilesAppRegistrationContext):void;
 }
@@ -78,7 +79,9 @@ export class SullaFilesIpcProvider {
   constructor(private readonly deps:SullaFilesIpcProviderDependencies) {}
 
   register():void {
-    const { ipc, rawIpc, client, protocol, desktop, services, chatImport, logger } = this.deps;
+    const { client, protocol, desktop, services, chatImport, logger } = this.deps;
+    const ipc = this.guardSurfaceChannels(this.deps.ipc);
+    const rawIpc = this.guardSurfaceChannels(this.deps.rawIpc);
     const watcher = services.watcher();
     ipc.handle('files-ui:create-org-collection', (_event, input:{ orgId?:string; orgName?:string; name:string }) =>
       OrgFilesDesktopRuntime.current().createCollection(input));
@@ -144,7 +147,7 @@ export class SullaFilesIpcProvider {
     try { sheetPageBridge.initialize(protocol) } catch (error) { logger.error('Connected sheet page SDK protocol failed to initialize:', error) }
     try { sheetPageBridge.initialize(previewSession.protocol) } catch (error) { logger.error('Isolated connected sheet page SDK protocol failed to initialize:', error) }
     desktop.onceWillQuit(() => sheetPageBridge.dispose());
-    this.deps.registerUseCaseSuggestions(watcher);
+    this.deps.registerUseCaseSuggestions(watcher, ipc);
     void services.fileProvider().start();
     desktop.onceWillQuit(() => { void services.fileProvider().stop() });
 
@@ -188,5 +191,17 @@ export class SullaFilesIpcProvider {
     uploads.registerMedia(ipc);
     new SullaFilesIpcNativeSourceHandlers(api, services, mountManager, desktop).register(ipc);
     uploads.registerPaths(ipc);
+  }
+
+  private guardSurfaceChannels(registrar:SullaFilesIpcRegistrar):SullaFilesIpcRegistrar {
+    return {
+      handle: (channel, listener) => registrar.handle(channel, (event, ...args) => {
+        if (isAgentFilesSurfaceSender(event.sender)
+          && (event.senderFrame !== event.sender.mainFrame || !AgentFilesSurfaceChannelPolicy.allows(channel))) {
+          throw new Error('This IPC channel is not available on the hidden Files surface.');
+        }
+        return listener(event, ...args);
+      }),
+    };
   }
 }

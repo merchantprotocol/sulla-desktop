@@ -29,22 +29,26 @@ import { FilesAppIpcHandlers } from './filesApp/FilesAppIpcHandlers';
 
 import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
-import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
+import { agentWindowFromSender, isAgentFilesSurfaceSender } from '@pkg/window/agentWindowTrust';
 
 import type { SullaFilesIpcDesktop, SullaFilesIpcServices } from './SullaFilesIpcSupport';
 
 /** Electron-backed desktop surface for the Files IPC handlers. */
 export class SullaFilesIpcElectronDesktop implements SullaFilesIpcDesktop {
   ownerWindow(sender:WebContents):BrowserWindow | undefined { return agentWindowFromSender(sender) ?? undefined }
-  showOpenDialog(owner:BrowserWindow | undefined, options:OpenDialogOptions) { return owner ? dialog.showOpenDialog(owner, options) : dialog.showOpenDialog(options) }
-  showSaveDialog(owner:BrowserWindow | undefined, options:SaveDialogOptions) { return owner ? dialog.showSaveDialog(owner, options) : dialog.showSaveDialog(options) }
-  showMessageBox(owner:BrowserWindow | undefined, options:MessageBoxOptions) { return owner ? dialog.showMessageBox(owner, options) : dialog.showMessageBox(options) }
-  openPath(target:string):Promise<string> { return shell.openPath(target) }
-  showItemInFolder(target:string):void { shell.showItemInFolder(target) }
+  showOpenDialog(owner:BrowserWindow | undefined, options:OpenDialogOptions, sender?:WebContents) { this.assertDesktopActionAvailable(sender); return owner ? dialog.showOpenDialog(owner, options) : dialog.showOpenDialog(options) }
+  showSaveDialog(owner:BrowserWindow | undefined, options:SaveDialogOptions, sender?:WebContents) { this.assertDesktopActionAvailable(sender); return owner ? dialog.showSaveDialog(owner, options) : dialog.showSaveDialog(options) }
+  showMessageBox(owner:BrowserWindow | undefined, options:MessageBoxOptions, sender?:WebContents) { this.assertDesktopActionAvailable(sender); return owner ? dialog.showMessageBox(owner, options) : dialog.showMessageBox(options) }
+  openPath(target:string, sender?:WebContents):Promise<string> { this.assertDesktopActionAvailable(sender); return shell.openPath(target) }
+  showItemInFolder(target:string, sender?:WebContents):void { this.assertDesktopActionAvailable(sender); shell.showItemInFolder(target) }
   startAccessingSecurityScopedResource(bookmark:string):() => void { return app.startAccessingSecurityScopedResource(bookmark) as () => void }
   userDataPath():string { return app.getPath('userData') }
   broadcast(channel:string, payload:unknown):void { for (const contents of webContents.getAllWebContents()) contents.send(channel, payload) }
   onceWillQuit(listener:() => void):void { app.once('will-quit', listener) }
+
+  private assertDesktopActionAvailable(sender?:WebContents):void {
+    if (sender && isAgentFilesSurfaceSender(sender)) throw new Error('Native desktop actions are not available on the hidden Files surface.');
+  }
 }
 
 /** Resolves each Files collaborator from its provider at call time. */
@@ -79,9 +83,9 @@ export class SullaFilesIpcElectronRuntime {
       chatImport: { importChatFiles, pickAndImportChatFiles },
       logger,
       cachePath:  () => paths.cache,
-      registerUseCaseSuggestions: watcher => createUseCaseSuggestionIpcRegistrar(
-        (channel, handler) => ipcMain.handle(channel, handler),
-        (channel, handler) => ipcMain.handle(channel, handler),
+      registerUseCaseSuggestions: (watcher, filesIpc) => createUseCaseSuggestionIpcRegistrar(
+        (channel, handler) => filesIpc.handle(channel, handler as any),
+        (channel, handler) => filesIpc.handle(channel, handler as any),
         watcher as Parameters<typeof createUseCaseSuggestionIpcRegistrar>[2],
       ).register(),
       filesAppSessionLookup: filesAppSessions,

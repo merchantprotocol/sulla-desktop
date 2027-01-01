@@ -33,11 +33,11 @@ export interface SullaFilesIpcLogger {
 /** Electron desktop surface used by the Files IPC handlers, injectable for tests. */
 export interface SullaFilesIpcDesktop {
   ownerWindow(sender:WebContents):BrowserWindow | undefined;
-  showOpenDialog(owner:BrowserWindow | undefined, options:OpenDialogOptions):Promise<OpenDialogReturnValue>;
-  showSaveDialog(owner:BrowserWindow | undefined, options:SaveDialogOptions):Promise<SaveDialogReturnValue>;
-  showMessageBox(owner:BrowserWindow | undefined, options:MessageBoxOptions):Promise<MessageBoxReturnValue>;
-  openPath(target:string):Promise<string>;
-  showItemInFolder(target:string):void;
+  showOpenDialog(owner:BrowserWindow | undefined, options:OpenDialogOptions, sender?:WebContents):Promise<OpenDialogReturnValue>;
+  showSaveDialog(owner:BrowserWindow | undefined, options:SaveDialogOptions, sender?:WebContents):Promise<SaveDialogReturnValue>;
+  showMessageBox(owner:BrowserWindow | undefined, options:MessageBoxOptions, sender?:WebContents):Promise<MessageBoxReturnValue>;
+  openPath(target:string, sender?:WebContents):Promise<string>;
+  showItemInFolder(target:string, sender?:WebContents):void;
   startAccessingSecurityScopedResource(bookmark:string):() => void;
   userDataPath():string;
   broadcast(channel:string, payload:unknown):void;

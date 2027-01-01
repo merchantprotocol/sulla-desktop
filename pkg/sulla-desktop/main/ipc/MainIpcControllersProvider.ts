@@ -28,7 +28,7 @@ import { IntegrationGrantIpcController, IntegrationGrantPackageStore } from '../
 import { getIpcMainProxy } from '../ipcMain';
 import { MessageBusIpcController } from '../messageBusIpc';
 import { awaitDatabaseReady } from '../dbBootGate';
-import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
+import { agentWindowFromSender, isAgentFilesSurfaceSender } from '@pkg/window/agentWindowTrust';
 import { ModelDefaultsIpcController } from '../modelDefaultsIpc';
 import { ModelRoutingIpcController } from '../modelRoutingIpc';
 import { OrgConversationsIpcController } from '../orgConversationsIpc';
@@ -64,6 +64,7 @@ import { listDockerLinks } from '@pkg/main/dockerLinks';
 import Logging from '@pkg/utils/logging';
 import { safeSend } from '@pkg/utils/safeSend';
 import { ConversationHistoryReader } from '@pkg/agent/services/ConversationHistoryReader';
+import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
 import type { IpcMainRegistrar, IpcRegistrar } from './IpcController';
 
@@ -182,11 +183,12 @@ export class MainIpcControllersProvider {
       bookmarks:             bookmarkService as any,
       configureArtifactSync: () => configureChatArtifactBookmarkSync(getArtifactBookmarkSync()),
       listDockerLinks,
-      isAppWindow:           sender => !!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender),
+      isAppWindow:           sender => !isAgentFilesSurfaceSender(sender) && (!!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender)),
     });
     const dashboardPromptBridgeGuard = new DashboardPromptBridgeGuard();
     this.dashboardPromptBridge = new DashboardPromptBridgeIpc(raw, dashboardPromptBridgeGuard, {
       isAppWindow:        sender => !!agentWindowFromSender(sender),
+      isHiddenSurface:    sender => InternalTabViewManager.getInstance().isAgentFilesSurface(sender),
       resolveOwnerWindow: sender => agentWindowFromSender(sender),
       attachWebContents:  attach => {
         for (const wc of webContents.getAllWebContents()) attach(wc);
