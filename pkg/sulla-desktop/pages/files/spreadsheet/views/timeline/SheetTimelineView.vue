@@ -23,7 +23,7 @@
     <div v-else class="sheet-timeline-scroll" aria-label="Timeline chart">
       <div class="sheet-timeline-chart" :style="{ '--timeline-width':`${chartWidth}px` }">
         <header class="sheet-timeline-axis">
-          <strong>Record</strong>
+          <div class="sheet-timeline-axis-label" aria-hidden="true" />
           <div class="sheet-timeline-axis-days">
             <button
               v-for="(day, index) in snapshot.axisDays"
@@ -37,7 +37,7 @@
           </div>
         </header>
         <section v-for="group in snapshot.groups" :key="group.id" class="sheet-timeline-group">
-          <div class="sheet-timeline-row">
+          <div class="sheet-timeline-row" :style="{ height:`${Math.max(44, group.stackCount * 32 + 8)}px` }">
             <div class="sheet-timeline-row-title">
               <span class="sheet-timeline-lane-avatar" :class="`kind-${group.kind}`" :style="{ '--timeline-lane-color':group.color || 'var(--accent-primary)' }">{{ group.kind === 'person' ? initials(group.label) : '' }}</span>
               <span>{{ group.label }}</span>
@@ -172,7 +172,8 @@ function stopControlClick(event:MouseEvent):void { event.stopPropagation(); }
 function barStyle(item:SheetTimelineItem):Record<string, string> {
   return {
     left:`${item.startOffset * dayWidth}px`,
-    width:`${Math.max(dayWidth - 3, item.duration * dayWidth - 3)}px`,
+    top:`${9 + item.stackIndex * 32}px`,
+    width:`${Math.max(120, item.duration * dayWidth - 3)}px`,
     '--sheet-timeline-status-color':item.statusColor || 'var(--accent-primary)',
   };
 }
@@ -215,8 +216,8 @@ onBeforeUnmount(() => {
 .sheet-timeline-chart{min-width:100%;width:max-content}
 .sheet-timeline-axis,.sheet-timeline-row{display:flex;min-width:100%;align-items:center}
 .sheet-timeline-axis{position:sticky;z-index:2;top:0;height:42px;border-bottom:1px solid var(--border-default);background:var(--bg-surface)}
-.sheet-timeline-axis>strong,.sheet-timeline-row-title{position:sticky;left:0;z-index:1;display:flex;width:150px;min-width:150px;align-items:center;box-sizing:border-box;border-right:1px solid var(--border-default);padding:0 10px;background:var(--bg-surface);font-size:11px}
-.sheet-timeline-axis>strong{height:100%;color:var(--text-secondary)}
+.sheet-timeline-axis-label,.sheet-timeline-row-title{position:sticky;left:0;z-index:1;display:flex;width:150px;min-width:150px;align-items:center;box-sizing:border-box;border-right:1px solid var(--border-default);padding:0 10px;background:var(--bg-surface);font-size:11px}
+.sheet-timeline-axis-label{height:100%}
 .sheet-timeline-axis-days{display:flex;flex:0 0 auto}
 .sheet-timeline-axis-days button{display:flex;width:60px;height:30px;flex:0 0 60px;align-items:center;justify-content:center;border:0;border-right:1px solid var(--border-default);padding:0;color:var(--text-secondary);background:transparent;font-size:10px}
 .sheet-timeline-axis-days button:hover{color:var(--accent-primary);background:var(--bg-surface-hover)}
@@ -228,10 +229,10 @@ onBeforeUnmount(() => {
 .sheet-timeline-lane-avatar.kind-status{width:8px;height:8px;flex-basis:8px;background:var(--timeline-lane-color,var(--accent-primary))}
 .sheet-timeline-lane-avatar.kind-unassigned{width:8px;height:8px;flex-basis:8px;background:var(--border-strong)}
 .sheet-timeline-track{position:relative;height:100%;flex:0 0 auto;background:repeating-linear-gradient(90deg,transparent 0,transparent 59px,var(--border-default) 59px,var(--border-default) 60px)}
-.sheet-timeline-bar{position:absolute;top:9px;display:flex;height:26px;min-width:35px;align-items:center;justify-content:space-between;overflow:hidden;border:0;border-radius:7px;padding:0;color:var(--text-primary);background:color-mix(in srgb,var(--sheet-timeline-status-color,var(--accent-primary)) 14%,var(--bg-surface));box-shadow:inset 3px 0 0 var(--sheet-timeline-status-color,var(--accent-primary));cursor:grab;touch-action:none}
+.sheet-timeline-bar{position:absolute;display:flex;height:26px;min-width:120px;align-items:center;justify-content:space-between;overflow:hidden;border:0;border-radius:7px;padding:0;color:var(--text-primary);background:color-mix(in srgb,var(--sheet-timeline-status-color,var(--accent-primary)) 14%,var(--bg-surface));box-shadow:inset 3px 0 0 var(--sheet-timeline-status-color,var(--accent-primary));cursor:grab;touch-action:none}
 .sheet-timeline-bar.resizing{opacity:.72}
 .sheet-timeline-bar-label{min-width:0;overflow:hidden;padding:0 3px;font-size:10px;text-overflow:ellipsis;white-space:nowrap}
 .sheet-timeline-resize-handle{width:8px;height:100%;flex:0 0 8px;border:0;padding:0;background:rgb(0 0 0 / 12%);cursor:ew-resize}
 .sheet-timeline-resize-handle:focus-visible{outline:2px solid var(--text-primary);outline-offset:-2px}
-@media(max-width:620px){.sheet-timeline-toolbar{gap:7px}.sheet-timeline-heading{width:100%;align-items:flex-start;flex-direction:column;gap:3px}.sheet-timeline-options-panel{position:fixed;top:auto;right:12px}.sheet-timeline-options-panel label{justify-content:space-between}.sheet-timeline-options-panel select{flex:1;max-width:210px}.sheet-timeline-axis>strong,.sheet-timeline-row-title{width:128px;min-width:128px}.sheet-timeline-axis-days button{font-size:8px}}
+@media(max-width:620px){.sheet-timeline-toolbar{gap:7px}.sheet-timeline-heading{width:100%;align-items:flex-start;flex-direction:column;gap:3px}.sheet-timeline-options-panel{position:fixed;top:auto;right:12px}.sheet-timeline-options-panel label{justify-content:space-between}.sheet-timeline-options-panel select{flex:1;max-width:210px}.sheet-timeline-axis-label,.sheet-timeline-row-title{width:128px;min-width:128px}.sheet-timeline-axis-days button{font-size:8px}}
 </style>
