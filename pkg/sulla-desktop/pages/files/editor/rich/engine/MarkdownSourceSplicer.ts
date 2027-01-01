@@ -41,6 +41,7 @@ export class MarkdownSourceSplicer {
 
     const patches: SourcePatch[] = [];
     const structural: SourcePatch[] = [];
+    const serializedBlocks = new Set<ProseMirrorNode>();
     const ranges = this.mergeDirtyRanges(dirtyRanges);
     for (const range of ranges) {
       const currentFrom = mapPosition(range.from, -1);
@@ -59,7 +60,7 @@ export class MarkdownSourceSplicer {
         continue;
       }
 
-      const patch = this.structuralPatch(sourceMap, state, range, currentFrom, currentTo, mapPosition, unmapPosition, ranges);
+      const patch = this.structuralPatch(sourceMap, state, range, currentFrom, currentTo, mapPosition, unmapPosition, ranges, serializedBlocks);
       if (patch) structural.push(patch);
     }
 
@@ -116,26 +117,31 @@ export class MarkdownSourceSplicer {
     mapPosition: (position: number, association: number) => number,
     unmapPosition: (position: number, association: number) => number,
     allDirtyRanges: DirtyRange[],
+    serializedBlocks: Set<ProseMirrorNode>,
   ): SourcePatch | null {
     const blocks = [...sourceMap.topLevelBlocks()];
     const touched = blocks.filter(entry => dirtyRange.from < dirtyRange.to
       ? entry.pmFrom < dirtyRange.to && entry.pmTo > dirtyRange.from
       : entry.pmFrom < dirtyRange.from && entry.pmTo > dirtyRange.from);
 
-    if (!touched.length) return this.insertTopLevelBlocks(sourceMap, state, dirtyRange, currentFrom, currentTo, unmapPosition, allDirtyRanges);
+    if (!touched.length) return this.insertTopLevelBlocks(sourceMap, state, dirtyRange, currentFrom, currentTo, unmapPosition, allDirtyRanges, serializedBlocks);
 
     const first = touched[0];
     const last = touched[touched.length - 1];
     const positioned = this.positionedTopLevelNodes(state);
-    const current = positioned.filter(({ node, pos }) => {
+    const candidates = positioned.filter(({ node, pos }) => {
       if (touched.some(entry => this.nodeHasSourceRange(node, entry.sourceRange))) return true;
       const range = node.attrs.sourceRange as MarkdownSourceRange | null | undefined;
       if (range && touched.some(entry => this.rangeWithin(range, entry.sourceRange))) return true;
       const end = pos + node.nodeSize;
       return !range && end > currentFrom && pos < currentTo;
     });
+    const current = candidates.filter(({ node }) => !serializedBlocks.has(node));
 
-    if (!current.length) return this.deleteTopLevelBlocks(sourceMap, blocks, first, last);
+    if (!current.length) {
+      if (candidates.some(({ node }) => serializedBlocks.has(node))) return null;
+      return this.deleteTopLevelBlocks(sourceMap, blocks, first, last);
+    }
 
     const serialized = current.map(({ node, pos }) => {
       const entry = touched.find(candidate => this.nodeHasSourceRange(node, candidate.sourceRange));
@@ -156,6 +162,7 @@ export class MarkdownSourceSplicer {
         node,
       };
     });
+    current.forEach(({ node }) => serializedBlocks.add(node));
     let text = '';
     for (const [index, item] of serialized.entries()) {
       if (index > 0) {
@@ -191,10 +198,11 @@ export class MarkdownSourceSplicer {
     currentTo: number,
     unmapPosition: (position: number, association: number) => number,
     dirtyRanges: DirtyRange[],
+    serializedBlocks: Set<ProseMirrorNode>,
   ): SourcePatch | null {
     const inserted = this.positionedTopLevelNodes(state).filter(({ node, pos }) => {
       const end = pos + node.nodeSize;
-      return node.attrs.sourceRange == null && end > currentFrom && pos < currentTo;
+      return !serializedBlocks.has(node) && node.attrs.sourceRange == null && end > currentFrom && pos < currentTo;
     });
     if (!inserted.length) return null;
 
@@ -218,6 +226,7 @@ export class MarkdownSourceSplicer {
       ? this.separatorRemainder(inserted.at(-1)!.node.type.name, next.nodeType, eol, renderedBlocks.at(-1)!)
       : '';
     const text = `${ prefix }${ rendered }${ suffix }`;
+    inserted.forEach(({ node }) => serializedBlocks.add(node));
     return { from: anchor, to: anchor, text, pmFrom: currentFrom, pmTo: currentTo, structural: true };
   }
 
