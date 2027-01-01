@@ -308,8 +308,10 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
       if (current.formula === undefined
         && current.formulaSharedIndex === undefined) return this.block(edit, 'Only a formula cell can receive an evaluated result');
+      // A result equal to the cached value is a no-op, even for shared/array formulas, so an unedited file stays byte-identical.
+      if (this.sameValue(current.value, edit.value)
+        && (edit.unevaluated === undefined || Boolean(current.unevaluated) === edit.unevaluated)) return { changed: false };
       if (current.formulaRepresentation !== undefined) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
-      if (this.sameValue(current.value, edit.value) && Boolean(current.unevaluated) === (edit.unevaluated ?? false)) return { changed: false };
       const downstream = allowedFormulaResults
         ? allowedFormulaResults.has(this.cellIdentity(sheet.info.id, edit.address))
         : this.dependencies.isDownstreamOfEdit(state, sheet, edit.address, prior, this.index.definedNames, this.index.tables);
