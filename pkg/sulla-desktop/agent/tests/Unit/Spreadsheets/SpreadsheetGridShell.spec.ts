@@ -11,6 +11,22 @@ import { ref } from 'vue';
 
 import { GridPortHolder, JsdomGridEnvironment, SpreadsheetGridHarness } from '../../Support/Spreadsheets/SpreadsheetGridHarness';
 
+const ipcInvoke = vi.hoisted(() => vi.fn(async(channel?: string): Promise<unknown> => {
+  if (channel === 'files-ui:native-runtime') return { state: 'disabled', ready: false, generation: 0 };
+  if (channel === 'sulla-cloud:get-status') return { signedIn: false };
+  return undefined;
+}));
+vi.mock('@pkg/utils/ipcRenderer', () => ({
+  ipcRenderer: {
+    invoke: ipcInvoke,
+    on: vi.fn(),
+    once: vi.fn(),
+    off: vi.fn(),
+    removeListener: vi.fn(),
+    send: vi.fn(),
+  },
+}));
+
 const holder = vi.hoisted(() => ({ port: undefined as unknown }));
 
 vi.mock('../../../../pages/files/spreadsheet/io/DesktopSpreadsheetFileIoPort', () => ({
