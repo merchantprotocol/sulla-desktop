@@ -56,8 +56,10 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     this.schemaValue = this.schemaStore.read();
     this.activityValue = this.activityStore.read(this.schemaStore.sheetIdRemappings());
     this.reconcileColumnMappings();
+    this.rowIndexCache = new Map(this.schemaValue.tables.map(item => [item.sheetId, this.scanRowIndex(item)]));
     this.markFormulaColumnsReadOnly();
     this.loadLinkCompanionCache();
+    this.rowIndexCache = null;
   }
 
   schema(): SheetDbSchema {
@@ -1513,7 +1515,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const sheet = this.sheet(table.sheetId);
 
       if (!sheet) continue;
-      const rows = [...this.scanRowIndex(table).values()];
+      const rows = [...this.rowIndex(table).values()];
       for (const column of table.columns) {
         const col = this.columnIndex(table, column);
         let formulaFound = false;
@@ -1627,7 +1629,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const loaded: SheetDbSchema['links'] = [];
 
     for (const table of this.schemaValue.tables) {
-      const rowIds = this.scanRowIndex(table);
+      const rowIds = this.rowIndex(table);
 
       for (const column of table.columns) {
         if (column.type !== 'link' || column.options.linkBacklink) continue;
@@ -1660,17 +1662,28 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const output = new Map<string, number>();
 
     if (!sheet) return output;
+    const dataColumns = this.tableColumnIndexes(table);
     const seen = new Set<string>();
+    let attached = true;
 
-    for (const row of this.tableRecordRows(table, idColumn)) {
+    for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
       const id = idColumn < 0 ? '' : this.cellText(this.document.readCell(table.sheetId, { row, col: idColumn }).value).trim();
-      const hasData = this.hasTableRowData(table, row);
 
-      if (id && !seen.has(id)) {
-        output.set(id, row);
-        seen.add(id);
+      if (id) {
+        attached = true;
+        if (!seen.has(id)) {
+          output.set(id, row);
+          seen.add(id);
+        }
+        else output.set(this.provisionalRowId(table, row), row);
+        continue;
       }
-      else if (id || hasData) output.set(this.provisionalRowId(table, row), row);
+      const hasData = this.hasTableRowDataAtColumns(table, row, dataColumns);
+      if (!hasData) {
+        attached = false;
+        continue;
+      }
+      if (attached) output.set(this.provisionalRowId(table, row), row);
     }
 
     return output;
@@ -1687,6 +1700,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const rows: number[] = [];
 
     if (!sheet) return rows;
+    const dataColumns = this.tableColumnIndexes(table);
     let attached = true;
 
     for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
@@ -1696,7 +1710,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
         rows.push(row);
         attached = true;
       }
-      else if (!this.hasTableRowData(table, row)) attached = false;
+      else if (!this.hasTableRowDataAtColumns(table, row, dataColumns)) attached = false;
       else if (attached) rows.push(row);
     }
 
@@ -1704,10 +1718,15 @@ export class WorkbookSheetDatabase implements SheetDatabase {
   }
 
   private hasTableRowData(table: SheetDbTable, row: number): boolean {
-    for (const column of table.columns) {
-      const index = this.columnIndex(table, column);
+    return this.hasTableRowDataAtColumns(table, row, this.tableColumnIndexes(table));
+  }
 
-      if (index < 0) continue;
+  private tableColumnIndexes(table: SheetDbTable): number[] {
+    return table.columns.map(column => this.columnIndex(table, column)).filter(index => index >= 0);
+  }
+
+  private hasTableRowDataAtColumns(table: SheetDbTable, row: number, columns: readonly number[]): boolean {
+    for (const index of columns) {
       const cell = this.document.readCell(table.sheetId, { row, col: index });
 
       if (cell.value.kind !== 'empty' || cell.formula !== undefined) return true;
