@@ -158,7 +158,7 @@ export interface SheetDbActivityEntry {
   actor: SheetDbActor;
   sheetId: string;
   rowId: string;
-  action: 'add-row' | 'update' | 'delete-row' | 'link' | 'unlink' | 'schema';
+  action: 'add-row' | 'update' | 'delete-row' | 'link' | 'unlink' | 'schema' | 'comment';
   columnId?: string;
   before?: string;
   after?: string;
@@ -196,6 +196,7 @@ export type SheetDbOperation =
   | { op: 'delete-column'; sheetId: string; columnId: string }
   | { op: 'add-row'; sheetId: string; values: Record<string, unknown>; /** idempotency key, C7 one row per submit */ requestId?: string }
   | { op: 'update-row'; sheetId: string; rowId: string; values: Record<string, unknown> }
+  | { op: 'add-comment'; sheetId: string; rowId: string; text: string }
   | { op: 'delete-row'; sheetId: string; rowId: string }
   | { op: 'set-links'; sheetId: string; columnId: string; rowId: string; toRowIds: string[] }
   | { op: 'save-view'; view: SheetDbView }

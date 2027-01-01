@@ -307,7 +307,7 @@ export class SheetDbActivityStore {
       const actorKind = fields[1] === 'agent' ? 'agent' : 'person';
       const action = fields[6] as SheetDbActivityEntry['action'];
 
-      if (!['add-row', 'update', 'delete-row', 'link', 'unlink', 'schema'].includes(action)) continue;
+      if (!['add-row', 'update', 'delete-row', 'link', 'unlink', 'schema', 'comment'].includes(action)) continue;
       output.push({
         at: fields[0], actor: { kind: actorKind, id: fields[2], name: fields[3] }, sheetId: sheetIdRemappings.get(fields[4]) ?? fields[4], rowId: fields[5], action,
         ...(fields[7] ? { columnId: fields[7] } : {}), ...(fields[8] ? { before: fields[8] } : {}),
