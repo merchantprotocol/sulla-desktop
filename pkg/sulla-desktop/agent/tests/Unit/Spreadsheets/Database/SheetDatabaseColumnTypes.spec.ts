@@ -103,10 +103,10 @@ describe.skipIf(!core.built)('Sheet database column types (C1)', () => {
     let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Qty', 'Total']));
     const jobs = workbook.sheetId('Jobs');
     workbook = workbook.editOutsideSulla([
-      { op:'set-cell', sheetId:jobs, address:{ row:1, col:0 }, input:'5' },
-      { op:'set-cell', sheetId:jobs, address:{ row:1, col:1 }, input:'=A2*5' },
-      { op:'set-cell', sheetId:jobs, address:{ row:2, col:0 }, input:'199' },
-      { op:'set-cell', sheetId:jobs, address:{ row:2, col:1 }, input:'=A3*5' },
+      { op:'set-cell', sheetId:jobs, address:{ row:1, col:1 }, input:'5' },
+      { op:'set-cell', sheetId:jobs, address:{ row:1, col:2 }, input:'=B2*5' },
+      { op:'set-cell', sheetId:jobs, address:{ row:2, col:1 }, input:'199' },
+      { op:'set-cell', sheetId:jobs, address:{ row:2, col:2 }, input:'=B3*5' },
     ]);
     workbook.applyOk([{ op:'make-table', sheetId:jobs }]);
     workbook = workbook.reopen();
