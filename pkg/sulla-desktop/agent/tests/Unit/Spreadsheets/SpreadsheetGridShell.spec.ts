@@ -85,6 +85,44 @@ describe('S4 · Shell shortcuts: Cmd-Z, Shift-Cmd-Z, Ctrl-Y, Cmd-S (whole Shell 
     expect(new TextDecoder().decode(g.port.currentBytes)).toContain('5,2');
   });
 
+  // Story: Jonathon's filter arrows follow the sheet header when the formula bar changes the layout.
+  // Asked: 2027-01-01 · Source: PR #5114 (R2-10).
+  // Catches: a layout observer firing without remeasuring the canvas, leaving the filter overlay at its old top.
+  it('remeasures the filter overlay after the sheet canvas moves', async() => {
+    type Observer = { trigger:() => void; disconnect:() => void };
+    const observers: Observer[] = [];
+    class TestResizeObserver {
+      constructor(private readonly callback:ResizeObserverCallback) { observers.push(this); }
+      observe():void {}
+      unobserve():void {}
+      disconnect():void {}
+      trigger():void { this.callback([], this as unknown as ResizeObserver); }
+    }
+    vi.stubGlobal('ResizeObserver', TestResizeObserver);
+
+    const g = grid = await SpreadsheetGridHarness.csv('a,b\n1,2\n', ports).mountShell();
+    const root = g.wrapper!.get('.spreadsheet-grid').element;
+    const canvases = [...root.querySelectorAll('canvas')];
+    let canvasTop = 180;
+    vi.spyOn(root, 'getBoundingClientRect').mockReturnValue({ top:40, left:0, width:800, height:600 } as DOMRect);
+    canvases.forEach((canvas, index) => vi.spyOn(canvas, 'getBoundingClientRect').mockImplementation(() => ({
+      top: index === canvases.length - 1 ? canvasTop : 0,
+      left:0,
+      width:index === canvases.length - 1 ? 800 : 100,
+      height:index === canvases.length - 1 ? 600 : 20,
+    } as DOMRect)));
+
+    await g.wrapper!.get('button[aria-label="Filter"]').trigger('click');
+    await g.settle();
+    const overlay = () => g.wrapper!.get('[aria-label="Column filters"]').attributes('style');
+    expect(overlay()).toContain('top: 140px');
+
+    canvasTop = 260;
+    observers.forEach(observer => observer.trigger());
+    await g.settle();
+    expect(overlay()).toContain('top: 220px');
+  });
+
 });
 
 describe('S4 · Backspace and Delete clear the selection and undo in one step (whole Shell mounted; the Shell binds the keys)', () => {

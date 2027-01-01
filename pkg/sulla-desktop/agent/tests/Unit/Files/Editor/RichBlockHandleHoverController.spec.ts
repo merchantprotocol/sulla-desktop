@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
-import { RichBlockHandleHoverController } from './RichBlockHandleHoverController';
+import { RichBlockHandleHoverController } from '../../../../pages/files/editor/rich/ui/RichBlockHandleHoverController';
 
 class FakeElement {
   parent: FakeElement | null = null;

@@ -247,6 +247,32 @@ describe('S4 · Delete clears values not formatting; undo/redo every action (con
     expect(reopened.readCell(reopened.sheets[0].id, { row: 1, col: 0 }).style?.bold).toBe(true);
   });
 
+  // Story: Jonathon can undo and redo structural row/column edits so that insert/delete never strands data in history.
+  // Asked: 2027-01-01 · Source: PR #5114 (R2-03).
+  // Catches: structural edits mutating the sheet but not the controller history, or replaying a different shape.
+  it('undoes and redoes an inserted row and deleted column through controller history', async() => {
+    const g = await openXlsx([['a', 'b'], [1, 2], [3, 4]]);
+    await g.select(1, 0);
+    await g.command('sheet.command.insert-row-before', { value: 1 });
+    expect(g.document.sheets[0].rowCount).toBe(4);
+    expect(g.stored(2, 0)).toBe('1');
+    await g.undo();
+    expect(g.document.sheets[0].rowCount).toBe(3);
+    expect(g.stored(1, 0)).toBe('1');
+    await g.redo();
+    expect(g.document.sheets[0].rowCount).toBe(4);
+    expect(g.stored(2, 0)).toBe('1');
+
+    await g.select(0, 1);
+    await g.command('sheet.command.remove-col-confirm', { value: 1 });
+    expect(g.document.sheets[0].colCount).toBe(1);
+    await g.undo();
+    expect(g.document.sheets[0].colCount).toBe(2);
+    expect(g.stored(0, 1)).toBe('b');
+    await g.redo();
+    expect(g.document.sheets[0].colCount).toBe(1);
+  });
+
   it('undo restores a filter and redo reapplies it', async() => {
     const g = await openXlsx(rows);
 
