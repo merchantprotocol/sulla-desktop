@@ -126,7 +126,7 @@
       <div v-if="supportsSheetStructure" class="spreadsheet-sheet-actions" role="toolbar" aria-label="Workbook sheet actions">
         <button type="button" :disabled="state.loading || !state.activeSheetId" @click="controller.addSheet()">Add sheet</button>
         <button type="button" :disabled="state.loading || !activeSheet" @click="renameActiveSheet">Rename</button>
-        <button type="button" :disabled="state.loading || !activeSheet || state.sheets.length <= 1" @click="deleteActiveSheet">Delete</button>
+        <button type="button" :disabled="state.loading || !activeSheet || state.sheets.length <= 1" @click="requestDeleteActiveSheet">Delete</button>
         <button type="button" :disabled="state.loading || !activeSheet || activeVisibleSheetIndex <= 0" @click="moveActiveSheet(-1)">Move left</button>
         <button type="button" :disabled="state.loading || !activeSheet || activeVisibleSheetIndex >= visibleSheets.length - 1" @click="moveActiveSheet(1)">Move right</button>
       </div>
@@ -249,6 +249,14 @@
       @cancel="cancelRenameSheet"
       @confirm="confirmRenameSheet"
     />
+    <SpreadsheetConfirmDialog
+      :open="deleteSheetDialogOpen"
+      title="Delete sheet?"
+      :message="`Delete the sheet “${ deleteSheetName }”? This cannot be undone.`"
+      confirm-label="Delete sheet"
+      @cancel="cancelDeleteActiveSheet"
+      @confirm="confirmDeleteActiveSheet"
+    />
   </main>
 </template>
 
@@ -258,6 +266,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetCodec';
 import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
 import { openWorkspaceTab, registerBrowserTabCloseGuard } from '@pkg/composables/useBrowserTabs';
+import { useTheme } from '@pkg/composables/useTheme';
 import { SpreadsheetEditorController } from './SpreadsheetEditorController';
 import { DesktopFilesDataSource } from '../DesktopFilesDataSource';
 import { FilesFolderReturn } from '../FilesFolderReturn';
@@ -267,6 +276,7 @@ import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
 import { WorkbookSheetDatabaseOpener } from '@pkg/shared/spreadsheet/database/WorkbookSheetDatabaseOpener';
 import SheetDatabaseGridPanel from './database/SheetDatabaseGridPanel.vue';
 import SheetDatabaseNameDialog from './database/SheetDatabaseNameDialog.vue';
+import SpreadsheetConfirmDialog from './SpreadsheetConfirmDialog.vue';
 import SheetDatabaseViewBar from './views/SheetDatabaseViewBar.vue';
 import SheetDatabaseRowCard from './database/SheetDatabaseRowCard.vue';
 import SheetBoardView from './views/SheetBoardView.vue';
@@ -292,6 +302,7 @@ import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetCh
 import type { SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 const props = defineProps<{ tabId:string; documentFile:NonNullable<BrowserTab['documentFile']> }>();
+const { isDark } = useTheme();
 const folderReturn = new FilesFolderReturn(openWorkspaceTab);
 const backIcon = '<svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>';
 const gridRoot = ref<HTMLElement | null>(null);
@@ -334,6 +345,8 @@ const state = ref<SpreadsheetEditorSnapshot>({
 });
 let unregisterCloseGuard:(() => void) | undefined;
 let resizeObserver:ResizeObserver | undefined;
+let gridLayoutObserver:MutationObserver | undefined;
+let gridMeasureFrame:number | undefined;
 let toastTimer:number | undefined;
 const databaseProvider = new SheetDatabaseProvider(new WorkbookSheetDatabaseOpener());
 const filesDataSource = new DesktopFilesDataSource();
@@ -384,6 +397,9 @@ const openDatabaseRowId = ref('');
 const sheetNameDialogOpen = ref(false);
 const sheetNameDialogInitialName = ref('');
 const sheetNameDialogTargetId = ref('');
+const deleteSheetDialogOpen = ref(false);
+const deleteSheetTargetId = ref('');
+const deleteSheetName = ref('');
 const visibleSheets = computed(() => state.value.sheets.filter(sheet => !sheet.hidden && !/^_sulla_/i.test(sheet.name.trim())));
 const activeSheet = computed(() => state.value.sheets.find(sheet => sheet.id === state.value.activeSheetId));
 const activeVisibleSheetIndex = computed(() => visibleSheets.value.findIndex(sheet => sheet.id === state.value.activeSheetId));
@@ -411,13 +427,22 @@ function backToFiles():void {
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown, true);
+  window.addEventListener('resize', scheduleGridFrameMeasurement, { passive:true });
   unregisterCloseGuard = registerBrowserTabCloseGuard(props.tabId, () => controller.saveNow());
   if (gridRoot.value) {
     gridWidth.value = gridRoot.value.clientWidth;
-    resizeObserver = new ResizeObserver(() => { measureGridFrame(); });
+    resizeObserver = new ResizeObserver(scheduleGridFrameMeasurement);
     resizeObserver.observe(gridRoot.value);
+    gridLayoutObserver = new MutationObserver(scheduleGridFrameMeasurement);
+    gridLayoutObserver.observe(gridRoot.value, {
+      attributes:true,
+      attributeFilter:['aria-hidden', 'class', 'hidden', 'style'],
+      childList:true,
+      subtree:true,
+    });
+    controller.setDarkMode(isDark.value);
     void controller.open(gridRoot.value).then(() => {
-      measureGridFrame();
+      scheduleGridFrameMeasurement();
       const firstVisibleSheet = visibleSheets.value[0];
       if (firstVisibleSheet && firstVisibleSheet.id !== state.value.activeSheetId) controller.activateSheet(firstVisibleSheet.id);
     });
@@ -426,7 +451,11 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown, true);
+  window.removeEventListener('resize', scheduleGridFrameMeasurement);
   resizeObserver?.disconnect();
+  gridLayoutObserver?.disconnect();
+  if (gridMeasureFrame !== undefined) window.cancelAnimationFrame(gridMeasureFrame);
+  gridMeasureFrame = undefined;
   if (toastTimer !== undefined) window.clearTimeout(toastTimer);
   unregisterCloseGuard?.();
   void controller.flushAndDispose();
@@ -454,6 +483,14 @@ function findSheetCanvas(root:HTMLElement):HTMLElement | null {
   return best;
 }
 
+function scheduleGridFrameMeasurement():void {
+  if (gridMeasureFrame !== undefined) return;
+  gridMeasureFrame = window.requestAnimationFrame(() => {
+    gridMeasureFrame = undefined;
+    measureGridFrame();
+  });
+}
+
 function measureGridFrame():void {
   const root = gridRoot.value;
 
@@ -471,6 +508,8 @@ function measureGridFrame():void {
   }
   gridHeaderTop.value = canvas && root ? Math.max(0, canvas.getBoundingClientRect().top - root.getBoundingClientRect().top) : 0;
 }
+
+watch(isDark, dark => { controller.setDarkMode(dark); });
 
 watch(() => state.value.activeSheetId, () => {
   headerScrollLeft.value = 0;
@@ -536,11 +575,28 @@ function cancelRenameSheet():void {
   sheetNameDialogTargetId.value = '';
 }
 
-function deleteActiveSheet():void {
+function requestDeleteActiveSheet():void {
   const sheet = activeSheet.value;
 
-  if (!sheet || !window.confirm(`Delete the sheet “${ sheet.name }”? This cannot be undone.`)) return;
-  controller.deleteSheet(sheet.id);
+  if (!sheet) return;
+  deleteSheetTargetId.value = sheet.id;
+  deleteSheetName.value = sheet.name;
+  deleteSheetDialogOpen.value = true;
+}
+
+function confirmDeleteActiveSheet():void {
+  const sheetId = deleteSheetTargetId.value;
+
+  deleteSheetDialogOpen.value = false;
+  deleteSheetTargetId.value = '';
+  deleteSheetName.value = '';
+  if (sheetId) controller.deleteSheet(sheetId);
+}
+
+function cancelDeleteActiveSheet():void {
+  deleteSheetDialogOpen.value = false;
+  deleteSheetTargetId.value = '';
+  deleteSheetName.value = '';
 }
 
 function moveActiveSheet(direction:-1 | 1):void {
@@ -589,6 +645,7 @@ function onKeydown(event:KeyboardEvent):void {
   const target = event.target as HTMLElement | null;
   const key = event.key.toLocaleLowerCase('en-US');
 
+  if (target?.closest('dialog[open], [role="dialog"][aria-modal="true"]')) return;
   if (key === 'backspace' || key === 'delete') {
     if (event.metaKey || event.ctrlKey || event.altKey || controller.hasUncommittedEdit()) return;
     const spreadsheetTarget = target?.closest('.spreadsheet-editor-shell, [data-u-comp="editor"]');
@@ -627,8 +684,10 @@ function onKeydown(event:KeyboardEvent):void {
 
 function isEditingTextOrDatabaseCell(target:EventTarget | null):boolean {
   if (!(target instanceof Element)) return false;
-  // Typed sheets draw the database overlay over Univer; focus parked in Univer's hidden editor there is not a text edit.
-  if (gridRoot.value?.contains(target) && controller.sheetDatabase?.isTable(state.value.activeSheetId)) return false;
+  // Univer parks keyboard focus in a hidden contenteditable even when no cell or formula-bar draft is active.
+  // `hasUncommittedEdit()` is checked before this helper; route every idle grid undo through the document log,
+  // which remains authoritative when structural commands recreate the Univer session.
+  if (gridRoot.value?.contains(target)) return false;
   return target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], .database-cell-editor') !== null;
 }
 

@@ -78,6 +78,7 @@ export class SpreadsheetEditorController {
   private readonly pendingNonDatabaseSaveGenerations = new Set<number>();
   private databaseReplayAttempts = 0;
   private disposed = false;
+  private darkMode = false;
   private stateValue:SpreadsheetEditorSnapshot = {
     loading:true,
     fileName:'',
@@ -173,6 +174,7 @@ export class SpreadsheetEditorController {
         message => this.publish({ error:message }),
         activeSheetId => this.refreshGrid(activeSheetId),
       );
+      this.grid.setDarkMode(this.darkMode);
       this.publish({ sortFilter:this.grid.filterSnapshot() });
       this.liveRefresh.connect(fileRef);
     }
@@ -374,6 +376,12 @@ export class SpreadsheetEditorController {
 
   hasUncommittedEdit():boolean {
     return this.grid?.hasUncommittedEdit() ?? false;
+  }
+
+  setDarkMode(isDark:boolean):void {
+    if (this.disposed) return;
+    this.darkMode = isDark;
+    this.grid?.setDarkMode(isDark);
   }
 
   clearSelectedCells():boolean {
@@ -876,6 +884,7 @@ export class SpreadsheetEditorController {
         message => this.publish({ error:message }),
         sheetId => this.refreshGrid(sheetId),
       );
+      this.grid.setDarkMode(this.darkMode);
       const active = this.document.sheets.find(sheet => sheet.id === activeSheetId && !sheet.hidden && !sheet.name.startsWith('_sulla_'))
         ?? this.document.sheets.find(sheet => !sheet.hidden && !sheet.name.startsWith('_sulla_'))
         ?? this.document.sheets.find(sheet => !sheet.hidden)
