@@ -24,7 +24,7 @@ export class SheetDbColumnTypeInferer {
       const cell = document.readCell(sheetId, { row, col:columnIndex });
       const next = this.typeOf(cell);
 
-      // Blank/error constants cannot determine a type; formulas need a numeric cache to infer number/date.
+      // Blank/error constants cannot determine a type; uncached formulas are numeric until a result exists.
       if (!next) continue;
       if (next === 'text' || (inferred && inferred !== next)) return 'text';
       inferred = next;
@@ -37,8 +37,9 @@ export class SheetDbColumnTypeInferer {
     const value = cell.value;
 
     if (cell.formula !== undefined) {
-      // An uncached or erroring formula result says nothing about the column's type; a cached string result is text.
-      if (value.kind === 'empty' || value.kind === 'error') return undefined;
+      // An uncached formula still makes this a computed numeric column; errors do not infer a type.
+      if (value.kind === 'empty') return 'number';
+      if (value.kind === 'error') return undefined;
       if (value.kind !== 'number') return 'text';
       return this.isDateFormat(cell.style?.numberFormat) ? 'date' : 'number';
     }

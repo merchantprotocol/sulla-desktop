@@ -622,7 +622,12 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const indexes = this.rowIndex(table);
     const row = Math.max(table.headerRow, ...indexes.values()) + 1;
     const rowId = this.idFactory.create('row');
-    const edits: SpreadsheetEdit[] = [this.textEdit(sheetId, { row, col: rowIdCol }, rowId)];
+    // Keep the blank gap before any detached block below (e.g. a totals footer) so it never joins the table.
+    const keepGap = row + 1 < sheet.rowCount && this.hasTableRowData(table, row + 1);
+    const edits: SpreadsheetEdit[] = [
+      ...(keepGap ? [{ op: 'insert-rows' as const, sheetId, index: row, count: 1 }] : []),
+      this.textEdit(sheetId, { row, col: rowIdCol }, rowId),
+    ];
 
     for (const item of planned.values) {
       if (item.column.type === 'link') continue;
@@ -920,6 +925,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       const sheet = this.sheet(table.sheetId);
 
       if (!sheet) continue;
+      const recordRows = this.tableRecordRows(table, this.rowIdColumn(table));
       let rowIdCol = this.rowIdColumn(table);
       const movedIds = new Map<number, string>();
 
@@ -948,7 +954,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
       else edits.push({ op: 'set-col-hidden', sheetId: table.sheetId, col: rowIdCol, hidden: true });
       const seen = new Set<string>();
 
-      for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
+      for (const row of recordRows) {
         const moved = movedIds.get(row);
 
         const current = moved ?? this.cellText(this.document.readCell(table.sheetId, { row, col: rowIdCol }).value).trim();
@@ -1656,11 +1662,9 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     if (!sheet) return output;
     const seen = new Set<string>();
 
-    for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
+    for (const row of this.tableRecordRows(table, idColumn)) {
       const id = idColumn < 0 ? '' : this.cellText(this.document.readCell(table.sheetId, { row, col: idColumn }).value).trim();
       const hasData = this.hasTableRowData(table, row);
-
-      if (!id && !hasData) continue;
 
       if (id && !seen.has(id)) {
         output.set(id, row);
@@ -1670,6 +1674,33 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     }
 
     return output;
+  }
+
+  /**
+   * Physical rows that are table records. A row with a row id is always a record, wherever it sits, so
+   * deleting a middle record or a legacy blank row never hides the rows below. A row with data but no id is
+   * a record only while it is contiguous with the records above; a blank row detaches what follows, so a
+   * totals block below a blank row stays out of the table.
+   */
+  private tableRecordRows(table: SheetDbTable, idColumn: number): number[] {
+    const sheet = this.sheet(table.sheetId);
+    const rows: number[] = [];
+
+    if (!sheet) return rows;
+    let attached = true;
+
+    for (let row = table.headerRow + 1; row < sheet.rowCount; row++) {
+      const id = idColumn < 0 ? '' : this.cellText(this.document.readCell(table.sheetId, { row, col: idColumn }).value).trim();
+
+      if (id) {
+        rows.push(row);
+        attached = true;
+      }
+      else if (!this.hasTableRowData(table, row)) attached = false;
+      else if (attached) rows.push(row);
+    }
+
+    return rows;
   }
 
   private hasTableRowData(table: SheetDbTable, row: number): boolean {
