@@ -4,8 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { describe, expect, it } from 'vitest';
-import { CsvSpreadsheetDocument } from '../../../../shared/spreadsheet/csv/CsvSpreadsheetDocument';
-import { SpreadsheetTextValuePolicy } from '../../../../shared/spreadsheet/SpreadsheetTextValuePolicy';
+import { CsvSpreadsheetDocument } from '../../../../../shared/spreadsheet/csv/CsvSpreadsheetDocument';
+import { SpreadsheetTextValuePolicy } from '../../../../../shared/spreadsheet/SpreadsheetTextValuePolicy';
 
 // Story: Jonathon can open CSV numbers without corrupting codes or unsafe-size identifiers.
 // Asked: 2027-01-01 · Source: PR #5116 and PR #5117 (R2-04).

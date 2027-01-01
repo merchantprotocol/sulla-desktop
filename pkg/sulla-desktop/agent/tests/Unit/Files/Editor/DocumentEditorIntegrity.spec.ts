@@ -7,11 +7,11 @@
 import { mount } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
 
-import { DocumentLineEndings } from '../../../../pages/files/editor/DocumentLineEndings';
-import { DocumentTextDecoder } from '../../../../pages/files/editor/DocumentTextDecoder';
-import { DocumentTextEditingPolicy } from '../../../../pages/files/editor/DocumentTextEditingPolicy';
-import { documentEditorTypeIdForPath } from '../../../../pages/files/editor/editorTypes';
-import TextEditingArea from '../../../../pages/files/editor/TextEditingArea.vue';
+import { DocumentLineEndings } from '../../../../../pages/files/editor/DocumentLineEndings';
+import { DocumentTextDecoder } from '../../../../../pages/files/editor/DocumentTextDecoder';
+import { DocumentTextEditingPolicy } from '../../../../../pages/files/editor/DocumentTextEditingPolicy';
+import { documentEditorTypeIdForPath } from '../../../../../pages/files/editor/editorTypes';
+import TextEditingArea from '../../../../../pages/files/editor/TextEditingArea.vue';
 
 describe('document byte integrity', () => {
   // risk: data loss — a valid UTF-8 BOM must remain in the exact text passed back for saving.
