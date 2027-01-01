@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentContainerWorkspaceInfo } from '@pkg/main/agentContainerLifecycle/AgentContainerWorkspaceLocator';
 import { AgentDependencyReclaimer } from '@pkg/main/agentContainerLifecycle/AgentDependencyReclaimer';
 import type { DependencyReclaimer, DependencyReclaimTarget } from '@pkg/main/agentContainerLifecycle/AgentDependencyReclaimTypes';
-import { DependencyReclaimBeforeStopHook, type ContainerWorkspaceLookupPort } from '@pkg/main/agentContainerLifecycle/ContainerBeforeStopHook';
+import { DependencyReclaimBeforeStopHook, type ContainerWorkspaceLookupPort, type DependencyReclaimSettingsPort } from '@pkg/main/agentContainerLifecycle/ContainerBeforeStopHook';
 import { ParkedContainerLifecycle } from '@pkg/agent/services/ParkedContainerLifecycle';
 import type { AgentContainerLifecycle } from '@pkg/agent/services/AgentContainerLauncher';
 
@@ -130,6 +130,22 @@ describe('C2 parked: deps deleted at once', () => {
 
     expect(h.runner.execs).toEqual([]);
     expect(h.workspace.exists('app/node_modules')).toBe(true);
+  });
+
+  it('skips dependency reclaim entirely on idle, stop, and abort so those closes stay fast', async() => {
+    // risk: stop latency — stop_agent_job, lifecycle abort, and idle timeout must not wait on 45 s workspace reclaim
+    const reclaimer: DependencyReclaimer = { reclaim: vi.fn(async() => ({ bytesFreed: 0, removedPaths: [] })) };
+    const containers: ContainerWorkspaceLookupPort = { inspect: vi.fn(async() => undefined), targetFor: vi.fn(() => undefined) };
+    const settings: DependencyReclaimSettingsPort = { read: vi.fn(async() => ({ agentLifecycleEnabled: true, depsIdleMs: 15 * 60_000 })) };
+    const hook = new DependencyReclaimBeforeStopHook(reclaimer, containers, settings, { info: vi.fn(), warn: vi.fn() });
+
+    for (const reason of ['idle', 'stop', 'abort'] as const) {
+      await hook.beforeStop({ containerName: 'c', persistenceHash: HASH, reason });
+    }
+
+    expect(settings.read).not.toHaveBeenCalled();
+    expect(containers.inspect).not.toHaveBeenCalled();
+    expect(reclaimer.reclaim).not.toHaveBeenCalled();
   });
 
   it('stops the container for child parks too and recreates it on wake (A2)', async() => {

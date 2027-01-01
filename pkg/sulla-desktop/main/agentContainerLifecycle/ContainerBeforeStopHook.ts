@@ -6,7 +6,7 @@ import type { AgentContainerWorkspaceInfo } from './AgentContainerWorkspaceLocat
 import type { DependencyReclaimClock, DependencyReclaimer, DependencyReclaimLogger, DependencyReclaimTarget } from './AgentDependencyReclaimTypes';
 
 /** Why a container is about to stop. */
-export type ContainerBeforeStopReason = 'park' | 'close' | 'idle' | 'stop';
+export type ContainerBeforeStopReason = 'park' | 'close' | 'idle' | 'stop' | 'abort';
 
 export interface ContainerBeforeStopContext {
   containerName:   string;
@@ -39,14 +39,15 @@ export interface ContainerWorkspaceLookupPort {
 }
 
 /**
- * C2/C4 immediate: when a task parks, returns its result or otherwise stops, delete its deps and
- * build output at once, before the container stops (the in-container busy guard still applies, so a
+ * C2/C4 immediate: when a task parks or returns its result, delete its deps and build output at
+ * once, before the container stops (the in-container busy guard still applies, so a
  * background install is never cut). Top-level chats (C8) get the same cleanup; nothing here ever
  * removes a container. Errors are logged, never thrown, and the stop is held at most `budgetMs`.
  * The reclaim itself gets what is left of that budget (less a 1 s margin), and the in-container
  * script is bounded by the same figure, so it never keeps deleting after close moves on; a cut-off
  * run leaves whole dirs or renamed `.sulla-reclaim-*` leftovers, never a half-deleted node_modules.
- * The launcher only calls this for a park or a normal finished close (ContainerStopReasonPolicy).
+ * The launcher may call the composite before-stop hook for more reasons; dependency reclaim is
+ * deliberately limited here to park and normal finished close, so abort/stop/idle never wait on it.
  */
 export class DependencyReclaimBeforeStopHook implements ContainerBeforeStopHook {
   static readonly DEFAULT_BUDGET_MS = 45_000;
@@ -63,6 +64,8 @@ export class DependencyReclaimBeforeStopHook implements ContainerBeforeStopHook 
   ) {}
 
   async beforeStop(ctx: ContainerBeforeStopContext): Promise<void> {
+    if (ctx.reason !== 'park' && ctx.reason !== 'close') return;
+
     const deadline = this.clock.now() + this.budgetMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const budget = new Promise<'timeout'>((resolve) => {
