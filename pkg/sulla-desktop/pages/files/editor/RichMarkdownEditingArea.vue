@@ -19,7 +19,7 @@
       />
     </Teleport>
     <div class="rich-agent-banner-slot"><slot name="agent-edit-banner" /></div>
-    <div ref="canvas" class="rich-editor-canvas" @pointermove="updateHoveredBlock" @pointerleave="clearHoveredBlock">
+    <div ref="canvas" class="rich-editor-canvas" :class="{'has-handle-gutter':!readOnly&&!sourceMode}" @pointermove="updateHoveredBlock" @pointerleave="clearHoveredBlock">
       <div ref="pmHost" v-show="!sourceMode" class="rich-prose-host" aria-label="Markdown document" @contextmenu.prevent="openContextMenu" />
       <TextEditingArea v-if="sourceMode" ref="sourceEditor" :key="sourceGeneration" :model-value="sourceValue" :read-only="readOnly" :live="activeBinding" markdown-source />
       <RichBlockInsertHandle v-if="!readOnly && !sourceMode" :top="hoveredBlockTop ?? uiState.blockTop" :visible="hoveredBlockTop!==null || blockMenuOpen" @pointer-enter="blockHandleHover.pointerEnteredHandle()" @pointer-leave="blockHandleHover.pointerLeftHandle()" @insert="openBlockMenuAtHandle" />
@@ -452,6 +452,6 @@ defineExpose({addProperty,revealProperties,updateDocumentTitle,sourceMode});
 .rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td:first-child){border-top-left-radius:9px}
 .rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td:last-child){border-top-right-radius:9px}
 @media(max-width:900px){.rich-editor-canvas{padding:0 0 18px}.rich-prose-host :deep(.rich-table-wrap){margin-right:-12px;margin-left:-26px;padding-right:12px;padding-left:26px}}
-@media(max-width:640px){.rich-editor-canvas{padding-left:46px}}
+@media(max-width:640px){.rich-editor-canvas.has-handle-gutter{padding-left:46px}}
 @media(max-width:640px){.rich-prose-host :deep(.rich-table-wrap){margin-right:-20px;margin-left:-40px;padding-right:20px;padding-left:40px}.rich-prose-host :deep(.rich-table-controls){left:40px;max-width:calc(100% - 48px)}.rich-prose-host :deep(.rich-table-add-row){left:40px}}
 </style>
