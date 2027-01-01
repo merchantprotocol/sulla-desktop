@@ -696,7 +696,7 @@ export class MarkdownSourceSplicer {
       const atomRange = node.attrs.sourceRange as MarkdownSourceRange | null | undefined;
       const atomText = atomRange
         ? sourceMap.source.slice(atomRange.from, atomRange.to)
-        : this.serializeInlineAtom(node, eol);
+        : this.serializeInlineAtom(node, eol, tableCell);
       segments.push({ text: atomText, marks: node.marks });
     });
 
@@ -724,9 +724,11 @@ export class MarkdownSourceSplicer {
     }).join('');
   }
 
-  private serializeInlineAtom(node: ProseMirrorNode, eol: string): string {
+  private serializeInlineAtom(node: ProseMirrorNode, eol: string, tableCell = false): string {
     switch (node.type.name) {
       case 'hardBreak':
+        // A GFM table row is one line, so a break inside a cell is written as <br>.
+        if (tableCell || node.attrs.style === 'html') return '<br>';
         return node.attrs.style === 'backslash' ? `\\${ eol }` : `  ${ eol }`;
       case 'image': {
         const title = node.attrs.title ? ` "${ String(node.attrs.title).replace(/"/g, '\\"') }"` : '';
