@@ -69,6 +69,13 @@ export class SpreadsheetLiveRefreshController {
         this.setRemoteUpdate(null);
         return;
       }
+      // A replayed conflict saves on a new version ID, so it won't match the
+      // remote version that originally raised the banner. Clear only after the
+      // save is current and no local draft or newer remote update remains.
+      if (!pending && this.currentUpdate?.hasLocalEdits && save.versionId === this.host.currentVersionId() && !this.host.hasUnsavedEdits()) {
+        this.setRemoteUpdate(null);
+        return;
+      }
       if (pending) void this.considerVersion(pending);
       return;
     }
