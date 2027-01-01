@@ -381,6 +381,10 @@ export class InternalTabViewManager {
   private attach(tab: InternalTabView): void {
     const view = tab.view;
     if (this.shuttingDown || tab.owner.isDestroyed() || tab.crashed || !tab.visible || !view || tab.releasing) return;
+    if (tab.agentFilesSurface) {
+      this.attachAgentFilesSurface(tab, view);
+      return;
+    }
     if (this.isReleasableChatTab(tab)) {
       this.attachChatView(tab, view);
       return;
@@ -393,6 +397,17 @@ export class InternalTabViewManager {
     this.tabOpenTelemetry.mark(tab.id, 'attached');
     this.tabViewLayoutLog.dump(tab.owner, 'attach', tab.id); // on-screen telemetry (SULLA_DEBUG_TAB_VIEWS=1)
     if (!tab.agentFilesSurface) this.notifyHostLayout(tab, true);
+  }
+
+  /** Attach the hidden Files renderer only after its native child has real viewport bounds. */
+  private attachAgentFilesSurface(tab: InternalTabView, view: WebContentsView): void {
+    view.setBounds(tab.bounds);
+    view.setVisible(true);
+    view.webContents.send('internal-tab-view:visibility', true);
+    tab.owner.contentView.addChildView(view);
+    tab.attached = true;
+    this.tabOpenTelemetry.mark(tab.id, 'attached');
+    this.tabViewLayoutLog.dump(tab.owner, 'attach-files-surface', tab.id);
   }
 
   /**
