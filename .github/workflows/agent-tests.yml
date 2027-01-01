@@ -535,6 +535,12 @@ jobs:
   # a result. 25 minutes is the measured 13.5 minutes plus ~85% headroom for
   # runner variance and suite growth; a genuinely hung spec is still bounded
   # by vitest's testTimeout/hookTimeout and, failing that, by this limit.
+  # Raised to 40 minutes: on main b1332927 (run 53058759239) the job took 1178s
+  # with the vitest step at 1069s, leaving ~7 minutes of the 25-minute budget.
+  # Dispatch run 53064393057 landed on a runner ~34% slower per file (792s vs
+  # 591s of summed file time for the same files), reached 1517 of ~1610 files
+  # at 1413s and was cancelled with no hung file. 40 minutes covers that slow
+  # runner (~1580s) with ~50% headroom; hangs stay bounded by vitest timeouts.
   # The guest-disk characterization spec always runs here, so BusyBox is
   # always installed, independent of the changed-file classification.
   agent-tests-full:
@@ -550,7 +556,7 @@ jobs:
     outputs:
       covered: ${{ steps.overflow.outputs.covered }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     services:
       postgres:
         image: pgvector/pgvector:0.8.1-pg16
