@@ -494,8 +494,14 @@ export class CsvSpreadsheetDocument implements SpreadsheetDocument {
 
   private cellFromText(text:string):SpreadsheetCell {
     const number = this.textValuePolicy.parsePlainNumber(text);
+    const numberFormat = number === undefined ? undefined : this.textValuePolicy.numberFormatFor(text);
 
-    return number === undefined ? { value:{ kind:'text', text } } : { value:{ kind:'number', value:number, raw:text } };
+    return number === undefined
+      ? { value:{ kind:'text', text } }
+      : {
+        value:{ kind:'number', value:number, raw:text },
+        ...(numberFormat ? { style:{ numberFormat } } : {}),
+      };
   }
 
   private initialState(): CsvDocumentState {
