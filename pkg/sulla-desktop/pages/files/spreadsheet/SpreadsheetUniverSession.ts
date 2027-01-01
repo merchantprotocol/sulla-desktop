@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
+/// <reference path="./UniverLocaleTypes.d.ts" />
 
 import { SheetValueChangeType } from '@univerjs/preset-sheets-core';
 import { CustomCommandExecutionError, ICommandService, Direction } from '@univerjs/core';
