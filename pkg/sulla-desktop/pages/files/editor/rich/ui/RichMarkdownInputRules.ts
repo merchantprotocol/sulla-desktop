@@ -22,7 +22,7 @@ export class RichMarkdownInputRules {
     const rules:InputRule[]=[];
     const heading=this.schema.nodes.heading,codeBlock=this.schema.nodes.codeBlock;
     if(heading)rules.push(textblockTypeInputRule(/^(#{1,6})\s$/,heading,match=>({level:match[1].length,marker:match[1],style:'atx',setextMarker:null,prefix:'',sourceRange:null})));
-    if(codeBlock)rules.push(textblockTypeInputRule(/^```$/,codeBlock,()=>({fenced:true,fenceChar:'`',fenceLength:3,fenceInfo:'',indent:'',sourceRange:null})));
+    if(codeBlock)rules.push(textblockTypeInputRule(/^```([^\s`]*) $/,codeBlock,match=>({fenced:true,fenceChar:'`',fenceLength:3,fenceInfo:match[1]??'',indent:'',sourceRange:null})));
     this.addWrapRule(rules,/^>\s$/,this.schema.nodes.blockquote,match=>({marker:'>',prefix:'> ',sourceRange:null}));
     this.addListRule(rules,/^([-+*])\s$/,this.schema.nodes.bulletList,match=>({marker:match[1],tight:true,sourceRange:null}));
     this.addListRule(rules,/^(\d+)([.)])\s$/,this.schema.nodes.orderedList,match=>({order:Number(match[1]),delimiter:match[2],marker:`${match[1]}${match[2]}`,tight:true,sourceRange:null}));
@@ -81,6 +81,7 @@ export class RichMarkdownInputRules {
       const contentStart=start+match[0].indexOf(text),contentEnd=contentStart+text.length;
       const transaction=state.tr.delete(contentEnd,end).delete(start,contentStart);
       transaction.addMark(start,start+text.length,type.create(attrs));
+      transaction.setStoredMarks([]);
       return transaction;
     },{inCodeMark:false}));
   }

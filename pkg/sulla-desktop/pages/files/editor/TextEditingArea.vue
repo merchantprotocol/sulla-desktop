@@ -18,13 +18,15 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Compartment, EditorSelection, EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { textPatch, createEditor, type EditorCollaboration } from './codeMirror';
-import { DocumentLineEndings } from './DocumentLineEndings';
+import { DocumentLineEndings, type DocumentLineEndingInfo } from './DocumentLineEndings';
 import { MarkdownSourceEditorSetup } from './MarkdownSourceEditorSetup';
 
 const props = defineProps<{ modelValue:string; readOnly:boolean; sourceOnly?:boolean; markdownSource?:boolean; live?:EditorCollaboration|null }>();
 const emit = defineEmits<{ 'update:modelValue':[value:string] }>();
 const host = ref<HTMLElement>();
 const lineEndings = new DocumentLineEndings();
+let sourceLineEndingInfo:DocumentLineEndingInfo=lineEndings.inspect(props.modelValue);
+let lastEmittedSource=props.modelValue;
 const readOnlyCompartment = new Compartment();
 const lineSeparatorCompartment = new Compartment();
 let view:EditorView|undefined;
@@ -37,10 +39,15 @@ function build():void {
   if (!props.sourceOnly && host.value) {
     view = createEditor(
       host.value,
-      props.modelValue,
+      lineEndings.toEditor(props.modelValue,sourceLineEndingInfo),
       props.readOnly || lineEnding.value.mixed,
       false,
-      value => { if (!applying) emit('update:modelValue', value) },
+      value => {
+        if (applying) return;
+        const source=lineEndings.toSource(value,sourceLineEndingInfo);
+        lastEmittedSource=source;
+        emit('update:modelValue',source);
+      },
       props.markdownSource ? new MarkdownSourceEditorSetup().extensions() : [EditorView.lineWrapping],
       props.live,
       readOnlyCompartment,
@@ -50,6 +57,8 @@ function build():void {
 }
 
 function syncSource(value:string, readOnly:boolean):void {
+  if(!props.live&&value!==lastEmittedSource)sourceLineEndingInfo=lineEndings.inspect(value);
+  lastEmittedSource=value;
   if (!view || props.live) return;
   const info = lineEndings.inspect(value);
   if (info.mixed) {
@@ -58,15 +67,16 @@ function syncSource(value:string, readOnly:boolean):void {
     build();
     return;
   }
-  const lineSeparator = info.hasLineBreak ? EditorState.lineSeparator.of(info.separator) : [];
+  const editorValue=lineEndings.toEditor(value,sourceLineEndingInfo);
+  const lineSeparator = sourceLineEndingInfo.hasLineBreak ? EditorState.lineSeparator.of('\n') : [];
   view.dispatch({ effects: [
     readOnlyCompartment.reconfigure([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
     lineSeparatorCompartment.reconfigure(lineSeparator),
   ] });
   const current = view.state.doc.toString();
-  if (current === value) return;
+  if (current === editorValue) return;
   applying = true;
-  view.dispatch({ changes: textPatch(current, value) });
+  view.dispatch({ changes: textPatch(current, editorValue) });
   applying = false;
 }
 
