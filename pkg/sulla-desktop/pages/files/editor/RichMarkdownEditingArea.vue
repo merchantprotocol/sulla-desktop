@@ -39,7 +39,7 @@
         :link-title="linkRequest.label"
         :show-label="linkRequest.mode==='create'&&!linkRequest.label"
         :candidates="linkCandidates"
-        :style="{left:`${linkPosition.left}px`,top:`${linkPosition.top}px`,maxHeight:`${linkPosition.maxHeight}px` }"
+        :style="{left:`${linkPosition.left}px`,top:linkPosition.top===null?'auto':`${linkPosition.top}px`,bottom:linkPosition.bottom===null?'auto':`${linkPosition.bottom}px`,maxHeight:`${linkPosition.maxHeight}px` }"
         @close="closeLink"
         @open="openLinkedTarget"
         @remove="removeLink"
@@ -119,7 +119,7 @@ const hoveredBlockTop=ref<number|null>(null);
 const blockMenu=ref<{queryText():string}|undefined>();
 const commitBlockMenuQuery=ref(false);
 const contextMenuOpen=ref(false),contextMenuPoint=ref({left:8,top:8});
-const linkOpen=ref(false),linkPosition=ref({left:8,top:8,maxHeight:420}),pendingImage=ref(false);
+const linkOpen=ref(false),linkPosition=ref<RichLinkPopoverPlacement>({left:8,top:8,bottom:null,maxHeight:420}),pendingImage=ref(false);
 const documentLineEndings=new DocumentLineEndings(),linkTargets=new LinkTargetPolicy();
 let lineEndingInfo:DocumentLineEndingInfo=documentLineEndings.inspect(props.modelValue);
 const linkRequest=ref<RichLinkRequest>({mode:'create',href:'',label:'',left:8,top:8});
@@ -168,6 +168,8 @@ function resolveCollaboration():EditorCollaboration{
   return localCollaboration.binding;
 }
 
+interface RichLinkPopoverPlacement{left:number;top:number|null;bottom:number|null;maxHeight:number}
+
 class RichLinkPopoverPositioner{
   constructor(
     private readonly getCanvas:()=>HTMLElement|undefined,
@@ -188,20 +190,22 @@ class RichLinkPopoverPositioner{
     return{left:Math.max(8,Math.min(maxLeft,left+offset.left)),top:Math.max(minTop,top+offset.top)};
   }
 
-  place(request:RichLinkRequest,width=340):{left:number;top:number;maxHeight:number}{
+  place(request:RichLinkRequest,width=340):RichLinkPopoverPlacement{
     const anchor=request.anchor,position=this.locate(request.left,request.top,width,anchor?.visibleTop),canvas=this.getCanvas();
     const shell=canvas?.closest<HTMLElement>('.document-editor-shell');
     const canvasTop=canvas?.getBoundingClientRect().top??0;
     const viewportBottom=anchor?.visibleBottom??Math.min(window.innerHeight,shell?.getBoundingClientRect().bottom??window.innerHeight);
     const availableBelow=Math.max(0,viewportBottom-canvasTop-position.top-8);
-    if(!anchor||availableBelow>=160)return{...position,maxHeight:Math.min(420,availableBelow)};
+    if(!anchor||availableBelow>=160)return{...position,bottom:null,maxHeight:Math.min(420,availableBelow)};
 
     const editorBottom=(anchor.bubblePlacement==='above'?anchor.selectionTop-46:anchor.selectionTop)-8;
     const availableAbove=Math.max(0,editorBottom-anchor.visibleTop-8);
     const maxHeight=Math.min(420,availableAbove);
     const hostTop=this.getHost()?.getBoundingClientRect().top??canvasTop;
-    const top=editorBottom-maxHeight-hostTop;
-    return{...this.locate(request.left,top,width,anchor.visibleTop),maxHeight};
+    const left=this.locate(request.left,editorBottom-maxHeight-hostTop,width,anchor.visibleTop).left;
+    // Anchor by the bottom edge so a short result list still ends 8px above the bubble/selection.
+    const canvasBottom=canvas?.getBoundingClientRect().bottom??editorBottom;
+    return{left,top:null,bottom:canvasBottom-editorBottom,maxHeight};
   }
 }
 
