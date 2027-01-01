@@ -7,10 +7,14 @@
 <template>
   <main class="spreadsheet-editor-shell">
     <header class="spreadsheet-editor-toolbar">
-      <div class="spreadsheet-editor-title">
-        <strong>{{ state.fileName || fallbackName }}</strong>
-        <span role="status" aria-live="polite" class="spreadsheet-save-status">{{ state.save.label }}</span>
+      <button type="button" class="spreadsheet-editor-back" @click="backToFiles">
+        <span aria-hidden="true" v-html="backIcon" /> Files
+      </button>
+      <div class="spreadsheet-editor-breadcrumbs">
+        <span v-if="breadcrumbPath" class="spreadsheet-editor-path">{{ breadcrumbPath }} /</span>
+        <strong class="spreadsheet-editor-file-name" :title="breadcrumbFileName">{{ breadcrumbFileName }}</strong>
       </div>
+      <span role="status" aria-live="polite" class="spreadsheet-save-status">{{ state.save.label }}</span>
       <button type="button" class="spreadsheet-save-button" :disabled="state.loading" @click="saveNow">
         Save
       </button>
@@ -253,9 +257,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { CsvSpreadsheetCodec } from '@pkg/shared/spreadsheet/csv/CsvSpreadsheetCodec';
 import { OoxmlSpreadsheetCodec } from '@pkg/shared/spreadsheet/ooxml/OoxmlSpreadsheetCodec';
-import { registerBrowserTabCloseGuard } from '@pkg/composables/useBrowserTabs';
+import { openWorkspaceTab, registerBrowserTabCloseGuard } from '@pkg/composables/useBrowserTabs';
 import { SpreadsheetEditorController } from './SpreadsheetEditorController';
 import { DesktopFilesDataSource } from '../DesktopFilesDataSource';
+import { FilesFolderReturn } from '../FilesFolderReturn';
 import SheetDbConnectedPageView from '../sheet-pages/SheetDbConnectedPageView.vue';
 import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvider';
 import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
@@ -287,6 +292,8 @@ import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetCh
 import type { SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 const props = defineProps<{ tabId:string; documentFile:NonNullable<BrowserTab['documentFile']> }>();
+const folderReturn = new FilesFolderReturn(openWorkspaceTab);
+const backIcon = '<svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>';
 const gridRoot = ref<HTMLElement | null>(null);
 const fontColor = ref('#000000');
 const fillColor = ref('#fff2cc');
@@ -385,6 +392,8 @@ const supportsSheetStructure = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.doc
 const supportsMerges = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFile.path));
 const mergeTooltip = computed(() => supportsMerges.value ? 'Merge or unmerge selected cells' : 'Merging needs an Excel file');
 const fallbackName = computed(() => props.documentFile.path.split('/').at(-1) || 'Spreadsheet');
+const breadcrumbPath = computed(() => props.documentFile.path.split('/').slice(0, -1).filter(Boolean).join(' / '));
+const breadcrumbFileName = computed(() => state.value.fileName || fallbackName.value);
 const databaseTableActive = computed(() => {
   void state.value.databaseRevision;
   return state.value.databaseAvailable && Boolean(controller.sheetDatabase?.isTable(state.value.activeSheetId));
@@ -394,6 +403,12 @@ function useColumnTypes():void {
   if (!state.value.activeSheetId) return;
   controller.applyDatabaseOperations([{ op:'make-table', sheetId:state.value.activeSheetId }]);
 }
+
+function backToFiles():void {
+  void folderReturn.openFileFolder(props.documentFile.path, props.documentFile.collectionId)
+    .catch(error => console.warn('[SpreadsheetEditorShell] Could not open File Manager tab:', error));
+}
+
 onMounted(() => {
   window.addEventListener('keydown', onKeydown, true);
   unregisterCloseGuard = registerBrowserTabCloseGuard(props.tabId, () => controller.saveNow());
@@ -673,25 +688,80 @@ function onGridWheel(event:WheelEvent):void {
 }
 
 .spreadsheet-editor-toolbar {
+  box-sizing: border-box;
   display: flex;
+  width: 100%;
   min-height: 46px;
+  min-width: 0;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   border-bottom: 1px solid var(--border-default);
   padding: 6px 14px;
 }
 
-.spreadsheet-editor-title {
+.spreadsheet-editor-back {
   display: flex;
-  min-width: 0;
+  flex: none;
   align-items: center;
-  gap: 12px;
+  gap: 4px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--text-secondary);
+  background: transparent;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
-.spreadsheet-editor-title strong {
+.spreadsheet-editor-back span {
+  display: flex;
+  width: 16px;
+  height: 16px;
+  align-items: center;
+}
+
+.spreadsheet-editor-back :deep(svg) {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.spreadsheet-editor-back:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.spreadsheet-editor-breadcrumbs {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
   overflow: hidden;
-  font-size: 14px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.spreadsheet-editor-path {
+  flex: none;
+  max-width: 50%;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+}
+
+.spreadsheet-editor-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 12.5px;
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -701,6 +771,15 @@ function onGridWheel(event:WheelEvent):void {
 .spreadsheet-notice {
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+.spreadsheet-save-status {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .spreadsheet-save-button,
@@ -715,6 +794,27 @@ function onGridWheel(event:WheelEvent):void {
   color: var(--text-primary);
   background: var(--bg-surface);
   font-size: 12px;
+}
+
+.spreadsheet-save-button {
+  flex: none;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .spreadsheet-editor-toolbar {
+    gap: 6px;
+    padding-right: 10px;
+    padding-left: 10px;
+  }
+
+  .spreadsheet-editor-path {
+    display: none;
+  }
+
+  .spreadsheet-save-status {
+    max-width: 80px;
+  }
 }
 
 .spreadsheet-format-toolbar {
