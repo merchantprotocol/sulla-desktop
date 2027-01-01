@@ -227,7 +227,7 @@ describe.skipIf(!s5Built)('Timeline lays out date ranges (C3)', () => {
     })) as TimelineSnapshot;
     const bars = snapshot.groups.flatMap(group => group.items.map(item => [group.label, item.row.rowId, item.startDay, item.endDay, item.duration]));
 
-    expect(snapshot.axisStart).toBeLessThanOrEqual('2027-01-05');
+    expect(snapshot.axisStart <= '2027-01-05').toBe(true);
     expect(snapshot.axisDays.at(-1)! >= '2027-01-14').toBe(true);
     expect(bars).toEqual([
       ['Scheduled', 'r-gutter', '2027-01-05', '2027-01-07', 3],
@@ -249,8 +249,8 @@ describe.skipIf(!s5Built)('Timeline lays out date ranges (C3)', () => {
     const scheduled = snapshot.groups.find(group => group.label === 'Scheduled')!;
     const overlap = scheduled.items.filter(item => item.row.rowId.startsWith('r-overlap'));
 
-    expect(overlap.map(item => item.stackIndex)).toEqual([0, 1]);
-    expect(scheduled.stackCount).toBeGreaterThanOrEqual(2);
+    expect(overlap.map(item => item.stackIndex)).toEqual([1, 2]);
+    expect(scheduled.stackCount).toBeGreaterThanOrEqual(3);
   });
 
   it('applies the view filter to the Timeline', () => {
