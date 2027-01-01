@@ -86,6 +86,8 @@ export interface SheetDbTable {
   sheetName?: string;
   /** Row of headers, zero-based (normally 0). Data starts on the next row. */
   headerRow: number;
+  /** Exclusive physical end of the imported row range; appends extend this across internal blank rows. */
+  dataEndRow?: number;
   columns: SheetDbColumn[];
 }
 
