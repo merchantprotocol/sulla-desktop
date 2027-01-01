@@ -119,7 +119,7 @@ export class SpreadsheetAgentService {
     const range = this.ranges.parse(rangeSource);
     this.requireReasonableRange(range);
     const sheet = this.resolveSheet(workbook.document, sheetSelector);
-    const values = workbook.document.readRange(sheet.id, range).map(row => row.map(cell => this.readCell(cell)));
+    const values = (await this.readRangeCells(workbook.document, sheet.id, range)).map(row => row.map(cell => this.readCell(cell)));
 
     return {
       file_id:workbook.fileId,
@@ -526,6 +526,42 @@ export class SpreadsheetAgentService {
       ...(typeof cell.formula === 'string' ? { formula:`=${ cell.formula }` } : {}),
       ...(cell.unevaluated ? { unevaluated:true } : {}),
     };
+  }
+
+  private async readRangeCells(
+    document:SpreadsheetDocument,
+    sheetId:string,
+    range:ReturnType<SpreadsheetA1RangeParser['parse']>,
+  ):Promise<SpreadsheetCell[][]> {
+    const cells = document.readRange(sheetId, range);
+    const cellsNeedingCalculation = cells.some(row => row.some(cell => cell.formula !== undefined && cell.unevaluated));
+
+    if (!cellsNeedingCalculation || document.format === 'csv') return cells;
+    let results:SpreadsheetFormulaEvaluation[] = [];
+
+    try {
+      results = await this.formulaEvaluator.evaluate(document);
+    } catch {
+      // A missing/failed calculation must never make a stale cached value look current.
+    }
+    const byIdentity = new Map<string, SpreadsheetFormulaEvaluation>(results.map(result => [
+      this.formulaCellIdentity(result.sheetId, result.address), result,
+    ] as const));
+
+    return cells.map((row, rowOffset) => row.map((cell, colOffset) => {
+      if (cell.formula === undefined || !cell.unevaluated) return cell;
+      const result = byIdentity.get(this.formulaCellIdentity(sheetId, {
+        row:range.start.row + rowOffset,
+        col:range.start.col + colOffset,
+      }));
+      const value = result?.value ?? { kind:'empty' } as const;
+
+      return {
+        ...cell,
+        value,
+        ...(!result || result.unevaluated ? { unevaluated:true } : { unevaluated:undefined }),
+      };
+    }));
   }
 
   private rangeValues(document:SpreadsheetDocument, sheetId:string, range:ReturnType<SpreadsheetA1RangeParser['parse']>):Record<string, unknown>[][] {

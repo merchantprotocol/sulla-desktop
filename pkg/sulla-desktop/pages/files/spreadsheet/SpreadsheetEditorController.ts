@@ -601,7 +601,9 @@ export class SpreadsheetEditorController {
     if (!saved.ok) {
       return this.rollbackUnsavedEdits(saved.blocked.map(issue => issue.reason).join(' ') || 'The spreadsheet cannot be saved safely.');
     }
-    if (saved.unchanged) {
+    // `unchanged` means the bytes match the file as opened. That is only a no-op while nothing has
+    // been saved since open; after a save, typing a cell back to its original value must still save.
+    if (saved.unchanged && this.lastSavedEditCount === 0) {
       this.document.revertTo?.(beforeEditCount);
       return true;
     }
