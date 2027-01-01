@@ -57,6 +57,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
   private readonly chartPackage: OoxmlChartPackage;
   private readonly saver: OoxmlSpreadsheetPackageSaver;
   private readonly dependencies = new OoxmlFormulaDependency();
+  private readonly staleCacheDependencies = new OoxmlFormulaDependency(false);
   private readonly sortFormulaReferences = new OoxmlFormulaReferenceMapper();
   private readonly xmlTextCodec = new XmlTextCodec();
   private state: OoxmlDocumentState;
@@ -243,7 +244,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       lastInputEdit = index;
     }
     if (!inputEdits.length) return new Set<string>();
-    const stale = new Set(this.dependencies.downstreamFormulaCells(
+    const stale = new Set(this.staleCacheDependencies.downstreamFormulaCells(
       this.state,
       inputEdits,
       this.index.definedNames,
