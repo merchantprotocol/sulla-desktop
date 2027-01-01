@@ -629,7 +629,8 @@ async function downloadPlainCopy():Promise<void> {
     download.href = URL.createObjectURL(new Blob([plainCopy.bytes], { type:plainCopy.mimeType }));
     download.download = plainCopy.fileName;
     download.click();
-    URL.revokeObjectURL(download.href);
+    const objectUrl = download.href;
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
     showToast('Downloaded a plain copy with only visible sheets.');
   }
   catch (error) {
@@ -1033,8 +1034,8 @@ function onGridWheel(event:WheelEvent):void {
 </script>
 
 <style scoped>
-.spreadsheet-editor-shell {
-  /* Keep the approved slate palette local to this editor instead of changing Noir globally. */
+/* Approved slate palette (C-21): only in the Noir dark theme, and only inside this editor. */
+:global(.theme-noir-dark .spreadsheet-editor-shell) {
   --nx-paper: #101729;
   --nx-surface: #101729;
   --nx-glass: rgba(32, 41, 58, 0.78);
@@ -1053,6 +1054,9 @@ function onGridWheel(event:WheelEvent):void {
   --editor-bg: #101729;
   --header-bg: #20293a;
   --footer-bg: #101729;
+}
+
+.spreadsheet-editor-shell {
   display: flex;
   height: 100%;
   min-height: 0;
