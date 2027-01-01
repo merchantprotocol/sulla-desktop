@@ -602,6 +602,8 @@ export class SpreadsheetAgentService {
     }
     if (!/\.html?$/iu.test(relative)) throw new Error('page_path must end in .html or .htm.');
     return relative;
+  }
+
   private async recalculate(document:SpreadsheetDocument):Promise<void> {
     let results:SpreadsheetFormulaEvaluation[];
 
