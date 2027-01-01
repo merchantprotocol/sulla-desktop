@@ -77,7 +77,6 @@ export class SheetFormController {
       const value = typeof raw === 'string' ? raw.trim() : raw;
       if (column.type === 'rollup') continue;
       if (value === '' || value === undefined || (Array.isArray(value) && value.length === 0)) {
-        if (column.primary) errors[column.id] = 'This field is required.';
         values[column.id] = null;
         continue;
       }

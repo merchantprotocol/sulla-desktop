@@ -49,6 +49,7 @@ export class SheetDbConnectedPagePresenter {
     if (value.type === 'link') return value.labels.join(', ') || '—';
     if (value.type === 'files') return value.paths.join(', ') || '—';
     if (value.type === 'rollup') return value.value == null ? '—' : String(value.value);
-    return value.reason || '—';
+    if (value.type === 'invalid') return value.reason || '—';
+    return '—';
   }
 }
