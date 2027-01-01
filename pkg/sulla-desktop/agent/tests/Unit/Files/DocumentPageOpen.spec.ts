@@ -7,6 +7,7 @@
 // the direct sulla-files:collections and sulla-files:metadata IPC calls are the faked boundaries.
 import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defineComponent, h } from 'vue';
 
 const f = vi.hoisted(() => ({
   collections: (() => Promise.resolve([{ id: 'collection-home', name: 'Home' }])) as () => Promise<unknown>,
@@ -64,6 +65,16 @@ function setCollections(collections: Array<{ id: string; name: string }> = [{ id
   f.collections = () => Promise.resolve(collections);
 }
 
+// DocumentPage renders its editor inside the FilesPage layout's #editor slot (#5032). A shallow
+// stub drops named slots, so this stub keeps the layout out of scope while still rendering the
+// document states these stories assert on.
+const FilesPageLayoutStub = defineComponent({
+  name: 'FilesPage',
+  setup(_props, { slots }) {
+    return () => h('div', { class: 'files-page-layout-stub' }, slots.editor?.());
+  },
+});
+
 const mounted: VueWrapper[] = [];
 function open(fileId: string, path: string, collectionId: string | undefined = COLLECTION, reloadNonce?: number) {
   const wrapper = shallowMount(DocumentPage, {
@@ -79,6 +90,7 @@ function open(fileId: string, path: string, collectionId: string | undefined = C
     global: {
       stubs: {
         DocumentLoadingState: false,
+        FilesPage:            FilesPageLayoutStub,
       },
     },
   });
