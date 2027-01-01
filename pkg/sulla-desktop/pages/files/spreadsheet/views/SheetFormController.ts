@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { SheetDatabase, SheetDbColumn, SheetDbOperation } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
+import type { SheetDatabase, SheetDbColumn, SheetDbOperation, SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
+import { SullaFileBookmarkLink } from '@pkg/shared/sullaFileBookmark';
 
 import type { SheetViewOperationRunner } from './SheetViewRegistry';
 
@@ -36,6 +37,36 @@ export class SheetFormController {
     private readonly run:SheetViewOperationRunner,
     private readonly requestIds:SheetFormRequestIdSource = new SheetFormRequestIdGenerator(),
   ) {}
+
+  connectedPage():SheetDbPageGrant | undefined {
+    const pages = this.database.schema().pages.filter(grant => grant.sheetId === this.sheetId && Boolean(grant.pageFileId.trim() && grant.pagePath.trim()));
+    return pages.find(grant => grant.access === 'read-add') ?? pages[0];
+  }
+
+  pageReference(grant = this.connectedPage()):string | undefined {
+    if (!grant) return undefined;
+    try {
+      return SullaFileBookmarkLink.build({ id:grant.pageFileId, path:grant.pagePath });
+    }
+    catch {
+      return undefined;
+    }
+  }
+
+  fieldControlLabel(column:SheetDbColumn):string {
+    if (column.type === 'person') return 'Person picker';
+    if (column.type === 'files') return 'Drop files or attach';
+    if (column.type === 'date') return 'Date picker';
+    if (column.type === 'status') return 'Status options';
+    if (column.type === 'checkbox') return 'Yes or no';
+    if (column.type === 'link') return 'Linked record picker';
+    if (column.type === 'rollup') return 'Calculated from linked rows';
+    if (column.type === 'currency') return `Amount · ${column.options.currency || 'USD'}`;
+    if (column.type === 'number') return 'Number';
+    if (column.type === 'url') return 'Web link';
+    if (column.type === 'contact') return 'Contact field';
+    return 'Text field';
+  }
 
   submit(columns:readonly SheetDbColumn[], drafts:Readonly<Record<string, SheetFormDraftValue>>):SheetFormSubmitResult {
     if (this.submitted) return { ok:false, errors:{ _form:'This response was already added. Choose “Add another” before submitting again.' } };
