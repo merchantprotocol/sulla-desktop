@@ -87,7 +87,7 @@ export class SpreadsheetDocumentUniverAdapter {
     };
   }
 
-  editsFrom(event:ISheetValueChangedEventParams):SpreadsheetEdit[] {
+  editsFrom(event:ISheetValueChangedEventParams, numberFormatAt:(row:number, col:number) => string | undefined = () => undefined):SpreadsheetEdit[] {
     if (event.payload.id !== SheetValueChangeType.SET_RANGE_VALUES) return [];
     const sheetId = event.payload.params.subUnitId;
     const pending = new Map<string, SpreadsheetEdit>();
@@ -107,8 +107,23 @@ export class SpreadsheetDocumentUniverAdapter {
 
           // Effect ranges may contain unchanged cells. Do not re-encode them: their original
           // lexical type and bytes belong to the codec, not to the UI snapshot.
-          if (this.isUnchanged(previous, cell, input)) continue;
-          pending.set(`${ address.row }:${ address.col }`, { op:'set-cell', sheetId, address, input });
+          if (!this.isUnchanged(previous, cell, input)) {
+            pending.set(`cell:${ address.row }:${ address.col }`, { op:'set-cell', sheetId, address, input });
+          }
+          // Univer stores styles in cell.s as an interned style id after edits. The raw event
+          // snapshot can therefore omit the format pattern even though the live range has it.
+          const numberFormat = numberFormatAt(address.row, address.col) ?? this.numberFormatFrom(cell);
+
+          if (numberFormat && numberFormat !== previous.style?.numberFormat) {
+            const styleEdit = this.styleEdit(sheetId, {
+              startRow:address.row,
+              startColumn:address.col,
+              endRow:address.row,
+              endColumn:address.col,
+            }, { numberFormat });
+
+            if (!this.document.check(styleEdit)) pending.set(`number-format:${ address.row }:${ address.col }`, styleEdit);
+          }
         }
       }
     }
@@ -249,6 +264,15 @@ export class SpreadsheetDocumentUniverAdapter {
     if (cell?.v === null || cell?.v === undefined) return '';
 
     return String(cell.v);
+  }
+
+  private numberFormatFrom(cell:ICellData | null):string | undefined {
+    const style = cell?.s;
+
+    if (!style || typeof style !== 'object') return undefined;
+    const pattern = style.n?.pattern;
+
+    return typeof pattern === 'string' && pattern ? pattern : undefined;
   }
 
   private isUnchanged(previous:SpreadsheetCell, cell:ICellData | null, input:string):boolean {

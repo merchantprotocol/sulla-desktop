@@ -14,7 +14,8 @@ import { OoxmlFormulaDependency } from './OoxmlFormulaDependency';
 import { OoxmlChartPackage } from './OoxmlChartPackage';
 import { OoxmlSpreadsheetPackageSaver } from './OoxmlSpreadsheetPackageSaver';
 import { OoxmlStylesPart } from './OoxmlStylesPart';
-import { OoxmlWorkbookIndex, type OoxmlSheetInfo } from './OoxmlWorkbookIndex';
+import { OoxmlWorkbookIndex, type OoxmlDefinedName, type OoxmlSheetInfo } from './OoxmlWorkbookIndex';
+import type { OoxmlTableDefinition } from './OoxmlTablePart';
 import { OoxmlFormulaReferenceMapper, type OoxmlStructuralEdit } from './OoxmlFormulaReferenceMapper';
 import { OoxmlWorksheetPart } from './OoxmlWorksheetPart';
 import { OoxmlZipWriter } from './OoxmlZipWriter';
@@ -38,6 +39,12 @@ export interface OoxmlDocumentState {
   styles: OoxmlStylesPart | null;
   charts: SpreadsheetChart[];
   addedCharts: SpreadsheetChart[];
+  fullCalcOnLoadRequired: boolean;
+}
+
+export interface OoxmlFormulaWorkbookMetadata {
+  definedNames:readonly OoxmlDefinedName[];
+  tables:readonly OoxmlTableDefinition[];
 }
 
 /** Workbook facade backed by immutable source bytes and a replayable ordered edit log. */
@@ -115,12 +122,36 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     return this.state.charts.map(chart => this.copyChart(chart));
   }
 
+  getFormulaWorkbookMetadata():OoxmlFormulaWorkbookMetadata {
+    return { definedNames:this.index.definedNames, tables:this.index.tables };
+  }
+
+  downstreamFormulaCells(edits:readonly SpreadsheetEdit[] = this.editLog):ReadonlySet<string> {
+    return this.dependencies.downstreamFormulaCells(this.state, edits, this.index.definedNames, this.index.tables);
+  }
+
+  formulaCellsDependingOnRepresentations():ReadonlySet<string> {
+    const representedCells = new Set<string>();
+
+    for (const sheet of this.state.sheets) {
+      for (const item of this.sortableCells(this.state, sheet)) {
+        if (item.cell.formulaRepresentation !== undefined) representedCells.add(this.cellIdentity(sheet.info.id, item.address));
+      }
+    }
+
+    return this.dependencies.formulaCellsDependingOn(this.state, representedCells, this.index.definedNames, this.index.tables);
+  }
+
   get edits(): readonly SpreadsheetEdit[] {
     return [...this.editLog];
   }
 
   get editCount():number {
     return this.editLog.length;
+  }
+
+  requireFullCalculationOnLoad():void {
+    this.state.fullCalcOnLoadRequired = true;
   }
 
   readCell(sheetId: string, address: CellAddress): SpreadsheetCell {
@@ -152,13 +183,19 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     return result.blocked ?? null;
   }
 
-  apply(edits: readonly SpreadsheetEdit[]): SpreadsheetBlockedEdit[] {
+  apply(edits: readonly SpreadsheetEdit[], allowedFormulaResults?:ReadonlySet<string>): SpreadsheetBlockedEdit[] {
     const candidate = this.cloneState(this.state);
     const accepted: SpreadsheetEdit[] = [];
     const blocked: SpreadsheetBlockedEdit[] = [];
+    let downstreamFormulaCells = allowedFormulaResults;
 
     for (const edit of edits) {
-      const result = this.applyOne(candidate, edit, [...this.editLog, ...accepted]);
+      const prior = [...this.editLog, ...accepted];
+
+      if (edit.op === 'set-cell-result' && !downstreamFormulaCells) {
+        downstreamFormulaCells = this.dependencies.downstreamFormulaCells(candidate, prior, this.index.definedNames, this.index.tables);
+      }
+      const result = this.applyOne(candidate, edit, prior, downstreamFormulaCells);
 
       if (result.blocked) blocked.push(result.blocked);
       else if (result.changed) accepted.push(edit);
@@ -203,7 +240,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
     return {
       sheets, workbookChanged: false, structureChanged: false, styles: this.baseStyles?.clone() ?? null,
-      charts: this.chartPackage.readCharts(this.index.initialSheets), addedCharts: [],
+      charts: this.chartPackage.readCharts(this.index.initialSheets), addedCharts: [], fullCalcOnLoadRequired:false,
     };
   }
 
@@ -232,10 +269,16 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       styles: state.styles?.clone() ?? null,
       charts: state.charts.map(chart => this.copyChart(chart)),
       addedCharts: state.addedCharts.map(chart => this.copyChart(chart)),
+      fullCalcOnLoadRequired:state.fullCalcOnLoadRequired,
     };
   }
 
-  private applyOne(state: OoxmlDocumentState, edit: SpreadsheetEdit, prior: readonly SpreadsheetEdit[]): { changed: boolean; blocked?: SpreadsheetBlockedEdit } {
+  private applyOne(
+    state:OoxmlDocumentState,
+    edit:SpreadsheetEdit,
+    prior:readonly SpreadsheetEdit[],
+    allowedFormulaResults?:ReadonlySet<string>,
+  ):{ changed:boolean; blocked?:SpreadsheetBlockedEdit } {
     if (edit.op === 'add-sheet') return this.addSheet(state, edit);
     const sheet = state.sheets.find(item => item.info.id === edit.sheetId);
 
@@ -245,7 +288,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
     if (edit.op === 'set-cell') {
       if (!this.validAddress(edit.address)) return this.block(edit, 'Cell address is outside Excel worksheet limits');
       const current = this.readCellFromState(state, sheet, edit.address);
-      if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
+      if (current.formulaRepresentation !== undefined) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
       const parsed = this.parseInput(edit.input);
       const next = current.styleRef === undefined ? parsed : {
         ...parsed, styleRef: current.styleRef, ...(current.style ? { style: current.style } : {}),
@@ -265,10 +308,20 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
 
       if (current.formula === undefined
         && current.formulaSharedIndex === undefined) return this.block(edit, 'Only a formula cell can receive an evaluated result');
-      if (this.sameValue(current.value, edit.value)) return { changed: false };
-      if (current.unevaluated) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
-      if (!this.dependencies.isDownstreamOfEdit(state, sheet, edit.address, prior)) return this.block(edit, 'Formula result is not downstream of an edit in this session');
-      sheet.overrides.set(sheet.part.cellKey(edit.address), { ...current, value: this.copyValue(edit.value) });
+      if (current.formulaRepresentation !== undefined) return this.block(edit, 'This formula uses a shared or array representation that cannot be rewritten safely');
+      if (this.sameValue(current.value, edit.value) && Boolean(current.unevaluated) === (edit.unevaluated ?? false)) return { changed: false };
+      const downstream = allowedFormulaResults
+        ? allowedFormulaResults.has(this.cellIdentity(sheet.info.id, edit.address))
+        : this.dependencies.isDownstreamOfEdit(state, sheet, edit.address, prior, this.index.definedNames, this.index.tables);
+
+      if (!downstream) {
+        return this.block(edit, 'Formula result is not downstream of an edit in this session');
+      }
+      sheet.overrides.set(sheet.part.cellKey(edit.address), {
+        ...current,
+        value:this.copyValue(edit.value),
+        ...(edit.unevaluated ? { unevaluated:true } : { unevaluated:undefined }),
+      });
 
       return { changed: true };
     }
@@ -542,7 +595,7 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
         const cell = item.cell;
         const moved = sheet === target && item.address.row >= startRow && item.address.row <= endRow;
 
-        if (cell.formulaSharedIndex !== undefined || cell.unevaluated) {
+        if (cell.formulaSharedIndex !== undefined || cell.formulaRepresentation !== undefined) {
           if (moved) return this.block(edit, 'A shared or array formula is inside the rows being sorted and cannot be moved safely.', sheet.info.name);
           continue;
         }
@@ -820,10 +873,13 @@ export class OoxmlSpreadsheetDocument implements SpreadsheetDocument {
       && left.formulaSharedIndex === undefined && left.styleRef === undefined;
 
     return JSON.stringify(left.value) === JSON.stringify(right.value) && left.formula === right.formula
-      && left.formulaSharedIndex === right.formulaSharedIndex && left.styleRef === right.styleRef;
+      && left.formulaSharedIndex === right.formulaSharedIndex && left.formulaRepresentation === right.formulaRepresentation
+      && left.unevaluated === right.unevaluated && left.styleRef === right.styleRef;
   }
 
   private sameValue(left: CellValue, right: CellValue): boolean {
+    if (left.kind === 'date' && right.kind === 'number') return left.serial === right.value;
+    if (left.kind === 'number' && right.kind === 'date') return left.value === right.serial;
     if (left.kind !== right.kind) return false;
     if (left.kind === 'empty' || right.kind === 'empty') return true;
     if (left.kind === 'number' && right.kind === 'number') return left.value === right.value;
