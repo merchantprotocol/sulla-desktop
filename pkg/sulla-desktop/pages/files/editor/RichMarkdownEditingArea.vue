@@ -22,7 +22,7 @@
     <div ref="canvas" class="rich-editor-canvas" @pointermove="updateHoveredBlock" @pointerleave="clearHoveredBlock">
       <div ref="pmHost" v-show="!sourceMode" class="rich-prose-host" aria-label="Markdown document" @contextmenu.prevent="openContextMenu" />
       <TextEditingArea v-if="sourceMode" ref="sourceEditor" :key="sourceGeneration" :model-value="sourceValue" :read-only="readOnly" :live="activeBinding" markdown-source />
-      <RichBlockInsertHandle v-if="!readOnly && !sourceMode" :top="hoveredBlockTop ?? uiState.blockTop" :visible="hoveredBlockTop!==null" @insert="openBlockMenuAtHandle" />
+      <RichBlockInsertHandle v-if="!readOnly && !sourceMode" :top="hoveredBlockTop ?? uiState.blockTop" :visible="hoveredBlockTop!==null || blockMenuOpen" @pointer-enter="blockHandleHover.pointerEnteredHandle()" @pointer-leave="blockHandleHover.pointerLeftHandle()" @insert="openBlockMenuAtHandle" />
       <RichBlockMenu v-if="!sourceMode" ref="blockMenu" :open="blockMenuOpen" :initial-query="blockMenuInitialQuery" :style="{left:`${blockMenuPoint.left}px`,top:`${blockMenuPoint.top}px`}" @insert="insertMenuItem" @close="closeBlockMenu" />
       <RichSelectionToolbar
         :visible="Boolean(uiState.selectionBox) && !sourceMode && !blockMenuOpen"
@@ -69,6 +69,7 @@ import { RichMarkdownSchemaFactory } from './rich/ui/RichMarkdownSchemaFactory';
 import RichBlockMenu from './rich/ui/RichBlockMenu.vue';
 import type { RichBlockMenuItem } from './rich/ui/RichBlockMenuModel';
 import RichBlockInsertHandle from './rich/ui/RichBlockInsertHandle.vue';
+import { RichBlockHandleHoverController } from './rich/ui/RichBlockHandleHoverController';
 import RichEditorToolbar from './rich/ui/RichEditorToolbar.vue';
 import type { RichToolbarCommand } from './rich/ui/RichEditorActions';
 import { RichFileLinkCandidateFactory } from './rich/ui/RichFileLinkCandidateFactory';
@@ -114,8 +115,9 @@ const canvas=ref<HTMLElement>(),pmHost=ref<HTMLElement>();
 const sourceMode=ref(false),sourceValue=ref(props.modelValue),sourceGeneration=ref(0);
 const sourceEditor=ref<{selectRange(from:number,to:number):void}>();
 const activeBinding=shallowRef<EditorCollaboration|null>(null);
-const blockMenuOpen=ref(false),blockMenuPoint=ref({left:8,top:8}),blockMenuInitialQuery=ref('');
+const blockMenuOpen=ref(false),blockMenuPoint=ref({left:8,top:8}),blockMenuInitialQuery=ref(''),blockMenuAnchorTop=ref<number|null>(null);
 const hoveredBlockTop=ref<number|null>(null);
+const blockHandleHover=new RichBlockHandleHoverController(top=>{hoveredBlockTop.value=top});
 const blockMenu=ref<{queryText():string}|undefined>();
 const commitBlockMenuQuery=ref(false);
 const contextMenuOpen=ref(false),contextMenuPoint=ref({left:8,top:8});
@@ -236,7 +238,7 @@ function createSession():void{
   const callbacks:RichDocumentSessionCallbacks={
     onChange(source){const value=localCollaboration?.toSource(source)??documentLineEndings.toSource(source,lineEndingInfo);sourceValue.value=value;emit('update:modelValue',value)},
     onUiState,
-    onOpenBlockMenu(point){blockMenuPoint.value=linkPopoverPositioner.locate(point.left,point.top);blockMenuInitialQuery.value='/';commitBlockMenuQuery.value=true;blockMenuOpen.value=true;linkOpen.value=false},
+    onOpenBlockMenu(point){blockMenuPoint.value=linkPopoverPositioner.locate(point.left,point.top);blockMenuInitialQuery.value='/';commitBlockMenuQuery.value=true;blockMenuAnchorTop.value=uiState.value.blockTop;blockMenuOpen.value=true;linkOpen.value=false},
     onCloseBlockMenu(){blockMenuOpen.value=false},
     onLinkRequest,
     onInsertImage,
@@ -251,13 +253,14 @@ function refreshEditorDecorations():void{
   session?.editorView?.setProps({decorations:state=>quoteAttributions.create(state,linkOpen.value),handleKeyDown:(view,event)=>hiddenTitleGuard.handleKeyDown(view,event)});
 }
 
-onMounted(createSession);
 watch(()=>props.modelValue,value=>{if(value!==sourceValue.value)lineEndingInfo=documentLineEndings.inspect(value);sourceValue.value=value;if(!props.live)session?.syncExternalSource(localCollaboration?.toEditor(value)??value)});
 watch(()=>props.live,async()=>{await nextTick();sourceGeneration.value+=1;createSession()});
-watch(()=>props.readOnly,value=>session?.setReadOnly(value));
+watch(()=>props.readOnly,value=>{session?.setReadOnly(value);if(value)blockHandleHover.clear()});
+watch(blockMenuOpen,open=>{blockHandleHover.setMenuOpen(open,open?blockMenuAnchorTop.value:undefined);if(!open)blockMenuAnchorTop.value=null},{flush:'sync'});
 watch(linkOpen,refreshEditorDecorations);
 watch(()=>props.files,()=>undefined);
-onBeforeUnmount(()=>{session?.destroy();localCollaboration?.destroy()});
+onMounted(()=>{blockHandleHover.attachDocument(document,()=>canvas.value);createSession()});
+onBeforeUnmount(()=>{session?.destroy();localCollaboration?.destroy();blockHandleHover.dispose()});
 
 function executeCommand(command:RichToolbarCommand):void{
   if(command==='image'){session?.execute(command);return}
@@ -272,7 +275,9 @@ function insertMenuItem(item:RichBlockMenuItem):void{
 }
 
 function openBlockMenuAtHandle():void{
-  blockMenuPoint.value=linkPopoverPositioner.locate(8,(hoveredBlockTop.value??uiState.value.blockTop)+28);
+  const anchorTop=blockHandleHover.blockTop??uiState.value.blockTop;
+  blockMenuPoint.value=linkPopoverPositioner.locate(8,anchorTop+28);
+  blockMenuAnchorTop.value=anchorTop;
   blockMenuInitialQuery.value='';
   commitBlockMenuQuery.value=false;
   blockMenuOpen.value=true;
@@ -286,22 +291,11 @@ function closeBlockMenu(query=''):void{
 }
 
 function updateHoveredBlock(event:PointerEvent):void{
-  const target=event.target;
-  if(!(target instanceof Element))return;
-  if(target.closest('.rich-block-handle,.rich-block-menu,.rich-selection-toolbar,.rich-link-popover'))return;
-  const block=target.closest('p,h1,h2,h3,h4,h5,h6,li,blockquote,pre,th,td,.rich-table-wrap,.rich-opaque-chip');
-  if(!block||!pmHost.value?.contains(block)){
-    hoveredBlockTop.value=null;
-    return;
-  }
-  const bounds=canvas.value?.getBoundingClientRect();
-  if(bounds)hoveredBlockTop.value=block.getBoundingClientRect().top-bounds.top;
+  blockHandleHover.pointerMoved(event,canvas.value,pmHost.value);
 }
 
 function clearHoveredBlock(event:PointerEvent):void{
-  const related=event.relatedTarget;
-  if(related instanceof Node&&canvas.value?.contains(related))return;
-  hoveredBlockTop.value=null;
+  blockHandleHover.pointerLeftCanvas(event,canvas.value);
 }
 
 function handlePointerDown(event:PointerEvent):void{
@@ -310,12 +304,14 @@ function handlePointerDown(event:PointerEvent):void{
   if(!target.closest('.rich-link-popover'))linkOpen.value=false;
   if(!target.closest('.rich-block-menu'))closeBlockMenu(blockMenu.value?.queryText()??'');
   if(!target.closest('.rich-context-menu'))contextMenuOpen.value=false;
+  blockHandleHover.pointerDown(event,canvas.value,pmHost.value);
 }
 
 function toggleSource():void{
   session?.flushDeferredSource();
   sourceMode.value=!sourceMode.value;
   closePopups();
+  if(sourceMode.value)blockHandleHover.clear();
   if(sourceMode.value){sourceGeneration.value+=1;void nextTick(()=>sourceEditor.value?.selectRange(0,0))}
 }
 
@@ -456,5 +452,6 @@ defineExpose({addProperty,revealProperties,updateDocumentTitle,sourceMode});
 .rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td:first-child){border-top-left-radius:9px}
 .rich-prose-host :deep(.rich-table:not(.rich-table-header-off) tr:first-child>td:last-child){border-top-right-radius:9px}
 @media(max-width:900px){.rich-editor-canvas{padding:0 0 18px}.rich-prose-host :deep(.rich-table-wrap){margin-right:-12px;margin-left:-26px;padding-right:12px;padding-left:26px}}
+@media(max-width:640px){.rich-editor-canvas{padding-left:46px}}
 @media(max-width:640px){.rich-prose-host :deep(.rich-table-wrap){margin-right:-20px;margin-left:-40px;padding-right:20px;padding-left:40px}.rich-prose-host :deep(.rich-table-controls){left:40px;max-width:calc(100% - 48px)}.rich-prose-host :deep(.rich-table-add-row){left:40px}}
 </style>
