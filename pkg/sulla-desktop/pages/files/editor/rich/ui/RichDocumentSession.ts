@@ -435,7 +435,7 @@ export class RichDocumentSession {
         this.collaboration.undoManager.redo();
         return true;
       },
-      Enter:()=>this.moveOutOfTrailingTable(),
+      Enter:()=>this.moveTableCellDown()||this.moveOutOfTrailingTable(),
       ArrowDown:()=>this.moveOutOfTrailingTable(),
       Tab:()=>this.moveTableCell(1),
       'Shift-Tab':()=>this.moveTableCell(-1),
@@ -686,6 +686,18 @@ export class RichDocumentSession {
 
   private insertionSelectionPosition(inserted:ProseMirrorNode,position:number,document:ProseMirrorNode):number|undefined{
     if(inserted.isTextblock)return position+1;
+    if(inserted.type.name==='table'){
+      let firstCellContentPosition:number|undefined;
+      inserted.descendants((child,offset)=>{
+        if(firstCellContentPosition!==undefined)return false;
+        if(this.isTableCellName(child.type.name.toLowerCase())){
+          firstCellContentPosition=position+offset+2;
+          return false;
+        }
+        return true;
+      });
+      if(firstCellContentPosition!==undefined)return firstCellContentPosition;
+    }
     let firstTextblock:number|undefined;
     inserted.descendants((child,offset)=>{
       if(firstTextblock!==undefined)return false;
@@ -769,6 +781,43 @@ export class RichDocumentSession {
 
   private isTableCellName(name:string):boolean{return name.includes('cell')||(name.includes('table')&&name.includes('header'))}
 
+  private moveTableCellDown():boolean{
+    const view=this.view;
+    if(!view)return false;
+    const state=view.state,{$from}=state.selection;
+    let tableDepth=-1,rowDepth=-1,cellDepth=-1;
+    for(let depth=$from.depth;depth>0;depth--){
+      const name=$from.node(depth).type.name.toLowerCase();
+      if(this.isTableCellName(name))cellDepth=depth;
+      if(name.includes('row'))rowDepth=depth;
+      if(name==='table'){tableDepth=depth;break}
+    }
+    if(tableDepth<0||rowDepth<0||cellDepth<0)return false;
+    const table=$from.node(tableDepth),tablePosition=$from.before(tableDepth);
+    const rowIndex=$from.index(tableDepth),columnIndex=$from.index(rowDepth);
+    const nextRowIndex=rowIndex+1;
+    if(nextRowIndex<table.childCount){
+      const nextRow=table.child(nextRowIndex);
+      const nextColumn=Math.min(columnIndex,nextRow.childCount-1);
+      if(nextColumn>=0){
+        let cellPosition=tablePosition+2;
+        for(let index=0;index<nextRowIndex;index++)cellPosition+=table.child(index).nodeSize;
+        for(let index=0;index<nextColumn;index++)cellPosition+=nextRow.child(index).nodeSize;
+        const cell=nextRow.child(nextColumn);
+        const innerOffset=cell.firstChild?.isTextblock?2:1;
+        const selection=TextSelection.near(state.doc.resolve(Math.min(cellPosition+innerOffset,state.doc.content.size)),1);
+        view.dispatch(state.tr.setSelection(selection).scrollIntoView());
+        view.focus();
+        return true;
+      }
+    }
+    const afterTable=Math.min(tablePosition+table.nodeSize,state.doc.content.size);
+    const selection=TextSelection.near(state.doc.resolve(afterTable),1);
+    view.dispatch(state.tr.setSelection(selection).scrollIntoView());
+    view.focus();
+    return true;
+  }
+
   private appendTableRow(table:ProseMirrorNode,tablePosition:number):boolean{
     const view=this.view,lastRow=table.lastChild;
     if(!view||!lastRow)return false;
@@ -784,7 +833,7 @@ export class RichDocumentSession {
     this.engine.markDirty(position,position);
     view.dispatch(view.state.tr.insert(position,row));
     const firstCellPosition=position+1;
-    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(firstCellPosition+2))).scrollIntoView());
+    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(firstCellPosition+1),1)).scrollIntoView());
     view.focus();
     return true;
   }
