@@ -82,7 +82,9 @@ describe('RichDocumentSession', () => {
 
     expect(handled).toBe(true);
     // Line-1 selection: the bubble flips below, so the link editor sits under it (+46px), not on it.
-    expect(harness.callbacks.links).toEqual([{mode:'create',href:'',label:'hello',left:15,top:84}]);
+    expect(harness.callbacks.links).toHaveLength(1);
+    // The request carries the selection edges so the link editor can flip above without covering the text.
+    expect(harness.callbacks.links[0]).toMatchObject({mode:'create',href:'',label:'hello',left:15,top:84,anchor:{selectionTop:30,selectionBottom:40}});
     harness.destroy();
   });
 
