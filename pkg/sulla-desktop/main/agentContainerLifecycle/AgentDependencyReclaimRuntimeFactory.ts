@@ -50,7 +50,7 @@ export class AgentDependencyReclaimRuntimeFactory {
   createBeforeStopHook(): ContainerBeforeStopHook {
     return new SequentialContainerBeforeStopHook([
       new DependencyReclaimBeforeStopHook(this.createReclaimer(), this.createLocator(), this.settings, this.logger),
-      new ContainerYarnCacheSweepHook(new GuestDockerContainerExec((args, input, timeoutMs) => this.guestCommand(args, input, timeoutMs)), this.logger),
+      new ContainerYarnCacheSweepHook(new GuestDockerContainerExec((args, input, timeoutMs) => this.guestCommand(args, input, timeoutMs)), this.logger, 5_000),
     ]);
   }
 

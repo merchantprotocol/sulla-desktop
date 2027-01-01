@@ -9,32 +9,34 @@ import { AgentContainerAlreadyRunningError } from './AgentContainerWorkspaceReco
 import type { AgentWorkspaceRemovalGatePort, ContainerBeforeStopHook, ContainerStopReason } from './AgentContainerWakeTypes';
 
 /**
- * Every kind of container close. The hook-facing ContainerStopReason is the subset the
- * before-stop hook may see; abort, dispose and shutdown never reach it.
+ * Every kind of container close. Only the five stop reasons in ContainerStopReason reach the
+ * before-stop hook; dispose, shutdown, and an already-disappeared container do not.
  */
-export type ContainerCloseKind = ContainerStopReason | 'abort' | 'dispose' | 'shutdown';
+export type ContainerCloseKind = ContainerStopReason | 'container-disappeared' | 'dispose' | 'shutdown';
 
 /**
  * Maps the launcher's free-form close reason onto a close kind, and decides which kinds run the
  * before-stop hook. Close reasons in use (all explicit except the abort path):
  *  - 'delegated-task-parked' (ParkedContainerLifecycle.park) -> park
  *  - 'delegated-job-completed' / 'delegated-job-finished' (spawn_agent finish), 'new-conversation' -> close
- *  - 'conversation-idle-timeout' -> idle; 'container-disappeared', '*fail*', '*stop*' -> stop
+ *  - 'conversation-idle-timeout' -> idle; '*fail*', '*stop*' -> stop; 'container-disappeared' stays distinct
  *  - 'service-dispose' -> dispose; '*shutdown*' / '*quit*' -> shutdown
  *  - 'lifecycle-abort', and 'lifecycle-close': the launcher's DEFAULT reason, which only the
  *    abort listener and the aborted-before-start path use (every other caller passes its own) -> abort
- * Only park and a normal finished close run the hook: on abort, dispose, shutdown or app quit
- * nobody should wait up to the hook budget, and idle/stop closes are left to the C1 idle pass.
+ * The composite hook runs for park/close/idle/stop/abort. Its expensive dependency reclaim is
+ * gated to park/close, while the bounded Yarn cache sweep also runs on idle/stop/abort.
+ * Dispose, shutdown and container-disappeared skip both hooks.
  */
 export class ContainerStopReasonPolicy {
   static readonly DEFAULT_CLOSE_REASON = 'lifecycle-close';
-  static readonly BEFORE_STOP_KINDS: ReadonlySet<ContainerCloseKind> = new Set<ContainerCloseKind>(['park', 'close']);
+  static readonly BEFORE_STOP_KINDS: ReadonlySet<ContainerCloseKind> = new Set<ContainerCloseKind>(['park', 'close', 'idle', 'stop', 'abort']);
 
   classify(reason: string): ContainerCloseKind {
     if (/shutdown|quit/i.test(reason)) return 'shutdown';
     if (/dispose/i.test(reason)) return 'dispose';
     if (/abort/i.test(reason) || reason === ContainerStopReasonPolicy.DEFAULT_CLOSE_REASON) return 'abort';
     if (/park/i.test(reason)) return 'park';
+    if (reason === 'container-disappeared') return 'container-disappeared';
     if (/idle/i.test(reason)) return 'idle';
     if (/stop|disappeared|fail/i.test(reason)) return 'stop';
     return 'close';
@@ -86,7 +88,7 @@ export class AgentContainerWakeFlow {
     }
   }
 
-  /** Runs the hook only for a park or a normal finished close (see ContainerStopReasonPolicy); never throws. */
+  /** Runs bounded cleanup for every live stop reason, except dispose/shutdown/disappeared; never throws. */
   async beforeStop(hook: ContainerBeforeStopHook | undefined, ctx: { containerName: string; persistenceHash: string; reason: ContainerCloseKind } | undefined): Promise<void> {
     if (!hook || !ctx || !ctx.persistenceHash) return;
     const reason = ctx.reason;

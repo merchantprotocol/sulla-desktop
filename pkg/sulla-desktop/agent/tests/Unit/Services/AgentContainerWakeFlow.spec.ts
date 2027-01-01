@@ -178,15 +178,18 @@ describe('AgentContainerWakeFlow.findRetained', () => {
 });
 
 describe('Before-stop hook and ContainerStopReasonPolicy', () => {
-  // risk: business logic (C1) — deps are reclaimed on park and normal finish only; abort/dispose/shutdown never wait on it.
+  // risk: disk exhaustion — every live stop path reaches the fast cache sweep; teardown paths do not.
   it.each([
     ['delegated-task-parked', 'park', true],
     ['delegated-job-completed', 'close', true],
     ['new-conversation', 'close', true],
-    ['conversation-idle-timeout', 'idle', false],
-    ['container-disappeared', 'stop', false],
-    ['lifecycle-close', 'abort', false],
-    ['lifecycle-abort', 'abort', false],
+    ['conversation-idle-timeout', 'idle', true],
+    ['stop', 'stop', true],
+    ['stop-agent-job', 'stop', true],
+    ['failure-stop', 'stop', true],
+    ['lifecycle-close', 'abort', true],
+    ['lifecycle-abort', 'abort', true],
+    ['container-disappeared', 'container-disappeared', false],
     ['service-dispose', 'dispose', false],
     ['app-quit', 'shutdown', false],
   ] as const)('classifies %s as %s (runs hook: %s)', async(reason, kind, runsHook) => {
@@ -195,6 +198,7 @@ describe('Before-stop hook and ContainerStopReasonPolicy', () => {
     const hook = { beforeStop: vi.fn(async() => undefined) };
 
     expect(policy.classify(reason)).toBe(kind);
+    expect(policy.runsBeforeStop(kind)).toBe(runsHook);
     await flow.beforeStop(hook, { containerName: 'sulla-agent-x-0-gen', persistenceHash: HASH, reason: policy.classify(reason) });
 
     expect(hook.beforeStop).toHaveBeenCalledTimes(runsHook ? 1 : 0);
