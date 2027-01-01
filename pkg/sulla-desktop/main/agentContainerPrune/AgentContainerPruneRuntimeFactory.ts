@@ -64,6 +64,7 @@ import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSett
 import { AgentContainerRemover } from './AgentContainerRemover';
 import { AgentContainerRecoveryBackup } from './AgentContainerRecoveryBackup';
 import { AgentContainerRecoveryBackupRetention } from './AgentContainerRecoveryBackupRetention';
+import { VmDataDiskTrimmer } from './VmDataDiskTrimmer';
 
 /** Main-process composition root. Behavior remains injectable in the component classes. */
 export class AgentContainerPruneRuntimeFactory {
@@ -71,11 +72,13 @@ export class AgentContainerPruneRuntimeFactory {
   private stoppedProbe: StoppedAgentContainerGitStateProbe | undefined;
   /** Persisted per-run recovery-backup backoff shared across prune passes in this process and across restarts. */
   private recoveryBackupBackoff: AgentContainerRecoveryBackupBackoffStore | undefined;
+  /** Shared across settings-driven pruners so the trim throttle spans scheduled passes. */
+  private dataDiskTrimmer: VmDataDiskTrimmer | undefined;
 
   constructor(
     private readonly userDataPath: string = Electron.app.getPath('userData'),
     private readonly environment: NodeJS.ProcessEnv = process.env,
-    private readonly guestCommand: (args: string[]) => Promise<string> = args => runGuest(args),
+    private readonly guestCommand: (args: string[], timeoutMs?: number) => Promise<string> = (args, timeoutMs) => runGuest(args, undefined, timeoutMs),
     private readonly jobsRepository: Pick<typeof agentJobProvider.jobs, 'job'> & Partial<Pick<typeof agentJobProvider.jobs, 'findByTaskThread' | 'openChildrenForThread'>> = agentJobProvider.jobs,
     private readonly readStatfs: StatfsReader = pathValue => statfsSync(pathValue),
     private readonly logger: AgentContainerPruneLogger = Logging['agent-prune'],
@@ -100,7 +103,7 @@ export class AgentContainerPruneRuntimeFactory {
       ? environmentConfig
       : new AgentContainerPruneConfig(retentionMs, environmentConfig.thresholdPercent);
     const docker: AgentContainerDockerCommandPort = new GuestDockerCommandRunner(this.guestCommand);
-    const guest: GuestRuntimeCommandPort = { run: args => this.guestCommand(args) };
+    const guest: GuestRuntimeCommandPort = { run: (args, timeoutMs) => this.guestCommand(args, timeoutMs) };
     const vmData = new DataDiskHealthService(new GuestVmExecutorAdapter(this.guestCommand));
     const vmProbe = new VmAgentContainerDiskUsageProbe(guest, vmData);
     const macProbe = new MacDataVolumeDiskUsageProbe(() => this.userDataPath, this.readStatfs);
@@ -147,7 +150,14 @@ export class AgentContainerPruneRuntimeFactory {
       workspaces: this.createWorkspaceSweeper(config, inventory, hasher, remover),
       lifecycle: this.createLifecycle(config, remover, lifecycle),
       liveness: new AgentContainerOwnerLivenessGuard(this.ownerLiveness()),
+      diskTrimmer: this.getDataDiskTrimmer(guest),
     });
+  }
+
+  private getDataDiskTrimmer(guest: GuestRuntimeCommandPort): VmDataDiskTrimmer {
+    this.dataDiskTrimmer ??= new VmDataDiskTrimmer(guest, this.logger);
+
+    return this.dataDiskTrimmer;
   }
 
   private stoppedContainerGitProbe(): StoppedAgentContainerGitStateProbe {

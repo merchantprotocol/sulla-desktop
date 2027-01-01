@@ -33,8 +33,12 @@ import type { AgentContainerGitSafetyPort } from './AgentContainerGitSafetyGate'
 import { AgentContainerSupersessionIndex } from './AgentContainerSupersessionIndex';
 import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
 import { AgentTaskTerminalStatusRule } from './AgentTaskTerminalStatusRule';
-import type { AgentContainerRecoveryBackupRetentionPort } from './AgentContainerRecoveryBackupRetention';
+import type {
+  AgentContainerRecoveryBackupRetentionPort,
+  AgentContainerRecoveryBackupRetentionResult,
+} from './AgentContainerRecoveryBackupRetention';
 import type { AgentContainerOwnerLivenessGuard } from './AgentContainerOwnerLivenessGuard';
+import type { VmDataDiskTrimmerPort } from './VmDataDiskTrimmer';
 
 /** Idle-removal lifecycle (C2'/C4'/C6). No save step; removals go through the remover. */
 export interface AgentContainerLifecycleDependencies {
@@ -72,6 +76,8 @@ export interface AgentContainerPrunerDependencies {
   lifecycle?: AgentContainerLifecycleDependencies;
   /** Best-effort bounded cleanup for verified recovery snapshots, run once before this pass reaps containers. */
   recoveryBackupRetention?: AgentContainerRecoveryBackupRetentionPort;
+  /** Best-effort VM discard trim; absent keeps existing prune behavior unchanged. */
+  diskTrimmer?: VmDataDiskTrimmerPort;
   /**
    * R0 guard over epic B's live-runtime signals, read before every decision and every under-gate
    * recheck. Absent = only durable job/thread state decides (tests and hosts without a launcher).
@@ -171,7 +177,7 @@ export class AgentContainerPruner {
   }): Promise<AgentContainerPruneLastResult> {
     const { trigger, path, dryRun, startedAt, before, simulatedUsagePercent } = input;
     this.dependencies.logger.info(`Agent-container prune started: trigger=${ trigger }, path=${ path }, dryRun=${ dryRun }, before=${ JSON.stringify(before) }`);
-    await this.retainRecoveryBackups(dryRun, this.isLowDiskPass(path, before), startedAt);
+    const recoveryBackupRetention = await this.retainRecoveryBackups(dryRun, this.isLowDiskPass(path, before), startedAt);
     if (before.simulated) {
       this.dependencies.logger.info(`Agent-container prune is using simulated initial usage ${ String(simulatedUsagePercent) }%.`);
     }
@@ -183,6 +189,14 @@ export class AgentContainerPruner {
     try {
       inventory = await this.dependencies.inventory.listAgentContainers();
     } catch (error) {
+      if (!dryRun) {
+        await this.trimDataDiskIfNeeded({
+          dryRun,
+          path,
+          before,
+          reclaimed: (recoveryBackupRetention?.removedCount ?? 0) > 0,
+        });
+      }
       const after = dryRun ? before : await this.readUsage();
       const result = this.finishResult({
         trigger, path, status: 'failed', dryRun, startedAt, before, after,
@@ -197,7 +211,7 @@ export class AgentContainerPruner {
     if (!dryRun) await this.remover.retainRecoveryBackupBackoff(inventory.map(item => item.id));
 
     if (this.dependencies.lifecycle?.settings.enabled) {
-      return this.pruneLifecycle({ ...input, inventory, lifecycle: this.dependencies.lifecycle });
+      return this.pruneLifecycle({ ...input, inventory, lifecycle: this.dependencies.lifecycle, recoveryBackupRetention });
     }
 
     const skippedCounts: Record<string, number> = {};
@@ -271,7 +285,14 @@ export class AgentContainerPruner {
       }
     }
     const workspaceReceipt = await this.sweepOrphanWorkspaces(workspaces);
-    if (!dryRun && (path === 'timer' || removed.length === 0 || (workspaceReceipt?.removed.length ?? 0) > 0)) {
+    const trimRequested = await this.trimDataDiskIfNeeded({
+      dryRun,
+      path,
+      before,
+      reclaimed: removed.length > 0 || (workspaceReceipt?.removed.length ?? 0) > 0 ||
+        (recoveryBackupRetention?.removedCount ?? 0) > 0,
+    });
+    if (!dryRun && (trimRequested || path === 'timer' || removed.length === 0 || (workspaceReceipt?.removed.length ?? 0) > 0)) {
       after = await this.readUsage(simulatedUsagePercent);
     }
 
@@ -297,8 +318,9 @@ export class AgentContainerPruner {
     simulatedUsagePercent?: number;
     inventory: AgentContainerInventoryItem[];
     lifecycle: AgentContainerLifecycleDependencies;
+    recoveryBackupRetention?: AgentContainerRecoveryBackupRetentionResult;
   }): Promise<AgentContainerPruneLastResult> {
-    const { trigger, dryRun, startedAt, before, simulatedUsagePercent, inventory, lifecycle } = input;
+    const { trigger, dryRun, startedAt, before, simulatedUsagePercent, inventory, lifecycle, recoveryBackupRetention } = input;
     const { settings } = lifecycle;
     const freeBefore = this.vmFreeBytes(before);
     const usedBefore = this.vmUsedPercent(before);
@@ -388,7 +410,14 @@ export class AgentContainerPruner {
     }
 
     const workspaceReceipt = await this.sweepOrphanWorkspaces(workspaces);
-    if (!dryRun && mode === 'timer') after = await this.readUsage(simulatedUsagePercent);
+    const trimRequested = await this.trimDataDiskIfNeeded({
+      dryRun,
+      path,
+      before,
+      reclaimed: removed.length > 0 || (workspaceReceipt?.removed.length ?? 0) > 0 ||
+        (recoveryBackupRetention?.removedCount ?? 0) > 0,
+    });
+    if (!dryRun && (trimRequested || mode === 'timer')) after = await this.readUsage(simulatedUsagePercent);
     const result = this.finishResult({
       trigger: trigger === 'manual' ? 'manual' : mode === 'low-disk' ? 'pressure' : trigger, path, status: 'completed', dryRun, startedAt, before, after, removed, planned,
       sizeRwBytes, estimatedBytesFreed, skippedCounts, activeContainerCount, simulatedUsagePercent, message, workspaces: workspaceReceipt,
@@ -613,14 +642,51 @@ export class AgentContainerPruner {
     return !terminalJob || !terminalTask;
   }
 
-  private async retainRecoveryBackups(dryRun: boolean, lowDisk: boolean, passStartedAtMs: number): Promise<void> {
+  private async retainRecoveryBackups(
+    dryRun: boolean,
+    lowDisk: boolean,
+    passStartedAtMs: number,
+  ): Promise<AgentContainerRecoveryBackupRetentionResult | undefined> {
     const retention = this.dependencies.recoveryBackupRetention;
-    if (!retention) return;
+    if (!retention) return undefined;
     try {
-      await retention.run({ dryRun, lowDisk, nowMs: this.now(), passStartedAtMs });
+      return await retention.run({ dryRun, lowDisk, nowMs: this.now(), passStartedAtMs });
     } catch (error) {
       this.dependencies.logger.warn(`Recovery-backup retention failed; continuing container prune: ${ String(error) }`);
+      return undefined;
     }
+  }
+
+  private async trimDataDiskIfNeeded(input: {
+    dryRun: boolean;
+    path: AgentContainerPrunePath;
+    before: DiskUsageSnapshot;
+    reclaimed: boolean;
+  }): Promise<boolean> {
+    const trimmer = this.dependencies.diskTrimmer;
+    if (!trimmer || input.dryRun) return false;
+
+    const macDataLow = this.isMacDataLowDisk(input.before);
+    const lowDisk = input.path === 'pressure' || this.isLowDiskPass(input.path, input.before) || macDataLow;
+    if (!input.reclaimed && !lowDisk) return false;
+
+    try {
+      const result = await trimmer.trim({ dryRun: false, lowDisk });
+      if (result.attempted) {
+        this.dependencies.logger.info(`VM data-disk fstrim finished: ran=${ result.ran }, durationMs=${ result.durationMs ?? 'unknown' }${ result.error ? `, error=${ result.error }` : '' }`);
+      }
+
+      // The caller still needs a final disk reading when a requested trim was throttled or
+      // another pass already has one in flight; either way, the final reading belongs after here.
+      return true;
+    } catch (error) {
+      this.dependencies.logger.warn(`VM data-disk fstrim failed unexpectedly; continuing container prune: ${ String(error) }`);
+      return true;
+    }
+  }
+
+  private isMacDataLowDisk(snapshot: DiskUsageSnapshot): boolean {
+    return snapshot.macData.ok && snapshot.macData.reading.freeBytes / snapshot.macData.reading.totalBytes < 0.15;
   }
 
   private isLowDiskPass(path: AgentContainerPrunePath, before: DiskUsageSnapshot): boolean {
