@@ -88,11 +88,12 @@ export class OoxmlWorksheetPart {
     freeze: { rows: number; cols: number } = this.frozen,
     columnWidthOverrides: ReadonlyMap<number, number> = new Map(),
     mergeRanges?: readonly CellRange[],
+    invalidatedFormulaRefs:ReadonlySet<string> = new Set<string>(),
   ): Uint8Array {
     const freezeChanged = freeze.rows !== this.frozen.rows || freeze.cols !== this.frozen.cols;
     const mergeRangesChanged = mergeRanges !== undefined && !this.sameMergeRanges(mergeRanges, this.mergeRanges);
 
-    if (!overrides.size && !freezeChanged && !columnWidthOverrides.size && !mergeRangesChanged) return new Uint8Array(this.originalBytes);
+    if (!overrides.size && !freezeChanged && !columnWidthOverrides.size && !mergeRangesChanged && !invalidatedFormulaRefs.size) return new Uint8Array(this.originalBytes);
     if (this.editSafetyReason) throw new Error(this.editSafetyReason);
     const patches: Array<{ start: number; end: number; replacement: string }> = [];
     const insertions = new Map<string, Array<{ address: CellAddress; cell: SpreadsheetCell }>>();
@@ -110,16 +111,34 @@ export class OoxmlWorksheetPart {
         continue;
       }
       const address = node?.address ?? this.addressFromKey(key);
-      const replacement = this.serializeCell(value, address, node ?? null);
+      const ref = node?.ref ?? this.ref(address);
+      const serialized = invalidatedFormulaRefs.has(ref) && value.formula !== undefined
+        ? { ...value, value:{ kind:'empty' } as const, unevaluated:true }
+        : value;
+      const replacement = this.serializeCell(serialized, address, node ?? null);
 
       if (node) patches.push({ start: node.start, end: node.end, replacement });
       else {
         const row = address.row + 1;
         const values = insertions.get(String(row)) ?? [];
 
-        values.push({ address, cell: value });
+        values.push({ address, cell: serialized });
         insertions.set(String(row), values);
-        finalCells.set(this.ref(address), { ref: this.ref(address), address, cell: value, raw: replacement, openingTag: '', closingName: 'c', start: 0, end: 0, selfClosing: false });
+        finalCells.set(ref, { ref, address, cell: serialized, raw: replacement, openingTag: '', closingName: 'c', start: 0, end: 0, selfClosing: false });
+      }
+    }
+
+    for (const ref of invalidatedFormulaRefs) {
+      const node = this.cells.get(ref);
+
+      if (!node || (node.cell.formula === undefined && node.cell.formulaSharedIndex === undefined)
+        || overrides.has(this.cellKey(node.address))) continue;
+      for (const cachedValue of this.childElementsOf(node.raw, 'c', 'v')) {
+        patches.push({
+          start:node.start + cachedValue.start,
+          end:node.start + cachedValue.end,
+          replacement:'',
+        });
       }
     }
 
