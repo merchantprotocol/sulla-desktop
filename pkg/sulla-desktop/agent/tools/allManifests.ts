@@ -26,6 +26,7 @@ import { domainMemoryToolManifests } from './domainmemory/manifests';
 import { episodicToolManifests } from './episodic/manifests';
 import { extensionsToolManifests } from './extensions/manifests';
 import { filesToolManifests } from './files/manifests';
+import { filesSurfaceToolManifests } from './files_surface/manifests';
 import { functionToolManifests } from './function/manifests';
 import { gdriveToolManifests } from './gdrive/manifests';
 import { githubToolManifests } from './github/manifests';
@@ -77,6 +78,7 @@ export const allToolManifests: ToolManifest[] = [
   ...episodicToolManifests,
   ...functionToolManifests,
   ...filesToolManifests,
+  ...filesSurfaceToolManifests,
   ...gdriveToolManifests,
   ...githubToolManifests,
   ...integrationsToolManifests,

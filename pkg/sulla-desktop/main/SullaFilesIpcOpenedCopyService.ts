@@ -10,6 +10,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 import type { SullaFilesIpcApi, SullaFilesIpcDesktop } from './SullaFilesIpcSupport';
+import type { WebContents } from 'electron';
 import type { FilesRevealResult } from '@pkg/pages/files/types';
 
 interface OpenedFileCopy {
@@ -80,12 +81,12 @@ export class SullaFilesIpcOpenedCopyService {
     return target;
   }
 
-  async open(input:SullaFilesReferenceInput):Promise<void> {
-    const error = await this.desktop.openPath(await this.materialize(input));
+  async open(input:SullaFilesReferenceInput, sender?:WebContents):Promise<void> {
+    const error = await this.desktop.openPath(await this.materialize(input), sender);
     if (error) throw new Error(error);
   }
 
-  async revealMaterializedCopy(input:SullaFilesReferenceInput):Promise<FilesRevealResult> {
+  async revealMaterializedCopy(input:SullaFilesReferenceInput, sender?:WebContents):Promise<FilesRevealResult> {
     const { versionId } = await this.authorize(input);
     const key = this.copyKey(input.fileId, versionId);
     const copy = this.openedFileCopies.get(key);
@@ -99,7 +100,7 @@ export class SullaFilesIpcOpenedCopyService {
       this.openedFileCopies.delete(key);
       return { status: 'unavailable', code: 'local-copy-changed', reason: 'The local copy was moved, changed, or removed. Open this version again before revealing its downloaded copy.' };
     }
-    this.desktop.showItemInFolder(copy.target);
+    this.desktop.showItemInFolder(copy.target, sender);
 
     return { status: 'revealed', target: 'materialized-copy', fileId: input.fileId, versionId };
   }

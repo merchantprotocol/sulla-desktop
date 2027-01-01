@@ -15,6 +15,7 @@
 
 import { AgentForegroundTabLeaseRegistry, type AgentForegroundTabLease } from './AgentForegroundTabLease';
 import { sendAgentCommand } from './AgentTabOpener';
+import { FilesSurfaceService } from '@pkg/main/filesSurface/FilesSurfaceService';
 
 import type { AgentJob } from '../tools/agents/jobRegistry';
 
@@ -41,7 +42,13 @@ export class AgentChatTabCloser {
   /** Close one task's tab (if it has one) and free the job's foreground slot. Returns true when a close was sent. */
   closeTask(job: ClosableAgentJob, taskIndex: number, reason: AgentChatTabCloseReason): boolean {
     this.lease().releaseHolder(job.jobId);
+    const taskCallerId = AgentChatTabCloser.filesSurfaceCallerId(job.jobId, taskIndex);
+    this.lease().releaseHolder(taskCallerId);
     const task = job.tasks[taskIndex];
+    if (task?.threadId) {
+      this.lease().releaseHolder(task.threadId);
+    }
+    AgentChatTabCloser.closeFilesSurfaces(job, taskIndex);
     if (!task?.threadId) return false;
     if (job.visibility !== 'tab' && task.promotedToTab !== true) return false;
     return this.send({
@@ -56,5 +63,29 @@ export class AgentChatTabCloser {
   closeJob(job: ClosableAgentJob, reason: AgentChatTabCloseReason): number {
     this.lease().releaseHolder(job.jobId);
     return job.tasks.reduce((sent, _task, index) => sent + (this.closeTask(job, index, reason) ? 1 : 0), 0);
+  }
+
+  /** Hidden Files surfaces are scoped per task, including siblings in one job. */
+  static filesSurfaceCallerId(jobId: string, taskIndex: number): string {
+    return `${ jobId }#${ taskIndex }`;
+  }
+
+  /** Close only surface renderers, safe to call from registry terminal transitions without tab UI effects. */
+  static closeFilesSurfaces(job: ClosableAgentJob, taskIndex?: number): number {
+    const indices = taskIndex === undefined ? job.tasks.map((_task, index) => index) : [taskIndex];
+    const callerIds = new Set<string>();
+    for (const index of indices) {
+      callerIds.add(AgentChatTabCloser.filesSurfaceCallerId(job.jobId, index));
+      const threadId = job.tasks[index]?.threadId;
+      if (threadId) callerIds.add(threadId);
+    }
+    // No service means no surface was ever opened in this process (and Electron may be absent), so there is nothing to close.
+    const surfaces = FilesSurfaceService.existingInstance();
+    if (!surfaces) return 0;
+    let closed = 0;
+    for (const callerId of callerIds) {
+      try { closed += surfaces.closeCaller(callerId) } catch { /* surface teardown must not prevent task settlement */ }
+    }
+    return closed;
   }
 }

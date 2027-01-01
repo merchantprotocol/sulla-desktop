@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/agent/services/AgentTabOpener', () => ({ sendAgentCommand: vi.fn(() => false) }));
+// The Electron-backed hidden Files surface service is not available in unit tests; record surface closes instead.
+const surfaces = vi.hoisted(() => ({ present: true, closed: [] as string[] }));
+vi.mock('@pkg/main/filesSurface/FilesSurfaceService', () => ({
+  FilesSurfaceService: {
+    // Teardown must only use an existing service; constructing it needs Electron's app (#5077).
+    getInstance: () => { throw new Error('teardown constructed FilesSurfaceService') },
+    existingInstance: () => (surfaces.present ? { closeCaller: (id: string) => { surfaces.closed.push(id); return 1 } } : undefined),
+  },
+}));
 
 import { AgentChatTabCloser } from '@pkg/agent/services/AgentChatTabCloser';
 import { AgentForegroundTabLease } from '@pkg/agent/services/AgentForegroundTabLease';
@@ -56,5 +65,27 @@ describe('agent chat tab closer', () => {
     expect(send.mock.calls.map((c: any[]) => c[0].contractId)).toEqual(['job-1#0', 'job-1#2']);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ reason: 'stopped' }));
     expect(lease.active()).toBeNull();
+  });
+});
+
+// Story: S5 a hidden Files surface lives only as long as the agent task that opened it
+// Asked: 2026-12-31 · Source: QA path epic CI (agent-tests-full red on 2c73bb0e, fixed by #5077)
+// Catches: teardown constructing the Electron-backed surface service in a process with no surfaces, or closing a sibling task's surfaces
+describe('agent chat tab closer · hidden Files surfaces', () => {
+  beforeEach(() => { surfaces.present = true; surfaces.closed.length = 0; });
+
+  it('closes only the returning task\'s surfaces (jobId#index and its thread)', () => {
+    // risk: custody (sibling task's surfaces must stay open)
+    const multi = job('hidden', [task(), task({ threadId: 'thread-b' })], 'job-9');
+    expect(AgentChatTabCloser.closeFilesSurfaces(multi, 1)).toBe(2);
+    expect([...surfaces.closed].sort()).toEqual(['job-9#1', 'thread-b']);
+  });
+
+  it('is a no-op when no surface service exists, and never constructs one', () => {
+    // risk: data accuracy (task settlement must not throw outside Electron)
+    surfaces.present = false;
+    expect(AgentChatTabCloser.closeFilesSurfaces(job('hidden', [task()]), 0)).toBe(0);
+    expect(() => new AgentChatTabCloser(vi.fn(() => true), () => new AgentForegroundTabLease({ now: () => 1 }, quiet)).closeTask(job('tab', [task()]), 0, 'returned')).not.toThrow();
+    expect(surfaces.closed).toEqual([]);
   });
 });

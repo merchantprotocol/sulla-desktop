@@ -13,6 +13,7 @@ import { FilesOpenCallBudget } from './FilesOpenCallBudget';
 import { InlineFileReferenceMessageFactory } from './InlineFileReferenceMessage';
 import { recentFileOpenRegistry } from './RecentFileOpenRegistry';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import type { RecentFileOpenCoordinator } from './RecentFileOpenRegistry';
 import type { ChatPaneShowPort, ChatPaneShowResult } from '@pkg/main/chatPane/ChatPaneContracts';
@@ -349,7 +350,7 @@ export class FilesOpenWorker extends FilesTool {
         try {
           const requestedMode = input.mode ?? 'edit';
           const mode = fileKind === 'file' ? this.openDestinationRouter.resolve(resolvedPath, requestedMode).mode : requestedMode;
-          agentWindow.webContents.send('agent-command', { command: 'open-files-item', requestId, fileId, path: resolvedPath, collectionId, kind: fileKind, mode, focus: input.focus !== false });
+          agentWindow.webContents.send('agent-command', { command: 'open-files-item', requestId, fileId, path: resolvedPath, collectionId, kind: fileKind, mode, focus: input.focus !== false, openedBy: this.openerId() });
         } catch (error) {
           finish(undefined, error instanceof Error ? error : new Error(String(error)));
         }
@@ -368,6 +369,15 @@ export class FilesOpenWorker extends FilesTool {
         dispatch();
       }
     });
+  }
+
+  /** Per-task custody id, matching jobId#taskIndex used for agent contracts. */
+  private openerId():string {
+    const caller = TabCaller.fromToolState(this.state as any);
+    if (caller.jobId && Number.isSafeInteger(caller.taskIndex) && caller.taskIndex! >= 0) return `${ caller.jobId }#${ caller.taskIndex }`;
+    const thread = caller.executionThreadId || caller.threadId;
+    if (!thread || thread === 'default') throw new Error('files/open requires a caller with a job task or thread identity; refusing the shared default identity');
+    return thread;
   }
 
   private isNotFound(error:unknown):boolean {

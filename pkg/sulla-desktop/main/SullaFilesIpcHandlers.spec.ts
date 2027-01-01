@@ -152,7 +152,8 @@ describe('Files settings handlers', () => {
   it('keeps cancellation in the trusted main-process confirmation boundary', async() => {
     const { ipc, storageCleanup, desktop } = harness();
     await expect(ipc.call('files-storage-cleanup:confirm', { planId: 'plan-1' })).resolves.toEqual({ status: 'cancelled' });
-    expect(desktop.showMessageBox).toHaveBeenCalledWith(undefined, expect.objectContaining({ defaultId: 1, cancelId: 1 }));
+    // The invoking sender is forwarded so hidden Files surfaces are refused a native dialog (#5049).
+    expect(desktop.showMessageBox).toHaveBeenCalledWith(undefined, expect.objectContaining({ defaultId: 1, cancelId: 1 }), { id: 1 });
     expect(desktop.showMessageBox.mock.calls[0][1].detail).toContain('merchant/repo · feature\n/mnt/data/sulla/runtime/agents/checkout');
     expect(desktop.showMessageBox.mock.calls[0][1].detail).toContain('merchant/held · saved · retained');
     expect(storageCleanup.cancel).toHaveBeenCalledWith('plan-1');

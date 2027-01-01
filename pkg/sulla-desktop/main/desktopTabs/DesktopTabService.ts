@@ -133,7 +133,7 @@ export class DesktopTabService {
     const { tabs } = await this.strip.list();
     const tab = tabs.find(candidate => candidate.id === tabId);
     if (!tab) return this.refuse('close', callerId, tabId, undefined, 'not_found', `Tab ${ tabId } is not open.`);
-    const allowed = this.policy.canClose(tab);
+    const allowed = this.policy.canClose(tab, callerId);
     if (!allowed.value) return this.refuse('close', callerId, tabId, undefined, 'human_tab', allowed.reason ?? 'Refused.');
 
     const closed = tab.kind === 'browser'

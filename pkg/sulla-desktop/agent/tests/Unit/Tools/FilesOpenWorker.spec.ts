@@ -76,7 +76,9 @@ describe('FilesOpenWorker', () => {
 
   it('opens a path-resolved file itself, not the parent folder returned alongside its id', async() => {
     // risk: file access — agent open must dispatch the selected document path so the editor opens the file rather than its parent directory.
-    const response = await new ResolvedFileOpenWorker().execute({ path: '/mnt/sulla-files/Projects/sulla-desktop/qa-two-device/editor-repro/agent-repro.md' });
+    const worker = new ResolvedFileOpenWorker();
+    worker.setState({ metadata: { threadId: 'thread-1' } } as any);
+    const response = await worker.execute({ path: '/mnt/sulla-files/Projects/sulla-desktop/qa-two-device/editor-repro/agent-repro.md' });
 
     expect(state.message).toMatchObject({
       command: 'open-files-item',
@@ -87,6 +89,20 @@ describe('FilesOpenWorker', () => {
     });
     expect(response.successBoolean).toBe(true);
     expect(JSON.parse(response.responseString)).toMatchObject({ how: 'document-editor', path: 'Projects/sulla-desktop/qa-two-device/editor-repro/agent-repro.md' });
+  });
+
+  // Story: S6 (D2) an agent-opened Files tab is owned by the exact opening task, so the shared default identity can never own one
+  // Asked: 2026-12-31 · Source: QA path epic review must-fix (#5040, caller identity jobId#taskIndex; 'default' refused)
+  // Catches: files/open recording the shared 'default' identity as the opener, letting any identity-less caller close the tab
+  it('refuses to open a file for a caller with only the shared default identity', async() => {
+    // risk: permissions — tab custody must never be granted to the shared default identity.
+    const worker = new ResolvedFileOpenWorker();
+    worker.setState({ metadata: { threadId: 'default' } } as any);
+    const outcome = await worker.execute({ path: '/mnt/sulla-files/Projects/sulla-desktop/qa-two-device/editor-repro/agent-repro.md' })
+      .then(response => `${ response.successBoolean }:${ response.responseString }`, (error:Error) => `false:${ error.message }`);
+
+    expect(outcome).toMatch(/^false:.*refusing the shared default identity/);
+    expect(state.message).toBeUndefined();
   });
 
   it('routes HTML and HTM tab opens to the full-page editor while retaining inline cards', async() => {

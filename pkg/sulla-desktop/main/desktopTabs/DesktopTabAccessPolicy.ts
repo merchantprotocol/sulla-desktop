@@ -26,7 +26,8 @@ export interface DesktopTabDecision<T> {
  * - Browser tabs the human opened get no more than background_browse `read`
  *   already gives on them (title, URL, visible text); never a screenshot.
  * - The Password Manager view is never read: it renders vault data.
- * - Agents may close only tabs an agent opened.
+ * - Agents may close only tabs an agent opened; a Files tab created by
+ *   files/open may be closed only by the agent that created it.
  * Cookies, storage, password field values and vault data are never returned
  * by any tab tool (the summary script also redacts sensitive inputs).
  */
@@ -43,7 +44,13 @@ export class DesktopTabAccessPolicy {
     return { value: 'full' };
   }
 
-  canClose(tab: DesktopTabSnapshot): DesktopTabDecision<boolean> {
+  canClose(tab: DesktopTabSnapshot, callerId?: string): DesktopTabDecision<boolean> {
+    if (tab.openedByCallerId && tab.openedByCallerId !== callerId) {
+      return { value: false, reason: `Refused: "${ tab.title || tab.id }" was opened by another agent (${ tab.openedByCallerId }). Only that agent may close it.` };
+    }
+    if (tab.openedByAgent && tab.kind === 'files' && tab.active) {
+      return { value: false, reason: `Refused: "${ tab.title || tab.id }" is the Files tab currently in view. Switch away before closing it so a document in use cannot be removed.` };
+    }
     if (tab.openedByAgent) return { value: true };
     return { value: false, reason: `Refused: "${ tab.title || tab.id }" is the human's own tab. Agents may close only tabs an agent opened.` };
   }
