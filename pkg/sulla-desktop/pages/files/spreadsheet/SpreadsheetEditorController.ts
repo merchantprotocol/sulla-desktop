@@ -512,9 +512,10 @@ export class SpreadsheetEditorController {
       const saved = document.save();
 
       if (!saved.ok) throw new Error(saved.blocked.map(issue => issue.reason).join(' ') || 'The spreadsheet could not be saved safely.');
-      if (!saved.unchanged || scheduler.snapshot.status !== 'saved') {
-        scheduler.schedule(saved.bytes, direction === 'undo' ? 'Undid spreadsheet edit' : 'Redid spreadsheet edit');
-      }
+      // `unchanged` compares with the document's original bytes, not the latest Files version.
+      // Undoing an edit that was already saved can recreate those original bytes, which still
+      // need to replace the newer saved version on disk.
+      scheduler.schedule(saved.bytes, direction === 'undo' ? 'Undid spreadsheet edit' : 'Redid spreadsheet edit');
     }
     catch (error) {
       try {
