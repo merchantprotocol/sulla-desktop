@@ -39,6 +39,7 @@ export interface SpreadsheetEditorSnapshot {
   remoteUpdateResolving:boolean;
   databaseAvailable:boolean;
   databaseRevision:number;
+  databaseActor:SheetDbActor;
   databaseSelection:SpreadsheetDatabaseSelection | null;
 }
 
@@ -109,6 +110,7 @@ export class SpreadsheetEditorController {
     remoteUpdateResolving:false,
     databaseAvailable:false,
     databaseRevision:0,
+    databaseActor:{ kind:'person', id:'local-person', name:'You' },
     databaseSelection:null,
   };
 
@@ -181,6 +183,7 @@ export class SpreadsheetEditorController {
         error:'',
         databaseAvailable:Boolean(this.database),
         databaseRevision:this.stateValue.databaseRevision + 1,
+        databaseActor:this.databaseActor,
       });
       this.gridContainer = container;
       this.grid = this.gridFactory.create(

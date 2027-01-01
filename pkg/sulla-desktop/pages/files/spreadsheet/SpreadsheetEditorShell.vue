@@ -469,6 +469,7 @@ const state = ref<SpreadsheetEditorSnapshot>({
   remoteUpdateResolving:false,
   databaseAvailable:false,
   databaseRevision:0,
+  databaseActor:{ kind:'person', id:'local-person', name:'You' },
   databaseSelection:null,
 });
 let unregisterCloseGuard:(() => void) | undefined;
@@ -545,7 +546,7 @@ const parentFolderName = computed(() => breadcrumbPath.value.split('/').filter(B
 const breadcrumbFileName = computed(() => state.value.fileName || fallbackName.value);
 const fileDescription = computed(() => fileInfoPresenter.describeFile(breadcrumbFileName.value));
 const sheetCountLabel = computed(() => fileInfoPresenter.sheetCountLabel(visibleSheets.value.length));
-const actorName = computed(() => controller.sheetDatabaseActor.name || 'You');
+const actorName = computed(() => state.value.databaseActor.name || 'You');
 const actorInitial = computed(() => actorName.value.trim().charAt(0).toLocaleUpperCase('en-US') || 'Y');
 const databaseTableActive = computed(() => {
   void state.value.databaseRevision;
