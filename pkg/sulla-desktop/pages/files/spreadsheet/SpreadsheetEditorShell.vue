@@ -1024,6 +1024,25 @@ function onGridWheel(event:WheelEvent):void {
 
 <style scoped>
 .spreadsheet-editor-shell {
+  /* Keep the approved slate palette local to this editor instead of changing Noir globally. */
+  --nx-paper: #101729;
+  --nx-surface: #101729;
+  --nx-glass: rgba(32, 41, 58, 0.78);
+  --nx-indicator-bg: #181f31;
+  --body-bg: #101729;
+  --bg-page: #101729;
+  --bg-surface: #101729;
+  --bg-surface-alt: #0d1425;
+  --bg-chrome: #20293a;
+  --bg-surface-hover: #181f31;
+  --bg-elevated: #181f31;
+  --bg-header: rgba(32, 41, 58, 0.94);
+  --bg-input: #0d1425;
+  --bg-editor-canvas: #101729;
+  --bg-primary: #101729;
+  --editor-bg: #101729;
+  --header-bg: #20293a;
+  --footer-bg: #101729;
   display: flex;
   height: 100%;
   min-height: 0;
