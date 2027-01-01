@@ -79,8 +79,10 @@ export class AgentChatTabCloser {
       const threadId = job.tasks[index]?.threadId;
       if (threadId) callerIds.add(threadId);
     }
+    // No service means no surface was ever opened in this process (and Electron may be absent), so there is nothing to close.
+    const surfaces = FilesSurfaceService.existingInstance();
+    if (!surfaces) return 0;
     let closed = 0;
-    const surfaces = FilesSurfaceService.getInstance();
     for (const callerId of callerIds) {
       try { closed += surfaces.closeCaller(callerId) } catch { /* surface teardown must not prevent task settlement */ }
     }
