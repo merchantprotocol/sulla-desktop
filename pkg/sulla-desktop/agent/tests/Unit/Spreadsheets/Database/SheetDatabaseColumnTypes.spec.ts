@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { AGENT, BrightlineJobsWorkbook, PERSON } from '../../../Support/Spreadsheets/Database/BrightlineJobsWorkbook';
 import { SheetDatabaseLocator } from '../../../Support/Spreadsheets/Database/SheetDatabaseLocator';
 import { WorkbookPackageInspector } from '../../../Support/Spreadsheets/Database/WorkbookPackageInspector';
+import { SHEET_DB_ROW_ID_HEADER } from '../../../../../shared/spreadsheet/database/SheetDatabaseContracts';
 
 // @ts-ignore -- import.meta.glob is provided by Vitest
 const core = new SheetDatabaseLocator(import.meta.glob('../../../../../shared/spreadsheet/database/**/!(*.spec|*.d|SheetDatabaseContracts).ts', { eager: true }));
@@ -123,29 +124,37 @@ describe.skipIf(!core.built)('Sheet database column types (C1)', () => {
   // Asked: 2027-01-01 · Source: PR #5119 review-fix addendum.
   // Catches: an empty formula cache forcing a mixed formula column to text instead of letting the numeric cache decide.
   it('infers Number from a cached numeric formula even when another formula is uncached', () => {
-    let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Total']));
+    let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Job', 'Total']));
     const jobs = workbook.sheetId('Jobs');
     workbook = workbook.editOutsideSulla([
-      { op:'set-cell', sheetId:jobs, address:{ row:1, col:0 }, input:'=1+1' },
-      { op:'set-cell-result', sheetId:jobs, address:{ row:1, col:0 }, value:{ kind:'number', value:2 } },
-      { op:'set-cell', sheetId:jobs, address:{ row:2, col:0 }, input:'=2+2' },
+      { op:'set-cell', sheetId:jobs, address:{ row:1, col:0 }, input:'First' },
+      { op:'set-cell', sheetId:jobs, address:{ row:1, col:1 }, input:'=1+1' },
+      { op:'set-cell-result', sheetId:jobs, address:{ row:1, col:1 }, value:{ kind:'number', value:2 } },
+      { op:'set-cell', sheetId:jobs, address:{ row:2, col:0 }, input:'Second' },
+      { op:'set-cell', sheetId:jobs, address:{ row:2, col:1 }, input:'=2+2' },
     ]);
     workbook.applyOk([{ op:'make-table', sheetId:jobs }]);
     expect(workbook.column('Jobs', 'Total').type).toBe('number');
+    expect(workbook.column('Jobs', 'Total').readOnly).toBe(true);
   });
 
   // Story: Jonathon can stop typed records at the first blank row so totals below it aren't imported as records or types.
   // Asked: 2027-01-01 · Source: PR #5116 (R2-12).
   // Catches: a later totals block being rediscovered as rows or changing inferred column types.
   it('stops Use column types at the first fully blank row', () => {
-    let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Amount']));
+    let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Job', 'Amount']));
     const jobs = workbook.sheetId('Jobs');
     workbook = workbook.editOutsideSulla([
-      { op:'set-cell', sheetId:jobs, address:{ row:1, col:0 }, input:'1' },
-      { op:'set-cell', sheetId:jobs, address:{ row:2, col:0 }, input:'2' },
-      { op:'set-cell', sheetId:jobs, address:{ row:3, col:0 }, input:'3' },
-      { op:'set-cell', sheetId:jobs, address:{ row:4, col:0 }, input:'4' },
-      { op:'set-cell', sheetId:jobs, address:{ row:5, col:0 }, input:'5' },
+      { op:'set-cell', sheetId:jobs, address:{ row:1, col:0 }, input:'Job 1' },
+      { op:'set-cell', sheetId:jobs, address:{ row:1, col:1 }, input:'1' },
+      { op:'set-cell', sheetId:jobs, address:{ row:2, col:0 }, input:'Job 2' },
+      { op:'set-cell', sheetId:jobs, address:{ row:2, col:1 }, input:'2' },
+      { op:'set-cell', sheetId:jobs, address:{ row:3, col:0 }, input:'Job 3' },
+      { op:'set-cell', sheetId:jobs, address:{ row:3, col:1 }, input:'3' },
+      { op:'set-cell', sheetId:jobs, address:{ row:4, col:0 }, input:'Job 4' },
+      { op:'set-cell', sheetId:jobs, address:{ row:4, col:1 }, input:'4' },
+      { op:'set-cell', sheetId:jobs, address:{ row:5, col:0 }, input:'Job 5' },
+      { op:'set-cell', sheetId:jobs, address:{ row:5, col:1 }, input:'5' },
       { op:'set-cell', sheetId:jobs, address:{ row:7, col:0 }, input:'TOTALS' },
       { op:'set-cell', sheetId:jobs, address:{ row:8, col:0 }, input:'not a record' },
     ]);
@@ -230,9 +239,50 @@ it('keeps every legacy record after a middle row with no row id', () => {
   workbook.addRow('Jobs', { Job:'First' }, AGENT);
   workbook.addRow('Jobs', { Job:'Middle' }, AGENT);
   workbook.addRow('Jobs', { Job:'Last' }, AGENT);
-  const rowIdCol = workbook.headerCol('Jobs', '__sulla_row_id');
+  const rowIdCol = workbook.headerCol('Jobs', SHEET_DB_ROW_ID_HEADER);
   workbook = workbook.editOutsideSulla([{ op:'set-cell', sheetId:jobs, address:{ row:2, col:rowIdCol }, input:'' }]).reopen();
   expect(workbook.rows('Jobs').map(row => workbook.value('Jobs', row.rowId, 'Job'))).toEqual([
     { type:'text', text:'First' }, { type:'text', text:'Middle' }, { type:'text', text:'Last' },
   ]);
+});
+
+// Story: Jonathon can type a record directly below the last record in the grid and see it after reopen.
+// Asked: 2027-01-01 · Source: round-two review regression.
+// Catches: grid-entered data without a row id being omitted from listRows after the next session opens.
+it('lists a grid-typed record directly under the last record after reopen', () => {
+  let workbook = BrightlineJobsWorkbook.typed(core);
+  workbook.addRow('Jobs', { Job: 'Existing' }, AGENT);
+  workbook = workbook.editOutsideSulla([
+    { op:'set-cell', sheetId:workbook.sheetId('Jobs'), address:{ row:2, col:0 }, input:'Typed in grid' },
+  ]).reopen();
+
+  expect(workbook.rows('Jobs').map(row => workbook.value('Jobs', row.rowId, 'Job'))).toEqual([
+    { type:'text', text:'Existing' }, { type:'text', text:'Typed in grid' },
+  ]);
+});
+
+// Story: Jonathon can add a record before a totals footer without turning the footer into a record.
+// Asked: 2027-01-01 · Source: round-two review regression (R2-12).
+// Catches: addRow appending after a blank gap or later reopening rediscovering the totals block.
+it('inserts a new record before a blank-gap totals footer and keeps the footer out of records', () => {
+  let workbook = BrightlineJobsWorkbook.open(core, BrightlineJobsWorkbook.plainBytes(['Job', 'Amount']));
+  const jobs = workbook.sheetId('Jobs');
+  workbook = workbook.editOutsideSulla([
+    { op:'set-cell', sheetId:jobs, address:{ row:1, col:0 }, input:'First' },
+    { op:'set-cell', sheetId:jobs, address:{ row:1, col:1 }, input:'1' },
+    { op:'set-cell', sheetId:jobs, address:{ row:2, col:0 }, input:'Second' },
+    { op:'set-cell', sheetId:jobs, address:{ row:2, col:1 }, input:'2' },
+    { op:'set-cell', sheetId:jobs, address:{ row:4, col:0 }, input:'TOTALS' },
+    { op:'set-cell', sheetId:jobs, address:{ row:4, col:1 }, input:'3' },
+  ]);
+  workbook.applyOk([{ op:'make-table', sheetId:jobs }]);
+  workbook = workbook.reopen();
+  workbook.addRow('Jobs', { Job:'Inserted', Amount: 3 }, AGENT);
+  workbook = workbook.reopen();
+
+  expect(workbook.rows('Jobs').map(row => workbook.value('Jobs', row.rowId, 'Job'))).toEqual([
+    { type:'text', text:'First' }, { type:'text', text:'Second' }, { type:'text', text:'Inserted' },
+  ]);
+  expect(workbook.columnTexts('Jobs', 'Job')).toContain('TOTALS');
+  expect(workbook.rows('Jobs').some(row => workbook.value('Jobs', row.rowId, 'Job')?.text === 'TOTALS')).toBe(false);
 });
