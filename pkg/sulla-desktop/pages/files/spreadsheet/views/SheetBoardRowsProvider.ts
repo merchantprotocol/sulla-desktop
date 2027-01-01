@@ -20,6 +20,7 @@ export interface SheetBoardLaneRows {
 
 export interface SheetBoardRowsSnapshot {
   statusColumn:SheetDbColumn | undefined;
+  valueColumn:SheetDbColumn | undefined;
   lanes:readonly SheetBoardLaneRows[];
   unassigned:readonly SheetDbRow[];
 }
@@ -33,7 +34,9 @@ export class SheetBoardRowsProvider {
     const columns = this.columnPolicy.visible(table?.columns ?? []);
     const statusColumn = columns.find(column => column.id === view.groupByColumnId && column.type === 'status')
       ?? columns.find(column => column.type === 'status');
-    if (!statusColumn) return { statusColumn:undefined, lanes:[], unassigned:[] };
+    const valueColumn = columns.find(column => column.type === 'currency' && /price|value|amount|total/i.test(column.name))
+      ?? columns.find(column => column.type === 'currency');
+    if (!statusColumn) return { statusColumn:undefined, valueColumn, lanes:[], unassigned:[] };
 
     const rows = database.listRows(sheetId, { viewId:view.id, filters:view.filters });
     const lanes = (statusColumn.options.statusOptions ?? []).map(option => ({ option, rows:[] as SheetDbRow[] }));
@@ -45,6 +48,6 @@ export class SheetBoardRowsProvider {
       if (lane) lane.rows.push(row);
       else unassigned.push(row);
     }
-    return { statusColumn, lanes, unassigned };
+    return { statusColumn, valueColumn, lanes, unassigned };
   }
 }
