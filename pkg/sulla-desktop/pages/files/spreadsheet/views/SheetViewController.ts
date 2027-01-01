@@ -16,6 +16,11 @@ export interface SheetViewIdSource {
   next():string;
 }
 
+export interface SheetViewKindSelection {
+  readonly saved:boolean;
+  readonly view?:SheetDbView;
+}
+
 export class SheetViewIdGenerator implements SheetViewIdSource {
   next():string {
     if (globalThis.crypto?.randomUUID) return `view-${globalThis.crypto.randomUUID()}`;
@@ -34,6 +39,17 @@ export class SheetViewController {
 
   views():readonly SheetDbView[] {
     return this.database.schema().views.filter(view => view.sheetId === this.sheetId);
+  }
+
+  resolveKind(kind:SheetDbViewKind, activeViewId = ''):SheetViewKindSelection {
+    const candidates = this.views().filter(view => view.kind === kind);
+    const existing = candidates.find(view => view.id === activeViewId)
+      ?? candidates.find(view => view.filters.length === 0)
+      ?? candidates[0];
+
+    if (existing) return { saved:true, view:existing };
+    if (kind === 'grid') return { saved:false };
+    return { saved:false, view:this.create(kind) };
   }
 
   create(kind:SheetDbViewKind, name?:string):SheetDbView {
@@ -64,6 +80,11 @@ export class SheetViewController {
 
   remove(viewId:string):boolean {
     return this.apply([{ op:'delete-view', viewId }]);
+  }
+
+  removeFilter(view:SheetDbView, filterIndex:number):boolean {
+    if (!Number.isInteger(filterIndex) || filterIndex < 0 || filterIndex >= view.filters.length) return false;
+    return this.save({ ...view, filters:view.filters.filter((_, index) => index !== filterIndex) });
   }
 
   private apply(operations:readonly SheetDbOperation[]):boolean {

@@ -12,6 +12,8 @@ export interface SheetCalendarSnapshot {
   columns:readonly SheetDbColumn[];
   dateColumns:readonly SheetDbColumn[];
   dateColumn:SheetDbColumn | undefined;
+  statusColumn:SheetDbColumn | undefined;
+  undatedCount:number;
   rowsByDay:ReadonlyMap<string, readonly SheetDbRow[]>;
 }
 
@@ -26,17 +28,25 @@ export class SheetCalendarRowsProvider {
       .filter(column => !hidden.has(column.id));
     const dateColumns = columns.filter(column => column.type === 'date');
     const dateColumn = dateColumns.find(column => column.id === view.dateColumnId) ?? dateColumns[0];
+    const statusColumn = columns.find(column => column.type === 'status');
     const rowsByDay = new Map<string, SheetDbRow[]>();
-    if (!dateColumn) return { columns, dateColumns, dateColumn, rowsByDay };
+    if (!dateColumn) return { columns, dateColumns, dateColumn, statusColumn, undatedCount:0, rowsByDay };
+    let undatedCount = 0;
     for (const row of database.listRows(sheetId, { viewId:view.id, filters:view.filters })) {
       const value = row.values[dateColumn.id];
-      if (value?.type !== 'date') continue;
+      if (value?.type !== 'date') {
+        undatedCount += 1;
+        continue;
+      }
       const key = this.dates.dayKey(value.iso, dateColumn.options.withTime);
-      if (!key) continue;
+      if (!key) {
+        undatedCount += 1;
+        continue;
+      }
       const rows = rowsByDay.get(key) ?? [];
       rows.push(row);
       rowsByDay.set(key, rows);
     }
-    return { columns, dateColumns, dateColumn, rowsByDay };
+    return { columns, dateColumns, dateColumn, statusColumn, undatedCount, rowsByDay };
   }
 }

@@ -16,6 +16,13 @@ export class SheetBoardController {
     private readonly run:SheetViewOperationRunner,
   ) {}
 
+  addRow(destination:SheetDbStatusOption):boolean {
+    const table = this.database.schema().tables.find(candidate => candidate.sheetId === this.sheetId);
+    const statusColumn = table?.columns.find(column => column.id === this.statusColumnId && column.type === 'status');
+    if (!statusColumn || !statusColumn.options.statusOptions?.some(option => option.id === destination.id)) return false;
+    return this.run([{ op:'add-row', sheetId:this.sheetId, values:{ [this.statusColumnId]:destination.id } }]);
+  }
+
   move(rowId:string, destination:SheetDbStatusOption):boolean {
     if (!rowId || !this.statusColumnId) return false;
     const row = this.database.getRow(this.sheetId, rowId);

@@ -476,7 +476,8 @@
 
 
 /* ── Header: noir nav with backdrop blur ── */
-.theme-noir-dark header {
+/* Spreadsheet headers stay on the slate chrome tokens (Epic C mockup fidelity C-21). */
+.theme-noir-dark header:not(:is(.spreadsheet-editor-shell, .database-add-column-popover, .sheet-view-menu, .database-name-dialog-backdrop) header) {
   background: #01030a !important;
 }
 
@@ -1378,6 +1379,16 @@
 .theme-noir-dark .panel:hover {
   border-color: var(--border-strong) !important;
   box-shadow: var(--shadow-md);
+}
+
+/* Univer's default formula strip uses a flat #202125 gray that breaks the slate workbook palette. */
+.theme-noir-dark .spreadsheet-editor-shell .spreadsheet-grid [data-u-comp="formula-bar"],
+.theme-noir-dark .spreadsheet-editor-shell .spreadsheet-grid [data-u-comp="formulaBar"],
+.theme-noir-dark .spreadsheet-editor-shell .spreadsheet-grid [class*="formula-bar"],
+.theme-noir-dark .spreadsheet-editor-shell .spreadsheet-grid [class*="formulaBar"] {
+  border-color: var(--border-default) !important;
+  color: var(--text-primary) !important;
+  background-color: var(--bg-surface) !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { CellValue } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
-import type { SheetDatabase, SheetDbCellValue, SheetDbColumn } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
+import type { SheetDatabase, SheetDbCellValue, SheetDbColumn, SheetDbRow } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 /** Formats a typed database cell for compact grid and row-card display. */
 export class SheetDatabaseCellPresenter {
@@ -14,6 +14,67 @@ export class SheetDatabaseCellPresenter {
 
   initials(value:string):string {
     return value.trim().replace(/^agent:/i, '').split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]?.toUpperCase() ?? '').join('') || '?';
+  }
+
+  firstName(value:SheetDbCellValue | undefined):string {
+    if (value?.type !== 'person') return '';
+    return value.text.replace(/^agent:/i, '').trim().split(/\s+/).filter(Boolean)[0] ?? '';
+  }
+
+  primaryText(
+    value:SheetDbCellValue | undefined,
+    column:SheetDbColumn,
+    row?:SheetDbRow,
+    columns:readonly SheetDbColumn[] = [],
+  ):{ id:string; title:string } | undefined {
+    if (!column.primary || value?.type !== 'text') return undefined;
+    const idColumn = columns.find(candidate => this.isIdColumn(candidate));
+    const id = idColumn && row ? this.idValue(row.values[idColumn.id]) : '';
+    return id ? { id, title:idColumn?.id === column.id ? '' : value.text } : undefined;
+  }
+
+  isOverdue(value:SheetDbCellValue | undefined, row:SheetDbRow | undefined, columns:readonly SheetDbColumn[]):boolean {
+    if (value?.type !== 'date' || !row || value.iso.slice(0, 10) >= this.todayKey()) return false;
+    const statusColumn = columns.find(column => column.type === 'status');
+    const status = statusColumn ? row.values[statusColumn.id] : undefined;
+    if (status?.type === 'status' && /^(done|complete(?:d)?|closed|cancelled)$/i.test(status.label.trim())) return false;
+    const doneColumn = columns.find(column => column.type === 'checkbox' && /^(done|complete(?:d)?)$/i.test(column.name.trim()));
+    const done = doneColumn ? row.values[doneColumn.id] : undefined;
+    return done?.type !== 'checkbox' || !done.checked;
+  }
+
+  typeHint(column:SheetDbColumn, database?:SheetDatabase):string {
+    if (column.type === 'status') {
+      const optionCount = column.options.statusOptions?.length ?? 0;
+      return optionCount ? `Status · one of ${optionCount} options` : 'Status';
+    }
+    if (column.type === 'currency') return `Currency · ${column.options.currency ?? 'USD'}`;
+    if (column.type === 'link') {
+      const target = database?.schema().tables.find(table => table.sheetId === column.options.linkTargetSheetId)?.sheetName;
+      return target ? `Link → ${target} row` : 'Link to another sheet';
+    }
+    const hints:Readonly<Record<string, string>> = {
+      text:'Text · Names, notes, anything', number:'Number · Counts, hours, measurements',
+      person:'Person or agent · A person or agent from your workspace', date:'Date · Due dates; shows on Calendar and Timeline',
+      rollup:'Rollup · Sum or count from linked rows', files:'Files · Photos and PDFs from your Files',
+      checkbox:'Checkbox · Yes or no', url:'Web link · A URL', contact:'Phone or email · Tap to call or write',
+    };
+    return hints[column.type] ?? column.type;
+  }
+
+  private isIdColumn(column:SheetDbColumn):boolean {
+    return ['id', 'number', 'key', '#'].includes(column.name.trim().toLocaleLowerCase('en-US'));
+  }
+
+  private idValue(value:SheetDbCellValue | undefined):string {
+    if (value?.type === 'text') return value.text.trim();
+    return value?.type === 'number' ? String(value.value) : '';
+  }
+
+  displayValue(value:SheetDbCellValue | undefined, column:SheetDbColumn, database?:SheetDatabase):string {
+    if (value?.type === 'person') return this.firstName(value);
+    if (value?.type === 'files') return value.paths.length ? String(value.paths.length) : '';
+    return this.text(value, column, database);
   }
 
   href(value:SheetDbCellValue | undefined, column:SheetDbColumn):string | undefined {
@@ -98,9 +159,16 @@ export class SheetDatabaseCellPresenter {
   private date(value:string, withTime = false):string {
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) return value;
-    return new Intl.DateTimeFormat(undefined, withTime
-      ? { dateStyle:'medium', timeStyle:'short' }
-      : { dateStyle:'medium', timeZone:'UTC' }).format(date);
+    if (withTime) return new Intl.DateTimeFormat(undefined, { dateStyle:'medium', timeStyle:'short' }).format(date);
+    const dateKey = value.slice(0, 10);
+    if (dateKey === this.todayKey()) return 'Today';
+    const dateOnly = new Date(`${dateKey}T12:00:00Z`);
+    return new Intl.DateTimeFormat('en-US', { weekday:'short', month:'short', day:'numeric', timeZone:'UTC' }).format(dateOnly);
+  }
+
+  private todayKey():string {
+    const today = new Date();
+    return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
   }
 
   private rawText(value:CellValue):string {

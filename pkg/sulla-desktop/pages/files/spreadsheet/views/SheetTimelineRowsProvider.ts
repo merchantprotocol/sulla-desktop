@@ -16,12 +16,17 @@ export interface SheetTimelineItem {
   endDay:string;
   startOffset:number;
   duration:number;
+  stackIndex:number;
+  statusColor:string;
 }
 
 export interface SheetTimelineGroup {
   id:string;
   label:string;
   items:readonly SheetTimelineItem[];
+  stackCount:number;
+  kind:'person' | 'status' | 'unassigned' | 'all';
+  color?:string;
 }
 
 export interface SheetTimelineSnapshot {
@@ -30,13 +35,18 @@ export interface SheetTimelineSnapshot {
   startColumn:SheetDbColumn | undefined;
   endColumn:SheetDbColumn | undefined;
   statusColumn:SheetDbColumn | undefined;
+  groupByColumn:SheetDbColumn | undefined;
+  groupColumns:readonly SheetDbColumn[];
   axisStart:string;
+  axisEnd:string;
+  todayDay:string;
   axisDays:readonly string[];
   groups:readonly SheetTimelineGroup[];
 }
 
-/** Reads filtered rows and projects date intervals into a compact, scrollable time axis. */
+/** Reads filtered rows and groups their date intervals in a stable window around today. */
 export class SheetTimelineRowsProvider {
+  private readonly minimumBarDays = 2;
   private readonly columnPolicy = new SheetViewColumnPolicy();
   private readonly dates = new SheetDateValue();
 
@@ -49,43 +59,118 @@ export class SheetTimelineRowsProvider {
     const endColumn = dateColumns.find(column => column.id === view.endDateColumnId && (dateColumns.length === 1 || column.id !== startColumn?.id))
       ?? dateColumns.find(column => column.id !== startColumn?.id)
       ?? (dateColumns.length === 1 ? startColumn : undefined);
-    const statusColumn = columns.find(column => column.id === view.groupByColumnId && column.type === 'status');
+    const groupColumns = columns.filter(column => column.type === 'person' || column.type === 'status');
+    const personColumns = groupColumns.filter(column => column.type === 'person');
+    const statusColumn = columns.find(column => column.type === 'status');
+    const groupByColumn = groupColumns.find(column => column.id === view.groupByColumnId)
+      ?? personColumns.find(column => /owner/i.test(column.name))
+      ?? personColumns[0]
+      ?? statusColumn;
     const raw = startColumn && endColumn
-      ? database.listRows(sheetId, { viewId:view.id, filters:view.filters }).flatMap(row => this.item(row, startColumn, endColumn))
+      ? database.listRows(sheetId, { viewId:view.id, filters:view.filters }).flatMap(row => this.item(row, startColumn, endColumn, statusColumn))
       : [];
-    const firstItem = raw[0];
-    const axisStart = firstItem ? raw.reduce((lowest, item) => item.startDay < lowest ? item.startDay : lowest, firstItem.startDay) : this.todayKey();
-    const axisEnd = firstItem ? raw.reduce((highest, item) => item.endDay > highest ? item.endDay : highest, firstItem.endDay) : this.dates.addDays(axisStart, 13);
-    const axisDays = Array.from({ length:Math.max(1, this.dates.daysBetween(axisStart, axisEnd) + 1) }, (_value, index) => this.dates.addDays(axisStart, index));
-    const groups = this.groups(statusColumn, raw, axisStart);
-    return { columns, dateColumns, startColumn, endColumn, statusColumn, axisStart, axisDays, groups };
+    const todayDay = this.todayKey();
+    const axisStart = this.dates.addDays(todayDay, -2);
+    const axisEnd = this.dates.addDays(axisStart, 16);
+    const axisDays = Array.from({ length:17 }, (_value, index) => this.dates.addDays(axisStart, index));
+    const groups = this.stackGroups(this.groups(groupByColumn, raw, axisStart, axisEnd));
+    return { columns, dateColumns, startColumn, endColumn, statusColumn, groupByColumn, groupColumns, axisStart, axisEnd, todayDay, axisDays, groups };
   }
 
-  private item(row:SheetDbRow, start:SheetDbColumn, end:SheetDbColumn):SheetTimelineItem[] {
+  private item(row:SheetDbRow, start:SheetDbColumn, end:SheetDbColumn, status:SheetDbColumn | undefined):SheetTimelineItem[] {
     const startValue = row.values[start.id];
     const endValue = row.values[end.id];
     if (startValue?.type !== 'date' || endValue?.type !== 'date') return [];
     const startDay = this.dates.dayKey(startValue.iso, start.options.withTime);
     const endDay = this.dates.dayKey(endValue.iso, end.options.withTime);
     if (!startDay || !endDay || endDay < startDay) return [];
-    return [{ row, startIso:startValue.iso, endIso:endValue.iso, startDay, endDay, startOffset:0, duration:Math.max(1, this.dates.daysBetween(startDay, endDay) + 1) }];
+    return [{
+      row,
+      startIso:startValue.iso,
+      endIso:endValue.iso,
+      startDay,
+      endDay,
+      startOffset:0,
+      duration:Math.max(1, this.dates.daysBetween(startDay, endDay) + 1),
+      stackIndex:0,
+      statusColor:this.statusColor(row, status),
+    }];
   }
 
-  private groups(status:SheetDbColumn | undefined, items:readonly SheetTimelineItem[], axisStart:string):SheetTimelineGroup[] {
-    const positioned = items.map(item => ({ ...item, startOffset:this.dates.daysBetween(axisStart, item.startDay) }));
-    if (!status) return [{ id:'all', label:'Timeline', items:positioned }];
-    const options = status.options.statusOptions ?? [];
-    const groups = options.map(option => ({ id:option.id, label:option.label, items:[] as SheetTimelineItem[] }));
+  private groups(column:SheetDbColumn | undefined, items:readonly SheetTimelineItem[], axisStart:string, axisEnd:string):SheetTimelineGroup[] {
+    const positioned = items
+      .filter(item => item.endDay >= axisStart && item.startDay <= axisEnd)
+      .map(item => {
+        const startDay = item.startDay < axisStart ? axisStart : item.startDay;
+        const endDay = item.endDay > axisEnd ? axisEnd : item.endDay;
+        return { ...item, startOffset:this.dates.daysBetween(axisStart, startDay), duration:Math.max(1, this.dates.daysBetween(startDay, endDay) + 1) };
+      });
+    if (column?.type === 'status') return this.statusGroups(column, positioned);
+    if (column?.type === 'person') return this.personGroups(column, positioned);
+    return [{ id:'all', label:'Timeline', items:positioned, stackCount:1, kind:'all' }];
+  }
+
+  private stackGroups(groups:readonly SheetTimelineGroup[]):SheetTimelineGroup[] {
+    return groups.map(group => {
+      const laneEnds:number[] = [];
+      const items = [...group.items]
+        .sort((left, right) => left.startOffset - right.startOffset || left.row.rowIndex - right.row.rowIndex || left.row.rowId.localeCompare(right.row.rowId))
+        .map(item => {
+          const visualDuration = Math.max(item.duration, this.minimumBarDays);
+          let stackIndex = laneEnds.findIndex(endOffset => item.startOffset >= endOffset);
+          if (stackIndex < 0) stackIndex = laneEnds.length;
+          laneEnds[stackIndex] = item.startOffset + visualDuration;
+          return { ...item, stackIndex };
+        });
+      return { ...group, items, stackCount:Math.max(1, laneEnds.length) };
+    });
+  }
+
+  private statusGroups(column:SheetDbColumn, items:readonly SheetTimelineItem[]):SheetTimelineGroup[] {
+    const groups = (column.options.statusOptions ?? []).map(option => ({ id:option.id, label:option.label, items:[] as SheetTimelineItem[], stackCount:1, kind:'status' as const, color:option.color }));
     const byId = new Map(groups.map(group => [group.id, group] as const));
     const unassigned:SheetTimelineItem[] = [];
-    for (const item of positioned) {
-      const value = item.row.values[status.id];
+    for (const item of items) {
+      const value = item.row.values[column.id];
       const group = value?.type === 'status' ? byId.get(value.optionId) : undefined;
       if (group) group.items.push(item);
       else unassigned.push(item);
     }
-    if (unassigned.length) groups.push({ id:'unassigned', label:'No status', items:unassigned });
-    return groups;
+    const used:SheetTimelineGroup[] = groups.filter(group => group.items.length > 0);
+    if (unassigned.length) used.push({ id:'unassigned', label:'No status', items:unassigned, stackCount:1, kind:'unassigned' });
+    return used;
+  }
+
+  private personGroups(column:SheetDbColumn, items:readonly SheetTimelineItem[]):SheetTimelineGroup[] {
+    const groups = new Map<string, { id:string; label:string; items:SheetTimelineItem[]; stackCount:number; kind:'person' }>();
+    const unassigned:SheetTimelineItem[] = [];
+    for (const item of items) {
+      const value = item.row.values[column.id];
+      const person = value?.type === 'person' ? value.text.trim() : '';
+      if (!person) {
+        unassigned.push(item);
+        continue;
+      }
+      const id = `person:${person}`;
+      const group = groups.get(id) ?? { id, label:this.personLabel(person), items:[], stackCount:1, kind:'person' as const };
+      group.items.push(item);
+      groups.set(id, group);
+    }
+    const result:SheetTimelineGroup[] = [...groups.values()];
+    if (unassigned.length) result.push({ id:'unassigned', label:'Unassigned', items:unassigned, stackCount:1, kind:'unassigned' });
+    return result;
+  }
+
+  private personLabel(value:string):string {
+    return value.replace(/^agent:/i, '').trim() || 'Sulla';
+  }
+
+  private statusColor(row:SheetDbRow, status:SheetDbColumn | undefined):string {
+    const value = status ? row.values[status.id] : undefined;
+    const option = status && value?.type === 'status'
+      ? status.options.statusOptions?.find(candidate => candidate.id === value.optionId)
+      : undefined;
+    return option?.color || '';
   }
 
   private todayKey():string {

@@ -69,6 +69,8 @@ export interface FilesDataSource {
   recentFiles?(options?:{ limit?:number; createdByType?:'user' | 'agent-run' }):Promise<FilesItem[]>;
   /** Resolve file ids (e.g. stars) to rows wherever they live, without loading their folders. */
   filesByIds?(ids:string[]):Promise<FilesItem[]>;
+  /** Resolve one file by id or path without mutating the open folder listing. */
+  resolveFile?(ref:{ fileId?:string; path?:string }, known?:FilesItem[]):Promise<FilesItem | null>;
   /** Every direct child file of `path`, paged to completion, independent of the open folder listing. */
   listFolderChildren?(path:string):Promise<FilesItem[]>;
   /** Every active file at or below `path`, paged to completion (used when folder receipts are unavailable). */
@@ -90,6 +92,7 @@ export interface FilesDataSource {
   reindex(fileId:string):Promise<void>;
   setPaused(paused:boolean): Promise<FilesSnapshot['status']>;
   chooseUpload(destination?:string): Promise<number>;
+  chooseUploadWithPaths?(destination?:string): Promise<{ uploaded:number; paths:string[] }>;
   chooseNativeSource?():Promise<boolean>;
   listNativeSources?():Promise<{ fileId:string; name:string; state:string; lastError?:string; recovery:Record<string, unknown> }[]>;
   recoverNativeSource?(fileId:string):Promise<boolean>;
