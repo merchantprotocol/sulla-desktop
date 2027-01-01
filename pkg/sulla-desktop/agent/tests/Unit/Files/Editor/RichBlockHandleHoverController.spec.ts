@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
-import { RichBlockHandleHoverController } from '../../../../pages/files/editor/rich/ui/RichBlockHandleHoverController';
+import { RichBlockHandleHoverController } from '../../../../../pages/files/editor/rich/ui/RichBlockHandleHoverController';
 
 class FakeElement {
   parent: FakeElement | null = null;
@@ -42,7 +42,7 @@ describe('RichBlockHandleHoverController', () => {
     const scheduled: Array<() => void> = [];
     const cancelHide = vi.fn();
     const onTop = vi.fn();
-    const controller = new RichBlockHandleHoverController(onTop, callback => {
+    const controller = new RichBlockHandleHoverController(onTop, (callback: () => void) => {
       scheduled.push(callback);
       return scheduled.length;
     }, cancelHide);
@@ -68,7 +68,7 @@ describe('RichBlockHandleHoverController', () => {
     installDomTypes();
     const scheduled: Array<() => void> = [];
     const onTop = vi.fn();
-    const controller = new RichBlockHandleHoverController(onTop, callback => {
+    const controller = new RichBlockHandleHoverController(onTop, (callback: () => void) => {
       scheduled.push(callback);
       return scheduled.length;
     });
@@ -90,7 +90,7 @@ describe('RichBlockHandleHoverController', () => {
     installDomTypes();
     const scheduled: Array<() => void> = [];
     const onTop = vi.fn();
-    const controller = new RichBlockHandleHoverController(onTop, callback => {
+    const controller = new RichBlockHandleHoverController(onTop, (callback: () => void) => {
       scheduled.push(callback);
       return scheduled.length;
     });
