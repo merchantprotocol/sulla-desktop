@@ -170,6 +170,7 @@
       :revision="revision"
       :apply-operations="applyOperations"
       @close="closeRow"
+      @open-sheet="openLinkedSheetRow"
     />
   </section>
 </template>
@@ -210,6 +211,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   'cell-edit':[edit:SheetDatabaseCellEdit];
   'selection-change':[selection:SheetDatabaseCellSelection];
+  'open-sheet':[sheetId:string, rowId:string];
 }>();
 const columnTypes:readonly { type:SheetDbColumnType; label:string; hint:string }[] = [
   { type:'text', label:'Text', hint:'Names, notes, anything' }, { type:'number', label:'Number', hint:'Counts, hours, measurements' },
@@ -313,6 +315,7 @@ function openRow(sheetId:string, rowId:string):void {
   activeEdit.value = undefined;
 }
 function closeRow():void { openedRowId.value = ''; openedSheetId.value = ''; activeEdit.value = undefined; }
+function openLinkedSheetRow(sheetId:string, rowId:string):void { closeRow(); emit('open-sheet', sheetId, rowId); }
 function aggregateLabel(value:NonNullable<SheetDbColumnOptions['rollupAggregate']>):string { return value === 'avg' ? 'Average' : value === 'list' ? 'List values' : value.charAt(0).toUpperCase() + value.slice(1); }
 
 function openAddColumnFromClick(event:Event):void {
