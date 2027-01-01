@@ -8,10 +8,17 @@ import { AgentContainerInventory, type AgentContainerInventoryPort } from '@pkg/
 import { AgentContainerPruneConfig, DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPrune/AgentContainerPruneEligibilityPolicy';
 import { AgentContainerDiskUsageProbe } from '@pkg/main/agentContainerPrune/AgentContainerPruneDiskUsageProbe';
+import { AgentContainerLifecyclePolicy } from '@pkg/main/agentContainerPrune/AgentContainerLifecyclePolicy';
+import { AgentContainerRemover } from '@pkg/main/agentContainerPrune/AgentContainerRemover';
 import { DurableAgentContainerJobRegistry } from '@pkg/main/agentContainerPrune/AgentContainerPrunePersistence';
-import { AgentContainerPruner, type AgentContainerPruneLogger } from '@pkg/main/agentContainerPrune/AgentContainerPruner';
+import {
+  AgentContainerPruner,
+  type AgentContainerLifecycleDependencies,
+  type AgentContainerPruneLogger,
+} from '@pkg/main/agentContainerPrune/AgentContainerPruner';
 import type { AgentContainerRecoveryBackupRetentionPort } from '@pkg/main/agentContainerPrune/AgentContainerRecoveryBackupRetention';
 import { AgentContainerPruneScheduler } from '@pkg/main/agentContainerPrune/AgentContainerPruneScheduler';
+import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 import type {
   AgentContainerInventoryItem,
   AgentContainerJobState,
@@ -19,6 +26,8 @@ import type {
   DiskUsageProbeOutcome,
   DiskUsageSnapshot,
 } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
+import type { VmDataDiskTrimmerPort } from '@pkg/main/agentContainerPrune/VmDataDiskTrimmer';
+import type { AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPrune/AgentContainerLifecycleTypes';
 
 const NOW = Date.parse('2026-12-10T00:00:00.000Z');
 const HOUR = 60 * 60 * 1_000;
@@ -132,6 +141,8 @@ function makePruner(input: {
   usageRead?: (simulateUsagePercent?: number) => Promise<DiskUsageSnapshot>;
   inventory?: InventoryHarness;
   recoveryBackupRetention?: AgentContainerRecoveryBackupRetentionPort;
+  diskTrimmer?: VmDataDiskTrimmerPort;
+  lifecycle?: AgentContainerLifecycleDependencies;
 } = {}) {
   const inventory = input.inventory ?? new InventoryHarness(input.containers ?? []);
   const usageHarness = new UsageHarness(input.readings ?? [snapshot(50), snapshot(50)]);
@@ -149,6 +160,8 @@ function makePruner(input: {
     logger,
     config: new AgentContainerPruneConfig(RETENTION, 90),
     recoveryBackupRetention: input.recoveryBackupRetention,
+    diskTrimmer: input.diskTrimmer,
+    lifecycle: input.lifecycle,
     // These specs cover prune order and eligibility, not git; every container is clean.
     gitSafety: { check: async() => ({ safe: true as const }) },
     now: () => NOW,
@@ -463,6 +476,197 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     expect(result.status).toBe('completed');
     expect(retention.run).toHaveBeenCalledTimes(1);
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('continuing container prune'));
+  });
+
+  // risk: macOS disk reclamation — a successful container removal must trim before the final host statfs reading.
+  it('trims after a container is removed and before the final disk measurement', async() => {
+    const events: string[] = [];
+    const diskTrimmer: VmDataDiskTrimmerPort = {
+      trim: vi.fn(async() => {
+        events.push('trim');
+        return { attempted: true, ran: true, durationMs: 5 };
+      }),
+    };
+    const usageRead = async() => {
+      events.push('usage');
+      return snapshot(50);
+    };
+    const { pruner, inventory } = makePruner({
+      containers: [container({ id: 'reclaimed', finishedAtMs: NOW - 30 * HOUR })],
+      usageRead,
+      diskTrimmer,
+    });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.removed.map(item => item.id)).toEqual(['reclaimed']);
+    expect(events).toEqual(['usage', 'trim', 'usage']);
+    expect(inventory.removed).toEqual(['reclaimed']);
+  });
+
+  // risk: low-space recovery — deleting verified backups must request a trim before host free space is measured.
+  it('trims after recovery-backup retention deleted a backup', async() => {
+    const events: string[] = [];
+    const retention: AgentContainerRecoveryBackupRetentionPort = {
+      run: vi.fn(async() => ({ removedCount: 1, reclaimedBytes: 10, keptCount: 0, wouldDeleteCount: 0, wouldReclaimBytes: 0, rejectedCount: 0, failures: 0 })),
+    };
+    const diskTrimmer: VmDataDiskTrimmerPort = {
+      trim: vi.fn(async() => {
+        events.push('trim');
+        return { attempted: true, ran: true, durationMs: 5 };
+      }),
+    };
+    const usageRead = async() => {
+      events.push('usage');
+      return snapshot(50);
+    };
+    const { pruner } = makePruner({ recoveryBackupRetention: retention, usageRead, diskTrimmer });
+
+    await pruner.runScheduledPass();
+
+    expect(retention.run).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(['usage', 'trim', 'usage']);
+  });
+
+  // risk: stranded sparse blocks — a pressure pass trims even if this pass removed nothing.
+  it('trims on pressure with no container candidates before the final disk measurement', async() => {
+    const events: string[] = [];
+    const diskTrimmer: VmDataDiskTrimmerPort = {
+      trim: vi.fn(async(options) => {
+        events.push(`trim:${ String(options?.lowDisk) }`);
+        return { attempted: true, ran: true, durationMs: 5 };
+      }),
+    };
+    const usageRead = async() => {
+      events.push('usage');
+      return snapshot(95);
+    };
+    const { pruner } = makePruner({ usageRead, diskTrimmer });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.removed).toHaveLength(0);
+    expect(events).toEqual(['usage', 'trim:true', 'usage']);
+  });
+
+  // risk: disk accounting — a throttled trim still needs a final snapshot after pressure removals.
+  it('measures after a requested trim even when the trimmer is throttled', async() => {
+    const events: string[] = [];
+    const diskTrimmer: VmDataDiskTrimmerPort = {
+      trim: vi.fn(async() => {
+        events.push('trim');
+        return { attempted: false, ran: false, skippedReason: 'throttled' };
+      }),
+    };
+    const usageRead = async() => {
+      events.push('usage');
+      return snapshot(95);
+    };
+    const { pruner } = makePruner({
+      containers: [container({ id: 'pressure-reclaimed', finishedAtMs: NOW - 30 * HOUR })],
+      usageRead,
+      diskTrimmer,
+    });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.removed.map(item => item.id)).toEqual(['pressure-reclaimed']);
+    expect(events).toEqual(['usage', 'usage', 'trim', 'usage']);
+  });
+
+  // risk: host disk exhaustion — less than 15% macOS data-volume free space triggers trim without VM pressure.
+  it('trims a healthy-VM pass when macOS data-volume free space is below 15%', async() => {
+    const events: string[] = [];
+    const macPressure = { vmData: usage(50), dockerRoot: usage(50), macData: usage(86) };
+    const diskTrimmer: VmDataDiskTrimmerPort = {
+      trim: vi.fn(async(options) => {
+        events.push(`trim:${ String(options?.lowDisk) }`);
+        return { attempted: true, ran: true, durationMs: 5 };
+      }),
+    };
+    const usageRead = async() => {
+      events.push('usage');
+      return macPressure;
+    };
+    const { pruner } = makePruner({ usageRead, diskTrimmer });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.path).toBe('timer');
+    expect(events).toEqual(['usage', 'trim:true', 'usage']);
+  });
+
+  // risk: dependency reclaim — low-disk cache deletion must be followed by trim before the final usage snapshot.
+  it('trims after dependency reclaim in lifecycle low-disk mode', async() => {
+    const events: string[] = [];
+    const inventory = new InventoryHarness([container({ id: 'deps', finishedAtMs: NOW - 30 * 60 * 1_000, persistenceHash: null })]);
+    const settings: AgentContainerLifecycleSettings = {
+      enabled: true,
+      idleRetentionMs: RETENTION,
+      lowDiskTriggerFreeBytes: 100,
+      lowDiskTargetFreeBytes: 200,
+    };
+    const logger = loggerHarness();
+    const remover = new AgentContainerRemover({
+      inventory,
+      gate: AgentWorkspaceRemovalGateRegistry.shared(),
+      logger,
+      gitSafety: { check: async() => ({ safe: true as const }) },
+    });
+    const lifecycle: AgentContainerLifecycleDependencies = {
+      settings,
+      policy: new AgentContainerLifecyclePolicy(settings),
+      remover,
+      reclaimer: {
+        reclaim: vi.fn(async() => {
+          events.push('reclaim');
+          return { bytesFreed: 123, removedPaths: ['node_modules'] };
+        }),
+      },
+    };
+    const diskTrimmer: VmDataDiskTrimmerPort = {
+      trim: vi.fn(async() => {
+        events.push('trim');
+        return { attempted: true, ran: true, durationMs: 5 };
+      }),
+    };
+    const usageRead = async() => {
+      events.push('usage');
+      return snapshot(95);
+    };
+    const { pruner } = makePruner({ inventory, usageRead, diskTrimmer, lifecycle });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.status).toBe('completed');
+    expect(events).toEqual(['usage', 'reclaim', 'usage', 'trim', 'usage']);
+  });
+
+  // risk: prune reliability — a trimmer failure cannot turn an otherwise successful prune pass into a failure.
+  it('continues and measures disk usage when the trimmer unexpectedly rejects', async() => {
+    const diskTrimmer: VmDataDiskTrimmerPort = { trim: vi.fn(async() => { throw new Error('fstrim failed'); }) };
+    const { pruner, logger } = makePruner({
+      readings: [snapshot(95), snapshot(95)],
+      diskTrimmer,
+    });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.status).toBe('completed');
+    expect(result.after.vmData).toMatchObject({ ok: true });
+    expect(diskTrimmer.trim).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('fstrim failed unexpectedly'));
+  });
+
+  // risk: side-effect safety — dry-run and healthy no-reclaim passes never issue a trim.
+  it('skips trimming on dry-run and on a healthy timer pass with nothing reclaimed', async() => {
+    const diskTrimmer: VmDataDiskTrimmerPort = { trim: vi.fn(async() => ({ attempted: true, ran: true })) };
+    const { pruner } = makePruner({ diskTrimmer });
+
+    await pruner.runManualPass({ dryRun: true });
+    await pruner.runScheduledPass();
+
+    expect(diskTrimmer.trim).not.toHaveBeenCalled();
   });
 
   // risk: resource exhaustion — NaN, negative, over-100%, or failed probes must never authorize pressure deletion.

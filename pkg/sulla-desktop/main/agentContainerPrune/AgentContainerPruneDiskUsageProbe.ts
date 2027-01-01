@@ -21,7 +21,7 @@ export interface VmDiskUsageProbePort {
 }
 
 export interface GuestRuntimeCommandPort {
-  run(args: string[]): Promise<string>;
+  run(args: string[], timeoutMs?: number): Promise<string>;
 }
 
 export interface MacDataVolumeDiskUsageProbePort {

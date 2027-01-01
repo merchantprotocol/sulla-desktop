@@ -14,9 +14,9 @@ export interface AgentWorkspaceRemovalGatePort {
   isHeld(persistenceHash: string): boolean;
 }
 
-export type ContainerStopReason = 'park' | 'close' | 'idle' | 'stop';
+export type ContainerStopReason = 'park' | 'close' | 'idle' | 'stop' | 'abort';
 
-/** Optional hook the launcher calls just before it records git state and stops a container (deps reclaim implements it). */
+/** Optional bounded hook the launcher calls just before it records git state and stops a container. */
 export interface ContainerBeforeStopHook {
   beforeStop(ctx: { containerName: string; persistenceHash: string; reason: ContainerStopReason }): Promise<void>;
 }

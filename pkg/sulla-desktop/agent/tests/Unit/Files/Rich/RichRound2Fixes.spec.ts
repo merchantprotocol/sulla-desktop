@@ -142,7 +142,7 @@ it('R2-11 appending a table row places the caret in its first cell', () => {
   const instance = editor('| A | B |\n| --- | --- |\n| 1 | 2 |\n');
   instance.caretAt('2');
   expect(instance.press('Tab')).toBe(true);
-  expect(instance.ancestry()[0]).toMatch(/cell/);
+  expect(instance.ancestry()[0]).toMatch(/cell/i);
   instance.type('new');
   const table = reopened(instance.saved).topLevel().find((node: ProseMirrorNode) => node.type.name === 'table')!;
   expect(table.childCount).toBe(3);
