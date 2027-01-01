@@ -172,6 +172,22 @@
       <span class="spreadsheet-tool-separator" />
       <button type="button" aria-label="Bold" title="Bold" @click="applyStyle({ bold:true })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3h6a4 4 0 0 1 0 8H5zM5 11h7a4 4 0 0 1 0 8H5z" /></svg></button>
       <button type="button" aria-label="Italic" title="Italic" @click="applyStyle({ italic:true })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15 3H8M12 17H5M13 3 7 17" /></svg></button>
+      <label class="spreadsheet-database-color-control" title="Text colour">
+        <span class="spreadsheet-database-color-glyph" aria-hidden="true">A</span>
+        <span class="spreadsheet-database-color-swatch" :style="{ '--spreadsheet-tool-color':fontColor }" aria-hidden="true" />
+        <input v-model="fontColor" class="spreadsheet-database-color-input" type="color" aria-label="Text colour" @change="applyStyle({ fontColor })">
+      </label>
+      <label class="spreadsheet-database-color-control" title="Fill colour">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 10 6-6 6 6-6 6-6-6Z" /><path d="M3 16h14M13.5 12.5c0 1 1.5 2.1 1.5 3a1.5 1.5 0 0 1-3 0c0-.9 1.5-2 1.5-3Z" /></svg>
+        <span class="spreadsheet-database-color-swatch" :style="{ '--spreadsheet-tool-color':fillColor }" aria-hidden="true" />
+        <input v-model="fillColor" class="spreadsheet-database-color-input" type="color" aria-label="Fill colour" @change="applyStyle({ fillColor })">
+      </label>
+      <span class="spreadsheet-tool-separator" />
+      <button type="button" aria-label="Align left" title="Align left" @click="applyStyle({ horizontalAlign:'left' })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14M3 8h9M3 12h14M3 16h9" /></svg></button>
+      <button type="button" aria-label="Align centre" title="Align centre" @click="applyStyle({ horizontalAlign:'center' })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14M5 8h10M3 12h14M5 16h10M10 2v16" /></svg></button>
+      <button type="button" aria-label="Align right" title="Align right" @click="applyStyle({ horizontalAlign:'right' })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14M8 8h9M3 12h14M8 16h9" /></svg></button>
+      <button type="button" aria-label="Wrap text" title="Wrap text" @click="applyStyle({ wrap:true })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h12a3 3 0 0 1 0 6H8" /><path d="m10 8-3 3 3 3M3 15h7" /></svg></button>
+      <span class="spreadsheet-tool-separator" />
       <button type="button" aria-label="Freeze" title="Freeze top row" @click="controller.applyFreeze(1, 0)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M6 3v14M4 4l12 12" /></svg><span class="spreadsheet-tool-label">Freeze</span><span aria-hidden="true">⌄</span></button>
       <button type="button" aria-label="Sort" title="Sort selected typed column" @click="sortDatabaseSelection"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 4v12M2.5 13 5 16l2.5-3M15 16V4m-2.5 3L15 4l2.5 3" /></svg><span class="spreadsheet-tool-label">Sort</span></button>
       <button type="button" aria-label="Filter" title="Filter" @click="toggleFilter"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14l-5.5 6v5l-3 1v-6z" /></svg><span class="spreadsheet-tool-label">Filter</span></button>
@@ -545,7 +561,8 @@ function sheetRowCount(sheetId:string):number {
 }
 
 function captureDatabaseSelection(selection:SpreadsheetDatabaseSelection):void {
-  controller.setDatabaseSelection(selection);
+  const selectionWithLinkedLabel = selectionPresenter.presentAddress(controller.sheetDatabase, state.value.activeSheetId, selection.address) ?? selection;
+  controller.setDatabaseSelection(selectionWithLinkedLabel);
 }
 
 function toggleDock(dock:'sites' | 'info'):void {
@@ -1612,6 +1629,13 @@ function onGridWheel(event:WheelEvent):void {
 .spreadsheet-database-format-toolbar>button,.spreadsheet-functions-anchor>button{display:inline-flex;min-width:28px;height:27px;flex:none;align-items:center;justify-content:center;gap:5px;border:1px solid transparent;border-radius:5px;padding:3px 6px;color:var(--text-primary);background:transparent;font-size:11px;cursor:pointer}
 .spreadsheet-database-format-toolbar>button:hover,.spreadsheet-functions-anchor>button:hover,.spreadsheet-database-format-toolbar>button[aria-pressed="true"]{border-color:var(--border-default);background:var(--bg-surface-hover)}
 .spreadsheet-database-format-toolbar>button:disabled{cursor:not-allowed;opacity:.5}
+.spreadsheet-database-color-control{position:relative;display:inline-flex;min-width:28px;height:27px;flex:none;align-items:center;justify-content:center;gap:4px;box-sizing:border-box;border:1px solid transparent;border-radius:5px;padding:3px 6px;color:var(--text-primary);cursor:pointer}
+.spreadsheet-database-color-control:hover{border-color:var(--border-default);background:var(--bg-surface-hover)}
+.spreadsheet-database-color-control:focus-within{outline:2px solid var(--accent-primary);outline-offset:1px}
+.spreadsheet-database-color-control svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.45;stroke-linecap:round;stroke-linejoin:round}
+.spreadsheet-database-color-glyph{font-size:15px;font-weight:600;line-height:1}
+.spreadsheet-database-color-swatch{position:absolute;right:7px;bottom:3px;left:7px;height:2px;background:var(--spreadsheet-tool-color)}
+.spreadsheet-database-color-input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
 .spreadsheet-database-format-toolbar svg,.spreadsheet-functions-anchor svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.45;stroke-linecap:round;stroke-linejoin:round}
 .spreadsheet-tool-label{font-size:11px}
 .spreadsheet-tool-separator{width:1px;height:18px;flex:none;margin:0 4px;background:var(--border-default)}
