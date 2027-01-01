@@ -301,6 +301,15 @@ export class WorkbookSheetDatabase implements SheetDatabase {
 
       return planned.ok ? { ok: true, activity: [] } : { ok: false, reason: planned.reason };
     }
+    if (operation.op === 'add-comment') {
+      const table = this.table(operation.sheetId);
+      const comment = operation.text.trim();
+
+      if (!table || !this.rowIndex(table).has(operation.rowId)) return { ok: false, reason: 'The target row no longer exists' };
+      if (!comment) return { ok: false, reason: 'A comment cannot be empty' };
+      if (comment.length > 500) return { ok: false, reason: 'Comments are limited to 500 characters' };
+      return { ok: true, activity: [] };
+    }
     if (operation.op === 'delete-row') {
       const table = this.table(operation.sheetId);
 
@@ -325,6 +334,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     if (operation.op === 'delete-column') return this.deleteColumn(operation.sheetId, operation.columnId, actor);
     if (operation.op === 'add-row') return this.addRow(operation.sheetId, operation.values, operation.requestId, actor);
     if (operation.op === 'update-row') return this.updateRow(operation.sheetId, operation.rowId, operation.values, actor);
+    if (operation.op === 'add-comment') return this.addComment(operation.sheetId, operation.rowId, operation.text, actor);
     if (operation.op === 'delete-row') return this.deleteRow(operation.sheetId, operation.rowId, actor);
     if (operation.op === 'set-links') return this.setLinks(operation.sheetId, operation.columnId, operation.rowId, operation.toRowIds, actor);
     if (operation.op === 'save-view') return this.saveView(operation.view, actor);
@@ -695,6 +705,14 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const activities = [...directActivities, ...linkActivities];
 
     return { result: { ok: true, rowId, activity: activities }, changed: edits.length > 0 || activities.length > 0 };
+  }
+
+  private addComment(sheetId: string, rowId: string, text: string, actor: SheetDbActor): OperationRun {
+    const comment = text.trim();
+    const entry = this.activityFactory.create(actor, sheetId, rowId, 'comment', { after: comment });
+
+    this.transactionActivity.push(entry);
+    return { result: { ok: true, rowId, activity: [entry] }, changed: false };
   }
 
   private deleteRow(sheetId: string, rowId: string, actor: SheetDbActor): OperationRun {
