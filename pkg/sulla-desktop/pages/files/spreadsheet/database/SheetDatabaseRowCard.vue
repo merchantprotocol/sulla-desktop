@@ -30,7 +30,7 @@
         <div class="database-row-fields">
           <template v-for="column in fields" :key="column.id">
             <div class="database-row-field">
-              <span class="database-row-field-label"><span>{{ typeIcon(column.type) }}</span>{{ column.name }}</span>
+              <span class="database-row-field-label"><span><SheetDatabaseTypeIcon :type="column.type" :size="13" /></span>{{ column.name }}</span>
               <div class="database-row-field-value">
                 <SheetDatabaseCellEditor
                   v-if="editingColumnId === column.id"
@@ -53,7 +53,7 @@
               </div>
             </div>
             <div v-for="lookup in lookupFieldsFor(column.id)" :key="lookup.id" class="database-row-field database-row-lookup-field">
-              <span class="database-row-field-label"><span>{{ typeIcon(lookup.column.type) }}</span>{{ lookup.column.name }}</span>
+              <span class="database-row-field-label"><span><SheetDatabaseTypeIcon :type="lookup.column.type" :size="13" /></span>{{ lookup.column.name }}</span>
               <div class="database-row-field-value">
                 <SheetDatabaseCellView :column="lookup.column" :value="lookup.value" />
                 <small>From {{ lookup.sourceSheetName }}</small>
@@ -62,7 +62,7 @@
           </template>
 
           <section v-if="filesColumn" class="database-row-attachments">
-            <h3><span>⌁</span>{{ filesHeading }} <small>{{ attachmentCount }}</small></h3>
+            <h3><span><SheetDatabaseTypeIcon type="files" :size="15" /></span>{{ filesHeading }} <small>{{ attachmentCount }}</small></h3>
             <div v-if="filesLoading && attachments.length === 0" class="database-attachments-loading">Loading files…</div>
             <div class="database-attachment-grid">
               <button v-for="attachment in attachments" :key="attachment.id" type="button" class="database-attachment" :title="attachment.path" @click="openAttachment(attachment)">
@@ -148,6 +148,7 @@ import { computed, ref, watch } from 'vue';
 
 import SheetDatabaseCellEditor from './SheetDatabaseCellEditor.vue';
 import SheetDatabaseCellView from './SheetDatabaseCellView.vue';
+import SheetDatabaseTypeIcon from './SheetDatabaseTypeIcon.vue';
 import { SheetDatabaseActivityPresenter } from './SheetDatabaseActivityPresenter';
 import { SheetDatabaseCellPresenter } from './SheetDatabaseCellPresenter';
 import { SheetDatabaseUiController } from './SheetDatabaseUiController';
@@ -155,7 +156,7 @@ import { SheetDatabaseRowCardCommentController } from './rowcard/SheetDatabaseRo
 import { SheetDatabaseRowCardFilesProvider, type SheetDatabaseRowCardAttachment } from './rowcard/SheetDatabaseRowCardFilesProvider';
 import { SheetDatabaseRowCardLinkController } from './rowcard/SheetDatabaseRowCardLinkController';
 import { SheetDatabaseRowCardPresenter, type SheetDatabaseRowCardLinkGroup } from './rowcard/SheetDatabaseRowCardPresenter';
-import type { DesktopFilesDataSource } from '../../DesktopFilesDataSource';
+import type { FilesDataSource } from '../../types';
 import { SheetViewColumnPolicy } from '../views/SheetViewColumnPolicy';
 
 import type {
@@ -176,7 +177,7 @@ const props = defineProps<{
   actor:SheetDbActor;
   revision:number;
   applyOperations:(operations:readonly SheetDbOperation[]) => boolean;
-  filesDataSource?:DesktopFilesDataSource;
+  filesDataSource?:FilesDataSource;
   collectionId?:string;
   workbookPath?:string;
 }>();
@@ -240,7 +241,7 @@ watch(() => [props.sheetId, props.rowId] as const, () => {
   openLinkGroupId.value = '';
   commentDraft.value = '';
 });
-watch(() => `${activeSheetId.value}:${activeRowId.value}:${filesPaths.value.join('\u0000')}`, () => { void loadAttachments(); }, { immediate:true });
+watch(() => `${activeSheetId.value}:${activeRowId.value}:${props.collectionId ?? ''}:${props.workbookPath ?? ''}:${Boolean(props.filesDataSource)}:${filesPaths.value.join('\u0000')}`, () => { void loadAttachments(); }, { immediate:true });
 watch(() => props.revision, () => {
   if (!props.database.getRow(activeSheetId.value, activeRowId.value)) emit('close');
 });
@@ -324,7 +325,7 @@ async function loadAttachments():Promise<void> {
   }
   filesLoading.value = true;
   try {
-    const nextAttachments = await provider.list(paths, props.collectionId ?? '');
+    const nextAttachments = await provider.list(paths, props.collectionId ?? '', props.workbookPath ?? '');
 
     if (generation === attachmentLoadGeneration.value && sheetId === activeSheetId.value && rowId === activeRowId.value) {
       attachments.value = nextAttachments;
@@ -402,10 +403,6 @@ function sendComment():void {
 
 function sheetName(sheetId:string):string {
   return props.sheets.find(sheet => sheet.id === sheetId)?.name ?? 'Linked sheet';
-}
-
-function typeIcon(type:SheetDbColumn['type']):string {
-  return ({ text:'T', number:'#', currency:'$', status:'◉', person:'♙', date:'▣', link:'↗', rollup:'Σ', files:'⌁', checkbox:'☑', url:'◎', contact:'☎' })[type];
 }
 
 function activityTime(at:string):string {

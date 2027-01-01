@@ -30,7 +30,7 @@
       <p v-if="visibleFields.length === 0" class="sheet-form-empty" role="status">Add visible columns to this table to create a form.</p>
       <form v-else class="sheet-form-questions" aria-label="Form response" @submit.prevent="submit">
         <div v-for="column in visibleFields" :key="column.id" class="sheet-form-question">
-          <span class="sheet-form-question-icon" :class="`type-${column.type}`" aria-hidden="true">{{ fieldIcon(column) }}</span>
+          <span class="sheet-form-question-icon" :class="`type-${column.type}`" aria-hidden="true"><SheetDatabaseTypeIcon :type="column.type" :size="14" /></span>
           <div class="sheet-form-question-copy">
             <label :for="`sheet-form-${column.id}`">{{ column.name }}<span v-if="column.primary" aria-label="required"> *</span></label>
             <small>{{ formController.fieldControlLabel(column) }}</small>
@@ -112,6 +112,7 @@ import type { SheetDbColumn, SheetDbRow } from '@pkg/shared/spreadsheet/database
 import type { SheetViewComponentProps } from '../SheetViewRegistry';
 import type { SheetFormDraftValue } from '../SheetFormController';
 
+import SheetDatabaseTypeIcon from '../../database/SheetDatabaseTypeIcon.vue';
 import { SheetDatabaseCellPresenter } from '../../database/SheetDatabaseCellPresenter';
 import { SheetFormController } from '../SheetFormController';
 import { SheetViewColumnPolicy } from '../SheetViewColumnPolicy';
@@ -231,18 +232,6 @@ async function copyFormLink():Promise<void> {
   catch {
     copyStatus.value = 'Could not copy the form link.';
   }
-}
-
-function fieldIcon(column:SheetDbColumn):string {
-  if (column.type === 'person') return '♙';
-  if (column.type === 'files') return '⌁';
-  if (column.type === 'date') return '◷';
-  if (column.type === 'status') return '●';
-  if (column.type === 'link') return '↗';
-  if (column.type === 'checkbox') return '□';
-  if (column.type === 'currency' || column.type === 'number') return '#';
-  if (column.type === 'url') return '◎';
-  return 'T';
 }
 
 function saveFieldIds(nextIds:readonly string[]):void {
