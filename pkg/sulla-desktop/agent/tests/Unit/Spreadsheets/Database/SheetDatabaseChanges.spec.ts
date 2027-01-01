@@ -104,6 +104,25 @@ describe.skipIf(!core.built)('Sheet database activity feed (C6)', () => {
   });
 });
 
+describe.skipIf(!core.built)('Sheet database row comments (C9)', () => {
+  // Story: Jonathon can comment on a row and the comment remains in its activity feed after reopening the workbook.
+  // Asked: 2026-12-30 · Source: Feature Brief C (C9 / row card activity composer)
+  // Catches: a comment that only updates the row-card screen, is not versioned, or disappears after reopening.
+  it('persists a row comment as activity through save and reopen', () => {
+    const { workbook, job } = oneJob();
+    const result = workbook.applyOk([
+      { op: 'add-comment', sheetId: workbook.sheetId('Jobs'), rowId: job, text: 'Customer confirmed Tuesday access.' },
+    ], PERSON);
+
+    expect(result[0]).toMatchObject({ ok: true, activity: [expect.objectContaining({ action: 'comment', rowId: job, actor: PERSON })] });
+    expect(workbook.db.activity(workbook.sheetId('Jobs'), job).some(entry => entry.action === 'comment' && entry.after === 'Customer confirmed Tuesday access.')).toBe(true);
+
+    const reopened = workbook.reopen();
+    const comment = reopened.db.activity(reopened.sheetId('Jobs'), job).find(entry => entry.action === 'comment');
+    expect(comment).toMatchObject({ action: 'comment', rowId: job, actor: PERSON, after: 'Customer confirmed Tuesday access.' });
+  });
+});
+
 describe.skipIf(!core.built)('Sheet database add-row idempotency (C7)', () => {
   // Story: a quote form submitted twice adds exactly one row
   // Asked: 2026-12-30 · Source: Feature Brief C (C7) and break-it charter (a quote form submitted twice)
