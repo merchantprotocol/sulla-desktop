@@ -131,8 +131,8 @@
             <div v-if="group.rows.length === 0" class="database-related-empty">No linked {{ group.sheetName.toLowerCase() }} yet.</div>
           </section>
 
-          <footer v-if="isDocked && sheetName(activeSheetId).toLowerCase() === 'customers'" class="database-row-card-footer">
-            <button type="button" @click="openInSheet">▦ Open in Customers sheet</button>
+          <footer v-if="isDocked && activeSheetId !== sheetId" class="database-row-card-footer">
+            <button type="button" @click="openInSheet">▦ Open in {{ sheetName(activeSheetId) }} sheet</button>
           </footer>
         </div>
 
