@@ -58,12 +58,14 @@ export class SheetDatabaseRowCardPresenter {
   ) {}
 
   titleParts(row:SheetDbRow | null, columns:readonly SheetDbColumn[]):{ title:string; identifier:string } {
+    const identifierColumn = this.identifierColumn(columns);
     const primary = columns.find(column => column.primary) ?? columns[0];
-    const raw = primary && row ? this.cells.text(row.values[primary.id], primary) : '';
-    const match = raw.match(/^(\d{3,})\s+(.+)$/);
+    const titleColumn = primary?.id !== identifierColumn?.id ? primary
+      : columns.find(column => column.type === 'text' && column.id !== identifierColumn?.id);
+    const raw = titleColumn && row ? this.cells.text(row.values[titleColumn.id], titleColumn) : '';
+    const identifier = identifierColumn && row ? this.cells.text(row.values[identifierColumn.id], identifierColumn) : '';
 
-    return match ? { title:match[2] ?? raw, identifier:match[1] ?? '' }
-      : { title:raw || (row ? `Row ${row.rowIndex + 1}` : 'Row details'), identifier:'' };
+    return { title:raw || (row ? `Row ${row.rowIndex + 1}` : 'Row details'), identifier };
   }
 
   summaryColumns(columns:readonly SheetDbColumn[]):SheetDbColumn[] {
@@ -71,9 +73,10 @@ export class SheetDatabaseRowCardPresenter {
   }
 
   fieldColumns(columns:readonly SheetDbColumn[]):SheetDbColumn[] {
+    const identifierColumn = this.identifierColumn(columns);
     const longText = this.longTextColumn(columns);
     const visible = columns.filter(column => !column.primary && column.type !== 'files' && !this.isBacklinkColumn(column)
-      && column.id !== longText?.id);
+      && column.id !== identifierColumn?.id && column.id !== longText?.id);
     const priority:Record<SheetDbColumn['type'], number> = {
       status:10, person:20, link:30, date:40, currency:50, number:55, checkbox:60,
       text:70, contact:80, url:85, rollup:90, files:100,
@@ -168,7 +171,9 @@ export class SheetDatabaseRowCardPresenter {
   }
 
   longTextColumn(columns:readonly SheetDbColumn[]):SheetDbColumn | undefined {
-    return columns.find(column => column.type === 'text' && !column.primary);
+    const identifierColumn = this.identifierColumn(columns);
+
+    return columns.find(column => column.type === 'text' && !column.primary && column.id !== identifierColumn?.id);
   }
 
   longText(row:SheetDbRow | null, column:SheetDbColumn | undefined):string {
@@ -190,5 +195,9 @@ export class SheetDatabaseRowCardPresenter {
     return this.sheets.find(sheet => sheet.id === sheetId)?.name
       ?? this.database.schema().tables.find(table => table.sheetId === sheetId)?.sheetName
       ?? 'Linked sheet';
+  }
+
+  private identifierColumn(columns:readonly SheetDbColumn[]):SheetDbColumn | undefined {
+    return columns.find(column => /^(?:row\s*)?(?:id|number|key|#)$/i.test(column.name.trim()));
   }
 }

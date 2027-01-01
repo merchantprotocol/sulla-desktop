@@ -60,13 +60,14 @@ const emit = defineEmits<{
   'open-linked-row':[sheetId:string, rowId:string];
   move:[rowId:string, option:SheetDbStatusOption];
 }>();
-const primaryColumn = computed(() => props.columns.find(column => column.primary) ?? props.columns.find(column => column.type === 'text'));
-const idColumn = computed(() => props.columns.find(column => /^(job\s*)?(id|number|key|#)$/i.test(column.name.trim())));
-const titleValue = computed(() => textValue(primaryColumn.value ? props.row.values[primaryColumn.value.id] : undefined));
-const parsedPrimary = computed(() => titleValue.value.match(/^\s*([\dA-Za-z-]{3,})\s+(.+?)\s*$/));
-const rowIdentifier = computed(() => textValue(idColumn.value ? props.row.values[idColumn.value.id] : undefined) || parsedPrimary.value?.[1] || '');
-const title = computed(() => parsedPrimary.value?.[2] || titleValue.value || 'Untitled');
 const visibleColumns = computed(() => props.columns.filter(column => !props.hiddenColumnIds.includes(column.id)));
+const idColumn = computed(() => visibleColumns.value.find(column => /^(?:row\s*)?(?:id|number|key|#)$/i.test(column.name.trim())));
+const primaryColumn = computed(() => visibleColumns.value.find(column => column.primary) ?? visibleColumns.value.find(column => column.type === 'text'));
+const titleColumn = computed(() => primaryColumn.value?.id !== idColumn.value?.id ? primaryColumn.value
+  : visibleColumns.value.find(column => column.type === 'text' && column.id !== idColumn.value?.id));
+const titleValue = computed(() => textValue(titleColumn.value ? props.row.values[titleColumn.value.id] : undefined));
+const rowIdentifier = computed(() => textValue(idColumn.value ? props.row.values[idColumn.value.id] : undefined));
+const title = computed(() => titleValue.value || 'Untitled');
 const linkedColumn = computed(() => visibleColumns.value.find(column => column.type === 'link' && !column.options.linkBacklink));
 const linkedValue = computed(() => linkedColumn.value ? props.row.values[linkedColumn.value.id] : undefined);
 const linkedRowId = computed(() => {
