@@ -106,6 +106,7 @@ RUN install -d -m 0755 /mnt/sulla && ln -s /mnt/sulla/files /mnt/sulla-files
 COPY --chmod=0755 resources/darwin/bin/sulla /usr/local/libexec/sulla-remote
 COPY --chmod=0755 services/sulla-agent/secret-env.sh /usr/local/libexec/sulla-secret-env.sh
 COPY --chmod=0755 services/sulla-agent/yarn-cache-wrapper.sh /usr/local/libexec/sulla-yarn-cache-wrapper.sh
+COPY --chmod=0755 services/sulla-agent/yarn-cache-sweep.sh /usr/local/libexec/sulla-yarn-cache-sweep
 COPY --chmod=0755 services/sulla-agent/sulla-wrapper.sh /usr/local/bin/sulla
 COPY --chmod=0755 services/sulla-agent/entrypoint.sh /usr/local/bin/sulla-agent-entrypoint
 COPY --chown=sulla:sulla services/sulla-agent/supervisor.mjs /usr/local/libexec/sulla-agent-supervisor.mjs

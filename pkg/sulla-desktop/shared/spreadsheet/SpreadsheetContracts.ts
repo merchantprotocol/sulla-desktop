@@ -38,6 +38,8 @@ export interface SpreadsheetCell {
   formula?: string;
   /** OOXML shared-formula group index, retained when a follower has no formula text. */
   formulaSharedIndex?: string;
+  /** Formula package representation that the byte-preserving codec cannot rewrite safely. */
+  formulaRepresentation?: 'shared' | 'array' | 'data-table';
   /** True when the engine could not evaluate the formula; the formula is kept, never flattened. */
   unevaluated?: boolean;
   /** Index into the file's own style table; codecs append styles, never renumber. */
@@ -99,7 +101,7 @@ export interface SpreadsheetWorkbookView {
 /** Every edit the grid or an agent can ask for. Codecs apply them as one transaction on save. */
 export type SpreadsheetEdit =
   | { op: 'set-cell'; sheetId: string; address: CellAddress; input: string /* what the user typed; '=' starts a formula */ }
-  | { op: 'set-cell-result'; sheetId: string; address: CellAddress; value: CellValue /* engine-computed cache for a formula cell */ }
+  | { op: 'set-cell-result'; sheetId: string; address: CellAddress; value: CellValue /* engine-computed cache for a formula cell */; unevaluated?: boolean }
   | { op: 'insert-rows' | 'delete-rows'; sheetId: string; index: number; count: number }
   | { op: 'insert-cols' | 'delete-cols'; sheetId: string; index: number; count: number }
   | { op: 'sort-rows'; sheetId: string; range: CellRange; /** New order of the range's rows, as old row indexes. */ order: number[] }
@@ -175,6 +177,8 @@ export type SpreadsheetOpenResult =
 export interface SpreadsheetDocument extends SpreadsheetWorkbookView {
   /** Number of accepted edits in the replayable log, used to track rollback savepoints. */
   readonly editCount:number;
+  /** Accepted edits in replay order; consumers use this to keep history and recalculation aligned. */
+  readonly edits:readonly SpreadsheetEdit[];
   /** Validate an edit against the current state without applying it (UI greys out / agent gets reason). */
   check(edit: SpreadsheetEdit): SpreadsheetBlockedEdit | null;
   /** Widths of explicitly-sized columns, in grid layout pixels. */
@@ -183,6 +187,8 @@ export interface SpreadsheetDocument extends SpreadsheetWorkbookView {
   apply(edits: readonly SpreadsheetEdit[]): SpreadsheetBlockedEdit[];
   /** Produce file bytes. No edits applied => the original bytes, unchanged: true. */
   save(): SpreadsheetSaveResult;
+  /** Requests Excel/Numbers to recalculate formula caches when opening the saved OOXML file. */
+  requireFullCalculationOnLoad?(): void;
   /** Rebuild this document from its original bytes and the first editCount entries in its log. */
   revertTo?(editCount: number): void;
 }

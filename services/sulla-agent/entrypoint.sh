@@ -53,6 +53,11 @@ if [ -n "${SULLA_AGENT_PROMPT_B64:-}" ]; then
   unset SULLA_AGENT_PROMPT_B64
 fi
 
+# No Yarn call is alive at boot, so every per-call cache left by a stop or a
+# killed call is an orphan.
+sweep_bin=${SULLA_YARN_CACHE_SWEEP_BIN:-/usr/local/libexec/sulla-yarn-cache-sweep}
+[ ! -x "$sweep_bin" ] || "$sweep_bin" --all || true
+
 # In transport mode Desktop keeps the canonical graph/control plane and uses
 # this container as one persistent job-scoped process and filesystem runtime.
 # Provider CLIs are started with authenticated `docker exec` calls and the

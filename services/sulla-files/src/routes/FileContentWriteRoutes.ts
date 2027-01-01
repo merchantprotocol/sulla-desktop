@@ -89,6 +89,8 @@ export class FileContentWriteRoutes {
       if (expectedBytes !== undefined && (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0)) throw new HttpError(400, 'valid content-length is required');
       const expectedContentHash = request.header('x-sulla-content-hash')?.toLowerCase();
       if (expectedContentHash !== undefined && !/^[a-f0-9]{64}$/.test(expectedContentHash)) throw new HttpError(400, 'valid x-sulla-content-hash is required');
+      if (request.query.createOnly !== undefined && request.query.createOnly !== 'true' && request.query.createOnly !== 'false') throw new HttpError(400, 'createOnly must be true or false');
+      const createOnly = request.query.createOnly === 'true';
       const baseVersionId = typeof request.query.baseVersionId === 'string' ? request.query.baseVersionId : undefined;
       const requestedMessage = request.query.message;
       if (requestedMessage !== undefined && (typeof requestedMessage !== 'string' || !requestedMessage.trim() || requestedMessage.length > 200 || /[\u0000-\u001f\u007f]/u.test(requestedMessage))) {
@@ -106,6 +108,13 @@ export class FileContentWriteRoutes {
       // idle-in-transaction sessions after 60 s, and the lock would block every other writer).
       const before = await this.writes.fileAt(collectionId, path);
       await authorize(before);
+      if (createOnly) {
+        const occupied = await this.transactions.run('upload-create-only-preflight', async client => {
+          await lockStoredNamespace(client, collectionId);
+          return this.writes.pathOccupied(client, collectionId, path);
+        });
+        if (occupied) return response.status(409).json({ code:'FILE_ALREADY_EXISTS', error:'A file or folder already exists at this Files path.' });
+      }
       if (baseVersionId && (before?.current_version_id !== baseVersionId || before?.deleted_at)) return conflict(before);
       await beginUploadIntent(this.db, uploadId, collectionId);
       const streamed = await streamUploadChunks(this.config, this.store, { uploadId, collectionId, expectedBytes, body: request, intentDb: this.db });
@@ -115,10 +124,14 @@ export class FileContentWriteRoutes {
       await lockStoredNamespace(client, collectionId);
       const existing = await this.writes.lockFileAt(client, collectionId, path);
       if (existing?.id !== before?.id) await authorize(existing,client); else if (existing) await assertUnprotectedFile(client, existing);
+      if (createOnly && await this.writes.pathOccupied(client, collectionId, path)) return { alreadyExists:true as const };
       if (existing?.id !== before?.id || (existing && ((baseVersionId && existing.current_version_id !== baseVersionId) || existing.deleted_at))) { return {conflict:existing} }
       const file = await commitStreamedUpload(client, { uploadId, collectionId, path, mime: request.header('content-type') ?? 'application/octet-stream', expectedBytes, actor, body: request, intentDb: this.db, existingFile: existing ? { id: existing.id, current_version_id: baseVersionId ?? existing.current_version_id } : undefined, message: versionMessage }, streamed);
       await this.audit.record(request,'upload',file,{},client);
       return {file}; });
+      if ('alreadyExists' in outcome && outcome.alreadyExists) {
+        return response.status(409).json({ code:'FILE_ALREADY_EXISTS', error:'A file or folder already exists at this Files path.' });
+      }
       if(!outcome.file)return conflict(outcome.conflict); const file=outcome.file;
       await completeUploadIntent(this.db, uploadId).catch(()=>undefined); response.status(201).json(file);
     } catch (error) { next(error) } });
