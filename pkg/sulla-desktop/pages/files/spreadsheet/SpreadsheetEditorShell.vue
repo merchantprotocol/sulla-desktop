@@ -208,7 +208,7 @@
           :actor="controller.sheetDatabaseActor"
           :revision="state.databaseRevision"
           :apply-operations="controller.applyDatabaseOperations.bind(controller)"
-          @cell-edit="controller.recordDatabaseCellEdit.bind(controller)"
+          @cell-edit="edit => controller.recordDatabaseCellEdit(edit)"
         />
         <component
           :is="activeDatabaseViewComponent"

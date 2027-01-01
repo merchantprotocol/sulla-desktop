@@ -54,6 +54,7 @@ const selectedLinkIds = ref<string[]>([]);
 const singleLinkId = ref('');
 const agentAssignee = ref(false);
 let cancelled = false;
+let committedDraft = '';
 const value = computed(() => props.value);
 const statusId = computed(() => value.value?.type === 'status' ? value.value.optionId : '');
 const checked = computed(() => value.value?.type === 'checkbox' && value.value.checked);
@@ -67,6 +68,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutsidePoint
 
 watch(() => [props.value, props.column.id], () => {
   cancelled = false;
+  committedDraft = '';
   const current = props.value;
   textDraft.value = current?.type === 'invalid' ? String(current.raw ?? '')
     : current?.type === 'text' || current?.type === 'url' || current?.type === 'contact' || current?.type === 'person' ? current.text
@@ -85,6 +87,10 @@ function commitDraft():void {
   const nextValue = draftValue();
   if (!nextValue) return;
   if (sameValue(nextValue, props.value)) { cancel(); return; }
+  // change and focusout can both fire for one edit; save each draft once.
+  const fingerprint = draftFingerprint();
+  if (fingerprint === committedDraft) return;
+  committedDraft = fingerprint;
   emit('commit', nextValue);
 }
 
