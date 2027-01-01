@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { SpreadsheetDocument, SpreadsheetEdit } from '../SpreadsheetContracts';
+import type { CellValue, SpreadsheetDocument, SpreadsheetEdit } from '../SpreadsheetContracts';
 import {
-  SHEET_DB_ACTIVITY_SHEET, SHEET_DB_JSON_CHUNK, SHEET_DB_SCHEMA_SHEET, SHEET_DB_SCHEMA_VERSION,
-  type SheetDbActor, type SheetDbActivityEntry, type SheetDbSchema,
+  SHEET_DB_ACTIVITY_SHEET, SHEET_DB_JSON_CHUNK, SHEET_DB_ROW_ID_HEADER, SHEET_DB_SCHEMA_SHEET, SHEET_DB_SCHEMA_VERSION,
+  type SheetDbActor, type SheetDbActivityEntry, type SheetDbSchema, type SheetDbTable,
 } from './SheetDatabaseContracts';
 
 const ACTIVITY_HEADERS = ['at', 'actorKind', 'actorId', 'actorName', 'sheetId', 'rowId', 'action', 'columnId', 'before', 'after', 'versionId', 'requestId'];
@@ -25,6 +25,8 @@ export class SheetDbIdFactory {
 
 /** Reads and writes the versioned JSON schema in `_sulla_db`. */
 export class SheetDbSchemaStore {
+  private readonly sheetIdRemappingsValue = new Map<string, string>();
+
   constructor(private readonly document: SpreadsheetDocument) {}
 
   read(): SheetDbSchema {
@@ -50,7 +52,11 @@ export class SheetDbSchemaStore {
     if (parsed.version !== SHEET_DB_SCHEMA_VERSION) throw new Error(`Unsupported Sulla sheet database schema version ${ parsed.version }`);
     parsed.recentRequests ??= [];
 
-    return parsed;
+    return this.rebindSheetIdentities(parsed);
+  }
+
+  sheetIdRemappings(): ReadonlyMap<string, string> {
+    return new Map(this.sheetIdRemappingsValue);
   }
 
   planWrite(schema: SheetDbSchema): SpreadsheetEdit[] {
@@ -120,6 +126,69 @@ export class SheetDbSchemaStore {
     return { version: SHEET_DB_SCHEMA_VERSION, tables: [], links: [], views: [], pages: [], recentRequests: [] };
   }
 
+  private rebindSheetIdentities(schema: SheetDbSchema): SheetDbSchema {
+    this.sheetIdRemappingsValue.clear();
+    const claimedSheetIds = new Set<string>();
+    for (const table of schema.tables) {
+      const byName = table.sheetName
+        ? this.document.sheets.find(sheet => sheet.name === table.sheetName && !claimedSheetIds.has(sheet.id))
+        : undefined;
+      const byId = this.document.sheets.find(sheet => sheet.id === table.sheetId && !claimedSheetIds.has(sheet.id));
+      const bySignature = this.findMatchingTableSheet(table, claimedSheetIds);
+      const sheet = byName ?? (byId && this.matchesTableHeaders(table, byId.id) ? byId : undefined) ?? bySignature
+        // Old schemas have no sheet name. Preserve their pre-existing ID behavior when no safe signature match exists.
+        ?? (!table.sheetName ? byId : undefined);
+
+      if (!sheet) continue;
+      claimedSheetIds.add(sheet.id);
+      if (table.sheetId !== sheet.id) this.sheetIdRemappingsValue.set(table.sheetId, sheet.id);
+      table.sheetId = sheet.id;
+      table.sheetName = sheet.name;
+    }
+
+    const resolveSheetId = (sheetId: string): string => this.sheetIdRemappingsValue.get(sheetId) ?? sheetId;
+
+    for (const table of schema.tables) {
+      for (const column of table.columns) {
+        const target = column.options.linkTargetSheetId;
+
+        if (target) column.options.linkTargetSheetId = resolveSheetId(target);
+      }
+    }
+    for (const view of schema.views) view.sheetId = resolveSheetId(view.sheetId);
+    for (const page of schema.pages) page.sheetId = resolveSheetId(page.sheetId);
+
+    return schema;
+  }
+
+  private findMatchingTableSheet(table: SheetDbTable, claimedSheetIds: ReadonlySet<string>): SpreadsheetDocument['sheets'][number] | undefined {
+    const matches = this.document.sheets.filter(sheet => !claimedSheetIds.has(sheet.id) && this.matchesTableHeaders(table, sheet.id));
+
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  private matchesTableHeaders(table: SheetDbTable, sheetId: string): boolean {
+    const sheet = this.document.sheets.find(item => item.id === sheetId);
+
+    if (!sheet) return false;
+    const headers = this.document.readRange(sheetId, {
+      start: { row: table.headerRow, col: 0 },
+      end: { row: table.headerRow, col: Math.max(0, sheet.colCount - 1) },
+    })[0] ?? [];
+    const headerNames = headers.map(cell => this.cellText(cell.value).trim());
+    const hasRowId = headerNames.includes(SHEET_DB_ROW_ID_HEADER);
+    const matchedColumns = table.columns.filter(column => headerNames.includes(column.name.trim())).length;
+
+    return hasRowId && matchedColumns > 0;
+  }
+
+  private cellText(value: CellValue): string {
+    if (value.kind === 'text') return value.text;
+    if (value.kind === 'number') return String(value.value);
+    if (value.kind === 'boolean') return String(value.value);
+    return '';
+  }
+
   private isSchema(value: unknown): value is SheetDbSchema {
     if (!this.isRecord(value)) return false;
     const schema = value as Partial<SheetDbSchema>;
@@ -134,7 +203,8 @@ export class SheetDbSchemaStore {
   }
 
   private isTable(value: unknown): boolean {
-    return this.isRecord(value) && typeof value.sheetId === 'string' && Number.isInteger(value.headerRow) && (value.headerRow as number) >= 0
+    return this.isRecord(value) && typeof value.sheetId === 'string' && (value.sheetName === undefined || typeof value.sheetName === 'string')
+      && Number.isInteger(value.headerRow) && (value.headerRow as number) >= 0
       && Array.isArray(value.columns) && value.columns.every(column => this.isColumn(column));
   }
 
@@ -197,7 +267,7 @@ export class SheetDbActivityStore {
 
   constructor(private readonly document: SpreadsheetDocument) {}
 
-  read(): SheetDbActivityEntry[] {
+  read(sheetIdRemappings: ReadonlyMap<string, string> = new Map()): SheetDbActivityEntry[] {
     const sheet = this.document.sheets.find(item => item.name === SHEET_DB_ACTIVITY_SHEET);
 
     if (!sheet) return [];
@@ -211,7 +281,7 @@ export class SheetDbActivityStore {
 
       if (!['add-row', 'update', 'delete-row', 'link', 'unlink', 'schema'].includes(action)) continue;
       output.push({
-        at: fields[0], actor: { kind: actorKind, id: fields[2], name: fields[3] }, sheetId: fields[4], rowId: fields[5], action,
+        at: fields[0], actor: { kind: actorKind, id: fields[2], name: fields[3] }, sheetId: sheetIdRemappings.get(fields[4]) ?? fields[4], rowId: fields[5], action,
         ...(fields[7] ? { columnId: fields[7] } : {}), ...(fields[8] ? { before: fields[8] } : {}),
         ...(fields[9] ? { after: fields[9] } : {}), ...(fields[10] ? { versionId: fields[10] } : {}),
         ...(fields[11] ? { requestId: fields[11] } : {}),

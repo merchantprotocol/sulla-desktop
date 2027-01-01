@@ -52,7 +52,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     this.schemaStore = new SheetDbSchemaStore(document);
     this.activityStore = new SheetDbActivityStore(document);
     this.schemaValue = this.schemaStore.read();
-    this.activityValue = this.activityStore.read();
+    this.activityValue = this.activityStore.read(this.schemaStore.sheetIdRemappings());
     this.reconcileColumnMappings();
     this.loadLinkCompanionCache();
   }
@@ -356,7 +356,7 @@ export class WorkbookSheetDatabase implements SheetDatabase {
     const rowIdCol = Math.max(sheet.colCount, lastHeader + 1);
     edits.push(this.textEdit(sheetId, { row: headerRow, col: rowIdCol }, SHEET_DB_ROW_ID_HEADER));
     edits.push({ op: 'set-col-hidden', sheetId, col: rowIdCol, hidden: true });
-    const table: SheetDbTable = { sheetId, headerRow, columns };
+    const table: SheetDbTable = { sheetId, sheetName: sheet.name, headerRow, columns };
     const seen = new Set<string>();
 
     for (let row = headerRow + 1; row < sheet.rowCount; row++) {

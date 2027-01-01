@@ -80,6 +80,8 @@ export interface SheetDbColumn {
 export interface SheetDbTable {
   /** Workbook sheetId (SheetSummary.id). */
   sheetId: string;
+  /** Sheet name retained in database metadata so other spreadsheet apps may renumber sheetIds. */
+  sheetName?: string;
   /** Row of headers, zero-based (normally 0). Data starts on the next row. */
   headerRow: number;
   columns: SheetDbColumn[];
