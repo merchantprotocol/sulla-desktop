@@ -25,7 +25,7 @@ describe('RichBlockMenu', () => {
   // risk: data integrity — choosing a slash command must not replace typed text with an unselected block.
   it('filters slash-menu options, moves selection with arrows, and inserts only the selected block', async() => {
     const wrapper = mount(RichBlockMenu, { props: { open: true } });
-    const input = wrapper.get('input[aria-label="Filter blocks"]');
+    const input = wrapper.get('input[aria-label="Insert block"]');
 
     await input.setValue('heading');
     expect(wrapper.findAll('[role="option"]').map(option => option.text())).toHaveLength(3);
@@ -36,12 +36,25 @@ describe('RichBlockMenu', () => {
     wrapper.unmount();
   });
 
+  // risk: data integrity — "/ta" must offer Table, not Divider (whose keyword "separator" merely contains "ta"),
+  // so Enter never inserts an unrelated block.
+  it('matches slash-menu words by prefix so "/ta" lists Table and never Divider', async() => {
+    const wrapper = mount(RichBlockMenu, { props: { open: true } });
+
+    await wrapper.get('input[aria-label="Insert block"]').setValue('ta');
+    const options = wrapper.findAll('[role="option"]').map(option => option.text());
+
+    expect(options.some(text => text.includes('Table'))).toBe(true);
+    expect(options.some(text => text.includes('Divider'))).toBe(false);
+    wrapper.unmount();
+  });
+
   // risk: data integrity — Escape closes the menu without dispatching an editor command.
   it('dismisses on Escape without inserting or changing source text', async() => {
     const source = 'Keep this text';
     const wrapper = mount(RichBlockMenu, { props: { open: true } });
 
-    await wrapper.get('input[aria-label="Filter blocks"]').trigger('keydown', { key: 'Escape' });
+    await wrapper.get('input[aria-label="Insert block"]').trigger('keydown', { key: 'Escape' });
 
     expect(wrapper.emitted('close')).toHaveLength(1);
     expect(wrapper.emitted('insert')).toBeUndefined();
