@@ -21,6 +21,7 @@ export interface CloudSignInCompletionPorts {
   vaultReady(): boolean;
   /** The vault container's own status; throws while it is not running. */
   containerVaultStatus(): Promise<{ unlocked: boolean; setupRequired?: boolean }>;
+  onExistingCloudVaultAdopted(disposition: 'trusted', context: { vaultUnlocked: boolean }): Promise<void>;
   trace(area: 'vault' | 'account', message: string, details?: Record<string, unknown>): void;
   logger: { log(message: string): void; warn(message: string, detail?: unknown): void; error(message: string, detail?: unknown): void };
   sleep(ms: number): Promise<void>;
@@ -179,7 +180,21 @@ export class CloudSignInCompletion {
       return false;
     }
     if (disposition === 'recovery') this.ports.trace('vault', 'the existing Cloud vault needs recovery');
-    else if (disposition === 'trusted') this.ports.trace('vault', 'this computer is trusted; waiting for the existing Cloud vault to sync');
+    else if (disposition === 'trusted') {
+      this.ports.trace('vault', 'this computer is trusted; waiting for the existing Cloud vault to sync');
+      const notify = (vaultUnlocked: boolean) => this.ports.onExistingCloudVaultAdopted('trusted', { vaultUnlocked }).catch(error => {
+        this.ports.logger.warn('[SullaCloudAuth] Trusted Cloud vault adoption check failed:', error);
+      });
+      try {
+        void this.ports.containerVaultStatus().then(status => notify(status.unlocked)).catch(error => {
+          this.ports.logger.warn('[SullaCloudAuth] Trusted Cloud vault status is unavailable; deferring adoption check:', error);
+          return notify(false);
+        });
+      } catch (error) {
+        this.ports.logger.warn('[SullaCloudAuth] Trusted Cloud vault adoption check could not start:', error);
+        void notify(false);
+      }
+    }
     return true;
   }
 }

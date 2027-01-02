@@ -34,6 +34,7 @@ export interface CloudFirstRunVaultCreationPorts {
     complete(masterKey: Uint8Array, cloudUserId: string): Promise<VaultCreationDisposition>;
   }>;
   publishUnlocked(): Promise<void>;
+  onExistingCloudVaultReady?(disposition: 'adopted' | 'trusted'): Promise<void>;
   trace(message: string, detail?: Record<string, unknown>): void;
   logger: { log(message: string): void; error(message: string): void };
   createRunner(dependencies: FirstRunVaultCreationDependencies): VaultCreationRunner;
@@ -71,6 +72,7 @@ export class CloudFirstRunVaultCreationHook {
       },
       publishUnlocked: () => this.ports.publishUnlocked(),
       zeroKey:         () => this.wrap.clear(),
+      onExistingCloudVaultReady: disposition => this.ports.onExistingCloudVaultReady?.(disposition) ?? Promise.resolve(),
       trace:           (message, detail) => this.ports.trace(message, detail),
       logError:        message => this.ports.logger.error(message),
     });
