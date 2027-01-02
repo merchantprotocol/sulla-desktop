@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { CellValue } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
+import type { CellValue, SpreadsheetCellStyle } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SheetDatabase, SheetDbCellValue, SheetDbColumn, SheetDbRow } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
 /** Formats a typed database cell for compact grid and row-card display. */
@@ -94,7 +94,7 @@ export class SheetDatabaseCellPresenter {
     }
   }
 
-  text(value:SheetDbCellValue | undefined, column:SheetDbColumn, database?:SheetDatabase):string {
+  text(value:SheetDbCellValue | undefined, column:SheetDbColumn, database?:SheetDatabase, style?:SpreadsheetCellStyle):string {
     if (!value || value.type === 'empty') return '';
     if (value.type === 'invalid') return this.rawText(value.raw);
     if (value.type === 'status') return value.label;
@@ -103,10 +103,20 @@ export class SheetDatabaseCellPresenter {
     if (value.type === 'link') return value.labels.join(', ');
     if (value.type === 'files') return value.paths.join(', ');
     if (value.type === 'rollup') return this.rollup(value.value, column, database);
-    if (value.type === 'number' || value.type === 'currency') return this.numeric(value.type, value.value, column);
+    if (value.type === 'number' || value.type === 'currency') return this.numeric(value.type, value.value, column, style?.numberFormat);
     if (!('text' in value)) return '';
     if (value.type === 'person') return value.text.replace(/^agent:/i, '');
     return value.text;
+  }
+
+  cellStyle(style?:SpreadsheetCellStyle):Record<string, string> {
+    if (!style) return {};
+    return {
+      ...(style.bold ? { fontWeight:'700' } : {}),
+      ...(style.italic ? { fontStyle:'italic' } : {}),
+      ...(style.horizontalAlign ? { textAlign:style.horizontalAlign } : {}),
+      ...(style.wrap ? { whiteSpace:'normal', overflowWrap:'anywhere' } : { whiteSpace:'nowrap' }),
+    };
   }
 
   displayColumn(database:SheetDatabase, column:SheetDbColumn):SheetDbColumn {
@@ -118,7 +128,15 @@ export class SheetDatabaseCellPresenter {
     };
   }
 
-  private numeric(type:'number' | 'currency', value:number, column:SheetDbColumn):string {
+  private numeric(type:'number' | 'currency', value:number, column:SheetDbColumn, numberFormat?:string):string {
+    const format = numberFormat?.toLocaleLowerCase('en-US') ?? '';
+    if (format.includes('%')) {
+      return new Intl.NumberFormat(undefined, { style:'percent', maximumFractionDigits:2 }).format(value);
+    }
+    if (format.includes('$') || format.includes('€') || format.includes('£') || format.includes('¥')) {
+      const currency = column.options.currency ?? (format.includes('€') ? 'EUR' : format.includes('£') ? 'GBP' : format.includes('¥') ? 'JPY' : 'USD');
+      return this.currency(value, currency, column.options.decimals ?? 2);
+    }
     if (type === 'currency') return this.currency(value, column.options.currency ?? 'USD', column.options.decimals ?? 2);
     return new Intl.NumberFormat(undefined, { maximumFractionDigits:column.options.decimals ?? 2 }).format(value);
   }
