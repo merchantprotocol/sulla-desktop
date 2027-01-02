@@ -88,6 +88,9 @@ jobs:
       - name: Agent worker Yarn cache wrapper tests
         if: env.WRITE_BASELINE == 'false'
         run: node --test services/sulla-agent/tests/yarn-cache-wrapper.test.mjs
+      - name: sulla-files-fuse unit tests
+        if: env.WRITE_BASELINE == 'false'
+        run: python3 -m unittest discover -s services/sulla-files-fuse -p "test_*.py" -v
       - name: Install dependencies (no lifecycle scripts, no Electron download)
         id: dependencies
         env:
