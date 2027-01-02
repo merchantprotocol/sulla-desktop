@@ -200,7 +200,7 @@ describe('agent container generation and recovery', () => {
   ];
   const chatLabels = { ...retainedLabels, 'com.sulla.launch-kind': 'chat' };
   const chatIdentity = { ...retainedIdentity, launchKind: 'chat' as const };
-  const expectedChatImageId = `sha256:${'a'.repeat(64)}`;
+  const expectedChatImageId = `sha256:${ 'a'.repeat(64) }`;
 
   it('restarts the exact stopped container selected for the same task identity', async() => {
     // risk: a parked task silently resumes in an empty layer instead of its retained checkout
@@ -284,7 +284,7 @@ describe('agent container generation and recovery', () => {
     // risk: a healthy chat workspace is unnecessarily discarded during a routine Desktop restart
     const id = '1'.repeat(64);
     const name = 'sulla-agent-chat-0-current';
-    const details = inspected(id, name, currentBinds(name), ` SHA256:${'A'.repeat(64)} `);
+    const details = inspected(id, name, currentBinds(name), ` SHA256:${ 'A'.repeat(64) } `);
     const runtime = { list: () => Promise.resolve([{ ID: id }]), inspect: () => Promise.resolve({ ...details, Config: { ...details.Config, Labels: chatLabels } }) } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime);
 
@@ -293,7 +293,7 @@ describe('agent container generation and recovery', () => {
   });
 
   it.each([
-    ['a different digest', `sha256:${'b'.repeat(64)}`],
+    ['a different digest', `sha256:${ 'b'.repeat(64) }`],
     ['a missing digest', undefined],
   ])('starts fresh with a recovery notice when a chat container has %s', async(_case, image) => {
     // risk: a resumed chat keeps running an obsolete runtime image and pins its superseded layers
@@ -326,7 +326,7 @@ describe('agent container generation and recovery', () => {
     const currentId = '4'.repeat(64);
     const oldName = 'sulla-agent-chat-0-old-image';
     const currentName = 'sulla-agent-chat-0-current-image';
-    const old = { ...inspected(oldId, oldName, currentBinds(oldName), `sha256:${'b'.repeat(64)}`), Created: '2026-12-09T00:00:00Z' };
+    const old = { ...inspected(oldId, oldName, currentBinds(oldName), `sha256:${ 'b'.repeat(64) }`), Created: '2026-12-09T00:00:00Z' };
     const current = { ...inspected(currentId, currentName, currentBinds(currentName), expectedChatImageId), Created: '2026-12-11T00:00:00Z' };
     const runtime = {
       list:    () => Promise.resolve([{ ID: oldId }, { ID: currentId }]),
@@ -342,7 +342,7 @@ describe('agent container generation and recovery', () => {
     // risk: a resumed coding worker loses its container-local checkout during a Desktop upgrade
     const id = '5'.repeat(64);
     const name = 'sulla-agent-job-0-older-image';
-    const details = inspected(id, name, currentBinds(name), `sha256:${'b'.repeat(64)}`);
+    const details = inspected(id, name, currentBinds(name), `sha256:${ 'b'.repeat(64) }`);
     const runtime = { list: () => Promise.resolve([{ ID: id }]), inspect: () => Promise.resolve(details) } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime);
 
@@ -357,7 +357,7 @@ describe('agent container generation and recovery', () => {
     // risk: older callers without an immutable digest stop recovering valid retained workspaces
     const id = '6'.repeat(64);
     const name = 'sulla-agent-chat-0-legacy-caller';
-    const details = inspected(id, name, currentBinds(name), `sha256:${'b'.repeat(64)}`);
+    const details = inspected(id, name, currentBinds(name), `sha256:${ 'b'.repeat(64) }`);
     const runtime = { list: () => Promise.resolve([{ ID: id }]), inspect: () => Promise.resolve({ ...details, Config: { ...details.Config, Labels: chatLabels } }) } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime);
 
@@ -368,7 +368,7 @@ describe('agent container generation and recovery', () => {
     // risk: a stale duplicate continues running beside the owner's resumed container
     const id = '7'.repeat(64);
     const name = 'sulla-agent-job-0-running-old-image';
-    const details = inspected(id, name, currentBinds(name), `sha256:${'b'.repeat(64)}`);
+    const details = inspected(id, name, currentBinds(name), `sha256:${ 'b'.repeat(64) }`);
     details.State = { Running: true, Status: 'running', Restarting: false };
     const runtime = {
       list:    () => Promise.resolve([{ ID: id }]),
