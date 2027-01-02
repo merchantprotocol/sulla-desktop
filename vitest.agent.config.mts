@@ -206,6 +206,8 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/agent/services/IntegrationService.spec.ts',
     'pkg/sulla-desktop/main/chromeApi/ChromeApiService.history.spec.ts',
     // Vault startup fatal-reporting regression coverage.
+    'services/sulla-vault/test/cloudSyncCredentialReadInvalidation.spec.ts',
+    'services/sulla-vault/test/vaultRepositoriesComposition.test.ts',
     'services/sulla-vault/test/StartupFailureReporter.spec.ts',
     'services/sulla-vault/test/brokerStreamingAdmission.spec.ts',
     'services/sulla-vault/test/vaultObservability.spec.ts',

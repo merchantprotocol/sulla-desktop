@@ -32,7 +32,7 @@ function runnerHarness() {
     },
     items: {
       lockForApply: vi.fn(async() => localItem),
-      replaceFromCloud: vi.fn(async() => 2),
+      replaceFromCloud: vi.fn(async() => ({ revision: '2', integrationRefPersisted: false })),
     },
     audit: { record: vi.fn(async() => undefined) },
     transaction: {
@@ -76,6 +76,9 @@ function runnerHarness() {
 }
 
 describe('Cloud Vault sync credential cache invalidation', () => {
+  // Story: Jonathon can use synced credentials immediately on a new device.
+  // Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC4
+  // Catches: credential reads serving stale values after a successful pull.
   it('invalidates both before and after applying pulled credential changes', async() => {
     // risk: credential custody — a successful Cloud apply cannot leave a broker read serving the pre-sync row.
     const { runner, authority, repositories } = runnerHarness();
