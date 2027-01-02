@@ -133,7 +133,7 @@ function textValue(value:SheetDbCellValue | undefined):string {
 }
 
 function dateLabel(iso:string):string {
-  const date = new Date(`${iso}T12:00:00`);
+  const date = new Date(iso.length === 10 ? `${iso}T12:00:00` : iso);
   return Number.isNaN(date.getTime()) ? iso : new Intl.DateTimeFormat('en-US', { weekday:'short', month:'short', day:'numeric' }).format(date);
 }
 

@@ -111,7 +111,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, toRaw, watch } from 'vue';
 
 import type { SheetDbColumn, SheetDbRow } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetViewComponentProps } from '../SheetViewRegistry';
@@ -125,7 +125,7 @@ import { SheetViewColumnPolicy } from '../SheetViewColumnPolicy';
 const props = defineProps<SheetViewComponentProps>();
 const presenter = new SheetDatabaseCellPresenter();
 const columnPolicy = new SheetViewColumnPolicy();
-const formController = new SheetFormController(props.database, props.sheetId, props.applyOperations);
+const formController = new SheetFormController(() => toRaw(props.database), props.sheetId, props.applyOperations);
 const copyStatus = ref('');
 const formTitle = ref(props.view.name);
 const titleDraft = ref(props.view.name);

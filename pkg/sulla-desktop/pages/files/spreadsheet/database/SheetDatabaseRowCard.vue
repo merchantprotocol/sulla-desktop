@@ -15,8 +15,12 @@
               :column="titleColumn"
               :value="row?.values[titleColumn.id]"
               :database="rawDatabase"
+              :actor="props.actor"
+              :files-data-source="props.filesDataSource"
+              :collection-id="props.collectionId"
               @commit="saveTitle(titleColumn, $event)"
               @cancel="editingTitle = false"
+              @new-status-option="addStatusOptionToColumn(titleColumn, $event)"
             />
           </div>
           <h2 v-else class="database-row-card-title-heading"><button type="button" class="database-row-card-title-button" aria-label="Edit row title" :disabled="!titleColumn || titleColumn.readOnly" @click="editingTitle = true">{{ rowTitle }}</button></h2>
@@ -50,8 +54,12 @@
                   :column="column"
                   :value="row?.values[column.id]"
                   :database="rawDatabase"
+                  :actor="props.actor"
+                  :files-data-source="props.filesDataSource"
+                  :collection-id="props.collectionId"
                   @commit="saveCell(column, $event)"
                   @cancel="editingColumnId = ''"
+                  @new-status-option="addStatusOptionToColumn(column, $event)"
                 />
                 <button v-else-if="column.type === 'status' && row?.values[column.id]?.type === 'status'" type="button" class="database-row-status-button" :disabled="column.readOnly" @click="editingColumnId = column.id">
                   <span class="database-status-pill" :style="statusStyle(column, row?.values[column.id])"><span class="database-status-dot" />{{ statusLabel(row?.values[column.id]) }}</span>
@@ -231,7 +239,7 @@ const props = defineProps<{
 const emit = defineEmits<{ close:[]; 'open-sheet':[sheetId:string, rowId:string] }>();
 const rawDatabase = computed(() => toRaw(props.database));
 const presenterCell = new SheetDatabaseCellPresenter();
-const presenter = new SheetDatabaseRowCardPresenter(toRaw(props.database), props.sheets, presenterCell);
+const presenter = computed(() => { void props.revision; return new SheetDatabaseRowCardPresenter(toRaw(props.database), props.sheets, presenterCell); });
 const statusColorResolver = new SheetDatabaseStatusColorResolver();
 const activityPresenter = computed(() => new SheetDatabaseActivityPresenter(rawDatabase.value, presenterCell));
 const filesProvider = computed(() => props.filesDataSource ? new SheetDatabaseRowCardFilesProvider(props.filesDataSource) : null);
@@ -256,27 +264,27 @@ const controller = computed(() => new SheetDatabaseUiController(rawDatabase.valu
 const row = computed(() => { void props.revision; return rawDatabase.value.getRow(activeSheetId.value, activeRowId.value); });
 const table = computed(() => { void props.revision; return rawDatabase.value.schema().tables.find(candidate => candidate.sheetId === activeSheetId.value); });
 const columns = computed(() => columnPolicy.visible(table.value?.columns ?? []));
-const fields = computed(() => presenter.fieldColumns(columns.value));
+const fields = computed(() => presenter.value.fieldColumns(columns.value));
 const titleColumn = computed(() => {
   const identifier = columns.value.find(column => /^(?:row\s*)?(?:id|number|key|#)$/i.test(column.name.trim()));
   const primary = columns.value.find(column => column.primary) ?? columns.value[0];
   return primary?.id !== identifier?.id ? primary : columns.value.find(column => column.type === 'text' && column.id !== identifier?.id);
 });
 const displayColumns = computed(() => new Map(columns.value.map(column => [column.id, presenterCell.displayColumn(rawDatabase.value, column)] as const)));
-const titleParts = computed(() => presenter.titleParts(row.value, columns.value));
+const titleParts = computed(() => presenter.value.titleParts(row.value, columns.value));
 const rowTitle = computed(() => titleParts.value.title);
 const rowIdentifier = computed(() => titleParts.value.identifier);
-const summaryColumns = computed(() => presenter.summaryColumns(columns.value));
-const neighbors = computed(() => { void props.revision; return presenter.neighbors(activeSheetId.value, activeRowId.value); });
-const lookups = computed(() => { void props.revision; return presenter.lookupFields(row.value, columns.value); });
-const linkGroups = computed(() => { void props.revision; return row.value ? presenter.linkGroups(activeSheetId.value, activeRowId.value) : []; });
+const summaryColumns = computed(() => presenter.value.summaryColumns(columns.value));
+const neighbors = computed(() => { void props.revision; return presenter.value.neighbors(activeSheetId.value, activeRowId.value); });
+const lookups = computed(() => { void props.revision; return presenter.value.lookupFields(row.value, columns.value); });
+const linkGroups = computed(() => { void props.revision; return row.value ? presenter.value.linkGroups(activeSheetId.value, activeRowId.value) : []; });
 const isDocked = computed(() => dockedByLink.value);
 const activity = computed(() => {
   void props.revision;
   return activityPresenter.value.visibleEntries(rawDatabase.value.activity(activeSheetId.value, activeRowId.value));
 });
-const detailsColumn = computed(() => presenter.longTextColumn(columns.value));
-const detailsText = computed(() => presenter.longText(row.value, detailsColumn.value));
+const detailsColumn = computed(() => presenter.value.longTextColumn(columns.value));
+const detailsText = computed(() => presenter.value.longText(row.value, detailsColumn.value));
 const filesColumn = computed(() => columns.value.find(column => column.type === 'files'));
 const filesPaths = computed(() => {
   const value = filesColumn.value ? row.value?.values[filesColumn.value.id] : undefined;
@@ -321,11 +329,11 @@ function sourceColumns(sheetId:string):SheetDbColumn[] {
 
 function linkCandidates(group:SheetDatabaseRowCardLinkGroup):SheetDbRow[] {
   void props.revision;
-  return presenter.linkCandidates(group, activeRowId.value);
+  return presenter.value.linkCandidates(group, activeRowId.value);
 }
 
 function linkedRecords(group:SheetDatabaseRowCardLinkGroup):ReturnType<SheetDatabaseRowCardPresenter['linkedRecord']>[] {
-  return group.rows.map(linkedRow => presenter.linkedRecord(linkedRow, group.sheetId));
+  return group.rows.map(linkedRow => presenter.value.linkedRecord(linkedRow, group.sheetId));
 }
 
 function cellText(value:SheetDbCellValue | undefined, column:SheetDbColumn):string {
@@ -338,6 +346,20 @@ function saveCell(column:SheetDbColumn, value:SheetDbCellValue):void {
 
 function saveTitle(column:SheetDbColumn, value:SheetDbCellValue):void {
   if (controller.value.updateCell(activeRowId.value, column, value)) editingTitle.value = false;
+}
+
+function addStatusOptionToColumn(column:SheetDbColumn, rawLabel:string):void {
+  const label = rawLabel.trim();
+  if (column.type !== 'status' || column.readOnly || !label) return;
+  const option = { id:globalThis.crypto.randomUUID(), label, color:'#2563eb' };
+  const statusOptions = [...(column.options.statusOptions ?? []), option];
+  const saved = props.applyOperations([
+    { op:'update-column', sheetId:activeSheetId.value, columnId:column.id, patch:{ options:{ ...column.options, statusOptions } } },
+    { op:'update-row', sheetId:activeSheetId.value, rowId:activeRowId.value, values:{ [column.id]:option.id } },
+  ]);
+  if (!saved) return;
+  editingColumnId.value = '';
+  editingTitle.value = false;
 }
 
 function toggleCheckbox(column:SheetDbColumn):void {
@@ -384,7 +406,7 @@ function fieldLinkOptions(column:SheetDbColumn):{ rowId:string; title:string }[]
   const search = fieldLinkSearch.value.trim().toLocaleLowerCase('en-US');
   return rawDatabase.value.listRows(targetSheetId).map(targetRow => ({
     rowId:targetRow.rowId,
-    title:presenter.titleParts(targetRow, targetColumns).title,
+    title:presenter.value.titleParts(targetRow, targetColumns).title,
   })).filter(option => !search || option.title.toLocaleLowerCase('en-US').includes(search));
 }
 
@@ -437,12 +459,17 @@ function confirmDeleteRow():void {
 function onCardKeydown(event:KeyboardEvent):void {
   if (event.key !== 'Escape') return;
   if (event.target instanceof Element && event.target.closest('.spreadsheet-confirm-dialog')) return;
+  if (document.querySelector('.spreadsheet-menu-drop, .sheet-view-dialog-backdrop, .sheet-view-name-backdrop, .spreadsheet-name-dialog-backdrop, dialog[open]')) return;
   if (deleteRowDialogOpen.value) deleteRowDialogOpen.value = false;
   else if (openFieldLinkColumnId.value) {
     openFieldLinkColumnId.value = '';
     fieldLinkSearch.value = '';
   }
   else if (openLinkGroupId.value) openLinkGroupId.value = '';
+  else if (editingTitle.value || editingColumnId.value) {
+    editingTitle.value = false;
+    editingColumnId.value = '';
+  }
   else emit('close');
   event.preventDefault();
   event.stopPropagation();
