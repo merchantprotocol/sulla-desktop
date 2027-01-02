@@ -40,7 +40,7 @@ export interface FileOpenRouteOptions {
 
 export type FileOpenRouteDecision =
   | { kind: 'inline'; threadId: string; onFailure: 'propagate'; mirrorToPane?: true }
-  | { kind: 'pane'; threadId: string }
+  | { kind: 'pane'; threadId: string; emitInline?: true }
   | { kind: 'legacy-tab'; reason: FileOpenIneligibleReason | 'requested-tab' }
   | { kind: 'reject'; reason: 'invalid-placement' | FileOpenIneligibleReason; message: string };
 
@@ -91,7 +91,8 @@ export class AgentFileOpenRoutePolicy {
     if (context.executionThreadId && context.executionThreadId !== threadId) {
       return { kind: 'reject', reason: 'thread-mismatch', message: `Pane placement was refused for ${ REASON_TEXT['thread-mismatch'] }.` };
     }
-    return { kind: 'pane', threadId };
+    const emitInline = this.ineligibleReason(threadId, context) === null;
+    return emitInline ? { kind: 'pane', threadId, emitInline: true } : { kind: 'pane', threadId };
   }
 
   private ineligibleReason(threadId: string, context: TrustedFileOpenContext): FileOpenIneligibleReason | null {
