@@ -110,7 +110,7 @@ async function ready(viewport?: { width: number; height: number }) {
   return harness;
 }
 
-beforeEach(() => { for (const spy of Object.values(systemClipboard)) spy.mockReset(); });
+beforeEach(() => { for (const spy of Object.values(systemClipboard)) spy.mockReset(); display.getDisplayMatching.mockReset().mockReturnValue({ scaleFactor: 2 }); });
 
 describe('FilesSurfaceSession startup', () => {
   // Story: S1 an agent can open a real Files document in a hidden surface without focusing any window
@@ -588,7 +588,7 @@ describe('Files reliability regressions', () => {
   // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
   // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
   // Catches: punctuation accidentally inserting or deleting cells instead of typing
-  it.each([['-',189],['.',190],['/',191],['!',49],[')',48],[';',186],[' ',32]])('types %s using VK %i', async(key, vk) => {
+  it.each([['-',189],['.',190],['/',191],['!',49],[')',48],[';',186],[' ',32],['=',187],['[',219],[']',221],['\\',220],["'",222],[',',188],['`',192],['?',191],[':',186],['_',189],['+',187],['{',219],['}',221],['|',220],['~',192],['@',50],['#',51],['$',52],['%',53],['^',54],['&',55],['*',56],['(',57]])('types %s using VK %i', async(key, vk) => {
     const { session, contents } = await ready();
     await session.press(key as string);
     expect(contents.keyEvents()[0]).toMatchObject({ windowsVirtualKeyCode: vk, text: key });
@@ -693,5 +693,28 @@ describe('real renderer readiness', () => {
     expect(vi.getTimerCount()).toBe(0);
     session.dispose();
     document.body.innerHTML = '';
+  });
+});
+
+describe('capture recovery', () => {
+  // Story: Jonathon can capture reliable Files screenshots after reloads and on any display
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Retina screenshots
+  // Catches: a missing or invalid screen scale breaking screenshot placement
+  it.each([0,NaN,-1])('falls back to DPR 1 for invalid scale %s', async(scaleFactor) => {
+    display.getDisplayMatching.mockReturnValue({ scaleFactor });
+    const { session, screenshots } = await ready();
+    await session.screenshot();
+    expect(screenshots.placements[0].displayDpr).toBe(1);
+  });
+  // Story: Jonathon can capture reliable Files screenshots after reloads and on any display
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Retina screenshots
+  // Catches: reloads retaining old screenshot-size state
+  it('marks the first capture after a reload resized again', async() => {
+    const { session, contents, screenshots, shim } = await ready();
+    await session.screenshot();
+    contents.emit('did-finish-load');
+    await vi.waitFor(() => expect(shim.install).toHaveBeenCalledTimes(2));
+    await session.screenshot();
+    expect(screenshots.placements.map(p => p.resized)).toEqual([true,true]);
   });
 });

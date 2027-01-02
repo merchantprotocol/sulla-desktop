@@ -292,11 +292,16 @@ describe('bounded guards', () => {
   // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
   // Catches: nested prototype wrappers and duplicate page listeners on reinjection
   it('keeps prototype wrappers stable and records each blocked picker once', () => {
+    const observer = vi.spyOn(window, 'MutationObserver');
+    const listeners = vi.spyOn(document, 'addEventListener');
     const click = HTMLInputElement.prototype.click;
     const setAttribute = Element.prototype.setAttribute;
     new Function(script)(); new Function(script)();
     expect(HTMLInputElement.prototype.click).toBe(click);
     expect(Element.prototype.setAttribute).toBe(setAttribute);
+    expect(observer).not.toHaveBeenCalled();
+    expect(listeners).not.toHaveBeenCalled();
+    observer.mockRestore(); listeners.mockRestore();
     surfaceState().dialogs.length = 0;
     const file = document.createElement('input'); file.type = 'file'; file.click();
     expect(surfaceState().dialogs).toHaveLength(1);
