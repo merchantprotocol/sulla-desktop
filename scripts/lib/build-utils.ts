@@ -287,6 +287,7 @@ export default {
 
     result.entry = {
       browserTabPreload: path.resolve(this.rendererSrcDir, 'window', 'browserTabPreload.ts'),
+      filesSurfacePreload: path.resolve(this.rendererSrcDir, 'window', 'filesSurfacePreload.ts'),
     };
 
     return result;
