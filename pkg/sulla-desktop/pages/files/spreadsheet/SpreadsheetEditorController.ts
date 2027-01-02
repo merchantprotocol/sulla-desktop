@@ -279,6 +279,14 @@ export class SpreadsheetEditorController {
     return this.stateValue.databaseSelection;
   }
 
+  readSelectedCellStyle():SpreadsheetStylePatch | undefined {
+    const document = this.document;
+    const viewport = this.grid?.captureViewport();
+    const selection = viewport?.selection;
+    if (!document || !viewport || !selection) return undefined;
+    return document.readCell(viewport.activeSheetId, { row:selection.startRow, col:selection.startColumn }).style;
+  }
+
   isDatabaseModeActive(sheetId:string):boolean {
     return Boolean(sheetId && this.database?.isTable(sheetId) && !this.plainModeSheets.has(sheetId));
   }
@@ -700,6 +708,10 @@ export class SpreadsheetEditorController {
 
   dismissRemoteUpdate():void {
     this.liveRefresh.dismiss();
+  }
+
+  dismissError():void {
+    this.publish({ error:'' });
   }
 
   private applyGridEdits(edits:readonly SpreadsheetEdit[]):boolean {
