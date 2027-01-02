@@ -106,9 +106,9 @@ describe('S4 · Shell shortcuts: Cmd-Z, Shift-Cmd-Z, Ctrl-Y, Cmd-S (whole Shell 
     expect(new TextDecoder().decode(g.port.currentBytes)).toContain('5,2');
   });
 
-  // Story: Jonathon's filter arrows follow the sheet header when the formula bar changes the layout.
-  // Asked: 2027-01-01 · Source: PR #5114 (R2-10).
-  // Catches: a layout observer firing without remeasuring the canvas, leaving the filter overlay at its old top.
+  // Story: Jonathon can use column filters on a plain sheet, and filter arrows stay aligned after the menu-controlled toolbar changes grid geometry.
+  // Asked: 2027-01-01 · Source: Epic E frozen feature brief (E1, E2, E4), approved card 03f99a24.
+  // Catches: filters becoming unreachable behind the new Document Menu Bar or the overlay retaining its old top after the formatting toolbar is revealed.
   it('remeasures the filter overlay after the sheet canvas moves', async() => {
     type Observer = { trigger:() => void; disconnect:() => void };
     const observers: Observer[] = [];
@@ -138,6 +138,12 @@ describe('S4 · Shell shortcuts: Cmd-Z, Shift-Cmd-Z, Ctrl-Y, Cmd-S (whole Shell 
     observers.forEach(observer => observer.trigger());
     await g.settle();
 
+    // The filter control now belongs to the toggleable Formatting toolbar under View.
+    const viewMenu = g.wrapper!.findAll('button').find(button => button.text() === 'View');
+    await viewMenu!.trigger('click');
+    const formattingToggle = g.wrapper!.findAll('button[role="menuitemcheckbox"]').find(button => button.text().includes('Formatting toolbar'))!;
+    if (formattingToggle.attributes('aria-checked') !== 'true') await formattingToggle.trigger('click');
+    await g.settle();
     await g.wrapper!.get('button[aria-label="Filter"]').trigger('click');
     await g.settle();
     const overlay = () => g.wrapper!.get('[aria-label="Column filters"]').attributes('style');
