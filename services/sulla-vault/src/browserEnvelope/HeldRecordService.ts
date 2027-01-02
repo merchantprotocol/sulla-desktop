@@ -63,7 +63,7 @@ export class HeldRecordService {
     const out: HeldSummary[] = [];
     for (const row of await repo.listHeld(ctx.userId)) {
       const local = await repo.findItem(ctx.userId, row.record_id, false);
-      const proposed = await this.safeProposedPolicy(row.held_record, row.held_record ? null : local, ctx, row.record_id);
+      const proposed = await this.safeProposedPolicy(row.held_record, row.held_record ? null : (local ?? null), ctx, row.record_id);
       out.push({ id: row.record_id, legacy: !row.held_record, currentPolicy: local && !local.deleted_at ? local.agent_policy : null, proposedPolicy: proposed });
     }
     return out;
