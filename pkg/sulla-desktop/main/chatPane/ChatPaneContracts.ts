@@ -55,6 +55,8 @@ export interface ChatPaneShowRequest {
   item:           ChatPaneItem;
   scope:          ChatPaneTargetScope;
   toolCallId?:    string;
+  /** When true, clears userClosed so explicit user-facing opens reopen a closed pane. */
+  reopenIfClosed?: boolean;
   /** Runs once the receiving chat is known; may reject or return a canonical item. */
   authorize?(targetThreadId: string): Promise<ChatPaneAuthorization>;
 }
