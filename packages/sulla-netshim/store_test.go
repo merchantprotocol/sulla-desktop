@@ -73,3 +73,20 @@ func TestBindDeviceIDResetsApprovalOnAccountSwitch(t *testing.T) {
 		t.Fatalf("account switch reset = %v, approval = %q; want reset and waiting_for_cloud", reset, repo.approvalState())
 	}
 }
+
+// Story: Jonathon receives map updates even when Cloud revision repeats or a new account starts at revision zero.
+// Asked: 2027-01-01 · Source: epic brief, story 4.
+// Catches: lost watch wakeups when revisions repeat or decrease during account replacement.
+func TestMapStoreVersionSurvivesSameRevisionAndAccountSwitch(t *testing.T) {
+ store := newMapStore(mapSnapshot{Revision:7, AccountLabel:"a"})
+ _, version := store.snapshotWithVersion()
+ for _, next := range []mapSnapshot{{Revision:7,AccountLabel:"a"},{Revision:0,AccountLabel:"b"}} {
+  watch := store.watch()
+  store.replace(next)
+  select { case <-watch: default: t.Fatal("replacement did not notify existing watcher") }
+  snapshot, got, err := store.wait(t.Context(),version)
+  if err != nil || got <= version || snapshot.AccountLabel != next.AccountLabel || snapshot.Revision != next.Revision { t.Fatalf("replacement = %#v, version %d after %d, error %v",snapshot,got,version,err) }
+  version = got
+  select { case <-store.watch(): t.Fatal("new watcher already closed"); default: }
+ }
+}
