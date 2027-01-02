@@ -96,7 +96,7 @@ const props = defineProps<{
   ephemeralView?:SheetDbView | null;
   applyOperations:SheetViewOperationRunner;
 }>();
-const emit = defineEmits<{ select:[viewId:string]; 'select-ephemeral':[view:SheetDbView | null] }>();
+const emit = defineEmits<{ select:[viewId:string, preserveDatabaseSelection?:boolean]; 'select-ephemeral':[view:SheetDbView | null] }>();
 const editorOpen = ref(false);
 const nameDialogOpen = ref(false);
 const nameDialogTitle = ref('');
@@ -234,11 +234,10 @@ function groupByColumn(groupByColumnId:string):boolean {
 
 function sortByColumn(columnId:string, direction:'asc' | 'desc'):boolean {
   if (!columnId) return false;
-  const view = currentView.value ?? controller.value.create(activeKind.value);
+  const view = currentView.value?.kind === 'grid' ? currentView.value : controller.value.create('grid');
   const next = { ...view, sort:[{ columnId, direction }] };
-  if (selectedView.value) return controller.value.save(next);
-  emit('select-ephemeral', next);
-  emit('select', '');
+  if (!controller.value.save(next)) return false;
+  emit('select', next.id, true);
   return true;
 }
 
@@ -258,7 +257,8 @@ function openEditorForFilter(columnId?:string):void {
   const column = columns.value.find(candidate => candidate.id === columnId);
   if (column) {
     const isStatus = column.type === 'status';
-    draftFilters.value.push({ columnId:column.id, op:isStatus ? 'is' : 'contains', value:isStatus ? column.options.statusOptions?.[0]?.id : '' });
+    const isCheckbox = column.type === 'checkbox';
+    draftFilters.value.push({ columnId:column.id, op:isCheckbox ? 'checked' : isStatus ? 'is' : 'contains', value:isCheckbox ? undefined : isStatus ? column.options.statusOptions?.[0]?.id : '' });
   }
 }
 
@@ -282,8 +282,9 @@ function addFilter():void {
   const column = columns.value[0];
   if (!column) return;
   const isStatus = column.type === 'status';
-  const value = isStatus ? column.options.statusOptions?.[0]?.id : '';
-  draftFilters.value.push({ columnId:column.id, op:isStatus ? 'is' : 'contains', value });
+  const isCheckbox = column.type === 'checkbox';
+  const value = isCheckbox ? undefined : isStatus ? column.options.statusOptions?.[0]?.id : '';
+  draftFilters.value.push({ columnId:column.id, op:isCheckbox ? 'checked' : isStatus ? 'is' : 'contains', value });
 }
 
 function addSort():void {
@@ -296,10 +297,9 @@ function selectedColumn(columnId:string) {
 }
 
 function resetFilter(filter:SheetDbFilter):void {
-  filter.op = selectedColumn(filter.columnId)?.type === 'status' ? 'is' : 'contains';
-  filter.value = selectedColumn(filter.columnId)?.type === 'status'
-    ? selectedColumn(filter.columnId)?.options.statusOptions?.[0]?.id
-    : '';
+  const column = selectedColumn(filter.columnId);
+  filter.op = column?.type === 'checkbox' ? 'checked' : column?.type === 'status' ? 'is' : 'contains';
+  filter.value = column?.type === 'checkbox' ? undefined : column?.type === 'status' ? column.options.statusOptions?.[0]?.id : '';
 }
 
 function operationsFor(columnId:string):readonly { value:SheetDbFilter['op']; label:string }[] {

@@ -217,6 +217,11 @@ export class SpreadsheetEditorController {
     }
   }
 
+  setFileLocation(path:string, fileName?:string):void {
+    this.documentFile.path = path;
+    this.publish({ fileName:fileName ?? (path.split('/').at(-1) || this.stateValue.fileName) });
+  }
+
   activateSheet(sheetId:string):void {
     if (!this.document || !this.grid) return;
     const sheet = this.document.sheets.find(candidate => candidate.id === sheetId);
@@ -427,6 +432,14 @@ export class SpreadsheetEditorController {
     catch (error) {
       return this.rollbackUnsavedEdits(error);
     }
+  }
+
+  setDatabaseCellFormula(sheetId:string, row:number, col:number, rawFormula:string):boolean {
+    const formula = rawFormula.trim().replace(/^=/, '').trim();
+    const table = this.database?.schema().tables.find(candidate => candidate.sheetId === sheetId);
+    const column = table?.columns.find(candidate => candidate.lastKnownIndex === col) ?? table?.columns[col];
+    if (!formula || !Number.isInteger(row) || row < 0 || !Number.isInteger(col) || col < 0 || !table || !column || column.readOnly || column.type === 'link' || column.type === 'rollup' || row <= table.headerRow || !this.database?.listRows(sheetId).some(candidate => candidate.rowIndex === row) || !this.isDatabaseModeActive(sheetId)) return false;
+    return this.applyGridEdits([{ op:'set-cell', sheetId, address:{ row, col }, input:`=${formula}` }], true);
   }
 
   private async replayDatabaseConflict(
@@ -714,13 +727,13 @@ export class SpreadsheetEditorController {
     this.publish({ error:'' });
   }
 
-  private applyGridEdits(edits:readonly SpreadsheetEdit[]):boolean {
+  private applyGridEdits(edits:readonly SpreadsheetEdit[], allowDatabaseFormula = false):boolean {
     if (!this.document || !this.scheduler || this.disposed || this.reloadInProgress) return false;
     if (this.rollbackFailed) {
       this.publish({ error:'The previous edit could not be rolled back safely. Reload this spreadsheet before editing again.' });
       return false;
     }
-    if (edits.some(edit => this.isTypedCellEdit(edit) && this.isDatabaseModeActive(edit.sheetId))) {
+    if (edits.some(edit => this.isTypedCellEdit(edit) && this.isDatabaseModeActive(edit.sheetId) && !(allowDatabaseFormula && edit.op === 'set-cell'))) {
       this.publish({ error:'Typed records must be edited in the database grid so their values and activity are saved together.' });
       return false;
     }
@@ -885,6 +898,7 @@ export class SpreadsheetEditorController {
         this.publish({ error:`Undo/redo failed and the edit log could not be restored safely: ${ this.errorMessage(rollbackError) }. Reload the spreadsheet before editing again.` });
         return false;
       }
+      this.database = this.databaseProvider.open(document);
       this.publish({ error:this.errorMessage(error) });
       return false;
     }
