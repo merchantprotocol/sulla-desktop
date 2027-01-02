@@ -1590,8 +1590,7 @@
     },
     "pkg/sulla-desktop/main/firstRun/pendingCredentials.ts": {
       "rules": {
-        "mutable-state": 16,
-        "procedural-module": 7
+        "mutable-state": 16
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
