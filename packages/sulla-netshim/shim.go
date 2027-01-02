@@ -26,6 +26,7 @@ type Shim struct {
 	control    *controlServer
 	listener   net.Listener
 	serveDone  <-chan error
+	authMu     sync.Mutex
 	stopOnce   sync.Once
 	stopErr    error
 }
@@ -107,6 +108,8 @@ func (s *Shim) UpdateAuth(token, deviceID string, proof DeviceSessionProof) erro
 	if token == "" || deviceID == "" || proof == nil {
 		return errors.New("Cloud auth requires an access token, device ID, and DeviceSessionProof callback")
 	}
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
 	resetApproval, err := s.repo.bindIdentity(jwtSubject(token), deviceID)
 	if err != nil {
 		return err

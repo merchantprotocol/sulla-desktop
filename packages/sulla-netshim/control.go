@@ -208,7 +208,7 @@ func (s *controlServer) handleMap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var endpointGeneration uint64
-	if s.cloud != nil {
+	if s.cloud != nil && !request.ReadOnly {
 		endpointGeneration = s.cloud.queueEndpoints(request.Endpoints)
 	}
 	if machine, ok := s.machineFromRequest(r); ok {
@@ -219,11 +219,13 @@ func (s *controlServer) handleMap(w http.ResponseWriter, r *http.Request) {
 			current.Self.DiscoPubKey = request.DiscoKey
 		}
 		s.store.replace(current)
-		localRequest := localMapRequest{Machine: machine, NodeKey: request.NodeKey, DiscoKey: request.DiscoKey, Endpoints: append([]netip.AddrPort(nil), request.Endpoints...), EndpointGeneration: endpointGeneration}
-		s.registrationMu.Lock()
-		s.latestMapRequest = &localRequest
-		s.registrationMu.Unlock()
-		s.signalRegistration()
+		if !request.ReadOnly && !request.DiscoKey.IsZero() {
+			localRequest := localMapRequest{Machine: machine, NodeKey: request.NodeKey, DiscoKey: request.DiscoKey, Endpoints: append([]netip.AddrPort(nil), request.Endpoints...), EndpointGeneration: endpointGeneration}
+			s.registrationMu.Lock()
+			s.latestMapRequest = &localRequest
+			s.registrationMu.Unlock()
+			s.signalRegistration()
+		}
 	}
 	current, lastVersion := s.store.snapshotWithVersion()
 	response := s.buildMapResponse(current)
@@ -276,12 +278,20 @@ func newMapFrameWriter(writer http.ResponseWriter, compress string) *mapFrameWri
 }
 
 func (w *mapFrameWriter) write(response *tailcfg.MapResponse) error {
-	if w.flusher != nil {
-		defer w.flusher.Flush()
-	}
 	payload, err := json.Marshal(response)
 	if err != nil {
 		return err
+	}
+	if response.PacketFilter != nil && len(response.PacketFilter) == 0 {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(payload, &fields); err != nil {
+			return err
+		}
+		fields["PacketFilter"] = json.RawMessage("[]")
+		payload, err = json.Marshal(fields)
+		if err != nil {
+			return err
+		}
 	}
 	if w.compress == "zstd" {
 		payload = zstdframe.AppendEncode(nil, payload)
@@ -301,6 +311,9 @@ func (w *mapFrameWriter) write(response *tailcfg.MapResponse) error {
 	}
 	if n != len(payload) {
 		return io.ErrShortWrite
+	}
+	if w.flusher != nil {
+		w.flusher.Flush()
 	}
 	return nil
 }

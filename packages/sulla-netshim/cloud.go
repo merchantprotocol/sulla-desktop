@@ -236,8 +236,8 @@ func copyHeaders(destination, source http.Header) {
 }
 
 func (c *cloudClient) setDNSChallenge(ctx context.Context, recordName, value string) error {
-	domain := strings.TrimSuffix(strings.TrimPrefix(recordName, "_acme-challenge."), ".")
-	if strings.TrimSpace(domain) == "" || value == "" {
+	domain := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(recordName), "_acme-challenge."), "."))
+	if domain == "" || value == "" {
 		return errors.New("invalid ACME DNS challenge")
 	}
 	return c.requestJSON(ctx, http.MethodPost, "/net/v1/dns-challenge", map[string]string{"recordName": domain, "value": value}, nil)
@@ -347,7 +347,8 @@ func (c *cloudClient) flushEndpoints(generation uint64) {
 		c.endpointMu.Unlock()
 		return
 	}
-	endpoints := append([]string(nil), c.desiredEndpoints...)
+	endpoints := make([]string, len(c.desiredEndpoints))
+	copy(endpoints, c.desiredEndpoints)
 	c.endpointMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
