@@ -181,4 +181,33 @@ describe('DecisionExpiryRepository orphaned worker questions', () => {
       'SELECT status,record FROM human_decisions WHERE id=$1', [oldPublishApproval.id]);
     expect(rows[0]).toMatchObject({ status: 'pending', record: { status: 'pending' } });
   });
+
+  it('expires elapsed quota-wait questions but keeps active quota waits pending', async() => {
+    // risk: stale state and user attention — expired provider waits leave Decide without discarding a still-active wait.
+    const now = Date.now();
+    const elapsed = makeQuestion('quota-wait-elapsed', 'root-chat-quota-elapsed', 'sulla-desktop', {
+      createdAt: now,
+      expiresAt: now + 60_000,
+      attention: 'active',
+      payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', quotaWait: { providerId: 'claude-code', untilMs: now } },
+    });
+    const active = makeQuestion('quota-wait-active', 'root-chat-quota-active', 'sulla-desktop', {
+      createdAt: now,
+      expiresAt: now + 60_000,
+      attention: 'active',
+      payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', quotaWait: { providerId: 'codex', untilMs: now + 1 } },
+    });
+    await insert(elapsed);
+    await insert(active);
+
+    const expired = await repository.expireOpenDecisions('current-session', now);
+
+    expect(expired).toEqual([
+      expect.objectContaining({ id: elapsed.id, status: 'expired', expiredReason: 'stale_question' }),
+    ]);
+    expect(expired[0]).not.toHaveProperty('attention');
+    const { rows } = await database.query<{ status: string; record: DecisionRecord }>(
+      'SELECT status,record FROM human_decisions WHERE id=$1', [active.id]);
+    expect(rows[0]).toMatchObject({ status: 'pending', record: { status: 'pending', attention: 'active' } });
+  });
 });

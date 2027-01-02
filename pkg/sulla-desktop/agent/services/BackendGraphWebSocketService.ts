@@ -3191,6 +3191,7 @@ export class BackendGraphWebSocketService {
             if (!accountRef) return key;
             return new QuotaGateKey().accountRef(key) === accountRef ? key : undefined;
           }),
+          alternativeProvider: providerId => this.alternativeQuotaModel(providerId).then(alternative => alternative?.provider),
           switchAgents: (providerId, accountRef) => this.switchQuotaWaitAgents(providerId, accountRef),
           resumeSwitched: (providerId, accountRef) => resume.resumeSwitched(providerId, accountRef),
           reportAction: message => this.reportQuotaAction(message),

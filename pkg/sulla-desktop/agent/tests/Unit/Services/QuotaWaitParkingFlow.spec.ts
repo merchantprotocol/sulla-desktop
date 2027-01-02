@@ -40,6 +40,29 @@ function gateAt(clock: FakeTime): ProviderQuotaGate {
 }
 
 describe('quota wait parking, notice, and resume business rules', () => {
+  const noticeGuidance = async(providerId: string, alternativeProvider?: (providerId: string) => Promise<string | undefined>) => {
+    const gate = gateAt(new FakeTime(Date.now()));
+    const notices: unknown[] = [];
+    const notifier = new QuotaWaitNotifier(
+      gate,
+      { async requestQuestion(input) { notices.push(input) } },
+      async () => ({ conversationId: 'main-thread', channel: 'sulla-desktop' }),
+      async () => 1,
+      undefined,
+      alternativeProvider ? { alternativeProvider } : {},
+    );
+    await notifier.start();
+    gate.recordFailure(providerId, 'shared-account', quota429(300));
+    await settle();
+    notifier.dispose();
+    const questions = (notices[0] as { questions: Array<{ question: string; options: Array<{ label: string; description: string }> }> }).questions;
+    const notice = questions[0];
+    return {
+      question: notice.question,
+      switchDescription: notice.options.find(option => option.label === 'switch')?.description ?? '',
+    };
+  };
+
   // Story: Jonathon sees one Decide notice when many agents share a quota wait, and no notice for a short rate limit
   // Asked: 2026-12-14 · Source: quota-wait epic brief Q3 and Stage 2b manager brief
   // Catches: a notice storm from many agents, or routine rate limiting interrupting Jonathon
@@ -64,6 +87,39 @@ describe('quota wait parking, notice, and resume business rules', () => {
     await settle();
     expect(notices).toHaveLength(1);
     notifier.dispose();
+  });
+
+  // Story: Jonathon gets an actionable switch suggestion that names a provider other than the exhausted one.
+  // Catches: guidance directing a Claude-quota user back to Claude, or inventing an alternate when none is connected.
+  it('suggests a non-matching alternative for the exhausted provider', async() => {
+    // risk: user guidance — the switch action must never name the provider whose quota is exhausted.
+    const claudeDefault = await noticeGuidance('claude-code');
+    expect(claudeDefault.question).toContain('(e.g. Codex)');
+    expect(claudeDefault.question).not.toContain('(e.g. Claude)');
+    expect(claudeDefault.switchDescription).toContain('such as Codex');
+    expect(claudeDefault.switchDescription).not.toContain('such as Claude');
+
+    const codexDefault = await noticeGuidance('codex');
+    expect(codexDefault.question).toContain('(e.g. Claude)');
+    expect(codexDefault.switchDescription).toContain('such as Claude');
+  });
+
+  it('uses the resolved connected alternative and omits examples when it is unavailable or matches', async() => {
+    // risk: user guidance — only a real, distinct alternate can appear in the switch example.
+    const resolved = await noticeGuidance('claude-code', async() => 'openai');
+    expect(resolved.question).toContain('(e.g. OpenAI)');
+    expect(resolved.switchDescription).toContain('such as OpenAI');
+
+    for (const lookup of [
+      async() => undefined,
+      async() => 'anthropic',
+      async() => { throw new Error('provider directory unavailable') },
+    ]) {
+      const unavailable = await noticeGuidance('claude-code', lookup);
+      expect(unavailable.question).toContain('switch those agents to another provider / try now.');
+      expect(unavailable.question).not.toContain('(e.g.');
+      expect(unavailable.switchDescription).toBe('Move affected agents to another connected provider.');
+    }
   });
 
   // Story: Jonathon's parked agents resume after the quota clears naturally or he chooses try now
