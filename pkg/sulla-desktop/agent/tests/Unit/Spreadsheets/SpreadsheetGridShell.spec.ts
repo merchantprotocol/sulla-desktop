@@ -141,8 +141,9 @@ describe('S4 · Shell shortcuts: Cmd-Z, Shift-Cmd-Z, Ctrl-Y, Cmd-S (whole Shell 
     // The filter control now belongs to the toggleable Formatting toolbar under View.
     const viewMenu = g.wrapper!.findAll('button').find(button => button.text() === 'View');
     await viewMenu!.trigger('click');
-    const formattingToggle = g.wrapper!.findAll('button[role="menuitemcheckbox"]').find(button => button.text().includes('Formatting toolbar'))!;
-    if (formattingToggle.attributes('aria-checked') !== 'true') await formattingToggle.trigger('click');
+    const formattingToggle = [...document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitemcheckbox"]')].find(button => button.textContent?.includes('Formatting toolbar'));
+    expect(formattingToggle).toBeDefined();
+    if (formattingToggle?.getAttribute('aria-checked') !== 'true') formattingToggle?.click();
     await g.settle();
     await g.wrapper!.get('button[aria-label="Filter"]').trigger('click');
     await g.settle();
