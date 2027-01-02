@@ -64,6 +64,8 @@ describe('InternalTabViewManager.createAgentFilesSurface', () => {
 
     const view = created.at(-1);
     expect(contents).toBe(view.webContents);
+    expect(view.options.webPreferences.preload).toMatch(/filesSurfacePreload\.js$/);
+    expect((instance as any).identifyChildView(view)).toMatchObject({ tabHost: false });
     expect(view.options.webPreferences.backgroundThrottling).toBe(false);
     expect(view.setBounds).toHaveBeenLastCalledWith({ x: -490, y: 0, width: 390, height: 844 });
     // createView() records an initial visibility call; the attach invariant uses the true call.
@@ -71,7 +73,7 @@ describe('InternalTabViewManager.createAgentFilesSurface', () => {
     expect(lastVisibleTrueCall).toBeGreaterThanOrEqual(0);
     expect(view.setBounds.mock.invocationCallOrder[0]).toBeLessThan(view.setVisible.mock.invocationCallOrder[lastVisibleTrueCall]);
     expect(view.setVisible.mock.invocationCallOrder[lastVisibleTrueCall]).toBeLessThan(owner.contentView.addChildView.mock.invocationCallOrder[0]);
-    expect(owner.contentView.addChildView).toHaveBeenCalledWith(view);
+    expect(owner.contentView.addChildView).toHaveBeenCalledWith(view, 0);
     // The renderer must not navigate until the pre-navigation safety shim is installed.
     expect(view.webContents.loadURL).not.toHaveBeenCalled();
     instance.startAgentFilesSurface('surface-1');
@@ -81,6 +83,8 @@ describe('InternalTabViewManager.createAgentFilesSurface', () => {
     expect(owner.focus).not.toHaveBeenCalled();
     expect(owner.show).not.toHaveBeenCalled();
     expect(view.webContents.focus).not.toHaveBeenCalled();
+    view.webContents.listeners['did-finish-load']?.();
+    view.webContents.listeners['render-process-gone']?.({}, { reason: 'crashed' });
     expect(owner.webContents.send).not.toHaveBeenCalled();
   });
 

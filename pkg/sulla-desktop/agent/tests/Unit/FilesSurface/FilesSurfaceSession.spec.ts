@@ -1,15 +1,17 @@
+// @vitest-environment jsdom
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Specs for one hidden real-Files editor surface (QA path epic, PRs #5030 + #5040): agents drive the
 // real document/spreadsheet editor with real CDP input, a private clipboard, and screenshots.
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The system clipboard must never be touched by a surface; spy on every Electron clipboard entry point.
 const systemClipboard = vi.hoisted(() => ({
   readText: vi.fn(), writeText: vi.fn(), readHTML: vi.fn(), writeHTML: vi.fn(), write: vi.fn(), read: vi.fn(), clear: vi.fn(),
 }));
-vi.mock('electron', () => ({ clipboard: systemClipboard, nativeImage: {}, default: { clipboard: systemClipboard } }));
+const display = vi.hoisted(() => ({ getDisplayMatching: vi.fn(() => ({ scaleFactor: 2 })) }));
+vi.mock('electron', () => ({ screen: display, clipboard: systemClipboard, nativeImage: {}, default: { clipboard: systemClipboard } }));
 
 import { AgentViewportPolicy } from '@pkg/main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmulation';
@@ -22,7 +24,7 @@ class Emitter {
   readonly listeners = new Map<string, Listener[]>();
   on(event: string, listener: Listener) { this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]); return this; }
   once(event: string, listener: Listener) { return this.on(event, listener); }
-  removeListener() { return this; }
+  removeListener(event: string, listener: Listener) { this.listeners.set(event, (this.listeners.get(event) ?? []).filter(item => item !== listener)); return this; }
   emit(event: string, ...args: any[]) { for (const listener of this.listeners.get(event) ?? []) listener(...args); }
 }
 
@@ -50,8 +52,9 @@ class FakeSurfaceContents extends Emitter {
   isCrashed() { return false; }
   isLoading() { return false; }
   isLoadingMainFrame() { return false; }
-  getURL() { return 'app://index.html#/Browser/surface'; }
-  getOSProcessId() { return 42; }
+  url = '';
+  getURL() { return this.url; }
+  getOSProcessId() { return this.url ? 42 : 0; }
   enableDeviceEmulation(params: any) { this.emulated.push(params); }
   disableDeviceEmulation() { this.emulated.push('cleared'); }
   async executeJavaScript(script: string) {
@@ -83,11 +86,11 @@ class FakeScreenshots {
 
 function build(viewport = { width: 1440, height: 900 }) {
   const contents = new FakeSurfaceContents();
-  const owner = { isDestroyed: vi.fn(() => false), focus: vi.fn(), show: vi.fn() };
-  const tabManager = { setAgentFilesSurfaceBounds: vi.fn(), documentFileForAgentFilesSurface: vi.fn(() => undefined), startAgentFilesSurface: vi.fn() };
+  const owner = { getBounds: () => ({ x: 0, y: 0, width: 800, height: 600 }), isDestroyed: vi.fn(() => false), focus: vi.fn(), show: vi.fn() };
+  const tabManager = { setAgentFilesSurfaceBounds: vi.fn(), documentFileForAgentFilesSurface: vi.fn(() => undefined), startAgentFilesSurface: vi.fn(() => { contents.url = 'app://./agent.html?tabHost=1&tabId=surface-1&windowKey=main'; contents.emit('did-finish-load'); }) };
   const screenshots = new FakeScreenshots();
   const screenshotStore = { savePng: vi.fn(async(png: Buffer) => ({ path: '/home/u/sulla/artifacts/screenshots/ss_1.png', bytes: png.length })) };
-  const shim = { install: vi.fn(async() => undefined), installBeforeNavigation: vi.fn(async() => undefined), removeBeforeNavigation: vi.fn() };
+  const shim = { install: vi.fn(async() => undefined), installCdpGuards: vi.fn(async() => undefined), removeCdpGuards: vi.fn() };
   const terminated = vi.fn();
   const session = new FilesSurfaceSession({
     id: 'surface-1', callerId: 'job-a#0', documentFile: { fileId: 'file-1', path: 'Projects/qa/plan.md', collectionId: 'collection-1' },
@@ -274,8 +277,8 @@ describe('FilesSurfaceSession keyboard input', () => {
 
   // Story: S2 Enter and special keys work; a plain letter types one character
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
-  // Catches: Enter carrying text (double newline), Space missing its text, digits missing their code
-  it('Enter carries no text, Space and digits type their text, Esc aliases Escape', async() => {
+  // Catches: Enter missing Chromium carriage-return text, Space missing its text, digits missing their code
+  it('Enter carries carriage return, Space and digits type their text, Esc aliases Escape', async() => {
     const { session, contents } = await ready();
     await session.press('Enter');
     await session.press('space');
@@ -283,7 +286,7 @@ describe('FilesSurfaceSession keyboard input', () => {
     await session.press('Esc');
 
     expect(contents.keyEvents().map(e => `${ e.type }:${ e.key }:${ e.code }:${ e.windowsVirtualKeyCode }${ e.text !== undefined ? `:${ e.text }` : '' }`)).toEqual([
-      'keyDown:Enter:Enter:13', 'keyUp:Enter:Enter:13',
+      'keyDown:Enter:Enter:13:\r', 'keyUp:Enter:Enter:13',
       'keyDown: :Space:32: ', 'keyUp: :Space:32',
       'keyDown:7:Digit7:55:7', 'keyUp:7:Digit7:55',
       'keyDown:Escape:Escape:27', 'keyUp:Escape:Escape:27',
@@ -443,7 +446,7 @@ describe('FilesSurfaceSession viewport and screenshots', () => {
   // Catches: a 390 mobile screenshot captured at the old desktop width, the surface moved on-screen, or bytes not saved
   it.each([[1440, 900], [390, 844]])('captures a %i-wide screenshot into the screenshot store at that viewport, still parked off-screen', async(width, height) => {
     const { session, contents, tabManager, owner, screenshotStore } = await ready();
-    session.setViewport({ width, height });
+    await session.setViewport({ width, height });
     const shot = await session.screenshot();
 
     expect(screenshotStore.savePng).toHaveBeenCalledTimes(1);
@@ -462,14 +465,14 @@ describe('FilesSurfaceSession viewport and screenshots', () => {
     { width: 1440, height: 2161 }, { width: 390.5, height: 844 },
   ])('refuses viewport %j and keeps the current size', async(viewport) => {
     const { session } = await ready();
-    expect(() => session.setViewport(viewport)).toThrow(/viewport requires integer width/);
+    await expect(session.setViewport(viewport)).rejects.toThrow(/viewport requires integer width/);
     expect(session.currentViewport).toEqual({ width: 1440, height: 900 });
   });
 
   it('accepts the exact bounds 320x320 and 3840x2160', async() => {
     const { session } = await ready();
-    expect(session.setViewport({ width: 320, height: 320 })).toEqual({ width: 320, height: 320 });
-    expect(session.setViewport({ width: 3840, height: 2160 })).toEqual({ width: 3840, height: 2160 });
+    expect(await session.setViewport({ width: 320, height: 320 })).toEqual({ width: 320, height: 320 });
+    expect(await session.setViewport({ width: 3840, height: 2160 })).toEqual({ width: 3840, height: 2160 });
   });
 });
 
@@ -522,16 +525,20 @@ describe('FilesSurfaceSession dispose', () => {
 
 describe('FilesSurfaceSession round-2 isolation', () => {
   // Story: S1 dialogs and native pickers are blocked from the very first page script, including in iframes
-  // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2): iframe dialogs before shim install
-  // Catches: the surface navigating before the pre-navigation shim is registered, leaving a window where alert/confirm/print reach the human
-  it('registers the pre-navigation shim before it starts the first navigation', async() => {
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md Q1 no-pre-navigation-CDP requirement
+  // Catches: renderer-bound CDP deadlocking before the preload-protected target has navigated
+  it('navigates before any renderer-bound command or debugger attachment', async() => {
     const { session, contents, tabManager, shim } = build();
-    const order: string[] = [];
-    shim.installBeforeNavigation.mockImplementation(async() => { order.push(`shim:${ contents.debugger.isAttached() }`); });
-    tabManager.startAgentFilesSurface.mockImplementation(() => { order.push('navigate'); });
+    tabManager.startAgentFilesSurface.mockImplementation(() => {
+      expect(contents.getOSProcessId()).toBe(0);
+      expect(contents.commands).toEqual([]);
+      expect(contents.debugger.attach).not.toHaveBeenCalled();
+      expect(shim.installCdpGuards).not.toHaveBeenCalled();
+      contents.url = 'app://./agent.html?tabHost=1&tabId=surface-1&windowKey=main';
+      contents.emit('did-finish-load');
+    });
     await session.initialize();
-    expect(order.slice(0, 2)).toEqual(['shim:true', 'navigate']);
-    expect(tabManager.startAgentFilesSurface).toHaveBeenCalledWith('surface-1');
+    expect(shim.install).toHaveBeenCalled();
   });
 
   // Story: S2 keyboard input never opens a native select/date/color/file picker on the human's screen
@@ -571,6 +578,120 @@ describe('FilesSurfaceSession round-2 isolation', () => {
   it('dispose removes the pre-navigation shim', async() => {
     const { session, contents, shim } = await ready();
     session.dispose();
-    expect(shim.removeBeforeNavigation).toHaveBeenCalledWith(contents);
+    expect(shim.removeCdpGuards).toHaveBeenCalledWith(contents);
+  });
+});
+
+afterEach(() => { vi.useRealTimers(); });
+
+describe('Files reliability regressions', () => {
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: punctuation accidentally inserting or deleting cells instead of typing
+  it.each([['-',189],['.',190],['/',191],['!',49],[')',48],[';',186],[' ',32]])('types %s using VK %i', async(key, vk) => {
+    const { session, contents } = await ready();
+    await session.press(key as string);
+    expect(contents.keyEvents()[0]).toMatchObject({ windowsVirtualKeyCode: vk, text: key });
+    if (key === '/') await expect(session.press('/', { meta: true })).resolves.toMatchObject({ pressed: '/' });
+  });
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: queued operations overtaking an unfinished input operation
+  it('serializes concurrent input and continues after a refused operation', async() => {
+    const { session, contents } = await ready();
+    const first = session.type('first');
+    const rejected = expect(session.press('F13')).rejects.toThrow(/key/i);
+    const last = session.type('last');
+    await Promise.all([first, rejected, last]);
+    expect(contents.commands.filter(c => c.method === 'Input.insertText').map(c => c.params.text)).toEqual(['first','last']);
+  });
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: about:blank or a prefix-colliding surface preparing the wrong target
+  it('ignores unrelated completed loads until the exact target finishes', async() => {
+    const { session, contents, tabManager, shim } = build();
+    tabManager.startAgentFilesSurface.mockImplementation(() => {});
+    const opening = session.initialize();
+    for (const url of ['about:blank','app://./agent.html?tabHost=1&tabId=surface-10']) {
+      contents.url = url;
+      contents.emit('did-finish-load');
+      await Promise.resolve();
+      expect(shim.install).not.toHaveBeenCalled();
+    }
+    contents.url = 'app://./agent.html?tabHost=1&tabId=surface-1';
+    contents.emit('did-finish-load');
+    await opening;
+    expect(shim.install).toHaveBeenCalled();
+  });
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: navigation failure hanging until the load deadline
+  it('ignores aborts and subframe errors but rejects a main-frame failure immediately', async() => {
+    const { session, contents, tabManager } = build();
+    tabManager.startAgentFilesSurface.mockImplementation(() => {});
+    const opening = session.initialize();
+    contents.emit('did-fail-load', {}, -3, 'aborted', '', true);
+    contents.emit('did-fail-load', {}, -2, 'subframe', '', false);
+    contents.emit('did-fail-load', {}, -2, 'failed', '', true);
+    await expect(opening).rejects.toThrow(/navigation failed/);
+    expect(contents.listeners.get('did-fail-load')).toEqual([]);
+  });
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: Retina screenshot scaling or stale resized state
+  it('uses display DPR and marks only new capture sizes as resized', async() => {
+    const { session, screenshots } = await ready();
+    await session.screenshot();
+    await session.screenshot();
+    await session.screenshot({ width: 390, height: 844 });
+    expect(screenshots.placements.map(p => [p.displayDpr,p.resized])).toEqual([[2,true],[2,false],[2,true]]);
+  });
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: a capture resize interleaving with another caller operation
+  it('captures its requested viewport before a concurrent resize', async() => {
+    const { session, screenshots } = await ready();
+    await Promise.all([session.screenshot({ width: 390, height: 844 }), session.setViewport({ width: 800, height: 600 })]);
+    expect(screenshots.placements[0].parkedViewport).toEqual({ width: 390, height: 844 });
+    expect(session.currentViewport).toEqual({ width: 800, height: 600 });
+  });
+});
+
+describe('real renderer readiness', () => {
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: code editors or initially zero-sized Univer canvases falsely timing out
+  it.each(['code','canvas','database'])('initializes a real %s readiness DOM and clears polling', async(kind) => {
+    vi.useFakeTimers();
+    document.body.innerHTML = kind === 'code' ? '<div class="document-editor-shell"><div class="code-editor-pane"></div></div>' : '<div class="spreadsheet-editor-shell"><div class="spreadsheet-grid"><canvas width="300" height="200"></canvas></div></div>';
+    const { session, contents } = build();
+    const execute = contents.executeJavaScript.bind(contents);
+    let visible = false;
+    const canvas = document.querySelector('canvas');
+    if (canvas) canvas.getBoundingClientRect = () => ({ width: visible ? 300 : 0, height: visible ? 200 : 0 }) as DOMRect;
+    let inspected = false;
+    vi.spyOn(contents, 'executeJavaScript').mockImplementation(async(source: string) => {
+      if (source.includes('MutationObserver')) {
+        inspected = true;
+        return new Function(`return ${ source }`)();
+      }
+      return execute(source);
+    });
+    let done = false;
+    const opening = session.initialize().then(() => { done = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(inspected).toBe(true);
+    if (kind !== 'code') {
+      expect(done).toBe(false);
+      if (kind === 'database') {
+        const overlay = document.createElement('div'); overlay.className = 'spreadsheet-database-overlay'; document.body.append(overlay);
+      } else visible = true; // Layout-only changes do not trigger MutationObserver: polling must handle them.
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    await opening;
+    expect(done).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    session.dispose();
+    document.body.innerHTML = '';
   });
 });
