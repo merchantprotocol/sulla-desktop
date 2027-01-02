@@ -337,7 +337,7 @@ export class FilesSurfaceSession {
   }
 
   async screenshot(viewport?: AgentViewport): Promise<Record<string, unknown>> {
-    return FilesSurfaceAsyncGuard.withTimeout(() => this.asyncGuard.enqueue(async() => {
+    return this.asyncGuard.enqueue(() => FilesSurfaceAsyncGuard.withTimeout(async() => {
       this.assertLive();
       if (viewport) this.setViewportInternal(viewport);
       let capturedViewport: AgentViewport | undefined;
@@ -359,7 +359,7 @@ export class FilesSurfaceSession {
       const image = Buffer.from(capture.base64, 'base64');
       const ref = await this.screenshotStore.savePng(image);
       return { ...ref };
-    }), 15_000, 'Timed out capturing the Files surface screenshot');
+    }, 15_000, 'Timed out capturing the Files surface screenshot'));
   }
 
   dispose(): void {
@@ -547,7 +547,7 @@ export class FilesSurfaceSession {
       pagedown: { key: 'PageDown', code: 'PageDown', virtualKey: 34 },
       space: { key: ' ', code: 'Space', virtualKey: 32, text: ' ' },
     };
-    const normalized = rawKey.trim();
+    const normalized = rawKey === ' ' ? 'space' : rawKey.trim();
     const key = normalized.toLowerCase() === 'esc' ? 'escape' : normalized.toLowerCase();
     const known = special[key];
     if (known) return known;
