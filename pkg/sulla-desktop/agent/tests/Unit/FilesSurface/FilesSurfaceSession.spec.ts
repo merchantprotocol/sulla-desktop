@@ -502,7 +502,7 @@ describe('FilesSurfaceSession dispose', () => {
     contents.emit('destroyed');
     expect(terminated).toHaveBeenCalledTimes(1);
     expect(shim.removeCdpGuards).toHaveBeenCalledWith(contents);
-    expect(contents.emulated.at(-1)).toBe('cleared');
+    expect(contents.debugger.detach).not.toHaveBeenCalled();
     await expect(session.press('a')).rejects.toThrow('Files surface is closed');
   });
 
