@@ -297,7 +297,7 @@ function viewLabel(kind:SheetDbViewKind):string {
 
 onMounted(() => {
   updateCompactState();
-  if (bar.value) {
+  if (bar.value && typeof ResizeObserver !== 'undefined') {
     barResizeObserver = new ResizeObserver(() => {
       updateCompactState();
       if (openMenu.value) void nextTick(positionDropdown);
