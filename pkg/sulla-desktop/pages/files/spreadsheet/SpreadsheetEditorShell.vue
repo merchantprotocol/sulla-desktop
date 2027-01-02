@@ -21,7 +21,7 @@
 
 
     <SpreadsheetFormattingToolbar
-      v-if="showFormattingToolbar"
+      v-if="showFormattingToolbar && (!databaseTableActive || databaseGridViewActive)"
       :format-disabled="state.loading || !supportsSheetStructure || activeSheetReadOnly"
       :sort-filter-disabled="state.loading || !activeSheet || activeSheetReadOnly"
       :freeze-header="freezeHeader"

@@ -32,8 +32,10 @@
 .sm-ib:disabled{opacity:.35;cursor:default}
 
 .spreadsheet-menu-drop.sm-drop{box-sizing:border-box;position:fixed;z-index:1100;top:0;left:0;display:flex;width:min(270px,calc(100vw - 16px));max-height:calc(100vh - 70px);flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:11px;padding:5px;color:var(--text-primary);background:var(--bg-page,var(--bg-surface));box-shadow:var(--shadow-md,0 14px 44px rgb(15 23 42 / 20%));font-family:var(--font-body,inherit)}
+html.dark .spreadsheet-menu-drop.sm-drop{background:var(--bg-surface)}
 .spreadsheet-menu-drop.is-compact{width:min(360px,calc(100vw - 16px));max-height:calc(100vh - 60px)}
 .spreadsheet-menu-drop.is-compact .sm-mobile-menu-switcher{display:flex}
+.spreadsheet-menu-drop:not(.is-compact) .sm-drop-title{display:none}
 .spreadsheet-menu-drop .sm-drop-title{padding:4px 10px 5px;color:var(--text-secondary);font-size:10px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
 .spreadsheet-menu-drop button{box-sizing:border-box;display:flex;width:100%;min-height:31px;align-items:center;gap:9px;border:0;border-radius:7px;padding:6px 9px;color:var(--text-primary);background:transparent;text-align:left;font-size:12px;cursor:pointer}
 .spreadsheet-menu-drop button:hover:not(:disabled){background:var(--bg-info,var(--bg-surface-alt,var(--bg-page)))}
