@@ -221,3 +221,30 @@ describe('DesktopEnrollmentCoordinator Cloud lookup', () => {
     expect(lookups).toBe(2);
   });
 });
+
+// Story: Jonathon's brand-new vault creation is unchanged by automatic existing-vault adoption.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5
+// Catches: new vault creation incorrectly triggering the existing-vault sync adoption path.
+it('creates a new vault without notifying existing-vault adoption', async() => {
+  let created = false;
+  const adopted: string[] = [];
+  const creation = new FirstRunVaultCreation({
+    holdUntilWizardCloses: () => false,
+    hasPendingKey: () => !created,
+    containerStatus: async() => ({ unlocked: created, setupRequired: !created }),
+    lifecycleUnlocked: () => created,
+    enrollmentGate: async() => 'create',
+    enrollmentComplete: async() => 'create',
+    createOrRewrap: async() => { created = true; },
+    publishUnlocked: async() => undefined,
+    zeroKey: () => undefined,
+    onExistingCloudVaultReady: async disposition => { adopted.push(disposition); },
+    trace: () => undefined,
+    logError: () => undefined,
+  });
+  try {
+    await creation.poke();
+    expect(created).toBe(true);
+    expect(adopted).toEqual([]);
+  } finally { creation.stop(); }
+});

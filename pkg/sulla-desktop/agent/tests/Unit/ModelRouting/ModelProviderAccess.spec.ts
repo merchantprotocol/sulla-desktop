@@ -20,10 +20,14 @@ const f = vi.hoisted(() => ({
   lifecycle: new Map<string, (...args: any[]) => any>(),
   get:      vi.fn(),
   set:      vi.fn(),
+  vaultWrite: vi.fn(),
+  broadcasts: vi.fn(),
 }));
 
 vi.mock('../../../services/IntegrationService', () => ({
   getIntegrationService: () => ({
+    setIntegrationValue: f.vaultWrite,
+    isAnyAccountConnected: async(providerId: string) => (f.accounts[providerId] ?? []).some(account => account.connected),
     getAccounts: async(providerId: string) => {
       if (f.fault[providerId]) throw new Error('vault metadata unavailable');
       return f.accounts[providerId] ?? [];
@@ -39,7 +43,7 @@ vi.mock('../../../services/IntegrationService', () => ({
 vi.mock('../../../services/ServiceLifecycleManager', () => ({ getServiceLifecycleManager: () => ({ on: (event: string, listener: (...args: any[]) => any) => f.lifecycle.set(event, listener) }) }));
 vi.mock('electron', () => ({
   ipcMain: { handle: (channel: string, handler: (...args: any[]) => any) => f.handlers.set(channel, handler) },
-  BrowserWindow: { getAllWindows: () => [] },
+  BrowserWindow: { getAllWindows: () => [{ webContents: { send: f.broadcasts } }] },
 }));
 vi.mock('../../../database/models/SullaSettingsModel', () => ({ SullaSettingsModel: { get: f.get, set: f.set } }));
 vi.mock('../../../integrations/catalog', () => ({ integrations: {
@@ -86,7 +90,7 @@ beforeAll(() => {
     if (request === 'electron') {
       return {
         ipcMain: { handle: (channel: string, handler: (...handlerArgs: any[]) => any) => f.handlers.set(channel, handler) },
-        BrowserWindow: { getAllWindows: () => [] },
+        BrowserWindow: { getAllWindows: () => [{ webContents: { send: f.broadcasts } }] },
       };
     }
     return originalModuleLoad.call(this, request, ...args);
@@ -331,4 +335,22 @@ describe('ModelProviderService access metadata', () => {
     expect(await providerFor('openai')).toMatchObject({ connected: false, selectable: false, connectionStatus: 'unknown' });
   });
 
+});
+
+// Story: Jonathon can use synced provider/model choices immediately without writing them back to the vault.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC4, AC6
+// Catches: reconciliation erasing a synced model or triggering a credential write/push-back loop.
+it('adopts a newly synced provider and exact model using local settings only', async() => {
+  const service = getModelProviderService();
+  const previous = service.getState().primaryProvider;
+  const provider = previous === 'codex' ? 'claude-code' : 'codex';
+  f.accounts = { [provider]: [account('synced')] };
+  f.active = { [provider]: 'synced' };
+  f.formValues = { [provider]: [{ property: 'model', value: 'synthetic-exact-model' }] };
+  f.vaultWrite.mockClear(); f.set.mockClear(); f.broadcasts.mockClear();
+  await service.reconcilePrimaryProvider(false);
+  expect(service.getState()).toMatchObject({ primaryProvider: provider, activeModelId: 'synthetic-exact-model' });
+  expect(f.set).toHaveBeenCalledWith('remoteModel', 'synthetic-exact-model', 'string');
+  expect(f.vaultWrite).not.toHaveBeenCalled();
+  expect(f.broadcasts).toHaveBeenCalledWith('model-provider:state-changed', expect.anything());
 });

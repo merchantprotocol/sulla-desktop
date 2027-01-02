@@ -208,3 +208,25 @@ describe('first-run credentials at sign-out', () => {
     expect(env.vaultWrites.find(write => write.integrationId === 'notion')?.values).toEqual({ api_key: 'secret-oauth' });
   });
 });
+
+// Story: Jonathon's current Cloud session, not a superseded pending session, triggers adoption refresh.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5; Opus SF-2
+// Catches: a stale session write signaling adoption after its queued entry has already been replaced.
+it('does not notify adoption when a pending session was replaced during the write', async() => {
+  const { PendingSullaCloudSessionFlusher } = await freshModule();
+  const { signalSullaCloudStartupRestore } = await import('@pkg/main/sullaCloudAuth');
+  vi.mocked(signalSullaCloudStartupRestore).mockClear();
+  const entry = cloudSession('synthetic-user');
+  const notifications: string[] = [];
+  const flusher = new PendingSullaCloudSessionFlusher({
+    findPending: () => ['synthetic-key', entry],
+    isCurrent: () => true,
+    write: async() => undefined,
+    complete: () => false,
+    expire: () => false,
+    notifyAdopted: async() => { notifications.push('adopted'); },
+  });
+  expect(await flusher.flushPendingSullaCloudSession()).toBe('none');
+  expect(notifications).toEqual([]);
+  expect(signalSullaCloudStartupRestore).not.toHaveBeenCalled();
+});
