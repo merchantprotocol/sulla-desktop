@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import path from 'path';
+
 import Electron, { WebContentsView } from 'electron';
 
 import { agentWindowUrl } from './agentWindowUrl';
@@ -21,6 +23,7 @@ import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
 import { TabOpenTelemetry, type TabRevealReason } from '@pkg/main/TabOpenTelemetry';
 import { WorkspaceTabRequestValidator } from '@pkg/shared/workspaceTabRequest';
 import Logging from '@pkg/utils/logging';
+import paths from '@pkg/utils/paths';
 
 type HostLayoutListener = (bounds: Electron.Rectangle | null, raised: boolean) => void;
 
@@ -127,6 +130,7 @@ export class InternalTabViewManager {
       contextIsolation: false,
       webviewTag: true,
       webSecurity: false,
+      ...(tab.agentFilesSurface ? { preload: path.join(paths.resources, 'filesSurfacePreload.js') } : {}),
       backgroundThrottling: !tab.agentFilesSurface && !this.isReleasableChatTab(tab) && !(tab.descriptor && typeof tab.descriptor === 'object'
         && (tab.descriptor as { mode?: unknown }).mode === 'capture-studio'),
     } });
@@ -162,7 +166,7 @@ export class InternalTabViewManager {
       } else {
         view.webContents.send('internal-tab-view:visibility', tab.visible);
       }
-      tab.owner.webContents.send('internal-tab-view:loaded', tabId);
+      if (!tab.agentFilesSurface) tab.owner.webContents.send('internal-tab-view:loaded', tabId);
     });
     view.webContents.on('render-process-gone', () => {
       if (this.tabs.get(tabId) !== tab || tab.view !== view) return;
@@ -182,7 +186,7 @@ export class InternalTabViewManager {
       tab.repaintedForAttachment = false;
       try { tab.owner.contentView.removeChildView(view); } catch { /* already detached */ }
       this.notifyHostDisposed(tabId);
-      if (!tab.owner.isDestroyed()) tab.owner.webContents.send('internal-tab-view:crashed', tabId);
+      if (!tab.agentFilesSurface && !tab.owner.isDestroyed()) tab.owner.webContents.send('internal-tab-view:crashed', tabId);
     });
     if (loadImmediately) this.loadView(tabId, tab, view);
 
@@ -193,7 +197,7 @@ export class InternalTabViewManager {
     const timingQuery = this.isChatTabOpenTimingDescriptor(tab.descriptor) ? '&tabOpenTiming=1' : '';
     const url = agentWindowUrl(`tabHost=1&tabId=${ encodeURIComponent(tabId) }&windowKey=${ encodeURIComponent(tab.windowKey) }&startupId=${ encodeURIComponent(AppStartupTelemetry.startupId) }${ timingQuery }`);
     this.tabOpenTelemetry.mark(tabId, 'loadURLStart');
-    void view.webContents.loadURL(url);
+    void view.webContents.loadURL(url).catch(() => undefined);
   }
 
   /** Mount a non-tab-strip Paper renderer for agent QA, parked beyond the owner window. */
@@ -404,7 +408,7 @@ export class InternalTabViewManager {
     view.setBounds(tab.bounds);
     view.setVisible(true);
     view.webContents.send('internal-tab-view:visibility', true);
-    tab.owner.contentView.addChildView(view);
+    tab.owner.contentView.addChildView(view, 0);
     tab.attached = true;
     this.tabOpenTelemetry.mark(tab.id, 'attached');
     this.tabViewLayoutLog.dump(tab.owner, 'attach', tab.id); // on-screen telemetry (SULLA_DEBUG_TAB_VIEWS=1)
@@ -552,7 +556,7 @@ export class InternalTabViewManager {
       }
       if (!this.isReleasableChatTab(tab)) this.hiddenTabReleaser.forget(tabId);
       else if (!tab.visible) this.hiddenTabReleaser.hide(tabId);
-      tab.owner.webContents.send('internal-tab-view:updated', tabId, normalizedDescriptor);
+      if (!tab.agentFilesSurface) tab.owner.webContents.send('internal-tab-view:updated', tabId, normalizedDescriptor);
     }
   }
 
@@ -781,6 +785,7 @@ export class InternalTabViewManager {
   }
 
   private forwardChatActivity(tabId: string, tab: InternalTabView): void {
+    if (tab.agentFilesSurface) return;
     if (tab.owner.isDestroyed()) return;
     if (tab.running === undefined && !tab.activity && !this.isChatTabDescriptor(tab.descriptor)) return;
     const activity = tab.activity ?? (tab.running
@@ -1253,7 +1258,7 @@ export class InternalTabViewManager {
     for (const tab of this.tabs.values()) {
       if (tab.view !== view) continue;
       const mode = tab.descriptor && typeof tab.descriptor === 'object' ? (tab.descriptor as { mode?: unknown }).mode : undefined;
-      return { label: `tab:${ tab.id }:${ typeof mode === 'string' ? mode : 'unknown' }`, tabHost: true };
+      return { label: `tab:${ tab.id }:${ typeof mode === 'string' ? mode : 'unknown' }`, tabHost: !tab.agentFilesSurface };
     }
     return null;
   }
