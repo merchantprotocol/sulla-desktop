@@ -733,7 +733,7 @@ it.each([
   const { session, contents } = await ready();
   await session.press(key, modifiers);
   expect(contents.keyEvents()).toEqual([
-    expect.objectContaining({ type: 'keyDown', key, code: `Digit${key}`, windowsVirtualKeyCode: virtualKey, modifiers: mask }),
+    expect.objectContaining({ type: 'rawKeyDown', key, code: `Digit${key}`, windowsVirtualKeyCode: virtualKey, modifiers: mask }),
     expect.objectContaining({ type: 'keyUp', key, code: `Digit${key}`, windowsVirtualKeyCode: virtualKey, modifiers: mask }),
   ]);
 });
