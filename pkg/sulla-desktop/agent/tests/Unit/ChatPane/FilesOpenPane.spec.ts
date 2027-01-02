@@ -106,6 +106,9 @@ describe('files/open placement:"pane"', () => {
     vi.useRealTimers();
   });
 
+  // Story: Jonathon's hidden caller can record explicit pane placement in its root chat without inline delivery or focus stealing
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: hidden placement:"pane" losing its ancestry route or explicit reopen signal
   it('resolves the file through Files and sends one file item to the hidden caller\'s root chat window', async() => {
     // risk: routing/focus — a hidden worker's Playbook must appear in its root chat pane with the authorized Files identity, with no Files tab or focus.
     const root = h.desk.openChat('tab-root', 'thread-root');
@@ -121,6 +124,7 @@ describe('files/open placement:"pane"', () => {
     expect(root.sent[0].payload).toMatchObject({
       threadId: 'thread-root',
       origin:   'agent',
+      reopenIfClosed: true,
       item:     { kind: 'file', fileId: 'file-1', path: 'Projects/demo/Playbook · Launch.html', name: 'Playbook · Launch.html' },
     });
     expect(other.sent).toEqual([]);
@@ -204,9 +208,9 @@ describe('files/open placement:"pane"', () => {
     expect(h.paneRouter).not.toHaveBeenCalled();
   });
 
-  // Story: Default HTML opens (.html/.htm/.HTML/.HTM, via path or file_id) render an inline card and mirror via direct own-thread pane router without duplicate chips
-  // Asked: 2026-12-19 · Source: Desktop HTML Mockup Inline + Single-Pane Mirror spec (Epic PR #4343)
-  // Catches: broken dual inline+pane mirror on HTML extensions, using ChatPaneChipsFactory (duplicate chip), falling back to ancestry scope, or calling stableToolCallId()
+  // Story: Jonathon can open a default HTML file and see its inline card and right-hand drawer, which reopens after being closed
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: losing the explicit reopen signal on default HTML mirrors or routing it through duplicate chip wiring
   it.each([
     ['lowercase .html via path', { path: 'Projects/demo/mockup.html' }, 'Projects/demo/mockup.html', 'mockup.html'],
     ['lowercase .htm via path', { path: 'Projects/demo/mockup.htm' }, 'Projects/demo/mockup.htm', 'mockup.htm'],
@@ -247,6 +251,7 @@ describe('files/open placement:"pane"', () => {
       callerThreadId: 'thread-root',
       scope:          'own-thread',
       toolCallId:     'call-html-1',
+      reopenIfClosed: true,
       item:           { kind: 'file', fileId: 'file-1', path: expectedPath, name: expectedName },
     }]);
     expect(root.sent).toHaveLength(1);
@@ -258,6 +263,30 @@ describe('files/open placement:"pane"', () => {
     });
     h.desk.expectNothingActivated(expect);
     h.expectWindowUntouched();
+  });
+
+  // Story: Jonathon can explicitly place a file in the drawer and still see one inline card in a visible chat, without a duplicate pane chip
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: visible placement:"pane" opening only the drawer, emitting duplicate inline cards, or omitting the explicit reopen signal
+  it('renders a visible explicit pane open inline and sends one direct reopen request', async() => {
+    const root = h.desk.openChat('tab-root', 'thread-root');
+    const captured: ChatPaneShowRequest[] = [];
+    const direct: ChatPaneShowPort = { show: vi.fn(async(req: ChatPaneShowRequest) => { captured.push(req); return h.desk.router.show(req) }) };
+    harness.directPaneRouter.mockReturnValue(direct);
+
+    const { result, body, worker } = await h.open(
+      { threadId: 'thread-root', desktopChatVisible: true },
+      { path: 'Projects/demo/Playbook · Launch.html', placement: 'pane' },
+      { useDefaultRouters: true },
+    );
+
+    expect(result.success).toBe(true);
+    expect(body).toMatchObject({ opened: true, placement: 'pane', status: 'shown', fileId: 'file-1' });
+    expect(worker.sendChatMessage).toHaveBeenCalledTimes(1);
+    expect(root.sent).toHaveLength(1);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({ callerThreadId: 'thread-root', scope: 'own-thread', reopenIfClosed: true });
+    expect(harness.sharedChipsPort).not.toHaveBeenCalled();
   });
 
   // Story: Default HTML pane mirror forwards toolCallId as undefined when unset (no stableToolCallId fallback) and never spills to ancestor chats
@@ -392,6 +421,30 @@ describe('files/open placement:"pane"', () => {
       mirroredToPane: false,
       paneStatus:     expectedStatus,
     });
+  });
+
+  // Story: Jonathon can retry a file open after pane delivery fails without getting a duplicate inline card
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: evicting the dedupe result after a pane failure or recorded_not_visible outcome once inline delivery succeeded
+  it('preserves post-inline dedupe when the pane mirror is not visible', async() => {
+    const registry = new RecentFileOpenRegistry(() => 1_000);
+    const mirrorPort: ChatPaneShowPort = { show: vi.fn(async(): Promise<ChatPaneShowResult> => ({ status: 'recorded_not_visible', requestId: 'req-1', threadId: 'thread-root', deduplicated: false })) };
+    const first = await h.open(
+      { threadId: 'thread-root', desktopChatVisible: true },
+      { path: 'Projects/demo/mockup.html' },
+      { recentOpenRegistry: registry, mirrorPaneRouter: async() => mirrorPort },
+    );
+    const second = await h.open(
+      { threadId: 'thread-root', desktopChatVisible: true },
+      { path: 'Projects/demo/mockup.html' },
+      { recentOpenRegistry: registry, mirrorPaneRouter: async() => mirrorPort },
+    );
+
+    expect(first.body).toMatchObject({ opened: true, mirroredToPane: false, paneStatus: 'recorded_not_visible' });
+    expect(second.body).toEqual(first.body);
+    expect(first.worker.sendChatMessage).toHaveBeenCalledTimes(1);
+    expect(second.worker.sendChatMessage).not.toHaveBeenCalled();
+    expect(mirrorPort.show).toHaveBeenCalledTimes(1);
   });
 
   // Story: A stalled pane mirror times out at its bounded local limit (1500ms or remaining budget minus 250ms) without tripping the outer FilesOpenCallBudget

@@ -34,6 +34,9 @@ describe('chat/show_in_pane', () => {
   let h: Harness;
   beforeEach(() => { h = new Harness() });
 
+  // Story: Jonathon can explicitly show a URL in a pane after closing the drawer
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: chat/show_in_pane omitting explicit reopen intent and leaving the dismissed drawer closed
   it('shows an https page in the caller\'s root chat pane', async() => {
     // risk: routing — a hidden worker's URL lands in its root chat as a url item.
     const root = h.desk.openChat('tab-root', 'thread-root');
@@ -42,7 +45,10 @@ describe('chat/show_in_pane', () => {
     const result = await h.call('thread-worker', { url: 'https://example.com/report', title: 'Report' });
 
     expect(result).toMatchObject({ ok: true, body: { shown: true, status: 'shown' } });
-    expect(root.sent.map(entry => entry.payload.item)).toEqual([{ kind: 'url', url: 'https://example.com/report', title: 'Report' }]);
+    expect(root.sent.map(entry => entry.payload)).toEqual([expect.objectContaining({
+      item: { kind: 'url', url: 'https://example.com/report', title: 'Report' },
+      reopenIfClosed: true,
+    })]);
     h.desk.expectNothingActivated(expect);
   });
 

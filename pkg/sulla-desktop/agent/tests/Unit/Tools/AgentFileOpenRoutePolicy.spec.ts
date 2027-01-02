@@ -68,9 +68,9 @@ describe('AgentFileOpenRoutePolicy', () => {
     expect(policy.route('active-window', visibleTrustedContext)).toMatchObject({ kind: 'reject', reason: 'invalid-placement' });
   });
 
-  // Story: Opening an HTML mockup with default placement renders an inline card and mirrors to the single right pane in a visible Desktop chat
-  // Asked: 2026-12-19 · Source: Desktop HTML Mockup Inline + Single-Pane Mirror spec (Epic PR #4343)
-  // Catches: omitting mirrorToPane for default HTML opens, or leaking mirrorToPane onto non-HTML / explicit inline / explicit tab / explicit pane / hidden calls
+  // Story: Jonathon can open a file in a visible chat and get the inline card plus drawer, including explicit pane placement
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: routing explicit pane placement without inline delivery, or mirroring non-HTML / explicit inline / hidden calls
   it('sets mirrorToPane only for omitted-placement HTML opens in a visible Desktop chat', () => {
     const htmlDefault = policy.route(undefined, visibleTrustedContext, { isHtmlFile: true });
     expect(htmlDefault).toEqual({ kind: 'inline', threadId: 'thread-a', onFailure: 'propagate', mirrorToPane: true });
@@ -87,7 +87,10 @@ describe('AgentFileOpenRoutePolicy', () => {
     expect(htmlExplicitTab).toEqual({ kind: 'legacy-tab', reason: 'requested-tab' });
 
     const htmlExplicitPane = policy.route('pane', visibleTrustedContext, { isHtmlFile: true });
-    expect(htmlExplicitPane).toEqual({ kind: 'pane', threadId: 'thread-a' });
+    expect(htmlExplicitPane).toEqual({ kind: 'pane', threadId: 'thread-a', emitInline: true });
+
+    const hiddenPane = policy.route('pane', { ...visibleTrustedContext, isDesktopChatVisible: false });
+    expect(hiddenPane).toEqual({ kind: 'pane', threadId: 'thread-a' });
   });
 
   // Story: Hidden, sub-agent, relayed, muted, and thread-mismatched HTML opens never render inline or mirror to the pane

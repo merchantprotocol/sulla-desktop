@@ -84,9 +84,9 @@ describe('ChatPaneFileBody read-only HTML preview controls, fullscreen download,
     while (wrappers.length) wrappers.pop()?.unmount();
   });
 
-  // Story: Read-only HTML in the split pane provides Desktop/Phone/Full screen controls, fullscreen Download via FileDownloadAction, and resets view & download error when switching files
-  // Asked: 2026-12-19 · Source: Desktop HTML Mockup Inline + Single-Pane Mirror spec (Epic PR #4343)
-  // Catches: broken Desktop/Phone toggle, broken fullscreen lightbox or download wiring, missing busy/error states, or stale phone view / download error carrying over to the next HTML file
+  // Story: Jonathon can switch drawer files without seeing stale preview state or retaining the prior file's preview grant
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: prior file preview continuing after a switch instead of being cancelled, released, and reset
   it('toggles Desktop/Phone view, opens fullscreen with Download busy/error wiring, and resets view and error when props.fileId changes', async() => {
     const firstDownload = deferred<boolean>();
     let downloadCallCount = 0;
@@ -101,7 +101,7 @@ describe('ChatPaneFileBody read-only HTML preview controls, fullscreen download,
       return { ok: true, data: {} };
     });
 
-    const { services } = makeHtmlServices({
+    const { services, load, release, stopWatch } = makeHtmlServices({
       'file-a': { name: 'landing.html', path: 'Projects/mockups/landing.html', versionId: 'v-a1', source: '<h1>Landing A</h1>' },
       'file-b': { name: 'pricing.html', path: 'Projects/mockups/pricing.html', versionId: 'v-b1', source: '<h1>Pricing B</h1>' },
     });
@@ -176,6 +176,12 @@ describe('ChatPaneFileBody read-only HTML preview controls, fullscreen download,
     await wrapper.setProps({ fileId: 'file-b' });
     await flushPromises();
     await nextTick();
+
+    expect(services.fileLoader.cancel).toHaveBeenCalledTimes(1);
+    expect(services.fileLoader.cancel).toHaveBeenCalledWith(expect.stringMatching(/^pane-/));
+    expect(stopWatch).toHaveBeenCalled();
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(release).toHaveBeenCalledTimes(1);
 
     const nextPreview = wrapper.findComponent(InlineHtmlPreview);
     expect(nextPreview.props('fileId')).toBe('file-b');
