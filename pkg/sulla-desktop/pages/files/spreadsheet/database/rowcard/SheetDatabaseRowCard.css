@@ -1,14 +1,20 @@
 /* Sulla Desktop · Copyright (c) 2026 Praxeic Inc. · SPDX-License-Identifier: GPL-2.0-or-later */
-.database-card-backdrop{position:absolute;z-index:20;inset:0;display:grid;place-items:center;padding:18px;background:rgb(18 25 36 / 28%);backdrop-filter:blur(4px)}
+.database-card-backdrop{position:absolute;z-index:60;inset:0;display:grid;place-items:center;padding:18px;background:rgb(18 25 36 / 28%);backdrop-filter:blur(4px)}
 .database-row-card{display:flex;width:min(980px,100%);height:min(760px,100%);max-height:calc(100% - 20px);flex-direction:column;overflow:hidden;border:1px solid var(--border-default);border-radius:14px;background:var(--bg-surface);box-shadow:var(--shadow-lg,0 24px 70px rgb(15 23 42 / 25%))}
-.database-card-backdrop.is-docked{inset:0 0 0 auto;display:block;width:min(368px,100%);padding:0;background:transparent;backdrop-filter:none;pointer-events:none}
-.database-card-backdrop.is-docked .database-row-card{width:100%;height:100%;max-height:none;border-top:0;border-right:0;border-bottom:0;border-radius:0;box-shadow:var(--shadow-lg,0 12px 40px rgb(15 23 42 / 18%));pointer-events:auto}
+.database-card-backdrop.is-docked{inset:0;display:block;width:auto;padding:0;background:transparent;backdrop-filter:none;pointer-events:auto}
+.database-card-backdrop.is-docked .database-row-card{position:absolute;inset:0 0 0 auto;width:min(368px,100%);height:100%;max-height:none;border-top:0;border-right:0;border-bottom:0;border-radius:0;box-shadow:var(--shadow-lg,0 12px 40px rgb(15 23 42 / 18%));pointer-events:auto}
 .database-row-card-header{display:flex;flex:0 0 auto;align-items:flex-start;justify-content:space-between;gap:12px;border-bottom:1px solid var(--border-default);padding:18px 22px;background:var(--bg-surface)}
 .database-row-card-heading{min-width:0;flex:1}
-.database-row-card-header h2{margin:5px 0 8px;font-size:22px;line-height:1.2}
+.database-row-card-title-heading{margin:5px 0 8px;font-size:22px;line-height:1.2}
+.database-row-card-title-button{display:block;max-width:100%;border:0;border-radius:5px;padding:0 3px;color:var(--text-primary);background:transparent;text-align:left;font:inherit;font-weight:600;cursor:text}
+.database-row-card-title-button:hover{background:var(--bg-surface-hover)}
+.database-row-card-title-editor{max-width:min(540px,100%);margin:5px 0 8px}
+.database-row-card-title-editor .database-cell-editor input{font-size:20px;font-weight:600}
 .database-row-card-actions{display:flex;flex:0 0 auto;gap:7px}
 .database-row-card-actions button{display:grid;min-width:32px;height:32px;place-items:center;border:1px solid var(--border-default);border-radius:8px;padding:0 8px;color:var(--text-secondary);background:var(--bg-surface);font-size:18px;cursor:pointer}
 .database-row-card-actions button:hover{background:var(--bg-surface-hover);color:var(--text-primary)}
+.database-row-card-actions .database-card-delete-btn{min-width:52px;color:var(--status-error);font-size:12px;font-weight:600;white-space:nowrap}
+.database-row-card-actions .database-card-delete-btn:hover{border-color:color-mix(in srgb,var(--status-error) 40%,var(--border-default));background:color-mix(in srgb,var(--status-error) 9%,var(--bg-surface))}
 .database-eyebrow{color:var(--text-secondary);font-size:10px;font-weight:700;letter-spacing:.13em}
 .database-row-card-summary{display:flex;min-height:20px;flex-wrap:wrap;align-items:center;gap:6px;color:var(--text-secondary);font-size:12px}
 .database-row-identifier{font-family:var(--font-mono,ui-monospace,monospace);font-size:11px;color:var(--text-secondary)}
@@ -24,6 +30,28 @@
 .database-row-field-value{min-width:0;font-size:13px}
 .database-row-value-button{display:block;width:100%;min-height:28px;border:0;border-radius:5px;padding:3px 4px;color:var(--text-primary);background:transparent;text-align:left;cursor:text}
 .database-row-value-button:hover{background:var(--bg-surface-hover)}
+.database-row-status-button{display:inline-flex;min-height:28px;align-items:center;border:0;border-radius:5px;padding:3px 4px;background:transparent;cursor:pointer}
+.database-row-status-button:hover{background:var(--bg-surface-hover)}
+.database-row-status-button:disabled{cursor:default}
+.database-row-checkbox-button{display:inline-flex;min-height:28px;align-items:center;border:0;border-radius:5px;padding:3px 4px;background:transparent;cursor:pointer}
+.database-row-checkbox-button:hover{background:var(--bg-surface-hover)}
+.database-row-checkbox-button .database-checkbox-view{display:inline-flex}
+.database-row-card .database-status-pill{display:inline-flex;align-items:center;gap:6px;max-width:100%;border-radius:999px;padding:3px 9px;color:var(--text-primary);background:color-mix(in srgb,var(--database-status-color) 13%,var(--bg-surface));font-size:12px;font-weight:600;line-height:1.35;white-space:nowrap}
+.database-row-card .database-status-dot{width:7px;height:7px;flex:none;border-radius:50%;background:var(--database-status-color)}
+.database-row-link-editor{position:relative;min-width:0}
+.database-row-link-chips{display:flex;flex-wrap:wrap;align-items:center;gap:5px}
+.database-row-link-entry{display:inline-flex;min-width:0;align-items:center;gap:2px}
+.database-row-link-remove{display:grid;width:20px;height:20px;place-items:center;border:0;border-radius:50%;padding:0;color:var(--text-secondary);background:transparent;font-size:15px;cursor:pointer}
+.database-row-link-remove:hover{color:var(--status-error);background:var(--bg-surface-hover)}
+.database-row-link-add{min-height:24px;border:1px dashed var(--border-default);border-radius:7px;padding:2px 7px;color:var(--accent-primary-hover);background:transparent;font-size:11px;white-space:nowrap;cursor:pointer}
+.database-row-link-add:hover{border-color:var(--accent-primary);background:var(--bg-surface-hover)}
+.database-field-link-picker{position:absolute;z-index:4;top:calc(100% + 5px);left:0;display:grid;width:min(300px,calc(100vw - 42px));max-height:220px;overflow:auto;border:1px solid var(--border-default);border-radius:9px;padding:5px;background:var(--bg-surface);box-shadow:var(--shadow-lg,0 14px 38px rgb(15 23 42 / 20%))}
+.database-field-link-picker>input{box-sizing:border-box;width:100%;margin-bottom:3px;border:1px solid var(--border-default);border-radius:6px;padding:6px 8px;color:var(--text-primary);background:var(--bg-surface);font:inherit;font-size:12px}
+.database-field-link-option{display:flex;min-height:32px;align-items:center;gap:8px;border-radius:5px;padding:4px 7px;color:var(--text-primary);font-size:12px;cursor:pointer}
+.database-field-link-option:hover{background:var(--bg-surface-hover)}
+.database-field-link-option input{margin:0;accent-color:var(--accent-primary)}
+.database-field-link-option span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.database-field-link-picker p{margin:0;padding:9px 7px;color:var(--text-secondary);font-size:11px}
 .database-row-field-value>small{display:block;margin-top:3px;color:var(--text-secondary);font-size:11px}
 .database-row-attachments{margin-top:14px}
 .database-row-attachments h3,.database-row-details h3{display:flex;align-items:center;gap:7px;margin:0 0 8px;font-size:13px;font-weight:600}
@@ -47,7 +75,8 @@
 .database-attachments-loading,.database-attachments-error{display:block;padding:2px 0;color:var(--text-secondary);font-size:10px}
 .database-attachments-error,.database-comment-error{color:var(--status-error)}
 .database-row-details{margin-top:16px}
-.database-row-details>div{border-radius:8px;padding:10px 11px;color:var(--text-primary);background:var(--bg-surface-hover);font-size:12px;line-height:1.5;white-space:pre-wrap}
+.database-row-details textarea{box-sizing:border-box;display:block;width:100%;min-height:82px;resize:vertical;border:1px solid transparent;border-radius:8px;padding:10px 11px;color:var(--text-primary);background:var(--bg-surface-hover);font:inherit;font-size:12px;line-height:1.5;white-space:pre-wrap}
+.database-row-details textarea:focus{border-color:var(--border-focus);outline:0;background:var(--bg-surface)}
 .database-related-records{margin-top:16px}
 .database-related-heading{display:flex;align-items:center;gap:8px;margin:0 0 8px}
 .database-related-heading>div{min-width:0}
@@ -91,16 +120,18 @@
 .database-activity-composer button:disabled{cursor:default;opacity:.5}
 .database-comment-error{display:block;margin:-6px 12px 10px;font-size:10px}
 @media (max-width:480px){
-  .database-card-backdrop,.database-card-backdrop.is-docked{position:fixed;z-index:100;inset:0;display:block;width:auto;overflow:hidden;padding:0;background:var(--bg-surface);backdrop-filter:none;pointer-events:auto}
+  .database-card-backdrop,.database-card-backdrop.is-docked{position:fixed;z-index:250;inset:0;top:0;display:block;width:auto;height:100dvh;overflow:hidden;padding:0;background:var(--bg-surface);backdrop-filter:none;pointer-events:auto}
   .database-row-card,.database-card-backdrop.is-docked .database-row-card{position:fixed;inset:0;width:auto;height:100vh;height:100dvh;max-height:none;border:0;border-radius:0;box-shadow:none}
   .database-row-card-header{position:sticky;z-index:2;top:0;gap:8px;padding:18px 16px 12px}
-  .database-row-card-header h2{margin:5px 0 6px;font-size:20px}
+  .database-row-card-title-heading{margin:5px 0 6px;font-size:20px}
   .database-row-card-actions{gap:5px}
   .database-row-card-actions button{min-width:29px;height:29px}
-  .database-row-card-actions button:not(:last-child){display:none}
+  .database-row-card-actions .database-card-nav-btn{display:none}
+  .database-row-card-actions .database-card-delete-btn{min-width:48px}
   .database-row-card-body,.database-row-card-body.is-docked{display:flex;flex:1 1 auto;min-height:0;flex-direction:column;overflow-y:auto}
   .database-row-fields,.database-row-card-body.is-docked .database-row-fields{overflow:visible;padding:10px 18px 22px}
   .database-row-field{grid-template-columns:minmax(82px,105px) minmax(0,1fr);gap:9px;padding:9px 0}
+  .database-field-link-picker{max-width:calc(100vw - 42px)}
   .database-attachment-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
   .database-activity-panel{min-height:250px;flex:0 0 auto;border-top:1px solid var(--border-default);border-left:0}
   .database-activity-feed{overflow:visible}
