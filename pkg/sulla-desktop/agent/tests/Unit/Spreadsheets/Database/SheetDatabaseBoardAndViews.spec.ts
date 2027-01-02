@@ -360,6 +360,9 @@ describe.skipIf(!views.built)('Internal _sulla_ columns never reach the user (C3
     expect(runner.calls).toEqual([[{ op: 'update-row', sheetId: JOBS, rowId: 'r-gutter', values: { 'col-status': 'opt-progress' } }]]);
   });
 
+  // Story: Jonathon can configure filters, sorts, and visible fields without exposing internal database columns.
+  // Asked: 2027-01-01 · Source: Epic E frozen feature brief (E2), approved card 03f99a24.
+  // Catches: internal IDs leaking into user-configurable view settings after the view editor moves behind the View menu.
   it('keeps them out of the filter, sort and field pickers', async() => {
     const database = jobsDatabase();
     const runner = new RecordingRunner(database);
@@ -367,12 +370,14 @@ describe.skipIf(!views.built)('Internal _sulla_ columns never reach the user (C3
       props: { database, sheetId: JOBS, revision: 0, activeViewId: '', applyOperations: runner.run },
     });
 
-    await wrapper.findAll('button').find(button => button.text().includes('Filter'))!.trigger('click');
+    // The former stacked view bar was removed; open the editor through the component's public action.
+    (wrapper.vm as unknown as { openEditor:() => void }).openEditor();
+    await wrapper.vm.$nextTick();
     for (const label of ['Add filter', 'Add sort']) {
       await wrapper.findAll('button').find(button => button.text().includes(label))?.trigger('click');
     }
 
-    // The compact view-bar editor may render as a dialog or inline popover; either way no internal field is user-visible.
+    // The View Settings editor may render as a dialog or inline popover; no internal field is user-visible.
     expect(wrapper.text()).not.toMatch(INTERNAL);
   });
 
