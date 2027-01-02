@@ -58,7 +58,7 @@ export class VaultRepositories {
     this.filesCloudEscrow = new PostgresFilesCloudEscrowRepository(pool);
     this.filesKeyBundles = new PostgresFilesKeyBundleRepository(pool, transactions);
     this.localAuthority = new PostgresLocalAuthorityRepository(pool, transactions);
-    this.cloudSync = new CloudSyncRepositories(new PostgresSyncStateRepository(), new PostgresPersonalItemRepository());
+    this.cloudSync = new CloudSyncRepositories(new PostgresSyncStateRepository(), new PostgresPersonalItemRepository(), this.integrationState);
     this.legacyAudit = VaultRepositories.createLegacyAuditRepository(pool);
     this.humanActivity = new PostgresHumanActivityRepository(pool);
   }

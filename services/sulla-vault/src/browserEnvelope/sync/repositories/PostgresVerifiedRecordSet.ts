@@ -13,6 +13,7 @@ export interface KnownRecordRow {
   record_id: string; generation: string | number; deleted: boolean; record_mac: string;
   local_revision: string | number | null; policy_review_pending: boolean;
 }
+export interface PendingHeldRecordRow extends KnownRecordRow { held_record: SyncRecord | null }
 
 export class PostgresVerifiedRecordSet {
   async known(q: Queryable, userId: string): Promise<Map<string, KnownRecordRow>> {
@@ -21,6 +22,14 @@ export class PostgresVerifiedRecordSet {
          FROM cloud_vault_sync_records WHERE owner_user_id=$1 AND scope='personal'`, [userId],
     );
     return new Map(result.rows.map(row => [row.record_id, row]));
+  }
+
+  async listPendingHeldForUpdate(q: Queryable, userId: string): Promise<PendingHeldRecordRow[]> {
+    return (await q.query<PendingHeldRecordRow>(
+      `SELECT record_id,generation,deleted,record_mac,local_revision,policy_review_pending,held_record
+         FROM cloud_vault_sync_records WHERE owner_user_id=$1 AND scope='personal' AND policy_review_pending
+         ORDER BY record_id ASC FOR UPDATE`, [userId],
+    )).rows;
   }
 
   /** Upsert one adopted record. `held` set means the change waits for the owner (policy widening). */
@@ -37,5 +46,12 @@ export class PostgresVerifiedRecordSet {
 
   async removeAll(q: Queryable, userId: string): Promise<void> {
     await q.query('DELETE FROM cloud_vault_sync_records WHERE owner_user_id=$1', [userId]);
+  }
+
+  async clearPendingHold(q: Queryable, userId: string, recordId: string, localRevision: number | null): Promise<void> {
+    await q.query(
+      `UPDATE cloud_vault_sync_records SET policy_review_pending=false,held_record=NULL,local_revision=$3
+        WHERE owner_user_id=$1 AND scope='personal' AND record_id=$2`, [userId, recordId, localRevision],
+    );
   }
 }

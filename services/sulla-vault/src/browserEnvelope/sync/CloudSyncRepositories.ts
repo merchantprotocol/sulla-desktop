@@ -13,11 +13,13 @@ import { PostgresSyncStateRepository } from './repositories/PostgresSyncStateRep
 import { PostgresSyncTransaction } from './repositories/PostgresSyncTransaction.js';
 import { PostgresVerifiedRecordSet } from './repositories/PostgresVerifiedRecordSet.js';
 import { SyncAuditEventDispatcher } from './repositories/SyncAuditEventDispatcher.js';
+import type { PostgresIntegrationStateRepository } from '../../repositories/PostgresVaultAuthorityRepositories.js';
 
 export class CloudSyncRepositories {
   constructor(
     readonly state: PostgresSyncStateRepository,
     readonly items: PostgresPersonalItemRepository,
+    readonly integrationState?: PostgresIntegrationStateRepository,
     readonly records: PostgresVerifiedRecordSet = new PostgresVerifiedRecordSet(),
     readonly pending: PendingEditView = new PendingEditView(),
     readonly audit: SyncAuditEventDispatcher = new SyncAuditEventDispatcher(),

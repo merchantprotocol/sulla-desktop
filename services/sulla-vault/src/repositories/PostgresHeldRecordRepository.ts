@@ -6,7 +6,10 @@ import type { AgentPolicy } from '@sulla/vault-crypto';
 import type { Queryable } from '../db.js';
 
 export interface HeldRow<R = unknown> { record_id: string; held_record: R | null }
-export interface HeldLocalItem { revision: string; deleted_at: string | null; agent_policy: AgentPolicy; ciphertext: unknown; encrypted_item_key: unknown }
+export interface HeldLocalItem {
+  revision: string; deleted_at: string | null; agent_policy: AgentPolicy; ciphertext: unknown; encrypted_item_key: unknown;
+  item_type: string; integration_ref: string | null;
+}
 
 /** Storage for held policy widenings: the sync ledger rows plus the personal items they would change. */
 export class PostgresHeldRecordRepository<R = unknown> {
@@ -28,7 +31,7 @@ export class PostgresHeldRecordRepository<R = unknown> {
 
   async findItem(userId: string, recordId: string, lock: boolean): Promise<HeldLocalItem | undefined> {
     return (await this.client.query<HeldLocalItem>(
-      `SELECT revision,deleted_at,agent_policy,ciphertext,encrypted_item_key FROM items
+      `SELECT revision,deleted_at,agent_policy,ciphertext,encrypted_item_key,item_type,integration_ref FROM items
         WHERE id=$1 AND owner_user_id=$2 AND collection_id IS NULL${ lock ? ' FOR UPDATE' : '' }`, [recordId, userId],
     )).rows[0];
   }
