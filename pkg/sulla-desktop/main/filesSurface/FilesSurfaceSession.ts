@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { BrowserWindow, WebContents } from 'electron';
+import { screen, type BrowserWindow, type WebContents } from 'electron';
 
 import { AgentScreenshotCapture } from '@pkg/main/browserTabs/AgentScreenshotCapture';
 import { AgentViewportPolicy, type AgentViewport } from '@pkg/main/browserTabs/AgentViewportPolicy';
@@ -11,6 +11,7 @@ import { DesktopTabScreenshotStore } from '@pkg/main/desktopTabs/DesktopTabScree
 import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmulation';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
+import { FilesSurfaceAsyncGuard } from './FilesSurfaceAsyncGuard';
 import { FilesSurfaceRendererShim } from './FilesSurfaceRendererShim';
 
 export interface FilesSurfaceModifiers {
@@ -46,8 +47,11 @@ export class FilesSurfaceSession {
   private readonly clipboard = new Map<string, string>();
   private debuggerOwned = false;
   private disposed = false;
+  private initialized = false;
   private preparing?: Promise<void>;
   private confirmDefault: boolean;
+  private lastCapturedViewport?: AgentViewport;
+  private readonly asyncGuard = new FilesSurfaceAsyncGuard();
 
   readonly id: string;
   readonly callerId: string;
@@ -80,33 +84,29 @@ export class FilesSurfaceSession {
     this.onTerminated = options.onTerminated;
 
     this.contents.once('destroyed', () => {
-      this.disposed = true;
+      this.dispose();
       this.onTerminated();
     });
     this.contents.on('render-process-gone', () => this.terminate());
     this.contents.on('will-prevent-unload', event => event.preventDefault());
     this.contents.debugger.on('detach', () => {
-      if (this.disposed) return;
+      if (this.disposed || !this.initialized) return;
       this.debuggerOwned = false;
-      this.shim.removeBeforeNavigation(this.contents);
+      this.shim.removeCdpGuards(this.contents);
       if (!this.contents.isDestroyed() && !this.contents.isLoading()) {
         void this.prepareRenderer().catch(() => this.terminate());
       }
     });
     this.contents.on('did-finish-load', () => {
-      if (!this.disposed) void this.prepareRenderer().catch(() => this.terminate());
+      if (this.disposed || !this.initialized) return;
+      void this.prepareRenderer().catch(() => this.terminate());
     });
   }
 
   async initialize(): Promise<void> {
-    if (!this.contents.debugger.isAttached()) {
-      this.contents.debugger.attach('1.3');
-      this.debuggerOwned = true;
-    }
-    await this.shim.installBeforeNavigation(this.contents);
-    this.tabManager.startAgentFilesSurface(this.id);
-    await this.waitForLoad();
+    await this.waitForLoad(() => this.tabManager.startAgentFilesSurface(this.id));
     await this.prepareRenderer();
+    this.initialized = true;
     await this.waitForEditorReady();
     this.assertLive();
     this.applyViewport(this.viewport);
@@ -119,101 +119,128 @@ export class FilesSurfaceSession {
   get currentViewport(): AgentViewport { return { ...this.viewport } }
 
   async read(): Promise<Record<string, unknown>> {
-    this.assertLive();
-    const page = await this.contents.executeJavaScript(`(() => {
-      const labelFor = element => element.getAttribute('aria-label') || element.getAttribute('title') ||
-        element.innerText || element.value || element.getAttribute('placeholder') || '';
-      const isVisible = element => {
-        const rect = element.getBoundingClientRect();
-        const style = getComputedStyle(element);
-        return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-      };
-      const active = document.activeElement;
-      const focused = active ? {
-        tag: active.tagName.toLowerCase(), id: active.id || '', role: active.getAttribute('role') || '',
-        ariaLabel: active.getAttribute('aria-label') || '', contentEditable: active.isContentEditable,
-        value: typeof active.value === 'string' ? active.value.slice(0, 4000) : undefined,
-        text: (active.innerText || active.textContent || '').slice(0, 4000),
-      } : null;
-      const controls = Array.from(document.querySelectorAll('button,input,textarea,select,[role="button"],[contenteditable="true"]'))
-        .filter(isVisible).slice(0, 200).map(element => ({
-          tag: element.tagName.toLowerCase(), type: element.getAttribute('type') || '',
-          label: String(labelFor(element)).trim().slice(0, 250), value: typeof element.value === 'string' ? element.value.slice(0, 1000) : '',
-          role: element.getAttribute('role') || '', disabled: !!element.disabled,
-          checked: typeof element.checked === 'boolean' ? element.checked : undefined,
-        }));
-      return { title: document.title, visibleText: (document.body?.innerText || '').slice(0, 30000), focusedElement: focused, controls };
-    })()`);
-    return page as Record<string, unknown>;
+    return this.asyncGuard.enqueue(async() => {
+      this.assertLive();
+      const page = await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `(() => {
+        const labelFor = element => element.getAttribute('aria-label') || element.getAttribute('title') ||
+          element.innerText || element.value || element.getAttribute('placeholder') || '';
+        const isVisible = element => {
+          const rect = element.getBoundingClientRect();
+          const style = getComputedStyle(element);
+          return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+        };
+        const active = document.activeElement;
+        const focused = active ? {
+          tag: active.tagName.toLowerCase(), id: active.id || '', role: active.getAttribute('role') || '',
+          ariaLabel: active.getAttribute('aria-label') || '', contentEditable: active.isContentEditable,
+          value: typeof active.value === 'string' ? active.value.slice(0, 4000) : undefined,
+          text: (active.innerText || active.textContent || '').slice(0, 4000),
+        } : null;
+        const controls = Array.from(document.querySelectorAll('button,input,textarea,select,[role="button"],[contenteditable="true"]'))
+          .filter(isVisible).slice(0, 200).map(element => ({
+            tag: element.tagName.toLowerCase(), type: element.getAttribute('type') || '',
+            label: String(labelFor(element)).trim().slice(0, 250), value: typeof element.value === 'string' ? element.value.slice(0, 1000) : '',
+            role: element.getAttribute('role') || '', disabled: !!element.disabled,
+            checked: typeof element.checked === 'boolean' ? element.checked : undefined,
+          }));
+        return { title: document.title, visibleText: (document.body?.innerText || '').slice(0, 30000), focusedElement: focused, controls };
+      })()`);
+      return page as Record<string, unknown>;
+    });
   }
 
   async click(selector?: string, x?: number, y?: number, clickCount = 1): Promise<{ x: number; y: number; selector?: string; clickCount: number }> {
-    this.assertLive();
-    if (!Number.isInteger(clickCount) || clickCount < 1 || clickCount > 2) throw new Error('clickCount must be 1 or 2');
-    const point = await this.resolvePoint(selector, x, y);
-    await this.contents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
-    await this.contents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', buttons: 1, clickCount });
-    await this.contents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', buttons: 0, clickCount });
-    return { ...point, ...(selector ? { selector } : {}), clickCount };
+    return this.asyncGuard.enqueue(async() => {
+      this.assertLive();
+      if (!Number.isInteger(clickCount) || clickCount < 1 || clickCount > 2) throw new Error('clickCount must be 1 or 2');
+      const point = await this.resolvePoint(selector, x, y);
+      await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+      await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', buttons: 1, clickCount });
+      await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', buttons: 0, clickCount });
+      return { ...point, ...(selector ? { selector } : {}), clickCount };
+    });
   }
 
   async hover(selector?: string, x?: number, y?: number): Promise<{ x: number; y: number; selector?: string }> {
-    this.assertLive();
-    const point = await this.resolvePoint(selector, x, y);
-    await this.contents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
-    return { ...point, ...(selector ? { selector } : {}) };
+    return this.asyncGuard.enqueue(async() => {
+      this.assertLive();
+      const point = await this.resolvePoint(selector, x, y);
+      await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+      return { ...point, ...(selector ? { selector } : {}) };
+    });
   }
 
   async type(text: string): Promise<{ characters: number }> {
-    this.assertLive();
-    if (typeof text !== 'string' || text.length > 100_000) throw new Error('text must be a string no longer than 100,000 characters');
-    if (await this.hasNativePickerFocus()) throw new Error('Keyboard input is unavailable for native picker controls on the hidden Files surface; use files_surface_set_value instead.');
-    const lines = text.replace(/\r\n?/gu, '\n').split('\n');
-    for (let index = 0; index < lines.length; index++) {
-      if (lines[index]) {
-        if (await this.hasEditableFocus()) {
-          await this.contents.debugger.sendCommand('Input.insertText', { text: lines[index] });
-        } else {
-          const characters = Array.from(lines[index]);
-          const first = characters.shift();
-          if (first && first.length === 1) await this.dispatchKey(first, {});
-          else if (first) await this.contents.debugger.sendCommand('Input.insertText', { text: first });
-          const remainder = characters.join('');
-          if (remainder) {
-            if (await this.hasEditableFocus()) await this.contents.debugger.sendCommand('Input.insertText', { text: remainder });
-            else for (const character of characters) await this.dispatchKey(character, {});
+    return this.asyncGuard.enqueue(async() => {
+      this.assertLive();
+      if (typeof text !== 'string' || text.length > 100_000) throw new Error('text must be a string no longer than 100,000 characters');
+      if (await this.hasNativePickerFocus()) throw new Error('Keyboard input is unavailable for native picker controls on the hidden Files surface; use files_surface_set_value instead.');
+      const lines = text.replace(/\r\n?/gu, '\n').split('\n');
+      for (let index = 0; index < lines.length; index++) {
+        if (lines[index]) {
+          if (await this.hasEditableFocus()) {
+            await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Input.insertText', { text: lines[index] });
+          } else {
+            const characters = Array.from(lines[index]);
+            const first = characters.shift();
+            if (first && first.length === 1) await this.dispatchKey(first, {});
+            else if (first) await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Input.insertText', { text: first });
+            const remainder = characters.join('');
+            if (remainder) {
+              if (await this.hasEditableFocus()) await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Input.insertText', { text: remainder });
+              else for (const character of characters) await this.dispatchKey(character, {});
+            }
           }
         }
+        if (index < lines.length - 1) await this.dispatchKey('Enter', {});
       }
-      if (index < lines.length - 1) await this.dispatchKey('Enter', {});
-    }
-    return { characters: text.length };
+      return { characters: text.length };
+    });
   }
 
   async press(key: string, modifiers: FilesSurfaceModifiers = {}): Promise<Record<string, unknown>> {
-    this.assertLive();
-    if (await this.hasNativePickerFocus()) throw new Error('Keyboard input is unavailable for native picker controls on the hidden Files surface; use files_surface_set_value instead.');
-    const normalized = this.normalizeKey(key);
-    this.assertAllowedShortcut(normalized, modifiers);
-    const shortcut = normalized.toLowerCase();
-    if ((modifiers.meta || modifiers.ctrl) && !modifiers.alt && ['c', 'x', 'v'].includes(shortcut)) {
-      if (shortcut === 'c') return this.copy();
-      if (shortcut === 'x') return this.cut();
-      return this.paste();
-    }
-    await this.dispatchKey(normalized, modifiers);
-    return { pressed: normalized, modifiers: { ...modifiers } };
+    return this.asyncGuard.enqueue(async() => {
+      this.assertLive();
+      if (await this.hasNativePickerFocus()) throw new Error('Keyboard input is unavailable for native picker controls on the hidden Files surface; use files_surface_set_value instead.');
+      const normalized = this.normalizeKey(key);
+      this.assertAllowedShortcut(normalized, modifiers);
+      const shortcut = normalized.toLowerCase();
+      if ((modifiers.meta || modifiers.ctrl) && !modifiers.alt && ['c', 'x', 'v'].includes(shortcut)) {
+        if (shortcut === 'c') return this.copyInternal();
+        if (shortcut === 'x') return this.cutInternal();
+        return this.pasteInternal();
+      }
+      await this.dispatchKey(normalized, modifiers);
+      return { pressed: normalized, modifiers: { ...modifiers } };
+    });
   }
 
-  async copy(): Promise<Record<string, unknown>> { return this.dispatchClipboard('copy'); }
-  async cut(): Promise<Record<string, unknown>> { return this.dispatchClipboard('cut'); }
+  async copy(): Promise<Record<string, unknown>> {
+    return this.asyncGuard.enqueue(() => this.copyInternal());
+  }
+
+  async cut(): Promise<Record<string, unknown>> {
+    return this.asyncGuard.enqueue(() => this.cutInternal());
+  }
 
   async paste(): Promise<Record<string, unknown>> {
+    return this.asyncGuard.enqueue(() => this.pasteInternal());
+  }
+
+  private async copyInternal(): Promise<Record<string, unknown>> {
+    return this.dispatchClipboard('copy');
+  }
+
+  private async cutInternal(): Promise<Record<string, unknown>> {
+    return this.dispatchClipboard('cut');
+  }
+
+  private async pasteInternal(): Promise<Record<string, unknown>> {
     this.assertLive();
-    const data = await this.clipboardGet();
+    const data = await this.clipboardGetInternal();
     const serialized = JSON.stringify(data);
     await this.syncClipboardToRenderer(data);
-    const result = await this.contents.executeJavaScript(`(() => {
+    const result = await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `(() => {
       const target = document.activeElement || document.body;
       const transfer = new DataTransfer();
       const values = ${ serialized };
@@ -228,20 +255,26 @@ export class FilesSurfaceSession {
   }
 
   async clipboardSet(data: Record<string, string>): Promise<{ types: string[] }> {
-    this.assertLive();
-    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('data must map clipboard MIME types to strings');
-    this.clipboard.clear();
-    for (const [type, value] of Object.entries(data)) {
-      if (!type.trim() || type.length > 200 || typeof value !== 'string') throw new Error('clipboard data must use non-empty MIME types and string values');
-      this.clipboard.set(type, value);
-    }
-    await this.syncClipboardToRenderer(Object.fromEntries(this.clipboard));
-    return { types: [...this.clipboard.keys()] };
+    return this.asyncGuard.enqueue(async() => {
+      this.assertLive();
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('data must map clipboard MIME types to strings');
+      this.clipboard.clear();
+      for (const [type, value] of Object.entries(data)) {
+        if (!type.trim() || type.length > 200 || typeof value !== 'string') throw new Error('clipboard data must use non-empty MIME types and string values');
+        this.clipboard.set(type, value);
+      }
+      await this.syncClipboardToRenderer(Object.fromEntries(this.clipboard));
+      return { types: [...this.clipboard.keys()] };
+    });
   }
 
   async clipboardGet(): Promise<Record<string, string>> {
+    return this.asyncGuard.enqueue(() => this.clipboardGetInternal());
+  }
+
+  private async clipboardGetInternal(): Promise<Record<string, string>> {
     this.assertLive();
-    const pageClipboard = await this.contents.executeJavaScript(`window.__sullaFilesSurfaceState?.clipboard ?? {}`);
+    const pageClipboard = await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `window.__sullaFilesSurfaceState?.clipboard ?? {}`);
     if (pageClipboard && typeof pageClipboard === 'object' && !Array.isArray(pageClipboard)) {
       this.clipboard.clear();
       for (const [type, value] of Object.entries(pageClipboard as Record<string, unknown>)) {
@@ -252,65 +285,81 @@ export class FilesSurfaceSession {
   }
 
   async setValue(selector: string, value: string): Promise<Record<string, unknown>> {
-    this.assertLive();
-    if (typeof selector !== 'string' || !selector.trim() || selector.length > 500) throw new Error('selector must be a non-empty CSS selector under 500 characters');
-    if (typeof value !== 'string' || value.length > 10_000) throw new Error('value must be a string no longer than 10,000 characters');
-    const selectorJson = JSON.stringify(selector);
-    const valueJson = JSON.stringify(value);
-    const result = await this.contents.executeJavaScript(`(() => {
-      const element = document.querySelector(${ selectorJson });
-      if (!element) throw new Error('No element matched selector');
-      const supported = element instanceof HTMLSelectElement || (element instanceof HTMLInputElement && ['color','date','datetime-local','month','time','week'].includes(element.type));
-      if (!supported) throw new Error('set_value supports select, color, date, time, month, week, and datetime-local controls only; file inputs are not supported');
-      if (element.disabled) throw new Error('Cannot set a disabled control');
-      const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
-      Object.getOwnPropertyDescriptor(prototype, 'value')?.set?.call(element, ${ valueJson });
-      element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-      element.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-      return { tag: element.tagName.toLowerCase(), type: element.type || '', value: element.value };
-    })()`);
-    return result as Record<string, unknown>;
+    return this.asyncGuard.enqueue(async() => {
+      this.assertLive();
+      if (typeof selector !== 'string' || !selector.trim() || selector.length > 500) throw new Error('selector must be a non-empty CSS selector under 500 characters');
+      if (typeof value !== 'string' || value.length > 10_000) throw new Error('value must be a string no longer than 10,000 characters');
+      const selectorJson = JSON.stringify(selector);
+      const valueJson = JSON.stringify(value);
+      const result = await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `(() => {
+        const element = document.querySelector(${ selectorJson });
+        if (!element) throw new Error('No element matched selector');
+        const supported = element instanceof HTMLSelectElement || (element instanceof HTMLInputElement && ['color','date','datetime-local','month','time','week'].includes(element.type));
+        if (!supported) throw new Error('set_value supports select, color, date, time, month, week, and datetime-local controls only; file inputs are not supported');
+        if (element.disabled) throw new Error('Cannot set a disabled control');
+        const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(prototype, 'value')?.set?.call(element, ${ valueJson });
+        element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        element.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+        return { tag: element.tagName.toLowerCase(), type: element.type || '', value: element.value };
+      })()`);
+      return result as Record<string, unknown>;
+    });
   }
 
   async setConfirmDefault(value: boolean): Promise<{ confirm_default: boolean }> {
-    this.assertLive();
-    if (typeof value !== 'boolean') throw new Error('confirm_default must be a boolean');
-    this.confirmDefault = value;
-    await this.contents.executeJavaScript(`(() => { if (!window.__sullaFilesSurfaceState) throw new Error('Files surface safety shim is not installed'); window.__sullaFilesSurfaceState.confirmDefault = ${ value }; })()`);
-    return { confirm_default: value };
+    return this.asyncGuard.enqueue(async() => {
+      this.assertLive();
+      if (typeof value !== 'boolean') throw new Error('confirm_default must be a boolean');
+      this.confirmDefault = value;
+      await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `(() => { if (!window.__sullaFilesSurfaceState) throw new Error('Files surface safety shim is not installed'); window.__sullaFilesSurfaceState.confirmDefault = ${ value }; })()`);
+      return { confirm_default: value };
+    });
   }
 
   async dialogs(): Promise<Record<string, unknown>> {
-    this.assertLive();
-    const result = await this.contents.executeJavaScript(`(() => ({ confirm_default: window.__sullaFilesSurfaceState?.confirmDefault ?? false, calls: window.__sullaFilesSurfaceState?.dialogs ?? [] }))()`);
-    return result as Record<string, unknown>;
+    return this.asyncGuard.enqueue(async() => {
+      this.assertLive();
+      const result = await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `(() => ({ confirm_default: window.__sullaFilesSurfaceState?.confirmDefault ?? false, calls: window.__sullaFilesSurfaceState?.dialogs ?? [] }))()`);
+      return result as Record<string, unknown>;
+    });
   }
 
-  setViewport(viewport: AgentViewport): AgentViewport {
+  async setViewport(viewport: AgentViewport): Promise<AgentViewport> {
+    return this.asyncGuard.enqueue(async() => this.setViewportInternal(viewport));
+  }
+
+  private setViewportInternal(viewport: AgentViewport): AgentViewport {
     this.assertLive();
     this.viewport = this.viewports.validate(viewport);
     this.applyViewport(this.viewport);
     return { ...this.viewport };
   }
 
-  async screenshot(): Promise<Record<string, unknown>> {
-    this.assertLive();
-    const capture = await this.screenshots.capture(this.contents, once => {
-      const viewport = this.viewports.resolve(this.contents, once);
-      this.viewport = viewport;
-      this.applyViewport(viewport);
-      return {
-        parkedViewport: viewport,
-        resized: true,
-        displayDpr: 1,
-        assertCurrent: () => this.assertLive(),
-        release: () => undefined,
-      };
-    }, { format: 'png' });
-    this.assertLive();
-    const image = Buffer.from(capture.base64, 'base64');
-    const ref = await this.screenshotStore.savePng(image);
-    return { ...ref };
+  async screenshot(viewport?: AgentViewport): Promise<Record<string, unknown>> {
+    return this.asyncGuard.enqueue(() => FilesSurfaceAsyncGuard.withTimeout(async() => {
+      this.assertLive();
+      if (viewport) this.setViewportInternal(viewport);
+      let capturedViewport: AgentViewport | undefined;
+      const capture = await this.screenshots.capture(this.contents, once => {
+        const captureViewport = this.viewports.resolve(this.contents, once);
+        capturedViewport = captureViewport;
+        this.viewport = captureViewport;
+        this.applyViewport(captureViewport);
+        return {
+          parkedViewport: captureViewport,
+          resized: !this.lastCapturedViewport || this.lastCapturedViewport.width !== captureViewport.width || this.lastCapturedViewport.height !== captureViewport.height,
+          displayDpr: this.resolveDisplayDpr(),
+          assertCurrent: () => this.assertLive(),
+          release: () => undefined,
+        };
+      }, { format: 'png' });
+      this.assertLive();
+      if (capturedViewport) this.lastCapturedViewport = { ...capturedViewport };
+      const image = Buffer.from(capture.base64, 'base64');
+      const ref = await this.screenshotStore.savePng(image);
+      return { ...ref };
+    }, 15_000, 'Timed out capturing the Files surface screenshot'));
   }
 
   dispose(): void {
@@ -318,7 +367,7 @@ export class FilesSurfaceSession {
     this.disposed = true;
     this.clipboard.clear();
     try { this.emulation.clear(this.contents); } catch { /* renderer teardown may have raced viewport cleanup */ }
-    this.shim.removeBeforeNavigation(this.contents);
+    this.shim.removeCdpGuards(this.contents);
     if (this.debuggerOwned && !this.contents.isDestroyed() && this.contents.debugger.isAttached()) {
       try { this.contents.debugger.detach(); } catch { /* renderer teardown may already have detached it */ }
     }
@@ -328,7 +377,7 @@ export class FilesSurfaceSession {
     this.assertLive();
     await this.syncClipboardToRenderer(Object.fromEntries(this.clipboard));
     const type = JSON.stringify(kind);
-    const result = await this.contents.executeJavaScript(`(() => {
+    const result = await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `(() => {
       const target = document.activeElement || document.body;
       const transfer = new DataTransfer();
       const event = new ClipboardEvent(${ type }, { clipboardData: transfer, bubbles: true, cancelable: true, composed: true });
@@ -356,10 +405,12 @@ export class FilesSurfaceSession {
         this.contents.debugger.attach('1.3');
         this.debuggerOwned = true;
       }
-      await this.shim.installBeforeNavigation(this.contents);
+      await this.shim.installCdpGuards(this.contents);
       await this.shim.install(this.contents);
-      await this.contents.executeJavaScript(`window.__sullaFilesSurfaceState.confirmDefault = ${ this.confirmDefault };`);
-      await this.contents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+      await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `window.__sullaFilesSurfaceState.confirmDefault = ${ this.confirmDefault };`);
+      await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+      this.assertLive();
+      this.lastCapturedViewport = undefined;
       this.applyViewport(this.viewport);
       if (this.clipboard.size) await this.syncClipboardToRenderer(Object.fromEntries(this.clipboard));
     })();
@@ -377,7 +428,7 @@ export class FilesSurfaceSession {
   }
 
   private async hasEditableFocus(): Promise<boolean> {
-    const result = await this.contents.executeJavaScript(`(() => {
+    const result = await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `(() => {
       const element = document.activeElement;
       if (!element || (element instanceof HTMLInputElement && (element.disabled || element.readOnly))) return false;
       return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element.isContentEditable;
@@ -386,7 +437,7 @@ export class FilesSurfaceSession {
   }
 
   private async hasNativePickerFocus(): Promise<boolean> {
-    const result = await this.contents.executeJavaScript(`(() => {
+    const result = await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `(() => {
       const element = document.activeElement;
       return element instanceof HTMLSelectElement || (element instanceof HTMLInputElement && ['color','date','datetime-local','month','time','week','file'].includes(element.type));
     })()`);
@@ -396,7 +447,7 @@ export class FilesSurfaceSession {
   private async syncClipboardToRenderer(data: Record<string, string>): Promise<void> {
     this.assertLive();
     const serialized = JSON.stringify(data);
-    await this.contents.executeJavaScript(`(() => {
+    await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `(() => {
       const state = window.__sullaFilesSurfaceState;
       if (!state) throw new Error('Files surface safety shim is not installed');
       state.clipboard = ${ serialized };
@@ -441,7 +492,7 @@ export class FilesSurfaceSession {
       if (x !== undefined || y !== undefined) throw new Error('Use either selector or x/y coordinates, not both');
       if (!selector.trim() || selector.length > 500) throw new Error('selector must be a non-empty CSS selector under 500 characters');
       const expression = JSON.stringify(selector);
-      const point = await this.contents.executeJavaScript(`(() => {
+      const point = await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `(() => {
         const element = document.querySelector(${ expression });
         if (!element) return null;
         element.scrollIntoView({ block: 'center', inline: 'center' });
@@ -459,7 +510,8 @@ export class FilesSurfaceSession {
   }
 
   private async dispatchKey(rawKey: string, modifiers: FilesSurfaceModifiers): Promise<void> {
-    const descriptor = this.keyDescriptor(rawKey, modifiers.shift === true);
+    const modified = !!(modifiers.meta || modifiers.ctrl || modifiers.alt);
+    const descriptor = this.keyDescriptor(rawKey, modifiers.shift === true, !modified);
     this.assertAllowedShortcut(descriptor.key, modifiers);
     const mask = (modifiers.alt ? 1 : 0) | (modifiers.ctrl ? 2 : 0) | (modifiers.meta ? 4 : 0) | (modifiers.shift ? 8 : 0);
     const base: Record<string, unknown> = {
@@ -469,20 +521,19 @@ export class FilesSurfaceSession {
       windowsVirtualKeyCode: descriptor.virtualKey,
       nativeVirtualKeyCode: descriptor.virtualKey,
     };
-    const modified = !!(modifiers.meta || modifiers.ctrl || modifiers.alt);
     const commands = process.platform === 'darwin' ? this.macEditingCommands(descriptor.key, modifiers) : [];
-    await this.contents.debugger.sendCommand('Input.dispatchKeyEvent', {
+    await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Input.dispatchKeyEvent', {
       type: modified ? 'rawKeyDown' : 'keyDown',
       ...base,
       ...(!modified && descriptor.text ? { text: descriptor.text, unmodifiedText: descriptor.text } : {}),
       ...(commands.length ? { commands } : {}),
     });
-    await this.contents.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+    await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
   }
 
-  private keyDescriptor(rawKey: string, shifted: boolean): KeyDescriptor {
+  private keyDescriptor(rawKey: string, shifted: boolean, remapSymbols = true): KeyDescriptor {
     const special: Record<string, KeyDescriptor> = {
-      enter: { key: 'Enter', code: 'Enter', virtualKey: 13 },
+      enter: { key: 'Enter', code: 'Enter', virtualKey: 13, text: '\r' },
       tab: { key: 'Tab', code: 'Tab', virtualKey: 9 },
       escape: { key: 'Escape', code: 'Escape', virtualKey: 27 },
       backspace: { key: 'Backspace', code: 'Backspace', virtualKey: 8 },
@@ -497,19 +548,55 @@ export class FilesSurfaceSession {
       pagedown: { key: 'PageDown', code: 'PageDown', virtualKey: 34 },
       space: { key: ' ', code: 'Space', virtualKey: 32, text: ' ' },
     };
-    const normalized = rawKey.trim();
+    const normalized = rawKey === ' ' ? 'space' : rawKey.trim();
     const key = normalized.toLowerCase() === 'esc' ? 'escape' : normalized.toLowerCase();
     const known = special[key];
     if (known) return known;
     if (normalized.length !== 1) throw new Error(`Unsupported key: ${ normalized }`);
-    const text = shifted ? normalized.toLocaleUpperCase() : normalized;
-    const code = /^[a-z]$/iu.test(normalized) ? `Key${ normalized.toLocaleUpperCase() }`
-      : /^\d$/u.test(normalized) ? `Digit${ normalized }` : '';
-    return { key: text, code, virtualKey: text.toUpperCase().codePointAt(0) ?? 0, text };
+    if (/^[a-zA-Z]$/u.test(normalized)) {
+      const upper = normalized.toUpperCase();
+      const text = shifted ? upper : normalized;
+      return { key: text, code: `Key${ upper }`, virtualKey: upper.codePointAt(0) ?? 0, text };
+    }
+    const shiftedDigits: Record<string, string> = {
+      '1': '!', '2': '@', '3': '#', '4': '$', '5': '%', '6': '^', '7': '&', '8': '*', '9': '(', '0': ')',
+    };
+    const digitForShiftedSymbol: Record<string, string> = {
+      '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0',
+    };
+    if (/^[0-9]$/u.test(normalized)) {
+      const digit = normalized;
+      const text = shifted && remapSymbols ? shiftedDigits[digit] : digit;
+      return { key: text, code: `Digit${ digit }`, virtualKey: digit.codePointAt(0) ?? 0, text };
+    }
+    const shiftedDigit = digitForShiftedSymbol[normalized];
+    if (shiftedDigit) return { key: normalized, code: `Digit${ shiftedDigit }`, virtualKey: shiftedDigit.codePointAt(0) ?? 0, text: normalized };
+
+    const punctuation: Record<string, { code: string; virtualKey: number; shifted?: string }> = {
+      '-': { code: 'Minus', virtualKey: 189, shifted: '_' }, '_': { code: 'Minus', virtualKey: 189 },
+      '=': { code: 'Equal', virtualKey: 187, shifted: '+' }, '+': { code: 'Equal', virtualKey: 187 },
+      '[': { code: 'BracketLeft', virtualKey: 219, shifted: '{' }, '{': { code: 'BracketLeft', virtualKey: 219 },
+      ']': { code: 'BracketRight', virtualKey: 221, shifted: '}' }, '}': { code: 'BracketRight', virtualKey: 221 },
+      '\\': { code: 'Backslash', virtualKey: 220, shifted: '|' }, '|': { code: 'Backslash', virtualKey: 220 },
+      ';': { code: 'Semicolon', virtualKey: 186, shifted: ':' }, ':': { code: 'Semicolon', virtualKey: 186 },
+      "'": { code: 'Quote', virtualKey: 222, shifted: '"' }, '"': { code: 'Quote', virtualKey: 222 },
+      ',': { code: 'Comma', virtualKey: 188, shifted: '<' }, '<': { code: 'Comma', virtualKey: 188 },
+      '.': { code: 'Period', virtualKey: 190, shifted: '>' }, '>': { code: 'Period', virtualKey: 190 },
+      '/': { code: 'Slash', virtualKey: 191, shifted: '?' }, '?': { code: 'Slash', virtualKey: 191 },
+      '`': { code: 'Backquote', virtualKey: 192, shifted: '~' }, '~': { code: 'Backquote', virtualKey: 192 },
+    };
+    const mapping = punctuation[normalized];
+    if (mapping) {
+      const text = shifted && remapSymbols && mapping.shifted ? mapping.shifted : normalized;
+      return { key: text, code: mapping.code, virtualKey: mapping.virtualKey, text };
+    }
+    return { key: normalized, code: '', virtualKey: 0, text: normalized };
   }
 
   private normalizeKey(key: string): string {
-    if (typeof key !== 'string' || !key.trim() || key.length > 32) throw new Error('key must be a non-empty supported key name');
+    if (typeof key !== 'string' || key.length > 32) throw new Error('key must be a non-empty supported key name');
+    if (key === ' ') return 'Space';
+    if (!key.trim()) throw new Error('key must be a non-empty supported key name');
     return key.trim();
   }
 
@@ -521,25 +608,86 @@ export class FilesSurfaceSession {
     });
   }
 
-  private async waitForLoad(): Promise<void> {
+  private resolveDisplayDpr(): number {
+    try {
+      const scaleFactor = screen?.getDisplayMatching?.(this.owner.getBounds?.())?.scaleFactor;
+      return scaleFactor !== undefined && Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
+    } catch {
+      return 1;
+    }
+  }
+
+  private async waitForLoad(startLoad: () => void): Promise<void> {
     if (this.contents.isDestroyed()) throw new Error('Files surface closed while loading');
-    if (!this.contents.isLoading() && this.contents.getURL() && this.contents.getURL() !== 'about:blank') return;
+    const isTargetUrl = (): boolean => {
+      try {
+        const parsed = new URL(this.contents.getURL());
+        return parsed.protocol === 'app:' && parsed.searchParams.get('tabHost') === '1' && parsed.searchParams.get('tabId') === this.id;
+      } catch {
+        return false;
+      }
+    };
+    if (!this.contents.isLoading() && isTargetUrl()) return;
     await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+      const cleanup = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
         this.contents.removeListener('did-finish-load', onLoad);
+        this.contents.removeListener('did-fail-load', onFailLoad);
+        this.contents.removeListener('render-process-gone', onRenderProcessGone);
         this.contents.removeListener('destroyed', onDestroyed);
       };
-      const onLoad = () => { cleanup(); resolve(); };
-      const onDestroyed = () => { cleanup(); reject(new Error('Files surface closed while loading')); };
-      const timer = setTimeout(() => { cleanup(); reject(new Error('Timed out loading the Files editor surface')); }, 30_000);
-      this.contents.once('did-finish-load', onLoad);
-      this.contents.once('destroyed', onDestroyed);
+      const finish = (error?: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error) reject(error);
+        else resolve();
+      };
+      const onLoad = (): void => {
+        if (isTargetUrl()) finish();
+      };
+      const onFailLoad = (_event: Electron.Event, errorCode: number, errorDescription: string, _validatedURL: string, isMainFrame: boolean): void => {
+        if (!isMainFrame || errorCode === -3) return;
+        finish(new Error(`Files editor navigation failed (${ errorCode }): ${ errorDescription }`));
+      };
+      const onRenderProcessGone = (_event: Electron.Event, details: { reason: string; exitCode: number }): void => {
+        finish(new Error(`Files surface renderer exited while loading (${ details.reason }, code ${ details.exitCode })`));
+      };
+      const onDestroyed = (): void => finish(new Error('Files surface closed while loading'));
+      this.contents.on('did-finish-load', onLoad);
+      this.contents.on('did-fail-load', onFailLoad);
+      this.contents.on('render-process-gone', onRenderProcessGone);
+      this.contents.on('destroyed', onDestroyed);
+      timer = setTimeout(() => finish(new Error('Timed out loading the Files editor surface')), 30_000);
+      (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
+      if (!this.contents.isLoading() && isTargetUrl()) {
+        finish();
+        return;
+      }
+      try {
+        startLoad();
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)));
+      }
     });
   }
 
   private async waitForEditorReady(): Promise<void> {
-    const result = await this.contents.executeJavaScript(`new Promise(resolve => {
+    const result = await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `new Promise(resolve => {
+      let settled = false;
+      let observer;
+      let timer;
+      let poll;
+      const finish = result => {
+        if (settled) return;
+        settled = true;
+        clearInterval(poll);
+        clearTimeout(timer);
+        observer?.disconnect();
+        resolve(result);
+      };
       const inspect = () => {
         const documentError = document.querySelector('.document-loading-shell.is-error, .document-editor-shell .editor-error-state');
         const spreadsheetError = document.querySelector('.spreadsheet-error');
@@ -547,23 +695,23 @@ export class FilesSurfaceSession {
           finish({ state: 'error', message: (documentError || spreadsheetError).innerText || 'The Files editor could not load this file.' });
           return;
         }
-        const spreadsheetReady = document.querySelector('.spreadsheet-editor-shell') && !document.querySelector('.spreadsheet-loading');
-        const documentReady = document.querySelector('.document-editor-shell .paper-sheet, .document-editor-shell .html-sheet');
+        const spreadsheetShell = document.querySelector('.spreadsheet-editor-shell');
+        const spreadsheetReady = Boolean(spreadsheetShell && !document.querySelector('.spreadsheet-loading') && (
+          document.querySelector('.spreadsheet-database-overlay') ||
+          Array.from(document.querySelectorAll('.spreadsheet-grid canvas')).some(canvas => {
+            const rect = canvas.getBoundingClientRect();
+            return canvas.width > 0 && canvas.height > 0 && rect.width > 0 && rect.height > 0;
+          })
+        ));
+        const documentReady = document.querySelector('.document-editor-shell .paper-sheet, .document-editor-shell .html-sheet, .document-editor-shell .code-editor-pane');
         if (spreadsheetReady || documentReady) finish({ state: 'ready' });
       };
-      let settled = false;
-      const observer = new MutationObserver(inspect);
-      const timer = setTimeout(() => finish({ state: 'timeout' }), 30000);
-      const finish = result => {
-        if (settled) return;
-        settled = true;
-        observer.disconnect();
-        clearTimeout(timer);
-        resolve(result);
-      };
+      observer = new MutationObserver(inspect);
       observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+      timer = setTimeout(() => finish({ state: 'timeout' }), 30000);
+      poll = setInterval(inspect, 100);
       inspect();
-    })`);
+    })`, 35_000);
     const state = result as { state?: unknown; message?: unknown };
     if (state?.state === 'error') throw new Error(`The real Files editor failed to load: ${ typeof state.message === 'string' ? state.message : 'unknown editor error' }`);
     if (state?.state !== 'ready') throw new Error('Timed out waiting for the real Files document or spreadsheet editor to load');

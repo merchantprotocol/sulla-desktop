@@ -20,6 +20,9 @@ async function injectedScript(): Promise<string> {
 let script: string;
 beforeAll(async() => {
   script = await injectedScript();
+  for (const proto of [HTMLInputElement.prototype, HTMLSelectElement.prototype] as any[]) {
+    proto.showPicker = vi.fn();
+  }
   new Function(script)();
 });
 
@@ -173,7 +176,7 @@ describe('Files surface renderer shim: main-process dialog backstop (round 3)', 
     const debuggerApi = new FakeDebugger();
     const scripts: string[] = [];
     const wc = { isDestroyed: () => false, debugger: debuggerApi, executeJavaScript: vi.fn(async(source: string) => { scripts.push(source); }) } as any;
-    await new FilesSurfaceRendererShim().installBeforeNavigation(wc);
+    await new FilesSurfaceRendererShim().installCdpGuards(wc);
     return { debuggerApi, wc, scripts, emit: (...args: any[]) => debuggerApi.listeners[0]({}, ...args) };
   };
 
@@ -182,7 +185,7 @@ describe('Files surface renderer shim: main-process dialog backstop (round 3)', 
   // Catches: Page.setInterceptFileChooserDialog not enabled, so Chromium shows the OS file picker
   it('intercepts file choosers on the page and on attached frames', async() => {
     const { debuggerApi, emit } = await setup();
-    expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.setInterceptFileChooserDialog', { enabled: true });
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.setInterceptFileChooserDialog', { enabled: true }, undefined);
     emit('Target.attachedToTarget', { sessionId: 'frame-9', targetInfo: { type: 'iframe' } });
     await vi.waitFor(() => expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.setInterceptFileChooserDialog', { enabled: true }, 'frame-9'));
   });
@@ -242,9 +245,9 @@ describe('Files surface renderer shim: pre-navigation install (round 2)', () => 
   // Catches: the shim injected only after load, leaving a window where early page script reaches real dialogs
   it('registers the shim for every new document and auto-attaches child targets paused', async() => {
     const { debuggerApi, wc } = contents();
-    await new FilesSurfaceRendererShim().installBeforeNavigation(wc);
+    await new FilesSurfaceRendererShim().installCdpGuards(wc);
     const calls = debuggerApi.sendCommand.mock.calls.map(([method, params]) => [method, params]);
-    expect(calls).toContainEqual(['Page.addScriptToEvaluateOnNewDocument', { source: await injectedScript(), runImmediately: true }]);
+    expect(calls).toContainEqual(['Page.addScriptToEvaluateOnNewDocument', { source: await injectedScript() }]);
     expect(calls).toContainEqual(['Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }]);
   });
 
@@ -253,11 +256,11 @@ describe('Files surface renderer shim: pre-navigation install (round 2)', () => 
   // Catches: an OOPIF missing the shim, or a paused child target never resumed (frame hangs forever)
   it('installs the shim in an attached iframe target and always resumes it', async() => {
     const { debuggerApi, wc } = contents();
-    await new FilesSurfaceRendererShim().installBeforeNavigation(wc);
+    await new FilesSurfaceRendererShim().installCdpGuards(wc);
     debuggerApi.sendCommand.mockClear();
     debuggerApi.listeners[0]({}, 'Target.attachedToTarget', { sessionId: 'frame-1', targetInfo: { type: 'iframe' } });
     await vi.waitFor(() => expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Runtime.runIfWaitingForDebugger', {}, 'frame-1'));
-    expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.addScriptToEvaluateOnNewDocument', expect.objectContaining({ runImmediately: true }), 'frame-1');
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.addScriptToEvaluateOnNewDocument', expect.objectContaining({ source: expect.any(String) }), 'frame-1');
 
     debuggerApi.sendCommand.mockClear();
     debuggerApi.sendCommand.mockImplementation(async(method: string) => { if (method !== 'Runtime.runIfWaitingForDebugger') throw new Error('unsupported'); return {}; });
@@ -271,14 +274,76 @@ describe('Files surface renderer shim: pre-navigation install (round 2)', () => 
 
   // Story: S5 closing a surface leaves no CDP listener behind and installing twice adds no second one
   // Asked: 2026-12-31 · Source: Opus epic re-review must-fix (#5022 round 2)
-  it('is idempotent and removeBeforeNavigation detaches the listener and stops auto-attach', async() => {
+  it('is idempotent and removeCdpGuards detaches the listener and stops auto-attach', async() => {
     const { debuggerApi, wc } = contents();
     const shim = new FilesSurfaceRendererShim();
-    await shim.installBeforeNavigation(wc);
-    await shim.installBeforeNavigation(wc);
+    await shim.installCdpGuards(wc);
+    await shim.installCdpGuards(wc);
     expect(debuggerApi.listeners).toHaveLength(1);
-    shim.removeBeforeNavigation(wc);
+    shim.removeCdpGuards(wc);
+    await Promise.resolve();
     expect(debuggerApi.listeners).toHaveLength(0);
-    expect(debuggerApi.sendCommand).toHaveBeenLastCalledWith('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true });
+    expect(debuggerApi.sendCommand).toHaveBeenLastCalledWith('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }, undefined);
+  });
+  // Story: Jonathon can close crashed Files surfaces without leaking their guard registration
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, no leaked slots; Opus MF-R2
+  // Catches: destroyed WebContents debugger access throwing during cleanup or retaining the registration
+  it('cleans destroyed contents without accessing the dead debugger', async() => {
+    const { debuggerApi, wc } = contents();
+    const shim = new FilesSurfaceRendererShim();
+    await shim.installCdpGuards(wc);
+    wc.isDestroyed = () => true;
+    const remove = vi.spyOn(debuggerApi, 'removeListener').mockImplementation(() => { throw new Error('Object has been destroyed'); });
+    debuggerApi.sendCommand.mockClear();
+    expect(() => shim.removeCdpGuards(wc)).not.toThrow();
+    expect(remove).not.toHaveBeenCalled();
+    expect(debuggerApi.sendCommand).not.toHaveBeenCalled();
+    // Reusing the synthetic wrapper must install anew: cleanup removed its registration.
+    wc.isDestroyed = () => false;
+    remove.mockRestore();
+    await shim.installCdpGuards(wc);
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.enable', undefined, undefined);
+  });
+
+});
+
+describe('bounded guards', () => {
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: nested prototype wrappers and duplicate page listeners on reinjection
+  it('keeps prototype wrappers stable and records each blocked picker once', () => {
+    const observer = vi.spyOn(window, 'MutationObserver');
+    const listeners = vi.spyOn(document, 'addEventListener');
+    const click = HTMLInputElement.prototype.click;
+    const setAttribute = Element.prototype.setAttribute;
+    new Function(script)(); new Function(script)();
+    expect(HTMLInputElement.prototype.click).toBe(click);
+    expect(Element.prototype.setAttribute).toBe(setAttribute);
+    expect(observer).not.toHaveBeenCalled();
+    expect(listeners).not.toHaveBeenCalled();
+    observer.mockRestore(); listeners.mockRestore();
+    surfaceState().dialogs.length = 0;
+    const file = document.createElement('input'); file.type = 'file'; file.click();
+    expect(surfaceState().dialogs).toHaveLength(1);
+  });
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: paused iframe targets remaining frozen after a CDP timeout
+  it('resumes an iframe after its installation command times out', async() => {
+    vi.useFakeTimers();
+    try {
+      let listener: any;
+      const sendCommand = vi.fn(async(..._args: any[]) => ({}));
+      const wc = { isDestroyed: () => false, debugger: { isAttached: () => true, sendCommand, on: (_: string, fn: any) => { listener = fn; }, removeListener: vi.fn() } } as any;
+      const shim = new FilesSurfaceRendererShim();
+      await shim.installCdpGuards(wc);
+      sendCommand.mockImplementation((method: string) => method === 'Page.enable' ? new Promise(() => {}) : Promise.resolve({}));
+      listener({}, 'Target.attachedToTarget', { sessionId: 'hung', targetInfo: { type: 'iframe' } });
+      await vi.advanceTimersByTimeAsync(4001);
+      expect(sendCommand).toHaveBeenCalledWith('Runtime.runIfWaitingForDebugger', {}, 'hung');
+      shim.removeCdpGuards(wc);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
 });

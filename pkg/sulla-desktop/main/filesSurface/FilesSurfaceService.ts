@@ -14,6 +14,7 @@ import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmu
 import { getActiveAgentWindow, agentWindowRegistry } from '@pkg/window/agentWindows';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
+import { FilesSurfaceAsyncGuard } from './FilesSurfaceAsyncGuard';
 import { FilesSurfaceSession, type FilesSurfaceModifiers } from './FilesSurfaceSession';
 import { FilesSurfaceRendererShim } from './FilesSurfaceRendererShim';
 
@@ -40,6 +41,8 @@ export class FilesSurfaceService {
   private static readonly MAX_SURFACES = 8;
   private static instance: FilesSurfaceService | undefined;
   private readonly surfaces = new Map<string, FilesSurfaceRecord>();
+  private readonly pendingSurfaces = new Map<string, FilesSurfaceRecord>();
+  private shuttingDown = false;
   private readonly viewports = new AgentViewportPolicy();
   private readonly emulation = new ParkedViewportEmulation();
   private readonly screenshots = new AgentScreenshotCapture();
@@ -66,14 +69,16 @@ export class FilesSurfaceService {
   }
 
   async open(callerId: string, target: FilesSurfaceTarget, viewport?: AgentViewport, confirmDefault = false): Promise<Record<string, unknown>> {
+    if (this.shuttingDown) throw new Error('Files surface service is shutting down');
     if (!callerId.trim()) throw new Error('Files surface caller identity is missing');
     if (!target?.fileId || !target.path || !target.collectionId) throw new Error('Files surface requires a resolved document file');
     if (typeof confirmDefault !== 'boolean') throw new Error('confirm_default must be a boolean');
-    const callerSurfaceCount = [...this.surfaces.values()].filter(record => record.callerId === callerId).length;
+    const records = [...this.surfaces.values(), ...this.pendingSurfaces.values()];
+    const callerSurfaceCount = records.filter(record => record.callerId === callerId).length;
     if (callerSurfaceCount >= FilesSurfaceService.MAX_SURFACES_PER_CALLER) {
       throw new Error(`A caller may keep at most ${ FilesSurfaceService.MAX_SURFACES_PER_CALLER } Files surfaces open`);
     }
-    if (this.surfaces.size >= FilesSurfaceService.MAX_SURFACES) {
+    if (records.length >= FilesSurfaceService.MAX_SURFACES) {
       throw new Error(`The desktop may keep at most ${ FilesSurfaceService.MAX_SURFACES } Files surfaces open`);
     }
     const owner = this.ownerResolver();
@@ -98,7 +103,6 @@ export class FilesSurfaceService {
       throw error;
     }
     this.viewports.set(contents, size);
-    this.emulation.apply(contents, size, true);
 
     let record: FilesSurfaceRecord | undefined;
     const session = new FilesSurfaceSession({
@@ -108,13 +112,23 @@ export class FilesSurfaceService {
       onTerminated: () => { if (record) this.closeRecord(record); },
     });
     record = { id, callerId, owner, session, lastAccessAt: Date.now() };
-    this.surfaces.set(id, record);
-    this.armIdleClose(record);
+    this.pendingSurfaces.set(id, record);
     try {
-      await session.initialize();
+      await FilesSurfaceAsyncGuard.withTimeout(
+        () => session.initialize(),
+        45_000,
+        'Timed out initializing the Files editor surface',
+      );
+      if (this.shuttingDown || this.pendingSurfaces.get(id) !== record || owner.isDestroyed()) {
+        this.closeRecord(record);
+        throw new Error('Files surface closed during initialization');
+      }
+      this.pendingSurfaces.delete(id);
+      this.surfaces.set(id, record);
+      this.armIdleClose(record);
       return { surface_id: id, file_id: target.fileId, path: target.path, viewport: { ...size }, hidden: true };
     } catch (error) {
-      if (record) this.closeRecord(record);
+      this.closeRecord(record);
       throw error;
     }
   }
@@ -185,10 +199,7 @@ export class FilesSurfaceService {
   }
 
   screenshot(callerId: string, id: string, viewport?: AgentViewport): Promise<Record<string, unknown>> {
-    return this.run(callerId, id, async session => {
-      if (viewport) session.setViewport(viewport);
-      return session.screenshot();
-    });
+    return this.run(callerId, id, session => session.screenshot(viewport));
   }
 
   setViewport(callerId: string, id: string, viewport: AgentViewport): Promise<AgentViewport> {
@@ -203,7 +214,7 @@ export class FilesSurfaceService {
 
   closeCaller(callerId: string): number {
     if (!callerId.trim()) return 0;
-    const owned = [...this.surfaces.values()].filter(record => record.callerId === callerId);
+    const owned = [...this.surfaces.values(), ...this.pendingSurfaces.values()].filter(record => record.callerId === callerId);
     for (const record of owned) this.closeRecord(record);
     return owned.length;
   }
@@ -244,13 +255,19 @@ export class FilesSurfaceService {
   }
 
   private closeAll(): void {
-    for (const record of [...this.surfaces.values()]) {
+    this.shuttingDown = true;
+    const records = new Set([...this.surfaces.values(), ...this.pendingSurfaces.values()]);
+    for (const record of records) {
       this.closeRecord(record);
     }
   }
 
   private closeRecord(record: FilesSurfaceRecord): void {
-    if (this.surfaces.get(record.id) !== record) return;
+    const active = this.surfaces.get(record.id) === record;
+    const pending = this.pendingSurfaces.get(record.id) === record;
+    if (!active && !pending) return;
+    if (active) this.surfaces.delete(record.id);
+    if (pending) this.pendingSurfaces.delete(record.id);
     this.releaseRecord(record);
     try { record.session.dispose(); } finally { this.tabs.destroy(record.owner, record.id); }
   }

@@ -20,6 +20,9 @@ vi.mock('@pkg/window/internalTabViewManager', () => ({
   InternalTabViewManager: { getInstance: () => { throw new Error('specs inject the tab manager') } },
 }));
 
+import { AgentScreenshotCapture } from '@pkg/main/browserTabs/AgentScreenshotCapture';
+import { DesktopTabScreenshotStore } from '@pkg/main/desktopTabs/DesktopTabScreenshotStore';
+
 import { FilesSurfaceService } from '@pkg/main/filesSurface/FilesSurfaceService';
 
 /** Electron's default session: shared by every internal tab, including hidden Files surfaces. */
@@ -61,13 +64,14 @@ class FakeContents {
   isCrashed() { return false; }
   isLoading() { return false; }
   isLoadingMainFrame() { return false; }
-  getURL() { return 'app://index.html'; }
+  url = '';
+  getURL() { return this.url; }
   getOSProcessId() { return 7; }
   enableDeviceEmulation() {}
   disableDeviceEmulation() {}
   on(event: string, listener: () => void) { this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]); return this; }
   once(event: string, listener: () => void) { return this.on(event, listener); }
-  removeListener() { return this; }
+  removeListener(event: string, listener: () => void) { this.listeners.set(event, (this.listeners.get(event) ?? []).filter(item => item !== listener)); return this; }
   emit(event: string) { for (const listener of this.listeners.get(event) ?? []) listener(); }
   async executeJavaScript(script: string) {
     if (script.startsWith('(function')) return undefined; // the real safety shim injection
@@ -95,7 +99,7 @@ class FakeTabManager {
     return contents as any;
   });
   setAgentFilesSurfaceBounds = vi.fn();
-  startAgentFilesSurface = vi.fn();
+  startAgentFilesSurface = vi.fn((id: string) => { const contents = this.contents.get(id)!; contents.url = `app://./agent.html?tabHost=1&tabId=${ id }&windowKey=main`; contents.emit('did-finish-load'); });
   documentFileForAgentFilesSurface = vi.fn(() => null);
   destroy = vi.fn((_owner: unknown, tabId: string) => { this.destroyed.push(tabId); });
   activate = vi.fn();
@@ -244,7 +248,7 @@ describe('files_surface custody', () => {
     const { surface_id: id } = await service.open('job-a#0', TARGET) as { surface_id: string };
     expect(await service.read('job-a#0', id)).toMatchObject({ title: 'plan.md' });
     await service.type('job-a#0', id, 'ok');
-    expect(tabs.contents.get(id)!.debugger.sendCommand).toHaveBeenCalledWith('Input.insertText', { text: 'ok' });
+    expect(tabs.contents.get(id)!.debugger.sendCommand).toHaveBeenCalledWith('Input.insertText', { text: 'ok' }, undefined);
   });
 
   it.each(['', '   ', 'unknown-id', 42])('refuses surface id %j', async(id) => {
@@ -429,4 +433,95 @@ describe('files_surface downloads', () => {
     expect(event.preventDefault).not.toHaveBeenCalled();
     expect(item.cancel).not.toHaveBeenCalled();
   });
+});
+
+describe('pending surface slots', () => {
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: half-initialized surfaces being listed or bypassing caller limits
+  it('hides pending opens and counts them toward the caller cap, then frees cancelled slots', async() => {
+    const { service, tabs } = build();
+    tabs.startAgentFilesSurface.mockImplementation(() => {});
+    const pending = Array.from({ length: 3 }, () => service.open('pending#0', TARGET));
+    const outcomes = Promise.allSettled(pending);
+    await Promise.resolve(); await Promise.resolve();
+    expect(service.list('pending#0')).toEqual([]);
+    await expect(service.open('pending#0', TARGET)).rejects.toThrow(/at most 3/);
+    expect(service.closeCaller('pending#0')).toBe(3);
+    for (const contents of tabs.contents.values()) contents.emit('destroyed');
+    expect((await outcomes).every(result => result.status === 'rejected')).toBe(true);
+    expect(new Set(tabs.destroyed).size).toBe(3);
+    tabs.startAgentFilesSurface.mockImplementation((id: string) => {
+      const c = tabs.contents.get(id)!;
+      c.url = `app://./agent.html?tabHost=1&tabId=${ id }`;
+      c.emit('did-finish-load');
+    });
+    await expect(service.open('pending#0', TARGET)).resolves.toMatchObject({ hidden: true });
+    service.closeCaller('pending#0');
+  });
+});
+
+describe('initialization deadlines and global capacity', () => {
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: pending opens bypassing the desktop-wide renderer cap
+  it('counts eight pending opens across callers toward the global cap', async() => {
+    const { service, tabs } = build();
+    tabs.startAgentFilesSurface.mockImplementation(() => {});
+    const pending = Array.from({ length: 8 }, (_, i) => service.open(`global-${i}`, TARGET));
+    const settled = Promise.allSettled(pending);
+    await Promise.resolve(); await Promise.resolve();
+    await expect(service.open('ninth', TARGET)).rejects.toThrow(/at most 8/);
+    for (let i = 0; i < 8; i++) service.closeCaller(`global-${i}`);
+    for (const c of tabs.contents.values()) c.emit('destroyed');
+    expect((await settled).every(r => r.status === 'rejected')).toBe(true);
+    expect(new Set(tabs.destroyed).size).toBe(8);
+  });
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: separate load/readiness timeouts accumulating beyond the overall deadline
+  it('destroys an open at its 45-second total deadline and releases its slot', async() => {
+    vi.useFakeTimers();
+    const { service, tabs } = build();
+    tabs.startAgentFilesSurface.mockImplementation(() => {});
+    tabs.nextEditorState = new Promise(() => {});
+    const opening = service.open('deadline', TARGET);
+    const rejection = expect(opening).rejects.toThrow(/Timed out initializing/);
+    await vi.advanceTimersByTimeAsync(20000);
+    const id = tabs.created[0].tabId;
+    const c = tabs.contents.get(id)!;
+    c.url = `app://./agent.html?tabHost=1&tabId=${id}`;
+    c.emit('did-finish-load');
+    await vi.advanceTimersByTimeAsync(25001);
+    await rejection;
+    expect(tabs.destroyed).toContain(id);
+    expect(service.list('deadline')).toEqual([]);
+    expect(service.closeCaller('deadline')).toBe(0);
+    await vi.advanceTimersByTimeAsync(10000);
+  });
+});
+
+// Story: Jonathon can screenshot a requested viewport without concurrent resize changing its capture
+// Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, atomic screenshot(viewport)
+// Catches: the service splitting resize and capture into two separately queued operations
+it('keeps service screenshot viewport atomic with concurrent setViewport', async() => {
+  const placements: unknown[] = [];
+  const capture = vi.spyOn(AgentScreenshotCapture.prototype, 'capture').mockImplementation(async(_contents, place) => {
+    placements.push(place().parkedViewport);
+    return { base64: Buffer.from('synthetic-png').toString('base64') } as any;
+  });
+  const save = vi.spyOn(DesktopTabScreenshotStore.prototype, 'savePng').mockResolvedValue({ path: '/synthetic/screenshot.png', bytes: 13 } as any);
+  const { service } = build();
+  try {
+    const { surface_id: id } = await service.open('capture', TARGET) as { surface_id: string };
+    await Promise.all([
+      service.screenshot('capture', id, { width: 390, height: 844 }),
+      service.setViewport('capture', id, { width: 800, height: 600 }),
+    ]);
+    expect(placements).toEqual([{ width: 390, height: 844 }]);
+  } finally {
+    service.closeCaller('capture');
+    capture.mockRestore();
+    save.mockRestore();
+  }
 });

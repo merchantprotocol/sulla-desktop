@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import { FilesChangeFeed, type FilesChangeFeedSummary } from '../sullaFilesChangeFeed';
 import { FilesPreviewTokenRegistry } from '../FilesPreviewTokenRegistry';
-import { isAgentWindowSender } from '@pkg/window/agentWindowTrust';
+import { isAgentWindowSenderForChannel } from '@pkg/window/agentWindowTrust';
 import { SheetDbPageSdkSource } from '../../pages/files/sheet-pages/SheetDbPageSdkSource';
 import { SheetDbPageGrantResolver, type ResolvedSheetDbPageGrant } from './SheetDbPageGrantResolver';
 import { SheetDbValueCodec } from '../../shared/spreadsheet/database/SheetDbValueCodec';
@@ -98,7 +98,7 @@ export class SheetDbPageBridgeService {
   }
 
   private async open(event:IpcMainInvokeEvent, input:PageBridgeOpenInput):Promise<{bridgeToken:string}> {
-    this.requireTrustedHost(event);
+    this.requireTrustedHost(event, 'sheetdb:page:open');
     const previewToken = this.requiredToken(input?.previewToken, 'preview token');
     const binding = this.previewTokens.resolve(previewToken);
     if (!binding?.rootFileId) throw new Error('The Files preview token is no longer valid. Reload the page.');
@@ -127,7 +127,7 @@ export class SheetDbPageBridgeService {
   }
 
   private async request(event:IpcMainInvokeEvent, input:PageBridgeRequestInput):Promise<unknown> {
-    this.requireTrustedHost(event);
+    this.requireTrustedHost(event, 'sheetdb:page:request');
     const bridgeToken = this.requiredToken(input?.bridgeToken, 'bridge token');
     const session = this.requireSession(event.sender, bridgeToken);
     const operation = this.operation(input.operation);
@@ -149,7 +149,7 @@ export class SheetDbPageBridgeService {
   }
 
   private close(event:IpcMainInvokeEvent, input:PageBridgeCloseInput):{closed:boolean} {
-    this.requireTrustedHost(event);
+    this.requireTrustedHost(event, 'sheetdb:page:close');
     const token = this.requiredToken(input?.bridgeToken, 'bridge token');
     const session = this.sessions.get(token);
     if (!session || session.senderId !== event.sender.id) return { closed:false };
@@ -370,9 +370,16 @@ export class SheetDbPageBridgeService {
     throw new Error('Unsupported sheet page operation.');
   }
 
-  private requireTrustedHost(event:IpcMainInvokeEvent):void {
+  private requireTrustedHost(event:IpcMainInvokeEvent, channel:string):void {
     const frameUrl = event.senderFrame?.url;
-    if (!isAgentWindowSender(event.sender) || event.senderFrame !== event.sender.mainFrame || !frameUrl || new URL(frameUrl).protocol !== 'app:') {
+    let protocol:string;
+    try {
+      if (!frameUrl) throw new Error('Missing frame URL.');
+      protocol = new URL(frameUrl).protocol;
+    } catch {
+      throw new Error('Untrusted sheet page host.');
+    }
+    if (!isAgentWindowSenderForChannel(event.sender, channel) || event.senderFrame !== event.sender.mainFrame || protocol !== 'app:') {
       throw new Error('Untrusted sheet page host.');
     }
   }
