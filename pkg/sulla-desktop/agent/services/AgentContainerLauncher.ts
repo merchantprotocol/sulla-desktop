@@ -785,7 +785,7 @@ export function agentContainerRelayUrl(value: string): string {
  * that resolves and reaches host.sulla.internal runs in the Sulla VM, keeping
  * host IP addresses and host networking out of every container invocation.
  */
-async function startHostRelay(image: string): Promise<void> {
+export async function startHostRelay(image: string): Promise<void> {
   // The Sulla runtime guest has no Python for the VM-side relay. There the
   // container dials the Mac's loopback directly at the SLIRP host gateway,
   // which the runtime forwards to 127.0.0.1 on the Mac.
@@ -927,19 +927,27 @@ exit 1`;
   // The socket bind (and its read-only mode) is part of the version, so a relay
   // created by an older build with a writable bind is replaced, not reused.
   const relayVolume = nativeRuntime ? [] : ['--volume', '/run/sulla-host-relay:/run/sulla-host-relay:ro'];
+  // Resolve tags to the immutable image ID Docker stores on the container.
+  // Callers backed by ensureAgentImage() already pass a sha256:... image ID,
+  // so use it directly without a redundant `docker image inspect` round-trip.
+  const imageIdPattern = /^sha256:[a-f0-9]{64}$/i;
+  const imageId = (imageIdPattern.test(image)
+    ? image
+    : (await guestQuery(['docker', 'image', 'inspect', '--format', '{{.Id}}', image])).stdout.trim()).toLowerCase();
+  if (!imageIdPattern.test(imageId)) throw new Error(`Could not resolve host relay base image ID for ${ image }`);
   const bridgeVersion = crypto.createHash('sha256').update(bridge).update(healthProbe).update('compose-project:sulla;compose-service:host-relay')
     .update(`volumes:${ relayVolume.join(' ') }`).digest('hex').slice(0, 12);
   const inspectRelay = () => guestQuery(['docker', 'inspect', '--format',
-    `{{index .Config.Labels "${ HOST_RELAY_VERSION_LABEL }"}} {{.State.Running}}`, HOST_RELAY_NAME])
+    `{{index .Config.Labels "${ HOST_RELAY_VERSION_LABEL }"}} {{.State.Running}} {{.Image}}`, HOST_RELAY_NAME])
     .then(({ stdout }) => {
-      const [version = '', running = ''] = stdout.trim().split(' ');
+      const [version = '', running = '', currentImageId = ''] = stdout.trim().split(' ');
 
-      return { version, running: running === 'true' };
+      return { version, running: running === 'true', imageId: currentImageId.toLowerCase() };
     })
     .catch(() => null);
   const current = await inspectRelay();
 
-  if (current?.version === bridgeVersion) {
+  if (current?.version === bridgeVersion && current.imageId === imageId) {
     if (!current.running) await guestExec(['docker', 'start', HOST_RELAY_NAME]);
 
     return;
@@ -959,7 +967,7 @@ exit 1`;
     // between our rm and run. Accept it if it is the current version.
     const raced = await inspectRelay();
 
-    if (raced?.version !== bridgeVersion) throw error;
+    if (raced?.version !== bridgeVersion || raced.imageId !== imageId) throw error;
     if (!raced.running) await guestExec(['docker', 'start', HOST_RELAY_NAME]);
   }
 }
