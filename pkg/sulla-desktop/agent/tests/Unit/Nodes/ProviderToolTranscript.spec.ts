@@ -6,6 +6,8 @@
 import { expect, it } from 'vitest';
 
 import { ProviderToolTranscript, ProviderToolTranscriptSink, type ProviderToolTranscriptSinkPort } from '@pkg/agent/nodes/ProviderToolTranscript';
+import { CodexToolEventEmitter } from '@pkg/agent/languagemodels/codexToolEvents';
+import { ToolCallOutcomeClassifier } from '@pkg/agent/services/ToolCallOutcomeClassifier';
 
 class RecordingSink implements ProviderToolTranscriptSinkPort {
   readonly events: unknown[][] = [];
@@ -50,7 +52,7 @@ it('forwards the complete provider tool call and its failing result in order', a
   sink.release();
   await settle();
 
-  expect(sink.events[0]).toEqual(['log', expect.stringMatching(/^run-[\w.-]+-cli-1$/), 'command_execution', input, { result: output, error: 'STDERR: boom' }]);
+  expect(sink.events[0]).toEqual(['log', expect.stringMatching(/^run-[\w.-]+-cli-1$/), 'command_execution', input, { result: output, error: 'STDERR: boom', isError: true }]);
   expect(sink.events[1]).toEqual(['call', sink.events[0][1], 'command_execution', input, 'provider']);
   expect(sink.events[2]).toEqual(['result', sink.events[0][1], false, 'STDERR: boom', output]);
 });
@@ -68,6 +70,31 @@ it('emits the call for a result whose start was never seen, and reports success'
     ['call', expect.stringMatching(/^run-[\w.-]+-cli-2$/), 'Read', { path: '/a' }, 'provider'],
     ['result', sink.events[0][1], true, undefined, 'file body'],
   ]);
+});
+
+// risk: data accuracy — Codex MCP item.error:null must remain a successful transcript result rather than create a false failure.
+it('logs a Codex MCP success without a synthesized null error', async() => {
+  const sink = new RecordingSink();
+  sink.release();
+  const trace = transcript(sink);
+  const emitter = new CodexToolEventEmitter();
+  const classifier = new ToolCallOutcomeClassifier();
+  const item = {
+    item_type: 'mcp_tool_call', id: 'mcp-null', server: 'sulla-native', tool: 'browse_tools',
+    arguments: { query: 'synthetic' }, result: { content: [{ type: 'text', text: 'synthetic output' }] }, error: null,
+  };
+  const started = emitter.started(item);
+  expect(started).not.toBeNull();
+  trace.started(started!);
+  emitter.emit('item.completed', item, event => trace.finished(event));
+  await settle();
+
+  const loggedResult = sink.events.find(event => event[0] === 'log')?.[4];
+  const emittedResult = sink.events.find(event => event[0] === 'result');
+  expect(loggedResult).toEqual(item.result);
+  expect(loggedResult).not.toHaveProperty('error');
+  expect(classifier.isFailed(loggedResult)).toBe(false);
+  expect(emittedResult).toEqual(['result', expect.any(String), true, undefined, item.result]);
 });
 
 // risk: transcript accuracy — provider-local item_0 ids collide when a turn is interrupted and the next turn reuses the id.

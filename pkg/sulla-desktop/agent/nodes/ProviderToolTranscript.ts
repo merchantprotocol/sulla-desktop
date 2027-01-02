@@ -101,7 +101,11 @@ export class ProviderToolTranscript {
   }
 
   private loggedResult(event: ProviderToolResult): unknown {
-    if (event.result === undefined) return event.error === undefined ? undefined : { error: event.error };
-    return event.error === undefined ? event.result : { result: event.result, error: event.error };
+    if (event.error === undefined && event.isError !== true) return event.result;
+    return {
+      ...(event.result === undefined ? {} : { result: event.result }),
+      ...(event.error === undefined ? {} : { error: event.error }),
+      ...(event.isError === true ? { isError: true } : {}),
+    };
   }
 }

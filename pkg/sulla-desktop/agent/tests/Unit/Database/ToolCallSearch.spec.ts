@@ -364,6 +364,23 @@ describe('filters (S6, S11, S12)', () => {
     expect(result.calls[0].result).toContain('command not found');
   });
 
+  // risk: data accuracy — failedOnly must ignore both JSON null and its legacy stringified form, but retain real errors and explicit MCP failure flags.
+  it('does not classify Codex MCP null-error results as failed', async() => {
+    const tool = 'sulla-native/browse_tools';
+    const thread = 'thread-mcp-error-classifier';
+    await toolCall(thread, { id: 'mcp-error-null', name: tool, args: { query: 'synthetic null' }, result: { error: null, result: { content: [] } } });
+    await toolCall(thread, { id: 'mcp-error-absent', name: tool, args: { query: 'synthetic absent' }, result: { result: { content: [] } } });
+    await toolCall(thread, { id: 'mcp-error-legacy-null', name: tool, args: { query: 'synthetic legacy' }, result: { error: 'null', result: { content: [] } } });
+    await toolCall(thread, { id: 'mcp-error-real', name: tool, args: { query: 'synthetic real' }, result: { error: 'permission denied', result: { content: [] } } });
+    await toolCall(thread, { id: 'mcp-result-is-error', name: tool, args: { query: 'synthetic MCP flag' }, result: { isError: true, content: [{ type: 'text', text: 'tool denied' }] } });
+    await toolCall(thread, { id: 'mcp-success-false', name: tool, args: { query: 'synthetic success flag' }, result: { success: false } });
+
+    const failed = await run({ tool, failedOnly: true });
+
+    expect(failed.calls.map(call => call.callId).sort()).toEqual(['mcp-error-real', 'mcp-result-is-error', 'mcp-success-false']);
+    expect(failed.calls.every(call => call.outcome === 'failed')).toBe(true);
+  });
+
   // Story: A time window and an agent / job filter narrow results, and combine with the query
   // Asked: 2026-12-15 · Source: acceptance S12
   // Catches: calls outside the window, from other agents or other jobs being returned

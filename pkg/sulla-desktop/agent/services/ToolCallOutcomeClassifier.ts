@@ -10,7 +10,7 @@
  */
 export type ToolCallFailureSignal =
   | { kind: 'equals'; field: string; value: string }
-  | { kind: 'present'; field: string }
+  | { kind: 'present'; field: string; ignore?: readonly string[] }
   | { kind: 'oneOf'; field: string; values: readonly string[] }
   | { kind: 'nonZeroNumber'; field: string };
 
@@ -28,7 +28,7 @@ export class ToolCallOutcomeClassifier {
     { kind: 'equals', field: 'successBoolean', value: 'false' },
     { kind: 'equals', field: 'isError', value: 'true' },
     { kind: 'equals', field: 'is_error', value: 'true' },
-    { kind: 'present', field: 'error' },
+    { kind: 'present', field: 'error', ignore: ['null'] }, // Legacy Codex transcript rows may contain JSON null stringified as "null".
     { kind: 'oneOf', field: 'status', values: ['failed', 'error'] },
     { kind: 'nonZeroNumber', field: 'exit_code' },
   ] as ToolCallFailureSignal[]);
@@ -44,7 +44,8 @@ export class ToolCallOutcomeClassifier {
     const value = record[signal.field];
     switch (signal.kind) {
     case 'equals': return value !== undefined && value !== null && String(value) === signal.value;
-    case 'present': return value !== undefined && value !== null && value !== '' && value !== false;
+    case 'present': return value !== undefined && value !== null && value !== '' && value !== false &&
+      !(typeof value === 'string' && signal.ignore?.includes(value));
     case 'oneOf': return typeof value === 'string' && signal.values.includes(value);
     case 'nonZeroNumber': return typeof value === 'number' && value !== 0;
     default: return false;
