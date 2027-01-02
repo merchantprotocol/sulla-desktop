@@ -39,7 +39,9 @@ export class DecisionExpiryRepository {
    * a persisted parent-agent task in the route, or a known worker channel. Top-level questions and
    * Files publish approvals are not inferred as worker requests. Any open question (inbox questions
    * included) created more than STALE_QUESTION_MS ago expires as `expiredReason: 'stale_question'`,
-   * so unanswered questions cannot pile up in Decide. One set-based statement.
+   * so unanswered questions cannot pile up in Decide. Questions whose `payload.quotaWait.untilMs`
+   * has elapsed also expire as `stale_question`, so obsolete wait cards leave Decide when their wait
+   * window ends. One set-based statement.
    */
   async expireOpenDecisions(sessionId: string, now: number, scope?: DecisionExpiryScope): Promise<DecisionRecord[]> {
     if (scope && 'ids' in scope && scope.ids.length === 0) return [];
@@ -95,7 +97,9 @@ export class DecisionExpiryRepository {
       ), stale_questions AS MATERIALIZED (
         SELECT id FROM human_decisions
         WHERE status IN ('pending', 'deferred') ${ scoped } AND record->>'kind'='question'
-          AND record->>'createdAt' ~ '^[0-9]{1,16}$' AND (record->>'createdAt')::bigint <= ${ staleCutoff }::bigint
+          AND ((record->>'createdAt' ~ '^[0-9]{1,16}$' AND (record->>'createdAt')::bigint <= ${ staleCutoff }::bigint)
+            OR (record#>>'{payload,quotaWait,untilMs}' ~ '^[0-9]{1,16}$'
+              AND (record#>>'{payload,quotaWait,untilMs}')::bigint <= $2::bigint))
       )
       UPDATE human_decisions SET status = 'expired',
       -- An asker that ended leaves nothing to answer: drop attention so Decide lists and card delivery treat the row as history.
