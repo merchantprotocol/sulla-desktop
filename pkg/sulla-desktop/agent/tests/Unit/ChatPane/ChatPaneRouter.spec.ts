@@ -10,6 +10,18 @@ import { ChatPaneTestDesk } from './ChatPaneTestDesk';
 const report = { kind: 'file' as const, fileId: 'file-1', path: 'Projects/demo/report.html', name: 'report.html' };
 
 describe('ChatPaneRouter root-chat routing', () => {
+  // Story: Jonathon can explicitly reopen a dismissed drawer without OS focus stealing or changing chat tabs
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: dropping the explicit reopen intent before it reaches the existing chat renderer
+  it('forwards explicit reopen intent in the pane event without activating a window or tab', async() => {
+    const desk = new ChatPaneTestDesk();
+    const root = desk.openChat('tab-root', 'thread-root');
+    const result = await desk.router.show({ callerThreadId: 'thread-root', scope: 'own-thread', item: report, reopenIfClosed: true });
+    expect(result.status).toBe('shown');
+    expect(root.sent[0].payload.reopenIfClosed).toBe(true);
+    desk.expectNothingActivated(expect);
+  });
+
   it('delivers a hidden sub-agent request only to its root chat window and activates nothing', async() => {
     // risk: isolation/focus — a hidden worker must land in its own root chat, never another open chat, and never steal focus.
     const desk = new ChatPaneTestDesk();
@@ -226,6 +238,22 @@ describe('ChatPaneRouter targeting: own chat, otherwise only the proven root', (
 });
 
 describe('ChatPaneRouter dedupe: concurrent duplicates only', () => {
+  // Story: Jonathon's explicit reopen must not be swallowed by a simultaneous passive update for the same item
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: coalescing passive and explicit reopen requests into one delivery and losing one user's requested outcome
+  it('keeps concurrent passive and explicit reopen requests separate', async() => {
+    const desk = new ChatPaneTestDesk();
+    const root = desk.openChat('tab-root', 'thread-root');
+    const [passive, explicit] = await Promise.all([
+      desk.router.show({ callerThreadId: 'thread-root', scope: 'own-thread', item: report }),
+      desk.router.show({ callerThreadId: 'thread-root', scope: 'own-thread', item: report, reopenIfClosed: true }),
+    ]);
+    expect(root.sent).toHaveLength(2);
+    expect(root.sent.map(event => event.payload.reopenIfClosed ?? false).sort()).toEqual([false, true]);
+    expect((passive as any).deduplicated).toBe(false);
+    expect((explicit as any).deduplicated).toBe(false);
+  });
+
   it('coalesces concurrent identical requests into one event and keeps nothing afterwards', async() => {
     // risk: duplicate items — the same request fired twice at once must produce one pane event, with bounded memory.
     const desk = new ChatPaneTestDesk();

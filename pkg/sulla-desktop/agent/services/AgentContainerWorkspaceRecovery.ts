@@ -10,6 +10,8 @@ import { AgentProviderWorkspaceResolver } from './AgentProviderWorkspace';
 
 import type { ContainerRuntimeDriver } from '@pkg/runtime/containerRuntime';
 
+const CANONICAL_IMAGE_ID = /^sha256:[a-f0-9]{64}$/i;
+
 export interface RetainedAgentContainerIdentity {
   jobId: string;
   taskIndex: number;
@@ -19,6 +21,7 @@ export interface RetainedAgentContainerIdentity {
   launchKind: 'chat' | 'delegated';
   agentId?: string;
   orgId?: string;
+  expectedImageId?: string;
 }
 
 export interface RetainedAgentContainer {
@@ -118,6 +121,14 @@ export class AgentContainerWorkspaceRecovery {
       if (mountedWorkspace) {
         unsupported.push({ name, reason: 'working directory is a mount', details });
         continue;
+      }
+
+      if (identity.launchKind === 'chat' && identity.expectedImageId && CANONICAL_IMAGE_ID.test(identity.expectedImageId)) {
+        const containerImageId = typeof details?.Image === 'string' ? details.Image.trim().toLowerCase() : '';
+        if (containerImageId !== identity.expectedImageId.trim().toLowerCase()) {
+          unsupported.push({ name, reason: 'base image changed', details });
+          continue;
+        }
       }
 
       candidates.push({ id: details.Id ?? listedId, name, capabilityJti: labels['com.sulla.capability-jti'], details });

@@ -20,7 +20,7 @@ export interface ChatPanePersistedState {
   ratio:      number;
   item:       ChatPaneItem | null;
   open:       boolean;
-  /** The user closed the pane; agent updates must not reopen it. */
+  /** Passive agent updates respect a user close; explicit shows with reopenIfClosed clear it. */
   userClosed: boolean;
   /** ISO time the active item was last shown. */
   shownAt:    string | null;

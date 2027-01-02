@@ -94,6 +94,40 @@ describe('chat pane per-chat state', () => {
     expect(restarted.snapshot()).toMatchObject({ open: false, item: page });
   });
 
+  // Story: Jonathon can explicitly open a file or focused artifact after closing the drawer, including after a persisted-state reload
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: explicit reopen failing to clear userClosed/open the drawer for a new item or the same item after closing/reloading
+  it('honors explicit reopen after close for different and same items, including persisted userClosed state', () => {
+    const storage = new MemoryStorage();
+    const controller = new ChatPaneController('thread-a', new ChatPaneStateStore(storage));
+    controller.apply(show('thread-a', playbook, 'agent'));
+    controller.close();
+    expect(controller.apply({ ...show('thread-a', review, 'agent'), reopenIfClosed: true })).toBe('shown');
+    expect(controller.snapshot()).toMatchObject({ open: true, userClosed: false, item: review });
+
+    controller.close();
+    const previousCount = controller.snapshot().showCount;
+    expect(controller.apply({ ...show('thread-a', review, 'agent'), reopenIfClosed: true })).toBe('shown');
+    expect(controller.snapshot()).toMatchObject({ open: true, userClosed: false, item: review, showCount: previousCount + 1 });
+
+    controller.close();
+    const reloaded = new ChatPaneController('thread-a', new ChatPaneStateStore(storage));
+    expect(reloaded.snapshot()).toMatchObject({ open: false, userClosed: true });
+    expect(reloaded.apply({ ...show('thread-a', playbook, 'agent'), reopenIfClosed: true })).toBe('shown');
+    expect(reloaded.snapshot()).toMatchObject({ open: true, userClosed: false, item: playbook });
+  });
+
+  // Story: Jonathon can rely on passive drawer updates staying closed after dismissing the drawer
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: a passive agent show implicitly overriding the user's close
+  it('keeps a user-closed drawer closed for a passive show without explicit reopen', () => {
+    const controller = new ChatPaneController('thread-a', new ChatPaneStateStore(new MemoryStorage()));
+    controller.apply(show('thread-a', playbook, 'agent'));
+    controller.close();
+    expect(controller.apply(show('thread-a', review, 'agent'))).toBe('recorded');
+    expect(controller.snapshot()).toMatchObject({ open: false, userClosed: true, item: review });
+  });
+
   it('reopens on a user-origin show (chip click) after the user closed it', () => {
     // risk: business rule — a chip click must bring the item back
     const controller = new ChatPaneController('thread-a', new ChatPaneStateStore(new MemoryStorage()));

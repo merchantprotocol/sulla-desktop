@@ -109,7 +109,7 @@ export class PlaybookPublisher {
       const writtenFile = await this.writeProjectFile(request, filename, displayFilesPath, html, context.filesContext, warnings);
 
       if (writtenFile) {
-        const paneOutcome = await this.tryShowInPane(threadId, writtenFile, filename, context.toolCallId, warnings);
+        const paneOutcome = await this.tryShowInPane(threadId, writtenFile, filename, request.focus === true, context.toolCallId, warnings);
         if (paneOutcome) {
           const lines = [
             `OK: showed Playbook "${ request.name }" via pane`,
@@ -255,6 +255,7 @@ export class PlaybookPublisher {
     threadId: string,
     writtenFile: WrittenPlaybookFile,
     filename: string,
+    reopenIfClosed: boolean,
     toolCallId: string | undefined,
     warnings: string[],
   ): Promise<Exclude<ChatPaneShowResult, { status: 'rejected' }> | null> {
@@ -265,6 +266,7 @@ export class PlaybookPublisher {
         fileId: writtenFile.fileId,
         path:   writtenFile.path,
         name:   filename,
+        reopenIfClosed,
         toolCallId,
       });
     } catch (error) {

@@ -62,7 +62,8 @@ export class RecentFileOpenRegistry implements RecentFileOpenCoordinator {
   private didNotOpen(response:ToolResponse):boolean {
     if (response.successBoolean !== true) return true;
     try {
-      return JSON.parse(response.responseString)?.opened === false;
+      const parsed = JSON.parse(response.responseString);
+      return parsed?.opened === false && parsed?.inlineDisplayed !== true;
     } catch {
       return false;
     }

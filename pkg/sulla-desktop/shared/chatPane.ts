@@ -19,8 +19,13 @@ export interface ChatPaneShowEvent {
   /** Backend thread id of the visible root chat that owns the pane. */
   threadId: string;
   item: ChatPaneItem;
-  /** 'agent' requests never reopen a pane the user closed; 'user' (chip click) does. */
+  /**
+   * 'agent' requests respect userClosed unless reopenIfClosed is true;
+   * 'user' (chip click) always opens the pane.
+   */
   origin: 'agent' | 'user';
+  /** When true on an 'agent' show, clears userClosed and reopens a closed pane. */
+  reopenIfClosed?: boolean;
   toolCallId?: string;
   /** ISO timestamp. */
   shownAt: string;

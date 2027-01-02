@@ -57,6 +57,7 @@ export interface ShowPlaybookInPaneInput {
   fileId:      string;
   path:        string;
   name:        string;
+  reopenIfClosed?: boolean;
   toolCallId?: string;
 }
 
@@ -151,6 +152,7 @@ export class SharedPlaybookPaneGateway implements PlaybookPaneGateway {
     return router.show({
       callerThreadId: input.threadId,
       scope:          'ancestry',
+      ...(input.reopenIfClosed ? { reopenIfClosed: true } : {}),
       ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
       item:           {
         kind:   'file',

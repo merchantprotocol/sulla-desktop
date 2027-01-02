@@ -204,7 +204,7 @@ export class ChatArtifactService {
       }
       const registered = await this.store.recordFilesRegistration(artifact.id, artifact.version, snapshot);
       artifact = registered ?? artifact;
-      if (!artifact.isOpen) artifact = await this.reopen(scopedThreadId, artifact.id, undefined, 'agent', toolCallId);
+      if (!artifact.isOpen) artifact = await this.mutate(scopedThreadId, artifact.id, { author: 'agent' }, () => ({ isOpen: true }));
       this.publish(scopedThreadId, artifact, focus, toolCallId);
       return { artifact, created: false };
     }

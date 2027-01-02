@@ -2050,7 +2050,7 @@ export async function createAgentContainerLifecycle(
       const resumeLaunchKind: 'chat' | 'delegated' = run.kind === 'chat' ? 'chat' : 'delegated';
       try {
         const findForResume = () => wakeFlow.findRetained(() => workspaceRecovery.findForResume(
-          { ...restartIdentity, launchKind: resumeLaunchKind },
+          { ...restartIdentity, launchKind: resumeLaunchKind, expectedImageId: resumeLaunchKind === 'chat' ? image : undefined },
           run.state.messages as Array<{ role?: string; content?: unknown }>,
           WORKSPACE_RECOVERY_NOTICE,
         ), Boolean(launchGate?.contended));

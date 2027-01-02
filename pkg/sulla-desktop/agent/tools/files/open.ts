@@ -163,10 +163,11 @@ export class FilesOpenWorker extends FilesTool {
       decision = this.routePolicy.route('tab', context);
     }
     const mirrorToPane = Boolean(decision.kind === 'inline' && decision.mirrorToPane);
-    console.log(`[files/open] route thread=${ metadata?.threadId || '(none)' } placement=${ input.placement ?? 'default' } eligible=${ decision.kind === 'inline' ? 'yes' : 'no' } decision=${ decision.kind } mirrorToPane=${ mirrorToPane } reason=${ decision.kind === 'inline' ? 'visible-desktop-chat' : decision.kind === 'pane' ? 'requested-pane' : decision.reason }`);
+    const emitInline = decision.kind === 'pane' && decision.emitInline === true;
+    console.log(`[files/open] route thread=${ metadata?.threadId || '(none)' } placement=${ input.placement ?? 'default' } eligible=${ decision.kind === 'inline' || emitInline ? 'yes' : 'no' } decision=${ decision.kind } emitInline=${ emitInline } mirrorToPane=${ mirrorToPane } reason=${ decision.kind === 'inline' || emitInline ? 'visible-desktop-chat' : decision.kind === 'pane' ? 'requested-pane' : decision.reason }`);
     if (decision.kind === 'reject') throw new Error(decision.message);
     const threadId = typeof metadata?.threadId === 'string' ? metadata.threadId.trim() : '';
-    const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, mirrorToPane, input.mode ?? 'edit']) : '';
+    const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, emitInline, mirrorToPane, input.mode ?? 'edit']) : '';
     return budget.run('waiting for the file open result', () => this.recentOpenRegistry.openOnce(key, () => this.present(input, fileId, collectionId, resolvedPath, fileKind, decision, budget)));
   }
 
@@ -197,7 +198,7 @@ export class FilesOpenWorker extends FilesTool {
         }),
       };
     }
-    if (decision.kind === 'pane') return this.presentInPane(decision.threadId, fileId, resolvedPath, budget);
+    if (decision.kind === 'pane') return this.presentInPane(decision.threadId, fileId, collectionId, resolvedPath, Boolean(decision.emitInline), budget);
 
     const agentWindow = getActiveAgentWindow();
     if (!agentWindow) {
@@ -220,13 +221,33 @@ export class FilesOpenWorker extends FilesTool {
   }
 
   /** Pane route: main delivers to the owning chat if it is open; nothing is focused or opened otherwise. */
-  private async presentInPane(threadId:string, fileId:string, resolvedPath:string, budget:FilesOpenCallBudget):Promise<ToolResponse> {
+  private async presentInPane(threadId:string, fileId:string, collectionId:string, resolvedPath:string, emitInline:boolean, budget:FilesOpenCallBudget):Promise<ToolResponse> {
     const name = resolvedPath.slice(resolvedPath.lastIndexOf('/') + 1);
+    if (emitInline) {
+      const record = this.inlineReferenceFactory.create({
+        threadId,
+        toolCallId: randomUUID(),
+        fileId,
+        collectionId,
+      });
+      await budget.run('delivering the inline file card', () => this.emitInlineFileReference(record));
+
+      // Once the inline card is delivered, pane failures must not evict the
+      // recent-open result and allow a retry to emit a duplicate card.
+      const status = await this.mirrorHtmlToPane(threadId, fileId, resolvedPath, name, budget);
+      const reason = this.visiblePaneFailureReason(status);
+      return {
+        successBoolean: true,
+        responseString: JSON.stringify({ opened: status === 'shown', inlineDisplayed: true, placement: 'pane', status, fileId, path: resolvedPath, name, ...(reason ? { reason } : {}) }),
+      };
+    }
+
     const router = await budget.run('loading the chat pane router', () => this.paneRouter());
     const result = await budget.run('showing the file in the chat pane', () => router.show({
       callerThreadId: threadId,
       scope:          'ancestry',
       toolCallId:     this.stableToolCallId(),
+      reopenIfClosed: true,
       item:           { kind: 'file', fileId, path: resolvedPath, name },
     }));
     if (result.status === 'rejected') throw new Error(result.message);
@@ -239,6 +260,17 @@ export class FilesOpenWorker extends FilesTool {
       successBoolean: true,
       responseString: JSON.stringify({ opened: result.status === 'shown', placement: 'pane', status: result.status, fileId, path: resolvedPath, name, ...(reason ? { reason } : {}) }),
     };
+  }
+
+  private visiblePaneFailureReason(status:HtmlPaneMirrorStatus):string | undefined {
+    if (status === 'shown') return undefined;
+    if (status === 'recorded_not_visible') {
+      return 'The file was displayed inline in chat, but that chat is not open in a Sulla Desktop window, so the right-hand pane was not opened. Nothing was focused or switched.';
+    }
+    if (status === 'not_recorded') return 'The file was displayed inline in chat, but the right-hand pane request could not be recorded or opened.';
+    if (status === 'rejected') return 'The file was displayed inline in chat, but the right-hand pane request was rejected.';
+    if (status === 'timeout') return 'The file was displayed inline in chat, but opening the right-hand pane timed out.';
+    return 'The file was displayed inline in chat, but opening the right-hand pane failed with an error.';
   }
 
   private resolveMirrorPaneRouter():() => Promise<ChatPaneShowPort> {
@@ -262,7 +294,6 @@ export class FilesOpenWorker extends FilesTool {
     const mirrorTimeoutMs = Math.min(HTML_PANE_MIRROR_TIMEOUT_MS, Math.max(0, budget.remainingMs() - HTML_PANE_MIRROR_BUDGET_RESERVE_MS));
     if (budget.signal.aborted || mirrorTimeoutMs <= 0) return 'timeout';
 
-    const toolCallId = typeof this.toolCallId === 'string' && this.toolCallId.trim() ? this.toolCallId.trim() : undefined;
     const loadRouter = this.resolveMirrorPaneRouter();
     let timer:ReturnType<typeof setTimeout> | undefined;
 
@@ -272,7 +303,8 @@ export class FilesOpenWorker extends FilesTool {
         const result = await router.show({
           callerThreadId: threadId,
           scope:          'own-thread',
-          toolCallId,
+          toolCallId:     this.explicitToolCallId(),
+          reopenIfClosed: true,
           item:           { kind: 'file', fileId, path: resolvedPath, name },
         });
         return result.status;
@@ -382,5 +414,9 @@ export class FilesOpenWorker extends FilesTool {
 
   private isNotFound(error:unknown):boolean {
     return error instanceof Error && /not found/i.test(error.message);
+  }
+
+  private explicitToolCallId():string | undefined {
+    return typeof this.toolCallId === 'string' && this.toolCallId.trim() ? this.toolCallId.trim() : undefined;
   }
 }
