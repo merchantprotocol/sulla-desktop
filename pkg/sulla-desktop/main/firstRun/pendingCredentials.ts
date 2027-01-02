@@ -385,9 +385,9 @@ export class PendingSullaCloudSessionFlusher {
       const completed = this.ports.complete(key, entry);
       if (completed) {
         firstRunTrace('pending', 'Sulla Cloud session adopted by the vault container', { integrationId: 'sulla-cloud', status: 'success' });
+        this.notifySessionAdopted();
+        void import('@pkg/main/sullaCloudAuth').then(({ signalSullaCloudStartupRestore }) => signalSullaCloudStartupRestore()).catch(() => undefined);
       }
-      this.notifySessionAdopted();
-      void import('@pkg/main/sullaCloudAuth').then(({ signalSullaCloudStartupRestore }) => signalSullaCloudStartupRestore()).catch(() => undefined);
       return completed ? 'adopted' : 'none';
     } catch (error) {
       if (error instanceof PendingSessionExpiredError) {
@@ -489,13 +489,6 @@ export async function flushPendingCredentials(): Promise<PendingCredentialFlushR
           flushed.push(entry.integrationId);
           madeProgress = true;
         } catch (error) {
-          if (error instanceof PendingSessionExpiredError && entry.integrationId === 'sulla-cloud') {
-            if (pending.get(key) === entry) pending.delete(key);
-            wipeEntry(entry);
-            returnToCloudSignIn();
-            madeProgress = true;
-            continue;
-          }
           firstRunTrace('pending', 'saving sign-in into the vault failed; will retry', { integrationId: entry.integrationId, accountId: entry.accountId, error });
           failed.push(entry.integrationId);
           failures[entry.integrationId] = classifyIntegrationSaveFailure(error);

@@ -418,6 +418,7 @@ export async function stopCloudServices(): Promise<void> {
     broadcast();
   } finally {
     cloudLifecycleStartCoordinator.reset();
+    vaultSyncAdoptionService.reset();
   }
 }
 
@@ -463,6 +464,7 @@ function broadcast() {
 
 /** IPC for Settings → Sulla Cloud. Human-driven only. */
 export function initCloudConnectionEvents(): void {
+  VaultSyncV3.setPullObserver(desktopVaultPullRefreshCoordinator);
   const ipc = getIpcMainProxy(console);
 
   ipc.handle('sulla-cloud-connection:get-status', async() => getCloudConnectionStatus());
