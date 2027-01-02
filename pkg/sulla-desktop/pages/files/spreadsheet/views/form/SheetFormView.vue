@@ -321,7 +321,7 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.sheet-form{display:flex;width:100%;height:100%;min-height:0;box-sizing:border-box;justify-content:center;overflow-y:auto;overflow-x:hidden;padding:24px 16px 36px;color:var(--text-primary);background:var(--bg-surface)}
+.sheet-form{display:flex;width:100%;height:100%;min-height:0;box-sizing:border-box;align-items:flex-start;justify-content:center;overflow-y:auto;overflow-x:hidden;padding:24px 16px 36px;color:var(--text-primary);background:var(--bg-surface)}
 .sheet-form-card{box-sizing:border-box;width:min(520px,100%);min-height:600px;border-radius:20px;padding:22px;background:var(--bg-page);box-shadow:var(--shadow-sm),inset 0 0 0 1px var(--border-default)}
 .sheet-form-card-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding-bottom:14px}
 .sheet-form-card-copy{min-width:0}
