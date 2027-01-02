@@ -12,7 +12,8 @@ import { SlackAccountResolver } from '../../../../integrations/slack/SlackAccoun
 import { SlackWebApiClient } from '../../../../integrations/slack/SlackWebApiClient';
 import { SlackWorkspaceAccountRegistry } from '../../../../channels/SlackWorkspaceAccountRegistry';
 import { SlackWorkspaceRegistrar } from '../../../../../main/cloud/slack/SlackWorkspaceRegistrar';
-import { BrokerHttpBody } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerHttpBody.js';
+import { BrokerHttpBody } from '../../../../../../../services/sulla-vault/src/localAuthority/BrokerHttpBody.js';
+import { LocalAuthorityCrypto } from '../../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityCrypto.js';
 
 const context = {
   thread_id: 'thread-test',
@@ -143,5 +144,33 @@ describe('Slack Web API encoding', () => {
     const headers: Record<string, string> = { 'content-type': 'application/x-www-form-urlencoded; charset=utf-8' };
     headers['content-length'] = String(empty.byteLength);
     expect(headers).toEqual({ 'content-type': 'application/x-www-form-urlencoded; charset=utf-8', 'content-length': '0' });
+  });
+
+  // Story: Jonathon can retry an askFirst Slack form request after approval without changing the operation digest.
+  // Asked: 2027-01-01 · Source: Slack Web API form-encoding epic brief
+  // Catches: the initial request and approvalId retry diverging in the serialized operation digest seen by Vault.
+  it('keeps the Vault operation digest stable across the approvalId retry', async() => {
+    const requests: Array<Record<string, unknown>> = [];
+    const broker = {
+      requestFor: (_ctx: unknown, request: Record<string, unknown>) => {
+        const withClaims = { ...request, claims: { userId: 'synthetic-user', agentId: 'synthetic-agent' } };
+        requests.push(structuredClone(withClaims));
+        return withClaims;
+      },
+      execute: vi.fn(async(request: Record<string, unknown>) => ({ status: 200, body: { ok: true, request } })),
+    };
+    const transport = new BrokerSlackApiTransport(
+      { requireConfiguredCredentialBroker: () => broker } as never,
+      () => ({ getAccounts: async() => [{ account_id: 'account-test' }] }) as never,
+      { executeWithApproval: async(input: { execute: (approvalId?: string) => Promise<unknown> }) => {
+        await input.execute(); // Simulate the pre-approval execution; the retry must reuse this operation.
+        return input.execute('synthetic-approval-id');
+      } } as never,
+    );
+    await transport.call({ accountId: 'account-test', method: 'users.info', body: { user: 'U123' }, executionContext: context });
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toMatchObject({ body: 'user=U123', headers: { 'content-type': 'application/x-www-form-urlencoded; charset=utf-8' } });
+    expect(requests[1]).toMatchObject({ ...requests[0], approvalId: 'synthetic-approval-id' });
+    expect(LocalAuthorityCrypto.operationDigest(requests[0] as never)).toBe(LocalAuthorityCrypto.operationDigest(requests[1] as never));
   });
 });
