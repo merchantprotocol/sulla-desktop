@@ -106,12 +106,6 @@ export class SyncItemEligibilityPolicy {
     } catch {
       return false;
     }
-    if (this.isSyncExcludedSlug(decoded)) return true;
-    if (!SyncItemEligibilityPolicy.DOUBLE_ENCODED_PERCENT_PATTERN.test(value)) return false;
-    try {
-      return this.isSyncExcludedSlug(decodeURIComponent(decoded));
-    } catch {
-      return false;
-    }
+    return this.isSyncExcludedSlug(decoded);
   }
 }
