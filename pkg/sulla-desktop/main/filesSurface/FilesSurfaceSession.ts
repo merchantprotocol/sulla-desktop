@@ -84,7 +84,7 @@ export class FilesSurfaceSession {
     this.onTerminated = options.onTerminated;
 
     this.contents.once('destroyed', () => {
-      this.disposed = true;
+      this.dispose();
       this.onTerminated();
     });
     this.contents.on('render-process-gone', () => this.terminate());
@@ -409,6 +409,7 @@ export class FilesSurfaceSession {
       await this.shim.install(this.contents);
       await FilesSurfaceAsyncGuard.executeJavaScript(this.contents, `window.__sullaFilesSurfaceState.confirmDefault = ${ this.confirmDefault };`);
       await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+      this.assertLive();
       this.lastCapturedViewport = undefined;
       this.applyViewport(this.viewport);
       if (this.clipboard.size) await this.syncClipboardToRenderer(Object.fromEntries(this.clipboard));
@@ -509,7 +510,8 @@ export class FilesSurfaceSession {
   }
 
   private async dispatchKey(rawKey: string, modifiers: FilesSurfaceModifiers): Promise<void> {
-    const descriptor = this.keyDescriptor(rawKey, modifiers.shift === true);
+    const modified = !!(modifiers.meta || modifiers.ctrl || modifiers.alt);
+    const descriptor = this.keyDescriptor(rawKey, modifiers.shift === true, !modified);
     this.assertAllowedShortcut(descriptor.key, modifiers);
     const mask = (modifiers.alt ? 1 : 0) | (modifiers.ctrl ? 2 : 0) | (modifiers.meta ? 4 : 0) | (modifiers.shift ? 8 : 0);
     const base: Record<string, unknown> = {
@@ -519,7 +521,6 @@ export class FilesSurfaceSession {
       windowsVirtualKeyCode: descriptor.virtualKey,
       nativeVirtualKeyCode: descriptor.virtualKey,
     };
-    const modified = !!(modifiers.meta || modifiers.ctrl || modifiers.alt);
     const commands = process.platform === 'darwin' ? this.macEditingCommands(descriptor.key, modifiers) : [];
     await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Input.dispatchKeyEvent', {
       type: modified ? 'rawKeyDown' : 'keyDown',
@@ -530,7 +531,7 @@ export class FilesSurfaceSession {
     await FilesSurfaceAsyncGuard.sendCommand(this.contents, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
   }
 
-  private keyDescriptor(rawKey: string, shifted: boolean): KeyDescriptor {
+  private keyDescriptor(rawKey: string, shifted: boolean, remapSymbols = true): KeyDescriptor {
     const special: Record<string, KeyDescriptor> = {
       enter: { key: 'Enter', code: 'Enter', virtualKey: 13, text: '\r' },
       tab: { key: 'Tab', code: 'Tab', virtualKey: 9 },
@@ -565,7 +566,7 @@ export class FilesSurfaceSession {
     };
     if (/^[0-9]$/u.test(normalized)) {
       const digit = normalized;
-      const text = shifted ? shiftedDigits[digit] : digit;
+      const text = shifted && remapSymbols ? shiftedDigits[digit] : digit;
       return { key: text, code: `Digit${ digit }`, virtualKey: digit.codePointAt(0) ?? 0, text };
     }
     const shiftedDigit = digitForShiftedSymbol[normalized];
@@ -586,14 +587,16 @@ export class FilesSurfaceSession {
     };
     const mapping = punctuation[normalized];
     if (mapping) {
-      const text = shifted && mapping.shifted ? mapping.shifted : normalized;
+      const text = shifted && remapSymbols && mapping.shifted ? mapping.shifted : normalized;
       return { key: text, code: mapping.code, virtualKey: mapping.virtualKey, text };
     }
     return { key: normalized, code: '', virtualKey: 0, text: normalized };
   }
 
   private normalizeKey(key: string): string {
-    if (typeof key !== 'string' || !key.trim() || key.length > 32) throw new Error('key must be a non-empty supported key name');
+    if (typeof key !== 'string' || key.length > 32) throw new Error('key must be a non-empty supported key name');
+    if (key === ' ') return 'Space';
+    if (!key.trim()) throw new Error('key must be a non-empty supported key name');
     return key.trim();
   }
 
@@ -629,10 +632,7 @@ export class FilesSurfaceSession {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let settled = false;
       const cleanup = (): void => {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
-        }
+        if (timer !== undefined) clearTimeout(timer);
         this.contents.removeListener('did-finish-load', onLoad);
         this.contents.removeListener('did-fail-load', onFailLoad);
         this.contents.removeListener('render-process-gone', onRenderProcessGone);
