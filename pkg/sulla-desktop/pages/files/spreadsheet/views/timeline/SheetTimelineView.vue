@@ -113,7 +113,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, toRaw } from 'vue';
 
 import { SheetDatabaseCellPresenter } from '../../database/SheetDatabaseCellPresenter';
 import { SheetDateViewController } from '../SheetDateViewController';
@@ -130,9 +130,9 @@ const emit = defineEmits<{ 'open-row':[sheetId:string, rowId:string] }>();
 const dayWidth = 60;
 const presenter = new SheetDatabaseCellPresenter();
 const rowsProvider = new SheetTimelineRowsProvider();
-const dateController = new SheetDateViewController(props.database, props.sheetId, props.applyOperations);
-const dateEntryController = new SheetDateEntryController(props.database, props.sheetId, props.actor, props.applyOperations);
-const dropController = new SheetTimelineDropController(props.database, props.sheetId, props.applyOperations);
+const dateController = computed(() => { void props.revision; return new SheetDateViewController(toRaw(props.database), props.sheetId, props.applyOperations); });
+const dateEntryController = computed(() => { void props.revision; return new SheetDateEntryController(toRaw(props.database), props.sheetId, props.actor, props.applyOperations); });
+const dropController = computed(() => { void props.revision; return new SheetTimelineDropController(toRaw(props.database), props.sheetId, props.applyOperations); });
 const dates = new SheetDateValue();
 const optionsMenu = ref<HTMLDetailsElement | null>(null);
 const draggedRowId = ref('');
@@ -175,20 +175,20 @@ function changeStartColumn(event:Event):void {
   const endDateColumnId = props.view.endDateColumnId === dateColumnId
     ? snapshot.value.dateColumns.find(column => column.id !== dateColumnId)?.id
     : props.view.endDateColumnId ?? snapshot.value.dateColumns.find(column => column.id !== dateColumnId)?.id;
-  dateController.saveView({ ...props.view, dateColumnId, endDateColumnId });
+  dateController.value.saveView({ ...props.view, dateColumnId, endDateColumnId });
 }
 
 function changeEndColumn(event:Event):void {
   const endDateColumnId = (event.target as HTMLSelectElement).value;
-  if (endDateColumnId && endDateColumnId !== props.view.endDateColumnId) dateController.saveView({ ...props.view, endDateColumnId });
+  if (endDateColumnId && endDateColumnId !== props.view.endDateColumnId) dateController.value.saveView({ ...props.view, endDateColumnId });
 }
 
 function changeGroupColumn(event:Event):void {
   const groupByColumnId = (event.target as HTMLSelectElement).value || undefined;
-  if (groupByColumnId !== props.view.groupByColumnId) dateController.saveView({ ...props.view, groupByColumnId });
+  if (groupByColumnId !== props.view.groupByColumnId) dateController.value.saveView({ ...props.view, groupByColumnId });
 }
 
-function addDateColumn():void { dateEntryController.addDateColumn(); }
+function addDateColumn():void { dateEntryController.value.addDateColumn(); }
 
 function shiftWindow(direction:-1 | 1):void {
   windowStart.value = dates.addDays(snapshot.value.axisStart, direction * 14);
@@ -209,7 +209,7 @@ function dropOnDay(event:DragEvent, targetDay:string):void {
   const end = snapshot.value.endColumn;
   draggedRowId.value = '';
   dragOverTrack.value = null;
-  if (rowId && start && end) dropController.drop(rowId, start, end, targetDay);
+  if (rowId && start && end) dropController.value.drop(rowId, start, end, targetDay);
 }
 
 function setTrackDropTarget(event:DragEvent, groupId:string):void {
@@ -233,7 +233,7 @@ function dropOnTrack(event:DragEvent):void {
   const end = snapshot.value.endColumn;
   draggedRowId.value = '';
   dragOverTrack.value = null;
-  if (rowId && start && end && targetDay) dropController.drop(rowId, start, end, targetDay);
+  if (rowId && start && end && targetDay) dropController.value.drop(rowId, start, end, targetDay);
 }
 
 function beginResize(event:PointerEvent, rowId:string, edge:'start' | 'end'):void {
@@ -255,13 +255,13 @@ function finishResize():void {
   const start = snapshot.value.startColumn;
   const end = snapshot.value.endColumn;
   resizeState.value = null;
-  if (resize && resize.deltaDays && start && end) dateController.resizeInterval(resize.rowId, start, end, resize.edge, resize.deltaDays);
+  if (resize && resize.deltaDays && start && end) dateController.value.resizeInterval(resize.rowId, start, end, resize.edge, resize.deltaDays);
 }
 
 function resizeByKey(rowId:string, edge:'start' | 'end', amount:number):void {
   const start = snapshot.value.startColumn;
   const end = snapshot.value.endColumn;
-  if (start && end) dateController.resizeInterval(rowId, start, end, edge, amount);
+  if (start && end) dateController.value.resizeInterval(rowId, start, end, edge, amount);
 }
 
 function stopControlClick(event:MouseEvent):void { event.stopPropagation(); }

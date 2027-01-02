@@ -71,7 +71,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, toRaw } from 'vue';
 
 import { SheetDatabaseCellPresenter } from '../../database/SheetDatabaseCellPresenter';
 import { SheetCalendarLayout, type SheetCalendarMode } from '../SheetCalendarLayout';
@@ -91,8 +91,8 @@ const layout = new SheetCalendarLayout();
 const rowsProvider = new SheetCalendarRowsProvider();
 const columnPolicy = new SheetViewColumnPolicy();
 const presenter = new SheetDatabaseCellPresenter();
-const dateController = new SheetDateViewController(props.database, props.sheetId, props.applyOperations);
-const dateEntryController = new SheetDateEntryController(props.database, props.sheetId, props.actor, props.applyOperations);
+const dateController = computed(() => { void props.revision; return new SheetDateViewController(toRaw(props.database), props.sheetId, props.applyOperations); });
+const dateEntryController = computed(() => { void props.revision; return new SheetDateEntryController(toRaw(props.database), props.sheetId, props.actor, props.applyOperations); });
 const dates = new SheetDateValue();
 const statusColors = new SheetDatabaseStatusColorResolver();
 const anchor = ref(new Date());
@@ -131,13 +131,13 @@ function navigate(direction:number):void { anchor.value = layout.navigate(anchor
 
 function changeDateColumn(event:Event):void {
   const dateColumnId = (event.target as HTMLSelectElement).value;
-  if (dateColumnId && dateColumnId !== props.view.dateColumnId) dateController.saveView({ ...props.view, dateColumnId });
+  if (dateColumnId && dateColumnId !== props.view.dateColumnId) dateController.value.saveView({ ...props.view, dateColumnId });
 }
 
-function addDateColumn():void { dateEntryController.addDateColumn(); }
+function addDateColumn():void { dateEntryController.value.addDateColumn(); }
 
 function addRowOnDay(day:string):void {
-  const rowId = dateEntryController.addRowOnDay(snapshot.value.dateColumn, day);
+  const rowId = dateEntryController.value.addRowOnDay(snapshot.value.dateColumn, day);
   if (rowId) emit('open-row', props.sheetId, rowId);
 }
 
@@ -153,7 +153,7 @@ function dropOnDay(event:DragEvent, targetDay:string):void {
   const dateColumn = snapshot.value.dateColumn;
   draggedRowId.value = '';
   dragOverDay.value = '';
-  if (rowId && dateColumn) dateController.moveDate(rowId, dateColumn, targetDay);
+  if (rowId && dateColumn) dateController.value.moveDate(rowId, dateColumn, targetDay);
 }
 
 function setDragOverDay(_event:DragEvent, day:string):void { dragOverDay.value = day; }

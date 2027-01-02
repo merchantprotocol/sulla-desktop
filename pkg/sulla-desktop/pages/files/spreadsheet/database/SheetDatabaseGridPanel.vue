@@ -495,12 +495,6 @@ function onGridKeydown(event:KeyboardEvent):void {
   if (target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(target.tagName))) return;
   const row = selectedRow();
   const column = selectedColumn();
-  if (event.key === 'Enter' && !event.shiftKey && !activeEdit.value && row && column && rows.value.findIndex(candidate => candidate.rowId === row.rowId) === rows.value.length - 1) {
-    event.preventDefault();
-    event.stopPropagation();
-    addRowAndFocus();
-    return;
-  }
   const state = { selected:Boolean(row && column), editing:Boolean(activeEdit.value), readOnly:Boolean(column?.readOnly || column?.type === 'rollup'), type:column?.type };
   keyboardController.handle(event, state, {
     move:(rowDelta, columnDelta, wrapColumns, addAtEnd) => moveSelection(rowDelta, columnDelta, wrapColumns, addAtEnd),
@@ -538,7 +532,11 @@ function moveSelection(rowDelta:number, columnDelta:number, wrapColumns = false,
   const targetColumn = columns.value[Math.max(0, Math.min(columns.value.length - 1, columnIndex))];
   if (targetRow && targetColumn) selectCell(targetRow, targetColumn);
 }
-function onCellNavigate(rowDelta:number, columnDelta:number, wrapColumns:boolean, addAtEnd:boolean):void { moveSelection(rowDelta, columnDelta, wrapColumns, addAtEnd); }
+function onCellNavigate(rowDelta:number, columnDelta:number, wrapColumns:boolean, addAtEnd:boolean):void {
+  activeEdit.value = undefined;
+  initialEditText.value = undefined;
+  moveSelection(rowDelta, columnDelta, wrapColumns, addAtEnd);
+}
 function addRowAndFocus():boolean {
   if (!ui.value.addRow()) return false;
   void focusNewRow();

@@ -228,7 +228,7 @@ function onEditorKeydown(event:KeyboardEvent):void {
       event.preventDefault();
       event.stopPropagation();
       closePopover(false);
-      emit('navigate', 0, event.shiftKey ? -1 : 1);
+      emit('navigate', 0, event.shiftKey ? -1 : 1, true, !event.shiftKey);
     }
     return;
   }
@@ -266,6 +266,7 @@ function commitDraft():boolean {
     : props.column.type === 'contact' ? { type:'contact', text:raw }
       : { type:'text', text:raw };
   if (JSON.stringify(nextValue) !== JSON.stringify(current)) emit('commit', nextValue);
+  else emit('cancel');
   return true;
 }
 
