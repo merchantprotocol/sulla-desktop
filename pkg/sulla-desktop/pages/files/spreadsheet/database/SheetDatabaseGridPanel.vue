@@ -479,6 +479,8 @@ function openCellRow(row:SheetDbRow, column:SheetDbColumn, targetSheetId:string,
   openRow(targetSheetId, rowId);
 }
 function openRow(sheetId:string, rowId:string):void {
+  closeRowMenu();
+  closeColumnMenu();
   if (!sheetId || !rowId || !rawDatabase.value.getRow(sheetId, rowId)) return;
   openedSheetId.value = sheetId;
   openedRowId.value = rowId;
@@ -710,8 +712,15 @@ function onPopoverPointerDown(event:PointerEvent):void {
   if (target instanceof Node && (addColumnPopover.value?.contains(target) || addColumnAnchor.value?.contains(target))) return;
   closeDialog();
 }
+function onPopoverKeydown(event:KeyboardEvent):void {
+  if (event.key !== 'Escape') return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeDialog();
+}
 function removePopoverListeners():void {
   document.removeEventListener('pointerdown', onPopoverPointerDown, true);
+  document.removeEventListener('keydown', onPopoverKeydown, true);
   window.removeEventListener('resize', positionAddColumnPopover);
   window.removeEventListener('scroll', positionAddColumnPopover, true);
 }
@@ -719,6 +728,7 @@ watch(showAddColumn, async opened => {
   removePopoverListeners();
   if (!opened) return;
   document.addEventListener('pointerdown', onPopoverPointerDown, true);
+  document.addEventListener('keydown', onPopoverKeydown, true);
   window.addEventListener('resize', positionAddColumnPopover);
   window.addEventListener('scroll', positionAddColumnPopover, true);
   await nextTick();
