@@ -17,6 +17,7 @@ import type {
   PlaybookArtifactGateway,
   PlaybookFilesGateway,
   PlaybookPaneGateway,
+  ShowPlaybookInPaneInput,
   ResolvedPlaybookPath,
   WritePlaybookFileInput,
 } from '@pkg/agent/tools/chat/playbook/PlaybookGateways';
@@ -36,6 +37,7 @@ class Desk {
   specFiles = new Map<string, string>();
   writes: WritePlaybookFileInput[] = [];
   paneShown = 0;
+  paneRequests: ShowPlaybookInPaneInput[] = [];
   paneReject: string | null = null;
   artifactsCreated: any[] = [];
 
@@ -60,8 +62,9 @@ class Desk {
   };
 
   pane: PlaybookPaneGateway = {
-    showFile: async() => {
+    showFile: async(input) => {
       this.paneShown++;
+      this.paneRequests.push(input);
       if (this.paneReject) return { status: 'rejected', message: this.paneReject } as any;
       return { status: 'shown' } as any;
     },
@@ -104,6 +107,21 @@ describe('chat/publish_playbook output matches the kit renderer (C1)', () => {
     expect(desk.writes[1].fileId).toBe('f1'); // second publish overwrites the same file, no duplicate
     expect(second.destination).toBe('pane');
     expect(desk.paneShown).toBe(2);
+  });
+
+  // Story: Jonathon's passive Playbook publish stays quiet when its drawer was closed, while focus:true explicitly reopens it
+  // Asked: 2027-01-01 · Source: Epic F frozen brief and acceptance criteria
+  // Catches: default publish reopening a dismissed drawer or focused publish failing to request a reopen
+  it('passes explicit reopen only for focus:true on the primary Files-plus-pane publish path', async() => {
+    const passiveDesk = new Desk();
+    await passiveDesk.publisher().publish({ name: NAME, project: 'demo', spec: exampleSpec }, ctx);
+    expect(passiveDesk.paneRequests).toHaveLength(1);
+    expect(passiveDesk.paneRequests[0].reopenIfClosed).toBe(false);
+
+    const focusedDesk = new Desk();
+    await focusedDesk.publisher().publish({ name: NAME, project: 'demo', spec: exampleSpec, focus: true }, ctx);
+    expect(focusedDesk.paneRequests).toHaveLength(1);
+    expect(focusedDesk.paneRequests[0].reopenIfClosed).toBe(true);
   });
 
   it('reads the spec from a Sulla Files path when specFile is given', async() => {
