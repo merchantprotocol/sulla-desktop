@@ -94,6 +94,8 @@ jobs:
   sulla-netshim-go:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      GOWORK: 'off'
     defaults:
       run:
         working-directory: packages/sulla-netshim
