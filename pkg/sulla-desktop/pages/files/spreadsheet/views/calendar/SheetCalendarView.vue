@@ -21,7 +21,10 @@
         </div>
       </div>
     </header>
-    <p v-if="snapshot.dateColumns.length === 0" class="sheet-calendar-empty" role="status">Add a Date column to place records on the calendar.</p>
+    <div v-if="snapshot.dateColumns.length === 0" class="sheet-calendar-empty" role="status">
+      <p>Add a Date column to place records on the calendar.</p>
+      <button type="button" class="sheet-calendar-empty-action" @click="addDateColumn">＋ Add Date column</button>
+    </div>
     <p v-else-if="!snapshot.dateColumn" class="sheet-calendar-empty" role="status">Choose the date field that places records on this calendar.</p>
     <div v-else class="sheet-calendar-grid" :class="`mode-${mode}`">
       <div v-for="weekday in weekdays" :key="weekday" class="sheet-calendar-weekday">{{ weekday }}</div>
@@ -29,12 +32,17 @@
         v-for="day in days"
         :key="day.key"
         class="sheet-calendar-day"
-        :class="{ 'outside-month':!day.inMonth, today:day.today }"
+        :class="{ 'outside-month':!day.inMonth, today:day.today, 'drag-over':dragOverDay === day.key }"
         :aria-label="day.label"
-        @dragover.prevent
+        @dragenter.prevent="setDragOverDay($event, day.key)"
+        @dragover.prevent="setDragOverDay($event, day.key)"
+        @dragleave="clearDragOverDay($event, day.key)"
         @drop.prevent="dropOnDay($event, day.key)"
       >
-        <header><span>{{ day.date.getDate() }}</span></header>
+        <header>
+          <span>{{ day.date.getDate() }}</span>
+          <button type="button" class="sheet-calendar-add-row" :aria-label="`Add row on ${day.label}`" title="Add row" @click.stop="addRowOnDay(day.key)">＋</button>
+        </header>
         <div class="sheet-calendar-day-rows">
           <button
             v-for="row in day.rows"
@@ -50,20 +58,29 @@
         </div>
       </section>
     </div>
-    <p v-if="snapshot.undatedCount" class="sheet-calendar-note" role="note">
-      {{ snapshot.undatedCount }} {{ snapshot.undatedCount === 1 ? 'row' : 'rows' }} without a date {{ snapshot.undatedCount === 1 ? "isn't" : "aren't" }} shown.
-    </p>
+    <section v-if="undatedRows.length" class="sheet-calendar-undated" aria-label="Undated rows">
+      <button type="button" class="sheet-calendar-undated-toggle" :aria-expanded="undatedExpanded" @click="undatedExpanded = !undatedExpanded">
+        <span aria-hidden="true">{{ undatedExpanded ? '▾' : '▸' }}</span>
+        {{ undatedRows.length }} {{ undatedRows.length === 1 ? 'row has' : 'rows have' }} no date
+      </button>
+      <div v-if="undatedExpanded" class="sheet-calendar-undated-rows">
+        <button v-for="row in undatedRows" :key="row.rowId" type="button" class="sheet-calendar-undated-row" draggable="true" @dragstart="startDrag($event, row.rowId)" @click="emit('open-row', sheetId, row.rowId)">{{ rowTitle(row) }}</button>
+      </div>
+    </section>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, toRaw } from 'vue';
 
 import { SheetDatabaseCellPresenter } from '../../database/SheetDatabaseCellPresenter';
 import { SheetCalendarLayout, type SheetCalendarMode } from '../SheetCalendarLayout';
 import { SheetCalendarRowsProvider } from '../SheetCalendarRowsProvider';
 import { SheetDateViewController } from '../SheetDateViewController';
+import { SheetDateValue } from '../SheetDateValue';
 import { SheetViewColumnPolicy } from '../SheetViewColumnPolicy';
+import { SheetDatabaseStatusColorResolver } from '../../chrome/SheetDatabaseStatusColorResolver';
+import { SheetDateEntryController } from './SheetDateEntryController';
 
 import type { SheetDbRow } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetViewComponentProps } from '../SheetViewRegistry';
@@ -74,11 +91,25 @@ const layout = new SheetCalendarLayout();
 const rowsProvider = new SheetCalendarRowsProvider();
 const columnPolicy = new SheetViewColumnPolicy();
 const presenter = new SheetDatabaseCellPresenter();
-const dateController = new SheetDateViewController(props.database, props.sheetId, props.applyOperations);
+const dateController = computed(() => { void props.revision; return new SheetDateViewController(toRaw(props.database), props.sheetId, props.applyOperations); });
+const dateEntryController = computed(() => { void props.revision; return new SheetDateEntryController(toRaw(props.database), props.sheetId, props.actor, props.applyOperations); });
+const dates = new SheetDateValue();
+const statusColors = new SheetDatabaseStatusColorResolver();
 const anchor = ref(new Date());
 const mode = ref<SheetCalendarMode>('month');
 const draggedRowId = ref('');
+const dragOverDay = ref('');
+const undatedExpanded = ref(false);
 const snapshot = computed(() => { void props.revision; return rowsProvider.load(props.database, props.sheetId, props.view); });
+const undatedRows = computed(() => {
+  void props.revision;
+  const dateColumn = snapshot.value.dateColumn;
+  if (!dateColumn) return [];
+  return props.database.listRows(props.sheetId, { viewId:props.view.id, filters:props.view.filters }).filter(row => {
+    const value = row.values[dateColumn.id];
+    return value?.type !== 'date' || !dates.dayKey(value.iso, dateColumn.options.withTime);
+  });
+});
 const periodLabel = computed(() => new Intl.DateTimeFormat(undefined, mode.value === 'month' ? { month:'long', year:'numeric' } : { dateStyle:'medium' }).format(anchor.value));
 const weekdays = computed(() => {
   const sunday = new Date(2026, 7, 2);
@@ -100,7 +131,14 @@ function navigate(direction:number):void { anchor.value = layout.navigate(anchor
 
 function changeDateColumn(event:Event):void {
   const dateColumnId = (event.target as HTMLSelectElement).value;
-  if (dateColumnId && dateColumnId !== props.view.dateColumnId) dateController.saveView({ ...props.view, dateColumnId });
+  if (dateColumnId && dateColumnId !== props.view.dateColumnId) dateController.value.saveView({ ...props.view, dateColumnId });
+}
+
+function addDateColumn():void { dateEntryController.value.addDateColumn(); }
+
+function addRowOnDay(day:string):void {
+  const rowId = dateEntryController.value.addRowOnDay(snapshot.value.dateColumn, day);
+  if (rowId) emit('open-row', props.sheetId, rowId);
 }
 
 function startDrag(event:DragEvent, rowId:string):void {
@@ -114,7 +152,16 @@ function dropOnDay(event:DragEvent, targetDay:string):void {
   const rowId = event.dataTransfer?.getData('text/plain') || draggedRowId.value;
   const dateColumn = snapshot.value.dateColumn;
   draggedRowId.value = '';
-  if (rowId && dateColumn) dateController.moveDate(rowId, dateColumn, targetDay);
+  dragOverDay.value = '';
+  if (rowId && dateColumn) dateController.value.moveDate(rowId, dateColumn, targetDay);
+}
+
+function setDragOverDay(_event:DragEvent, day:string):void { dragOverDay.value = day; }
+
+function clearDragOverDay(event:DragEvent, day:string):void {
+  const current = event.currentTarget as HTMLElement;
+  if (event.relatedTarget instanceof Node && current.contains(event.relatedTarget)) return;
+  if (dragOverDay.value === day) dragOverDay.value = '';
 }
 
 function rowTitle(row:SheetDbRow):string {
@@ -129,7 +176,7 @@ function statusColor(row:SheetDbRow):string {
   const option = column && value?.type === 'status'
     ? column.options.statusOptions?.find(candidate => candidate.id === value.optionId)
     : undefined;
-  return option?.color || 'var(--accent-primary)';
+  return statusColors.resolve(option?.color);
 }
 </script>
 
@@ -158,7 +205,18 @@ function statusColor(row:SheetDbRow):string {
 .sheet-calendar-row>span:last-child{overflow:hidden;text-overflow:ellipsis}
 .sheet-calendar-event-dot{width:6px;height:6px;flex:0 0 6px;border-radius:50%;background:var(--sheet-calendar-event-color,var(--accent-primary))}
 .sheet-calendar-note{display:flex;align-items:center;margin:0;padding:10px 12px;color:var(--text-secondary);font-size:12px}
-.sheet-calendar-empty{margin:18px;color:var(--text-secondary);font-size:13px}
+.sheet-calendar-empty{display:flex;min-height:220px;flex:1;flex-direction:column;align-items:center;justify-content:center;gap:14px;margin:0;padding:24px;color:var(--text-secondary);font-size:13px;text-align:center}
+.sheet-calendar-empty p{margin:0}
+.sheet-calendar-empty-action{min-height:34px;border:1px solid var(--accent-primary);border-radius:8px;padding:7px 12px;color:var(--text-on-accent,var(--bg-surface));background:var(--accent-primary);font:inherit;font-size:12px;font-weight:600;cursor:pointer}
+.sheet-calendar-day.drag-over{background:color-mix(in srgb,var(--accent-primary) 12%,var(--bg-surface));box-shadow:inset 0 0 0 2px var(--accent-primary)}
+.sheet-calendar-day>header{justify-content:space-between}
+.sheet-calendar-add-row{display:grid;width:22px;height:22px;place-items:center;border:0;border-radius:5px;color:var(--text-secondary);background:transparent;font:inherit;font-size:15px;opacity:0;cursor:pointer}
+.sheet-calendar-day:hover .sheet-calendar-add-row,.sheet-calendar-day:focus-within .sheet-calendar-add-row{opacity:1}
+.sheet-calendar-add-row:hover{color:var(--accent-primary);background:var(--bg-surface-hover)}
+.sheet-calendar-undated{display:flex;flex:0 0 auto;flex-direction:column;gap:6px;border-top:1px solid var(--border-default);padding:8px 12px;background:var(--bg-surface)}
+.sheet-calendar-undated-toggle{align-self:flex-start;border:0;padding:3px 0;color:var(--text-secondary);background:transparent;font:inherit;font-size:11px;text-align:left;cursor:pointer}
+.sheet-calendar-undated-rows{display:flex;flex-wrap:wrap;gap:6px;max-height:90px;overflow:auto}
+.sheet-calendar-undated-row{max-width:240px;overflow:hidden;border:1px solid var(--border-default);border-radius:7px;padding:5px 8px;color:var(--text-primary);background:var(--bg-page);font:inherit;font-size:11px;text-overflow:ellipsis;white-space:nowrap;cursor:grab}
 .sheet-calendar-grid.mode-week .sheet-calendar-day{min-height:150px}
 @media(max-width:620px){.sheet-calendar-toolbar{align-items:flex-start}.sheet-calendar-nav{width:100%;justify-content:space-between}.sheet-calendar-nav h2{flex:1}.sheet-calendar-options{width:100%;justify-content:space-between}.sheet-calendar-options label{flex:1}.sheet-calendar-options select{max-width:165px}.sheet-calendar-day{min-height:62px;padding:3px 2px}.sheet-calendar-day-rows{max-height:90px}.sheet-calendar-row{font-size:9px;padding:3px 2px}.sheet-calendar-grid.mode-week .sheet-calendar-day{min-height:138px}}
 </style>

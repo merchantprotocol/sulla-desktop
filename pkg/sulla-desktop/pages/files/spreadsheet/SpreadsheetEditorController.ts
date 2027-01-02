@@ -16,7 +16,6 @@ import type {
   SpreadsheetSortFilterSnapshot,
 } from './SpreadsheetSortFilterController';
 import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvider';
-import { SheetDatabaseCellEditHistory, type SheetDatabaseCellEdit } from './database/SheetDatabaseCellEditHistory';
 import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
 
 import type { SpreadsheetDocument, SpreadsheetEdit, SpreadsheetStylePatch, SheetSummary } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
@@ -38,9 +37,12 @@ export interface SpreadsheetEditorSnapshot {
   remoteUpdate:SpreadsheetRemoteUpdate | null;
   remoteUpdateResolving:boolean;
   databaseAvailable:boolean;
+  databaseModeActive:boolean;
   databaseRevision:number;
   databaseActor:SheetDbActor;
   databaseSelection:SpreadsheetDatabaseSelection | null;
+  canUndo:boolean;
+  canRedo:boolean;
 }
 
 /** The typed cell currently selected by the database grid. */
@@ -49,6 +51,12 @@ export interface SpreadsheetDatabaseSelection {
   value:string;
   columnName:string;
   typeHint:string;
+  rowId?:string;
+  columnId?:string;
+  rowIndex?:number;
+  colIndex?:number;
+  readOnly?:boolean;
+  rawFormula?:string;
 }
 
 export interface SpreadsheetPlainCopy {
@@ -82,7 +90,7 @@ export class SpreadsheetEditorController {
   private grid:ReturnType<SpreadsheetUniverSessionFactory['create']> | undefined;
   private gridContainer:HTMLElement | undefined;
   private database:SheetDatabase | undefined;
-  private readonly databaseCellEditHistory = new SheetDatabaseCellEditHistory();
+  private readonly plainModeSheets = new Set<string>();
   private databaseActor:SheetDbActor = { kind:'person', id:'local-person', name:'You' };
   private readonly liveRefresh:SpreadsheetLiveRefreshController;
   private readonly undoHistory:SpreadsheetHistoryEntry[] = [];
@@ -109,9 +117,12 @@ export class SpreadsheetEditorController {
     remoteUpdate:null,
     remoteUpdateResolving:false,
     databaseAvailable:false,
+    databaseModeActive:false,
     databaseRevision:0,
     databaseActor:{ kind:'person', id:'local-person', name:'You' },
     databaseSelection:null,
+    canUndo:false,
+    canRedo:false,
   };
 
   constructor(
@@ -162,6 +173,7 @@ export class SpreadsheetEditorController {
       if (!opened.ok) throw new Error(opened.refusal.message);
       this.document = opened.document;
       this.database = this.databaseProvider.open(this.document);
+      this.plainModeSheets.clear();
       this.databaseActor = await this.databaseActorProvider.current();
       this.unsavedSaveFailure = false;
       this.rollbackFailed = false;
@@ -182,6 +194,7 @@ export class SpreadsheetEditorController {
         activeSheetId:firstSheet?.id ?? '',
         error:'',
         databaseAvailable:Boolean(this.database),
+        databaseModeActive:this.isDatabaseModeActive(firstSheet?.id ?? ''),
         databaseRevision:this.stateValue.databaseRevision + 1,
         databaseActor:this.databaseActor,
       });
@@ -202,6 +215,11 @@ export class SpreadsheetEditorController {
       this.releaseResources();
       this.publish({ loading:false, error:this.errorMessage(error) });
     }
+  }
+
+  setFileLocation(path:string, fileName?:string):void {
+    this.documentFile.path = path;
+    this.publish({ fileName:fileName ?? (path.split('/').at(-1) || this.stateValue.fileName) });
   }
 
   activateSheet(sheetId:string):void {
@@ -264,6 +282,42 @@ export class SpreadsheetEditorController {
 
   get databaseSelection():SpreadsheetDatabaseSelection | null {
     return this.stateValue.databaseSelection;
+  }
+
+  readSelectedCellStyle():SpreadsheetStylePatch | undefined {
+    const document = this.document;
+    const viewport = this.grid?.captureViewport();
+    const selection = viewport?.selection;
+    if (!document || !viewport || !selection) return undefined;
+    return document.readCell(viewport.activeSheetId, { row:selection.startRow, col:selection.startColumn }).style;
+  }
+
+  isDatabaseModeActive(sheetId:string):boolean {
+    return Boolean(sheetId && this.database?.isTable(sheetId) && !this.plainModeSheets.has(sheetId));
+  }
+
+  setDatabaseMode(enabled:boolean, sheetId = this.stateValue.activeSheetId):boolean {
+    if (!sheetId || !this.document || !this.database || this.disposed) return false;
+    const isTable = this.database.isTable(sheetId);
+
+    if (!enabled) {
+      if (!isTable) return true;
+      this.plainModeSheets.add(sheetId);
+      this.publish({ databaseModeActive:false });
+      return true;
+    }
+
+    if (isTable) {
+      this.plainModeSheets.delete(sheetId);
+      this.publish({ databaseModeActive:this.isDatabaseModeActive(sheetId) });
+      return true;
+    }
+
+    const wasPlain = this.plainModeSheets.delete(sheetId);
+    const applied = this.applyDatabaseOperations([{ op:'make-table', sheetId }]);
+    if (!applied && wasPlain) this.plainModeSheets.add(sheetId);
+    if (applied) this.publish({ databaseModeActive:this.isDatabaseModeActive(sheetId) });
+    return applied;
   }
 
   setDatabaseSelection(selection:SpreadsheetDatabaseSelection | null):void {
@@ -349,23 +403,27 @@ export class SpreadsheetEditorController {
       return this.rollbackUnsavedEdits(error);
     }
     if (!saved.ok) return this.rollbackUnsavedEdits(saved.blocked.map(issue => issue.reason).join(' ') || 'The database edit cannot be saved safely.');
-    if (saved.unchanged) return true;
+    if (saved.unchanged && this.lastSavedEditCount === 0) {
+      this.document.revertTo?.(beforeEditCount);
+      this.database = this.databaseProvider.open(this.document);
+      this.publish({ databaseAvailable:Boolean(this.database), databaseRevision:this.stateValue.databaseRevision + 1 });
+      return true;
+    }
 
     try {
       const generation = this.scheduler.schedule(saved.bytes, 'Edited spreadsheet database');
       this.pendingDatabaseOperations.push(...operations.map(operation => ({ generation, operation })));
       this.unsavedSaveFailure = false;
       this.rollbackFailed = false;
+      this.database = this.databaseProvider.open(this.document);
+      this.recordEditHistory(beforeEditCount);
       this.lastSavedEditCount = this.document.editCount;
-      // Typed-table edits move the document edit log; grid undo positions recorded before them no longer apply.
-      this.undoHistory.length = 0;
-      this.redoHistory.length = 0;
       this.publish({
         save:this.scheduler.snapshot,
         error:'',
         notice:'',
         sheets:this.document.sheets,
-        databaseAvailable:true,
+        databaseAvailable:Boolean(this.database),
         databaseRevision:this.stateValue.databaseRevision + 1,
       });
       this.refreshGrid(this.stateValue.activeSheetId);
@@ -374,10 +432,6 @@ export class SpreadsheetEditorController {
     catch (error) {
       return this.rollbackUnsavedEdits(error);
     }
-  }
-
-  recordDatabaseCellEdit(edit:SheetDatabaseCellEdit):void {
-    this.databaseCellEditHistory.record(edit);
   }
 
   private async replayDatabaseConflict(
@@ -442,16 +496,10 @@ export class SpreadsheetEditorController {
   }
 
   undo():boolean {
-    if (this.database?.isTable(this.stateValue.activeSheetId) && this.databaseCellEditHistory.canUndo) {
-      return this.databaseCellEditHistory.undo(operation => this.applyDatabaseOperations([operation]));
-    }
     return this.replayEditHistory('undo');
   }
 
   redo():boolean {
-    if (this.database?.isTable(this.stateValue.activeSheetId) && this.databaseCellEditHistory.canRedo) {
-      return this.databaseCellEditHistory.redo(operation => this.applyDatabaseOperations([operation]));
-    }
     return this.replayEditHistory('redo');
   }
 
@@ -481,6 +529,16 @@ export class SpreadsheetEditorController {
     if (!coordinates) return false;
 
     return this.grid.applyStyle(style, coordinates);
+  }
+
+  applyDatabaseCellStyle(sheetId:string, row:number, col:number, style:SpreadsheetStylePatch):boolean {
+    if (!this.database?.isTable(sheetId) || !this.document || this.disposed) return false;
+    const range = { start:{ row, col }, end:{ row, col } };
+    const viewport = this.grid?.captureViewport();
+    if (!this.applyGridEdits([{ op:'set-style', sheetId, range, style }])) return false;
+    // Recreating the hidden Univer session mirrors the same document-backed style edit.
+    if (this.refreshGrid(this.stateValue.activeSheetId) && viewport) this.currentGrid()?.restoreViewport(viewport, this.stateValue.activeSheetId);
+    return true;
   }
 
   applyColumnWidth(width:number):boolean {
@@ -657,16 +715,26 @@ export class SpreadsheetEditorController {
     this.liveRefresh.dismiss();
   }
 
+  dismissError():void {
+    this.publish({ error:'' });
+  }
+
   private applyGridEdits(edits:readonly SpreadsheetEdit[]):boolean {
     if (!this.document || !this.scheduler || this.disposed || this.reloadInProgress) return false;
     if (this.rollbackFailed) {
       this.publish({ error:'The previous edit could not be rolled back safely. Reload this spreadsheet before editing again.' });
       return false;
     }
-    if (edits.some(edit => (edit.op === 'set-cell' || edit.op === 'set-cell-result') && this.database?.isTable(edit.sheetId))) {
+    if (edits.some(edit => this.isTypedCellEdit(edit) && this.isDatabaseModeActive(edit.sheetId))) {
       this.publish({ error:'Typed records must be edited in the database grid so their values and activity are saved together.' });
       return false;
     }
+    if (edits.some(edit => this.isTypedCellEdit(edit) && this.isDatabaseMetadataCell(edit))) {
+      this.publish({ error:'Internal database ID and link columns cannot be edited in plain spreadsheet mode.' });
+      return false;
+    }
+
+    const touchedTableSheetIds = new Set(edits.flatMap(edit => edit.sheetId && this.database?.isTable(edit.sheetId) ? [edit.sheetId] : []));
 
     const beforeEditCount = this.document.editCount;
 
@@ -702,6 +770,10 @@ export class SpreadsheetEditorController {
     // been saved since open; after a save, typing a cell back to its original value must still save.
     if (saved.unchanged && this.lastSavedEditCount === 0) {
       this.document.revertTo?.(beforeEditCount);
+      if (touchedTableSheetIds.size) {
+        this.database = this.databaseProvider.open(this.document);
+        this.publish({ databaseAvailable:Boolean(this.database), databaseRevision:this.stateValue.databaseRevision + 1 });
+      }
       return true;
     }
 
@@ -712,9 +784,15 @@ export class SpreadsheetEditorController {
       this.scheduleNonDatabaseSave(this.scheduler, saved.bytes, label);
       this.unsavedSaveFailure = false;
       this.rollbackFailed = false;
+      if (touchedTableSheetIds.size) this.database = this.databaseProvider.open(this.document);
       this.recordEditHistory(beforeEditCount);
       this.lastSavedEditCount = this.document.editCount;
-      this.publish({ save:this.scheduler.snapshot, error:'', notice:'' });
+      this.publish({
+        save:this.scheduler.snapshot,
+        error:'',
+        notice:'',
+        ...(touchedTableSheetIds.size ? { databaseAvailable:Boolean(this.database), databaseRevision:this.stateValue.databaseRevision + 1 } : {}),
+      });
       return true;
     }
     catch (error) {
@@ -775,6 +853,10 @@ export class SpreadsheetEditorController {
       this.publish({ error:'Spreadsheet undo history no longer matches the current edit log. Reload the spreadsheet before continuing.' });
       return false;
     }
+    // Typed operations are already reflected by the document edit log. Discard their
+    // conflict-replay queue before moving the history cursor so an undone edit cannot
+    // be applied again on a later save conflict.
+    this.pendingDatabaseOperations = [];
     if (entry.kind === 'filter') return this.replayFilterHistory(direction, source, entry);
     if (!document.revertTo) return false;
     const viewport = this.grid?.captureViewport();
@@ -789,6 +871,7 @@ export class SpreadsheetEditorController {
       const saved = document.save();
 
       if (!saved.ok) throw new Error(saved.blocked.map(issue => issue.reason).join(' ') || 'The spreadsheet could not be saved safely.');
+      this.database = this.databaseProvider.open(document);
       // `unchanged` compares with the document's original bytes, not the latest Files version.
       // Undoing an edit that was already saved can recreate those original bytes, which still
       // need to replace the newer saved version on disk.
@@ -807,6 +890,7 @@ export class SpreadsheetEditorController {
         this.publish({ error:`Undo/redo failed and the edit log could not be restored safely: ${ this.errorMessage(rollbackError) }. Reload the spreadsheet before editing again.` });
         return false;
       }
+      this.database = this.databaseProvider.open(document);
       this.publish({ error:this.errorMessage(error) });
       return false;
     }
@@ -819,7 +903,15 @@ export class SpreadsheetEditorController {
     this.rollbackFailed = false;
     const activeSheetId = this.usableSheetId(this.stateValue.activeSheetId);
 
-    this.publish({ charts:this.chartViews(), sheets:document.sheets, activeSheetId, error:'', notice:'' });
+    this.publish({
+      charts:this.chartViews(),
+      sheets:document.sheets,
+      activeSheetId,
+      error:'',
+      notice:'',
+      databaseAvailable:Boolean(this.database),
+      databaseRevision:this.stateValue.databaseRevision + 1,
+    });
     if (!this.refreshGrid(activeSheetId)) return false;
     if (viewport) this.currentGrid()?.restoreViewport(viewport, activeSheetId);
     return true;
@@ -891,11 +983,19 @@ export class SpreadsheetEditorController {
 
     try {
       document.revertTo(this.lastSavedEditCount);
+      this.pendingDatabaseOperations = [];
+      this.database = this.databaseProvider.open(document);
       this.rollbackFailed = false;
       this.markSaveFailure(message);
       const activeSheetId = this.usableSheetId(this.stateValue.activeSheetId);
 
-      this.publish({ charts:this.chartViews(), sheets:document.sheets, activeSheetId });
+      this.publish({
+        charts:this.chartViews(),
+        sheets:document.sheets,
+        activeSheetId,
+        databaseAvailable:Boolean(this.database),
+        databaseRevision:this.stateValue.databaseRevision + 1,
+      });
       this.refreshGrid(activeSheetId);
     }
     catch (rollbackError) {
@@ -930,7 +1030,13 @@ export class SpreadsheetEditorController {
 
   private publish(patch:Partial<SpreadsheetEditorSnapshot>):void {
     if (this.disposed) return;
-    this.stateValue = { ...this.stateValue, ...patch };
+    const next = { ...this.stateValue, ...patch };
+    this.stateValue = {
+      ...next,
+      canUndo:this.undoHistory.length > 0,
+      canRedo:this.redoHistory.length > 0,
+      databaseModeActive:this.isDatabaseModeActive(next.activeSheetId),
+    };
     this.onSnapshot(this.stateValue);
   }
 
@@ -943,6 +1049,7 @@ export class SpreadsheetEditorController {
     this.grid?.dispose();
     this.grid = undefined;
     this.database = undefined;
+    this.plainModeSheets.clear();
     this.publish({ databaseAvailable:false });
     this.gridContainer = undefined;
   }
@@ -1145,6 +1252,26 @@ export class SpreadsheetEditorController {
 
   private isGridStructureEdit(edit:SpreadsheetEdit):boolean {
     return edit.op === 'insert-rows' || edit.op === 'delete-rows' || edit.op === 'insert-cols' || edit.op === 'delete-cols';
+  }
+
+  private isTypedCellEdit(edit:SpreadsheetEdit):edit is Extract<SpreadsheetEdit, { op:'set-cell' | 'set-cell-value' | 'set-cell-result' }> {
+    return edit.op === 'set-cell' || edit.op === 'set-cell-value' || edit.op === 'set-cell-result';
+  }
+
+  private isDatabaseMetadataCell(edit:SpreadsheetEdit):boolean {
+    if (!this.isTypedCellEdit(edit) || !this.document || !this.database?.isTable(edit.sheetId)) return false;
+    const table = this.database.schema().tables.find(candidate => candidate.sheetId === edit.sheetId);
+    if (!table) return false;
+
+    try {
+      const header = this.document.readCell(edit.sheetId, { row:table.headerRow ?? 0, col:edit.address.col }).value;
+      if (header.kind !== 'text') return false;
+      const name = header.text.trim();
+      return name === SHEET_DB_ROW_ID_HEADER || name.startsWith(SHEET_DB_LINK_COMPANION_PREFIX);
+    }
+    catch {
+      return true;
+    }
   }
 
   private isStructureEdit(edit:SpreadsheetEdit):boolean {

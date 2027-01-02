@@ -8,7 +8,12 @@
   <section class="sheet-timeline" aria-label="Timeline view">
     <header class="sheet-timeline-toolbar">
       <div class="sheet-timeline-heading"><h2>{{ windowLabel }}</h2><span>one lane per {{ groupLabel }}</span></div>
-      <details class="sheet-timeline-options">
+      <nav class="sheet-timeline-nav" aria-label="Timeline window">
+        <button type="button" aria-label="Previous timeline window" @click="shiftWindow(-1)">‹ Prev</button>
+        <button type="button" @click="showToday">Today</button>
+        <button type="button" aria-label="Next timeline window" @click="shiftWindow(1)">Next ›</button>
+      </nav>
+      <details ref="optionsMenu" class="sheet-timeline-options">
         <summary>Options</summary>
         <div class="sheet-timeline-options-panel">
           <label><span>Start date</span><select :value="snapshot.startColumn?.id || ''" aria-label="Timeline start date field" @change="changeStartColumn"><option value="">Choose a date…</option><option v-for="column in snapshot.dateColumns" :key="column.id" :value="column.id">{{ column.name }}</option></select></label>
@@ -17,9 +22,12 @@
         </div>
       </details>
     </header>
-    <p v-if="snapshot.dateColumns.length === 0" class="sheet-timeline-empty" role="status">Add a Date column to show items on the timeline.</p>
+    <div v-if="snapshot.dateColumns.length === 0" class="sheet-timeline-empty" role="status">
+      <p>Add a Date column to show items on the timeline.</p>
+      <button type="button" class="sheet-timeline-empty-action" @click="addDateColumn">＋ Add Date column</button>
+    </div>
     <p v-else-if="!snapshot.startColumn || !snapshot.endColumn" class="sheet-timeline-empty" role="status">Choose the start and end date fields for this timeline.</p>
-    <p v-else-if="itemCount === 0" class="sheet-timeline-empty" role="status">No filtered records have a valid date in this window.</p>
+    <p v-else-if="itemCount === 0 && undatedRows.length === 0" class="sheet-timeline-empty" role="status">No filtered records have a valid date in this window.</p>
     <div v-else class="sheet-timeline-scroll" aria-label="Timeline chart">
       <div class="sheet-timeline-chart" :style="{ '--timeline-width':`${chartWidth}px` }">
         <header class="sheet-timeline-axis">
@@ -42,7 +50,15 @@
               <span class="sheet-timeline-lane-avatar" :class="`kind-${group.kind}`" :style="{ '--timeline-lane-color':group.color || 'var(--accent-primary)' }">{{ group.kind === 'person' ? initials(group.label) : '' }}</span>
               <span>{{ group.label }}</span>
             </div>
-            <div class="sheet-timeline-track" :style="{ width:`${chartWidth}px` }">
+            <div
+              class="sheet-timeline-track"
+              :class="{ 'drag-over':dragOverTrack?.groupId === group.id }"
+              :style="{ width:`${chartWidth}px`, '--timeline-drop-index':dragOverTrack?.groupId === group.id ? dragOverTrack.index : -1 }"
+              @dragenter.prevent="setTrackDropTarget($event, group.id)"
+              @dragover.prevent="setTrackDropTarget($event, group.id)"
+              @dragleave="clearTrackDropTarget($event, group.id)"
+              @drop.prevent.stop="dropOnTrack($event)"
+            >
               <div
                 v-for="item in group.items"
                 :key="item.row.rowId"
@@ -65,17 +81,46 @@
             </div>
           </div>
         </section>
+        <section v-if="snapshot.groups.length === 0 && undatedRows.length" class="sheet-timeline-group" aria-label="Unassigned lane">
+          <div class="sheet-timeline-row">
+            <div class="sheet-timeline-row-title">
+              <span class="sheet-timeline-lane-avatar kind-unassigned" aria-hidden="true" />
+              <span>Unassigned</span>
+            </div>
+            <div
+              class="sheet-timeline-track"
+              :class="{ 'drag-over':dragOverTrack?.groupId === 'undated' }"
+              :style="{ width:`${chartWidth}px`, '--timeline-drop-index':dragOverTrack?.groupId === 'undated' ? dragOverTrack.index : -1 }"
+              @dragenter.prevent="setTrackDropTarget($event, 'undated')"
+              @dragover.prevent="setTrackDropTarget($event, 'undated')"
+              @dragleave="clearTrackDropTarget($event, 'undated')"
+              @drop.prevent.stop="dropOnTrack($event)"
+            />
+          </div>
+        </section>
       </div>
     </div>
+    <section v-if="undatedRows.length && snapshot.startColumn && snapshot.endColumn" class="sheet-timeline-undated" aria-label="Undated rows">
+      <button type="button" class="sheet-timeline-undated-toggle" :aria-expanded="undatedExpanded" @click="undatedExpanded = !undatedExpanded">
+        <span aria-hidden="true">{{ undatedExpanded ? '▾' : '▸' }}</span>
+        {{ undatedRows.length }} {{ undatedRows.length === 1 ? 'row has' : 'rows have' }} no date
+      </button>
+      <div v-if="undatedExpanded" class="sheet-timeline-undated-rows">
+        <button v-for="row in undatedRows" :key="row.rowId" type="button" class="sheet-timeline-undated-row" draggable="true" @dragstart="startDrag($event, row.rowId)" @click="emit('open-row', sheetId, row.rowId)">{{ rowTitle(row) }}</button>
+      </div>
+    </section>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, toRaw } from 'vue';
 
 import { SheetDatabaseCellPresenter } from '../../database/SheetDatabaseCellPresenter';
 import { SheetDateViewController } from '../SheetDateViewController';
+import { SheetDateValue } from '../SheetDateValue';
 import { SheetTimelineRowsProvider, type SheetTimelineItem } from '../SheetTimelineRowsProvider';
+import { SheetDateEntryController } from '../calendar/SheetDateEntryController';
+import { SheetTimelineDropController } from './SheetTimelineDropController';
 
 import type { SheetDbColumn, SheetDbRow } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetViewComponentProps } from '../SheetViewRegistry';
@@ -85,10 +130,17 @@ const emit = defineEmits<{ 'open-row':[sheetId:string, rowId:string] }>();
 const dayWidth = 60;
 const presenter = new SheetDatabaseCellPresenter();
 const rowsProvider = new SheetTimelineRowsProvider();
-const dateController = new SheetDateViewController(props.database, props.sheetId, props.applyOperations);
+const dateController = computed(() => { void props.revision; return new SheetDateViewController(toRaw(props.database), props.sheetId, props.applyOperations); });
+const dateEntryController = computed(() => { void props.revision; return new SheetDateEntryController(toRaw(props.database), props.sheetId, props.actor, props.applyOperations); });
+const dropController = computed(() => { void props.revision; return new SheetTimelineDropController(toRaw(props.database), props.sheetId, props.applyOperations); });
+const dates = new SheetDateValue();
+const optionsMenu = ref<HTMLDetailsElement | null>(null);
 const draggedRowId = ref('');
+const windowStart = ref('');
+const undatedExpanded = ref(false);
+const dragOverTrack = ref<{ groupId:string; index:number } | null>(null);
 const resizeState = ref<{ rowId:string; edge:'start' | 'end'; originX:number; deltaDays:number } | null>(null);
-const snapshot = computed(() => { void props.revision; return rowsProvider.load(props.database, props.sheetId, props.view); });
+const snapshot = computed(() => { void props.revision; return rowsProvider.load(props.database, props.sheetId, props.view, windowStart.value || undefined); });
 const chartWidth = computed(() => snapshot.value.axisDays.length * dayWidth);
 const dayLabels = computed(() => snapshot.value.axisDays.map(day => new Date(`${day}T00:00:00`).toLocaleDateString(undefined, { weekday:'short', day:'numeric' })));
 const windowLabel = computed(() => {
@@ -104,6 +156,18 @@ const endDateColumns = computed(() => snapshot.value.dateColumns.length === 1
   ? snapshot.value.dateColumns
   : snapshot.value.dateColumns.filter(column => column.id !== snapshot.value.startColumn?.id));
 const itemCount = computed(() => snapshot.value.groups.reduce((total, group) => total + group.items.length, 0));
+const undatedRows = computed(() => {
+  void props.revision;
+  const start = snapshot.value.startColumn;
+  const end = snapshot.value.endColumn;
+  if (!start || !end) return [];
+  return props.database.listRows(props.sheetId, { viewId:props.view.id, filters:props.view.filters }).filter(row => {
+    const startValue = row.values[start.id];
+    const endValue = row.values[end.id];
+    return startValue?.type !== 'date' || endValue?.type !== 'date'
+      || !dates.dayKey(startValue.iso, start.options.withTime) || !dates.dayKey(endValue.iso, end.options.withTime);
+  });
+});
 
 function changeStartColumn(event:Event):void {
   const dateColumnId = (event.target as HTMLSelectElement).value;
@@ -111,18 +175,26 @@ function changeStartColumn(event:Event):void {
   const endDateColumnId = props.view.endDateColumnId === dateColumnId
     ? snapshot.value.dateColumns.find(column => column.id !== dateColumnId)?.id
     : props.view.endDateColumnId ?? snapshot.value.dateColumns.find(column => column.id !== dateColumnId)?.id;
-  dateController.saveView({ ...props.view, dateColumnId, endDateColumnId });
+  dateController.value.saveView({ ...props.view, dateColumnId, endDateColumnId });
 }
 
 function changeEndColumn(event:Event):void {
   const endDateColumnId = (event.target as HTMLSelectElement).value;
-  if (endDateColumnId && endDateColumnId !== props.view.endDateColumnId) dateController.saveView({ ...props.view, endDateColumnId });
+  if (endDateColumnId && endDateColumnId !== props.view.endDateColumnId) dateController.value.saveView({ ...props.view, endDateColumnId });
 }
 
 function changeGroupColumn(event:Event):void {
   const groupByColumnId = (event.target as HTMLSelectElement).value || undefined;
-  if (groupByColumnId !== props.view.groupByColumnId) dateController.saveView({ ...props.view, groupByColumnId });
+  if (groupByColumnId !== props.view.groupByColumnId) dateController.value.saveView({ ...props.view, groupByColumnId });
 }
+
+function addDateColumn():void { dateEntryController.value.addDateColumn(); }
+
+function shiftWindow(direction:-1 | 1):void {
+  windowStart.value = dates.addDays(snapshot.value.axisStart, direction * 14);
+}
+
+function showToday():void { windowStart.value = ''; }
 
 function startDrag(event:DragEvent, rowId:string):void {
   draggedRowId.value = rowId;
@@ -136,7 +208,32 @@ function dropOnDay(event:DragEvent, targetDay:string):void {
   const start = snapshot.value.startColumn;
   const end = snapshot.value.endColumn;
   draggedRowId.value = '';
-  if (rowId && start && end) dateController.moveIntervalToDay(rowId, start, end, targetDay);
+  dragOverTrack.value = null;
+  if (rowId && start && end) dropController.value.drop(rowId, start, end, targetDay);
+}
+
+function setTrackDropTarget(event:DragEvent, groupId:string):void {
+  const track = event.currentTarget as HTMLElement;
+  const index = Math.max(0, Math.min(snapshot.value.axisDays.length - 1, Math.floor((event.clientX - track.getBoundingClientRect().left) / dayWidth)));
+  dragOverTrack.value = { groupId, index };
+}
+
+function clearTrackDropTarget(event:DragEvent, groupId:string):void {
+  const track = event.currentTarget as HTMLElement;
+  if (event.relatedTarget instanceof Node && track.contains(event.relatedTarget)) return;
+  if (dragOverTrack.value?.groupId === groupId) dragOverTrack.value = null;
+}
+
+function dropOnTrack(event:DragEvent):void {
+  const rowId = event.dataTransfer?.getData('text/plain') || draggedRowId.value;
+  const track = event.currentTarget as HTMLElement;
+  const dayIndex = Math.max(0, Math.min(snapshot.value.axisDays.length - 1, Math.floor((event.clientX - track.getBoundingClientRect().left) / dayWidth)));
+  const targetDay = snapshot.value.axisDays[dayIndex];
+  const start = snapshot.value.startColumn;
+  const end = snapshot.value.endColumn;
+  draggedRowId.value = '';
+  dragOverTrack.value = null;
+  if (rowId && start && end && targetDay) dropController.value.drop(rowId, start, end, targetDay);
 }
 
 function beginResize(event:PointerEvent, rowId:string, edge:'start' | 'end'):void {
@@ -158,13 +255,13 @@ function finishResize():void {
   const start = snapshot.value.startColumn;
   const end = snapshot.value.endColumn;
   resizeState.value = null;
-  if (resize && resize.deltaDays && start && end) dateController.resizeInterval(resize.rowId, start, end, resize.edge, resize.deltaDays);
+  if (resize && resize.deltaDays && start && end) dateController.value.resizeInterval(resize.rowId, start, end, resize.edge, resize.deltaDays);
 }
 
 function resizeByKey(rowId:string, edge:'start' | 'end', amount:number):void {
   const start = snapshot.value.startColumn;
   const end = snapshot.value.endColumn;
-  if (start && end) dateController.resizeInterval(rowId, start, end, edge, amount);
+  if (start && end) dateController.value.resizeInterval(rowId, start, end, edge, amount);
 }
 
 function stopControlClick(event:MouseEvent):void { event.stopPropagation(); }
@@ -193,7 +290,24 @@ function fullDayLabel(day:string):string {
   return new Intl.DateTimeFormat(undefined, { dateStyle:'medium' }).format(date);
 }
 
+function closeOptionsOnOutside(event:MouseEvent):void {
+  if (event.target instanceof Node && !optionsMenu.value?.contains(event.target) && optionsMenu.value) optionsMenu.value.open = false;
+}
+
+function closeOptionsOnEscape(event:KeyboardEvent):void {
+  if (event.key !== 'Escape' || !optionsMenu.value?.open) return;
+  optionsMenu.value.open = false;
+  event.stopPropagation();
+}
+
+onMounted(() => {
+  document.addEventListener('click', closeOptionsOnOutside);
+  document.addEventListener('keydown', closeOptionsOnEscape);
+});
+
 onBeforeUnmount(() => {
+  document.removeEventListener('click', closeOptionsOnOutside);
+  document.removeEventListener('keydown', closeOptionsOnEscape);
   window.removeEventListener('pointermove', onPointerMove);
   window.removeEventListener('pointerup', finishResize);
   window.removeEventListener('pointercancel', finishResize);
@@ -206,12 +320,21 @@ onBeforeUnmount(() => {
 .sheet-timeline-heading{display:flex;align-items:baseline;gap:8px;min-width:0}
 .sheet-timeline-heading h2{margin:0;font-size:15px;font-weight:600;letter-spacing:-.01em}
 .sheet-timeline-heading>span{color:var(--text-secondary);font-size:12px}
+.sheet-timeline-nav{display:flex;align-items:center;gap:5px}
+.sheet-timeline-nav button{min-height:30px;border:1px solid var(--border-default);border-radius:7px;padding:5px 8px;color:var(--text-primary);background:var(--bg-surface);font:inherit;font-size:11px;cursor:pointer}
+.sheet-timeline-nav button:hover{background:var(--bg-surface-hover)}
 .sheet-timeline-options{position:relative;flex:0 0 auto}
 .sheet-timeline-options>summary{border:1px solid var(--border-default);border-radius:7px;padding:6px 9px;color:var(--text-secondary);background:var(--bg-surface);font-size:11px;cursor:pointer}
 .sheet-timeline-options-panel{position:absolute;z-index:3;top:34px;right:0;display:flex;min-width:230px;flex-direction:column;gap:8px;border:1px solid var(--border-default);border-radius:9px;padding:10px;background:var(--bg-surface);box-shadow:var(--shadow-lg,0 12px 30px rgb(20 31 45 / 18%))}
 .sheet-timeline-options-panel label{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--text-secondary);font-size:11px}
 .sheet-timeline-options-panel select{min-width:0;max-width:145px;border:1px solid var(--border-default);border-radius:6px;padding:6px;color:var(--text-primary);background:var(--bg-surface);font:inherit}
-.sheet-timeline-empty{margin:18px;color:var(--text-secondary);font-size:13px}
+.sheet-timeline-empty{display:flex;min-height:220px;flex:1;flex-direction:column;align-items:center;justify-content:center;gap:14px;margin:0;padding:24px;color:var(--text-secondary);font-size:13px;text-align:center}
+.sheet-timeline-empty p{margin:0}
+.sheet-timeline-empty-action{min-height:34px;border:1px solid var(--accent-primary);border-radius:8px;padding:7px 12px;color:var(--text-on-accent,var(--bg-surface));background:var(--accent-primary);font:inherit;font-size:12px;font-weight:600;cursor:pointer}
+.sheet-timeline-undated{display:flex;flex:0 0 auto;flex-direction:column;gap:6px;border-bottom:1px solid var(--border-default);padding:8px 12px;background:var(--bg-surface)}
+.sheet-timeline-undated-toggle{align-self:flex-start;border:0;padding:3px 0;color:var(--text-secondary);background:transparent;font:inherit;font-size:11px;text-align:left;cursor:pointer}
+.sheet-timeline-undated-rows{display:flex;flex-wrap:wrap;gap:6px;max-height:90px;overflow:auto}
+.sheet-timeline-undated-row{max-width:240px;overflow:hidden;border:1px solid var(--border-default);border-radius:7px;padding:5px 8px;color:var(--text-primary);background:var(--bg-page);font:inherit;font-size:11px;text-overflow:ellipsis;white-space:nowrap;cursor:grab}
 .sheet-timeline-scroll{min-height:0;flex:1;overflow:auto;overscroll-behavior:contain}
 .sheet-timeline-chart{min-width:100%;width:max-content}
 .sheet-timeline-axis,.sheet-timeline-row{display:flex;min-width:100%;align-items:center}
@@ -229,10 +352,12 @@ onBeforeUnmount(() => {
 .sheet-timeline-lane-avatar.kind-status{width:8px;height:8px;flex-basis:8px;background:var(--timeline-lane-color,var(--accent-primary))}
 .sheet-timeline-lane-avatar.kind-unassigned{width:8px;height:8px;flex-basis:8px;background:var(--border-strong)}
 .sheet-timeline-track{position:relative;height:100%;flex:0 0 auto;background:repeating-linear-gradient(90deg,transparent 0,transparent 59px,var(--border-default) 59px,var(--border-default) 60px)}
-.sheet-timeline-bar{position:absolute;display:flex;height:26px;min-width:120px;align-items:center;justify-content:space-between;overflow:hidden;border:0;border-radius:7px;padding:0;color:var(--text-primary);background:color-mix(in srgb,var(--sheet-timeline-status-color,var(--accent-primary)) 14%,var(--bg-surface));box-shadow:inset 3px 0 0 var(--sheet-timeline-status-color,var(--accent-primary));cursor:grab;touch-action:none}
+.sheet-timeline-track::before{content:"";position:absolute;top:0;bottom:0;left:-60px;width:60px;pointer-events:none}
+.sheet-timeline-track.drag-over::before{left:calc(var(--timeline-drop-index,0) * 60px);background:color-mix(in srgb,var(--accent-primary) 12%,transparent);box-shadow:inset 0 0 0 1px var(--accent-primary)}
+.sheet-timeline-bar{position:absolute;z-index:1;display:flex;height:26px;min-width:120px;align-items:center;justify-content:space-between;overflow:hidden;border:0;border-radius:7px;padding:0;color:var(--text-primary);background:color-mix(in srgb,var(--sheet-timeline-status-color,var(--accent-primary)) 14%,var(--bg-surface));box-shadow:inset 3px 0 0 var(--sheet-timeline-status-color,var(--accent-primary));cursor:grab;touch-action:none}
 .sheet-timeline-bar.resizing{opacity:.72}
 .sheet-timeline-bar-label{min-width:0;overflow:hidden;padding:0 3px;font-size:10px;text-overflow:ellipsis;white-space:nowrap}
 .sheet-timeline-resize-handle{width:8px;height:100%;flex:0 0 8px;border:0;padding:0;background:rgb(0 0 0 / 12%);cursor:ew-resize}
 .sheet-timeline-resize-handle:focus-visible{outline:2px solid var(--text-primary);outline-offset:-2px}
-@media(max-width:620px){.sheet-timeline-toolbar{gap:7px}.sheet-timeline-heading{width:100%;align-items:flex-start;flex-direction:column;gap:3px}.sheet-timeline-options-panel{position:fixed;top:auto;right:12px}.sheet-timeline-options-panel label{justify-content:space-between}.sheet-timeline-options-panel select{flex:1;max-width:210px}.sheet-timeline-axis-label,.sheet-timeline-row-title{width:128px;min-width:128px}.sheet-timeline-axis-days button{font-size:8px}}
+@media(max-width:620px){.sheet-timeline-toolbar{gap:7px}.sheet-timeline-heading{width:100%;align-items:flex-start;flex-direction:column;gap:3px}.sheet-timeline-nav{flex:1}.sheet-timeline-nav button{flex:1}.sheet-timeline-options-panel{position:fixed;top:auto;right:12px}.sheet-timeline-options-panel label{justify-content:space-between}.sheet-timeline-options-panel select{flex:1;max-width:210px}.sheet-timeline-axis-label,.sheet-timeline-row-title{width:128px;min-width:128px}.sheet-timeline-axis-days button{font-size:8px}}
 </style>

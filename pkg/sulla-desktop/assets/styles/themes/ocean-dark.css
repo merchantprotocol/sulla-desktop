@@ -15,6 +15,7 @@
   --bg-surface-alt: #1a3a5c;
   /* Chat header, browser toolbar and active tab share this; lighter than the titlebar and rail. */
   --bg-chrome-active: var(--bg-surface);
+  --bg-chrome: #071426; /* Dark menu/title chrome against the ocean surfaces. */
   --bg-surface-hover: #224870;
   --bg-header: rgba(10, 25, 41, 0.95);
   --bg-input: #1a3a5c;

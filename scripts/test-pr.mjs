@@ -246,6 +246,13 @@ export class PerPrTestRunner {
             testFiles: plan.direct,
             args: ['run', '--config', 'vitest.agent.config.mts', ...plan.direct],
           };
+        } else if (Array.isArray(plan.related) && plan.related.length > 0 && selection.mode === 'related') {
+          selection = {
+            mode: 'related',
+            source: 'related-plan',
+            testFiles: plan.related,
+            args: ['run', '--config', 'vitest.agent.config.mts', ...plan.related],
+          };
         }
       }
       this.output.log(`::notice title=PR-test-selection::shard=${ this.shard } testFileCount=${ selection.testFiles.length } testFileListSizeBytes=${ Buffer.byteLength(selection.testFiles.join('\n')) } changedFileCount=${ files.length } changedFileListSizeBytes=${ Buffer.byteLength(files.join('\n')) } selectionMode=${ selection.mode } selectionSource=${ selection.source ?? 'related-files' }`);

@@ -10,10 +10,16 @@
       <header class="sheet-form-card-header">
         <div class="sheet-form-card-copy">
           <span class="sheet-form-eyebrow">FORM VIEW · ADDS ROWS TO {{ sheetName }}</span>
-          <h2>{{ props.view.name }}</h2>
+          <h2 v-if="!editingTitle" class="sheet-form-title">
+            {{ formTitle }}
+            <button type="button" class="sheet-form-title-edit" aria-label="Edit form title" title="Edit form title" @click="beginTitleEdit">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 16.8-.8 4 4-.8L19.8 7.4a2.1 2.1 0 0 0-3-3L4 16.8Z"/><path d="m15.5 6.7 3 3"/></svg>
+            </button>
+          </h2>
+          <input v-else ref="titleInput" v-model="titleDraft" class="sheet-form-title-input" aria-label="Form title" @blur="saveFormTitle" @keydown.enter.stop.prevent="saveFormTitle" @keydown.esc.stop.prevent="cancelFormTitle" />
           <p>Each answer fills a column. New rows are added to this sheet.</p>
         </div>
-        <details class="sheet-form-fields-menu">
+        <details ref="fieldsMenu" class="sheet-form-fields-menu">
           <summary>Form fields</summary>
           <div class="sheet-form-fields-panel">
             <p>Choose fields and arrange them in the form.</p>
@@ -49,8 +55,8 @@
             <input
               v-else-if="column.type === 'number' || column.type === 'currency'"
               :id="`sheet-form-${column.id}`"
-              type="number"
-              step="any"
+              type="text"
+              inputmode="decimal"
               :value="textValue(column.id)"
               :aria-invalid="Boolean(errors[column.id])"
               @input="setText(column.id, $event)"
@@ -89,14 +95,14 @@
         <button v-else type="submit" class="sheet-form-submit">Submit</button>
       </form>
       <div class="sheet-form-used-by">
-        <span class="sheet-form-used-icon" aria-hidden="true">◎</span>
+        <span class="sheet-form-used-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20.2 11.2a8.2 8.2 0 1 1-2.4-5.8"/><path d="M20.2 4.5v6.7h-6.7"/><path d="M12 8.2v3.9l2.7 1.7"/></svg></span>
         <b>Used by</b>
         <small v-if="pageReference">{{ pageTitle }}<span v-if="pageLocation"> in {{ pageLocation }}</span></small>
         <small v-else>No connected page</small>
       </div>
       <div class="sheet-form-actions">
-        <a v-if="pageReference" class="sheet-form-action" :href="pageReference" target="_blank" rel="noopener noreferrer">◎&nbsp; See it on the site</a>
-        <span v-else class="sheet-form-action-tooltip" title="Connect an HTML page to enable this action."><button type="button" class="sheet-form-action" disabled>◎&nbsp; See it on the site</button></span>
+        <a v-if="pageReference" class="sheet-form-action" :href="pageReference" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 11.2a8.2 8.2 0 1 1-2.4-5.8"/><path d="M20.2 4.5v6.7h-6.7"/><path d="M12 8.2v3.9l2.7 1.7"/></svg>See it on the site</a>
+        <span v-else class="sheet-form-action-tooltip" title="Connect an HTML page to enable this action."><button type="button" class="sheet-form-action" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 11.2a8.2 8.2 0 1 1-2.4-5.8"/><path d="M20.2 4.5v6.7h-6.7"/><path d="M12 8.2v3.9l2.7 1.7"/></svg>See it on the site</button></span>
         <span class="sheet-form-action-tooltip" :title="pageReference ? 'Copy the connected page link.' : 'Connect an HTML page to enable this action.'"><button type="button" class="sheet-form-action" :disabled="!pageReference" @click="copyFormLink">↗&nbsp; Copy form link</button></span>
         <span v-if="copyStatus" class="sheet-form-copy-status" role="status">{{ copyStatus }}</span>
       </div>
@@ -105,7 +111,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, toRaw, watch } from 'vue';
 
 import type { SheetDbColumn, SheetDbRow } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { SheetViewComponentProps } from '../SheetViewRegistry';
@@ -119,8 +125,13 @@ import { SheetViewColumnPolicy } from '../SheetViewColumnPolicy';
 const props = defineProps<SheetViewComponentProps>();
 const presenter = new SheetDatabaseCellPresenter();
 const columnPolicy = new SheetViewColumnPolicy();
-const formController = new SheetFormController(props.database, props.sheetId, props.applyOperations);
+const formController = new SheetFormController(() => toRaw(props.database), props.sheetId, props.applyOperations);
 const copyStatus = ref('');
+const formTitle = ref(props.view.name);
+const titleDraft = ref(props.view.name);
+const editingTitle = ref(false);
+const titleInput = ref<HTMLInputElement | null>(null);
+const fieldsMenu = ref<HTMLDetailsElement | null>(null);
 const drafts = reactive<Record<string, SheetFormDraftValue>>({});
 const agentDrafts = reactive<Record<string, boolean>>({});
 const errors = ref<Record<string, string>>({});
@@ -154,6 +165,10 @@ const pageReference = computed(() => formController.pageReference(connectedPage.
 const pagePathParts = computed(() => (connectedPage.value?.pagePath ?? '').split(/[\\/]/).filter(Boolean));
 const pageTitle = computed(() => pagePathParts.value.at(-1) || 'Connected page');
 const pageLocation = computed(() => pagePathParts.value.slice(0, -1).join(' › '));
+
+watch(() => props.view.name, name => {
+  if (!editingTitle.value) formTitle.value = name;
+});
 
 watch(availableColumns, columns => {
   for (const column of columns) {
@@ -256,15 +271,67 @@ function moveField(columnId:string, direction:-1 | 1):void {
   [current[index], current[target]] = [current[target], current[index]];
   saveFieldIds(current);
 }
+
+async function beginTitleEdit():Promise<void> {
+  titleDraft.value = formTitle.value;
+  editingTitle.value = true;
+  await nextTick();
+  titleInput.value?.focus();
+  titleInput.value?.select();
+}
+
+function saveFormTitle():void {
+  if (!editingTitle.value) return;
+  const nextTitle = titleDraft.value.trim();
+  if (nextTitle && nextTitle !== formTitle.value && props.applyOperations([{ op:'save-view', view:{ ...props.view, name:nextTitle } }])) {
+    formTitle.value = nextTitle;
+  }
+  else titleDraft.value = formTitle.value;
+  editingTitle.value = false;
+}
+
+function cancelFormTitle():void {
+  titleDraft.value = formTitle.value;
+  editingTitle.value = false;
+}
+
+function closeFieldsMenu():void {
+  if (fieldsMenu.value) fieldsMenu.value.open = false;
+}
+
+function closeFieldsMenuOnOutside(event:MouseEvent):void {
+  if (event.target instanceof Node && fieldsMenu.value && !fieldsMenu.value.contains(event.target)) closeFieldsMenu();
+}
+
+function closeFieldsMenuOnEscape(event:KeyboardEvent):void {
+  if (event.key !== 'Escape' || !fieldsMenu.value?.open) return;
+  closeFieldsMenu();
+  event.stopPropagation();
+}
+
+onMounted(() => {
+  document.addEventListener('click', closeFieldsMenuOnOutside);
+  document.addEventListener('keydown', closeFieldsMenuOnEscape);
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener('click', closeFieldsMenuOnOutside);
+  document.removeEventListener('keydown', closeFieldsMenuOnEscape);
+});
 </script>
 
 <style scoped>
-.sheet-form{display:flex;min-height:100%;justify-content:center;overflow:auto;padding:24px 16px 30px;color:var(--text-primary);background:var(--bg-surface)}
+.sheet-form{display:flex;width:100%;height:100%;min-height:0;box-sizing:border-box;align-items:flex-start;justify-content:center;overflow-y:auto;overflow-x:hidden;padding:24px 16px 36px;color:var(--text-primary);background:var(--bg-surface)}
 .sheet-form-card{box-sizing:border-box;width:min(520px,100%);min-height:600px;border-radius:20px;padding:22px;background:var(--bg-page);box-shadow:var(--shadow-sm),inset 0 0 0 1px var(--border-default)}
 .sheet-form-card-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding-bottom:14px}
 .sheet-form-card-copy{min-width:0}
 .sheet-form-eyebrow{color:var(--text-secondary);font-size:11px;font-weight:500;letter-spacing:.02em;text-transform:uppercase}
 .sheet-form-card-header h2{margin:4px 0;font-size:18px;font-weight:600;letter-spacing:-.02em}
+.sheet-form-title{display:flex;align-items:center;gap:7px}
+.sheet-form-title-edit{display:grid;width:25px;height:25px;place-items:center;border:1px solid transparent;border-radius:6px;padding:4px;color:var(--text-secondary);background:transparent;cursor:pointer}
+.sheet-form-title-edit:hover{border-color:var(--border-default);color:var(--text-primary);background:var(--bg-surface)}
+.sheet-form-title-edit svg,.sheet-form-action svg,.sheet-form-used-icon svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.sheet-form-title-input{width:min(100%,340px);min-height:30px;box-sizing:border-box;border:1px solid var(--accent-primary);border-radius:6px;padding:4px 7px;color:var(--text-primary);background:var(--bg-surface);font:inherit;font-size:18px;font-weight:600}
 .sheet-form-card-header p{margin:0;color:var(--text-secondary);font-size:13px}
 .sheet-form-fields-menu{position:relative;flex:0 0 auto}
 .sheet-form-fields-menu summary{border:1px solid var(--border-default);border-radius:7px;padding:7px 9px;color:var(--text-primary);background:var(--bg-surface);font-size:11px;cursor:pointer}
@@ -292,16 +359,17 @@ function moveField(columnId:string, direction:-1 | 1):void {
 .sheet-form-error{color:var(--status-error);font-size:11px;text-align:left}
 .sheet-form-submit-error{margin:0}
 .sheet-form-submit,.sheet-form-success button{min-height:36px;border:0;border-radius:7px;padding:8px 14px;color:var(--text-on-accent,var(--bg-surface));background:var(--accent-primary);font-size:12px;font-weight:600;cursor:pointer}
-.sheet-form-success{display:flex;align-items:center;justify-content:space-between;gap:10px;border:1px solid var(--border-default);border-radius:8px;padding:10px 12px;color:var(--text-primary);background:var(--bg-surface-hover);font-size:12px}
+.sheet-form-submit{margin-top:16px}
+.sheet-form-success{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:16px;border:1px solid var(--border-default);border-radius:8px;padding:10px 12px;color:var(--text-primary);background:var(--bg-surface-hover);font-size:12px}
 .sheet-form-success button{min-height:31px;padding:6px 10px}
 .sheet-form-used-by{display:flex;min-height:40px;align-items:center;gap:10px;border-top:1px solid var(--border-default);border-bottom:1px solid var(--border-default);padding:8px 0}
 .sheet-form-used-by small{margin-left:auto;color:var(--text-secondary);font-size:12px;text-align:right}
 .sheet-form-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:16px}
 .sheet-form-action-tooltip{display:inline-flex}
-.sheet-form-action{display:inline-flex;min-height:31px;align-items:center;justify-content:center;border:1px solid var(--border-default);border-radius:7px;padding:6px 11px;color:var(--text-primary);background:var(--bg-surface);font:inherit;font-size:12px;text-decoration:none;cursor:pointer}
+.sheet-form-action{display:inline-flex;min-height:31px;align-items:center;justify-content:center;gap:6px;border:1px solid var(--border-default);border-radius:7px;padding:6px 11px;color:var(--text-primary);background:var(--bg-surface);font:inherit;font-size:12px;text-decoration:none;cursor:pointer}
 .sheet-form-action:hover:not(:disabled){border-color:var(--border-strong);background:var(--bg-surface-hover)}
 .sheet-form-action:disabled{color:var(--text-muted,var(--text-secondary));cursor:not-allowed;opacity:.65}
 .sheet-form-copy-status{color:var(--text-secondary);font-size:11px}
 .sheet-form-empty{margin:18px 0;color:var(--text-secondary);font-size:13px}
-@media(max-width:520px){.sheet-form{padding:16px 12px 24px}.sheet-form-card{min-height:0;padding:18px}.sheet-form-card-header{gap:8px}.sheet-form-card-header h2{font-size:17px}.sheet-form-question{align-items:flex-start}.sheet-form-question-control{max-width:42%;white-space:normal}.sheet-form-fields-menu summary{padding:7px;font-size:10px}}
+@media(max-width:520px){.sheet-form{padding:16px 12px 36px}.sheet-form-card{min-height:0;padding:18px}.sheet-form-card-header{gap:8px}.sheet-form-card-header h2,.sheet-form-title-input{font-size:17px}.sheet-form-question{display:grid;grid-template-columns:16px minmax(0,1fr);align-items:start;gap:5px 8px}.sheet-form-question-icon{grid-column:1;grid-row:1;margin-top:1px}.sheet-form-question-copy{grid-column:2;grid-row:1}.sheet-form-question-control{grid-column:2;grid-row:2;width:100%;max-width:none;margin:0;white-space:normal;text-align:left}.sheet-form-actions{flex-direction:column;align-items:stretch;margin-top:18px}.sheet-form-action-tooltip,.sheet-form-action{width:100%}.sheet-form-fields-menu summary{padding:7px;font-size:10px}}
 </style>

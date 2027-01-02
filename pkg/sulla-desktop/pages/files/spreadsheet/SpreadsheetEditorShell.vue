@@ -5,127 +5,47 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <main class="spreadsheet-editor-shell" :class="{ 'spreadsheet-database-active':databaseTableActive }">
-    <header class="spreadsheet-editor-toolbar">
-      <button type="button" class="spreadsheet-editor-back" @click="backToFiles">
-        <span aria-hidden="true" v-html="backIcon" />{{ parentFolderName || 'Files' }}
-      </button>
-      <div class="spreadsheet-editor-breadcrumbs">
-        <strong class="spreadsheet-editor-file-name" :title="breadcrumbFileName">{{ breadcrumbFileName }}</strong>
-        <span class="spreadsheet-file-type-chip" :title="`This is a normal ${fileDescription.kindLabel}`">
-          <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3 1.75h6l4 4v8.5H3zM9 1.75v4h4M5.5 9h5M5.5 11.5h5" /></svg>
-          {{ fileDescription.kindLabel }} · {{ sheetCountLabel }}
-        </span>
-      </div>
-      <span class="spreadsheet-header-spacer" />
-      <div class="spreadsheet-save-status" role="status" aria-live="polite">
-        <span class="spreadsheet-save-indicator" :class="`is-${state.save.status}`" />
-        <span><strong>{{ state.save.label }}</strong><span class="spreadsheet-version-long"> · version {{ fileVersionLabel }}</span></span>
-        <button type="button" class="spreadsheet-restore-button" :disabled="state.loading || !state.save.versionId" @click="restorePreviousVersion">Restore</button>
-      </div>
-      <span class="spreadsheet-user-avatar" :title="actorName">{{ actorInitial }}</span>
-      <div class="spreadsheet-header-actions" role="toolbar" aria-label="File actions">
-        <button type="button" class="spreadsheet-header-action" :class="{ active:activeDock === 'sites' }" aria-label="Sites" title="Connected sites" :aria-pressed="activeDock === 'sites'" @click="toggleDock('sites')">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" /><path d="M2.7 10h14.6M10 2.5c2 2.1 3 4.6 3 7.5s-1 5.4-3 7.5c-2-2.1-3-4.6-3-7.5s1-5.4 3-7.5z" /></svg>
-        </button>
-        <button type="button" class="spreadsheet-header-action" :class="{ active:activeDock === 'info' }" aria-label="File info" title="File info" :aria-pressed="activeDock === 'info'" @click="toggleDock('info')">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" /><path d="M10 9v5M10 6.5h.01" /></svg>
-        </button>
-        <button type="button" class="spreadsheet-header-action" aria-label="Version history" title="History" @click="openFileSection('versions')">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 9a7 7 0 1 1 2.2 5.1M3 4v5h5M10 6v4l2.5 1.5" /></svg>
-        </button>
-        <button type="button" class="spreadsheet-header-action" aria-label="Share file" title="Share" @click="openFileSection('share-review')">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M4 9v7h12V9M10 13V3M6.5 6.5 10 3l3.5 3.5" /></svg>
-        </button>
-        <button type="button" class="spreadsheet-header-action spreadsheet-more-button" aria-label="More" title="More" :aria-expanded="headerMoreOpen" @click="headerMoreOpen = !headerMoreOpen">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="4" cy="10" r="1" /><circle cx="10" cy="10" r="1" /><circle cx="16" cy="10" r="1" /></svg>
-        </button>
-      </div>
-      <div v-if="headerMoreOpen" class="spreadsheet-more-menu" role="menu">
-        <button type="button" role="menuitem" @click="toggleDock('sites'); headerMoreOpen = false">Connected sites</button>
-        <button type="button" role="menuitem" @click="toggleDock('info'); headerMoreOpen = false">File info</button>
-        <button type="button" role="menuitem" @click="openFileSection('versions'); headerMoreOpen = false">Version history</button>
-        <button type="button" role="menuitem" @click="openFileSection('share-review'); headerMoreOpen = false">Share file</button>
-        <template v-if="supportsSheetStructure && activeSheet">
-          <span class="spreadsheet-more-divider" />
-          <button type="button" role="menuitem" :disabled="state.loading" @click="controller.addSheet(); headerMoreOpen = false">Add sheet</button>
-          <button type="button" role="menuitem" :disabled="state.loading" @click="renameActiveSheet(); headerMoreOpen = false">Rename {{ activeSheet.name }}</button>
-          <button type="button" role="menuitem" :disabled="state.loading || state.sheets.length <= 1" @click="requestDeleteActiveSheet(); headerMoreOpen = false">Delete {{ activeSheet.name }}</button>
-          <button type="button" role="menuitem" :disabled="activeVisibleSheetIndex <= 0" @click="moveActiveSheet(-1); headerMoreOpen = false">Move sheet left</button>
-          <button type="button" role="menuitem" :disabled="activeVisibleSheetIndex >= visibleSheets.length - 1" @click="moveActiveSheet(1); headerMoreOpen = false">Move sheet right</button>
-        </template>
-      </div>
-    </header>
-
-    <div v-if="!databaseTableActive" class="spreadsheet-format-toolbar" role="toolbar" aria-label="Cell formatting and sheet layout">
-      <button type="button" @click="applyStyle({ bold: true })">Bold</button>
-      <button type="button" @click="applyStyle({ bold: false })">Clear bold</button>
-      <button type="button" @click="applyStyle({ italic: true })">Italic</button>
-      <button type="button" @click="applyStyle({ italic: false })">Clear italic</button>
-      <button type="button" @click="applyStyle({ underline: true })">Underline</button>
-      <button type="button" @click="applyStyle({ underline: false })">Clear underline</button>
-      <label>Text <input v-model="fontColor" aria-label="Text color" type="color" @change="applyStyle({ fontColor })" /></label>
-      <label>Fill <input v-model="fillColor" aria-label="Fill color" type="color" @change="applyStyle({ fillColor })" /></label>
-      <label>Border
-        <select v-model="borderMode" aria-label="Border">
-          <option value="all">All</option><option value="outer">Outside</option><option value="bottom">Bottom</option><option value="none">None</option>
-        </select>
-      </label>
-      <button type="button" @click="applyStyle({ border: borderMode })">Apply border</button>
-      <label>Format
-        <select v-model="numberFormat" aria-label="Number format" @change="applyStyle({ numberFormat })">
-          <option value="$#,##0.00">Currency</option><option value="yyyy-mm-dd">Date</option><option value="0%">Percent</option>
-        </select>
-      </label>
-      <label>Horizontal
-        <select v-model="horizontalAlign" aria-label="Horizontal alignment" @change="applyStyle({ horizontalAlign })">
-          <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
-        </select>
-      </label>
-      <label>Vertical
-        <select v-model="verticalAlign" aria-label="Vertical alignment" @change="applyStyle({ verticalAlign })">
-          <option value="top">Top</option><option value="middle">Middle</option><option value="bottom">Bottom</option>
-        </select>
-      </label>
-      <button type="button" @click="applyStyle({ wrap: true })">Wrap</button>
-      <button type="button" @click="applyStyle({ wrap: false })">Unwrap</button>
-      <span class="spreadsheet-merge-actions" :title="mergeTooltip">
-        <button
-          type="button"
-          :disabled="state.loading || !supportsMerges || !activeSheet || activeSheetReadOnly"
-          @click="controller.mergeSelection()"
-        >Merge</button>
-        <button
-          type="button"
-          :disabled="state.loading || !supportsMerges || !activeSheet || activeSheetReadOnly"
-          @click="controller.unmergeSelection()"
-        >Unmerge</button>
-      </span>
-      <label>Column px <input v-model.number="columnWidth" aria-label="Column width in pixels" type="number" min="6" max="1790" /></label>
-      <button type="button" @click="applyColumnWidth">Set width</button>
-      <label>Freeze rows <input v-model.number="freezeRows" aria-label="Frozen row count" type="number" min="0" max="1048575" /></label>
-      <label>Freeze cols <input v-model.number="freezeCols" aria-label="Frozen column count" type="number" min="0" max="16383" /></label>
-      <button type="button" @click="applyFreeze">Set freeze</button>
-      <button type="button" @click="controller.applyFreeze(0, 0)">Unfreeze</button>
-      <button type="button" class="spreadsheet-chart-action" :aria-pressed="chartPanelOpen" @click="toggleChartPanel">Chart</button>
-    </div>
-
-    <SpreadsheetSortFilterToolbar
-      v-if="!databaseTableActive"
-      :state="state.sortFilter"
-      :disabled="state.loading || !activeSheet || activeSheetReadOnly"
-      @sort="runSort"
-      @toggle-filter="toggleFilter"
-      @refresh="controller.refreshSortFilter()"
+  <main class="spreadsheet-editor-shell" :class="{ 'spreadsheet-database-active':databaseTableActive, 'spreadsheet-hide-formula-bar':!databaseTableActive && !showFormulaBar }">
+    <SpreadsheetDocumentMenuBar
+      ref="menuBarRef"
+      :state="documentMenuState"
+      :can-delete-active-sheet="state.sheets.length > 1 && supportsSheetStructure && !activeSheetReadOnly"
+      :can-move-sheet-left="documentMenuState.canManageSheets && activeVisibleSheetIndex > 0"
+      :can-move-sheet-right="documentMenuState.canManageSheets && activeVisibleSheetIndex >= 0 && activeVisibleSheetIndex < visibleSheets.length - 1"
+      @action="handleMenuAction"
+      @view-type="selectDatabaseViewType"
+      @saved-view="selectSavedView"
+      @group-by="changeBoardGroup"
+      @open-change="value => { topMenuOpen = value; }"
     />
 
-    <div v-if="!databaseTableActive" class="spreadsheet-structure-toolbar" role="toolbar" aria-label="Insert or remove spreadsheet rows and columns">
-      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.insertRows()">Insert row above</button>
-      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.deleteRows()">Delete selected row(s)</button>
-      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.insertColumns()">Insert column left</button>
-      <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="controller.deleteColumns()">Delete selected column(s)</button>
-    </div>
 
+    <SpreadsheetFormattingToolbar
+      v-if="showFormattingToolbar && (!databaseTableActive || databaseGridViewActive)"
+      :format-disabled="state.loading || !supportsSheetStructure || activeSheetReadOnly"
+      :sort-filter-disabled="state.loading || !activeSheet || activeSheetReadOnly"
+      :freeze-header="freezeHeader"
+      :selected-style="documentMenuState.selectedCellStyle"
+      @format="applyFormatting"
+      @sort="sortDatabaseSelection"
+      @filter="toggleFilter"
+      @toggle-freeze="toggleFreezeHeader"
+    />
+    <SpreadsheetFormulaBar
+      v-if="databaseGridViewActive && showFormulaBar"
+      :selection="state.databaseSelection"
+      @commit="commitFormulaBarValue"
+      @focus-grid="focusDatabaseGrid"
+    />
+    <SpreadsheetFindBar
+      v-if="findOpen"
+      :query="findQuery"
+      :total="findResult.total"
+      :active-index="findResult.activeIndex"
+      @query="setFindQuery"
+      @step="stepFind"
+      @close="closeFind"
+    />
     <p v-if="state.notice" role="status" class="spreadsheet-notice">
       {{ state.notice }}
     </p>
@@ -144,15 +64,17 @@
       </div>
     </section>
     <p v-if="state.error" role="alert" class="spreadsheet-error">
-      {{ state.error }}
+      <span>{{ state.error }}</span>
+      <button type="button" aria-label="Dismiss error" @click="controller.dismissError()">×</button>
     </p>
 
-    <div v-if="state.databaseAvailable && !databaseTableActive" class="spreadsheet-database-upgrade" role="status">
+    <div v-if="state.databaseAvailable && supportsSheetStructure && !databaseTableActive && !controller.sheetDatabase?.isTable(state.activeSheetId)" class="spreadsheet-database-upgrade" role="status">
       <span>Turn this sheet into a typed database to add status, people, dates and linked records.</span>
       <button type="button" :disabled="state.loading || !activeSheet || activeSheetReadOnly" @click="useColumnTypes">Use column types</button>
     </div>
 
     <SheetDatabaseViewBar
+      ref="viewBarRef"
       v-if="databaseTableActive && controller.sheetDatabase"
       :database="controller.sheetDatabase!"
       :sheet-id="state.activeSheetId"
@@ -164,54 +86,9 @@
       @select-ephemeral="selectEphemeralDatabaseView"
     />
 
-    <div v-if="databaseGridViewActive" class="spreadsheet-database-format-toolbar" role="toolbar" aria-label="Cell formatting and spreadsheet tools">
-      <button type="button" aria-label="Undo" title="Undo" :disabled="state.loading" @click="controller.undo()"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 14 3 9l5-5M3 9h9a5 5 0 0 1 0 10h-2" /></svg></button>
-      <button type="button" aria-label="Redo" title="Redo" :disabled="state.loading" @click="controller.redo()"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 14 5-5-5-5m5 5H8a5 5 0 0 0 0 10h2" /></svg></button>
-      <span class="spreadsheet-tool-separator" />
-      <label class="spreadsheet-db-format-select"><span class="sr-only">Number format</span><select v-model="numberFormat" aria-label="Number format" @change="applyStyle({ numberFormat })"><option value="$#,##0.00">Currency</option><option value="0%">Percent</option><option value="yyyy-mm-dd">Date</option></select><span aria-hidden="true">⌄</span></label>
-      <button type="button" class="spreadsheet-db-text-button" aria-label="Currency format" title="Currency" @click="applyStyle({ numberFormat:'$#,##0.00' })">$</button>
-      <button type="button" class="spreadsheet-db-text-button" aria-label="Percent format" title="Percent" @click="applyStyle({ numberFormat:'0%' })">%</button>
-      <span class="spreadsheet-tool-separator" />
-      <button type="button" aria-label="Bold" title="Bold" @click="applyStyle({ bold:true })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3h6a4 4 0 0 1 0 8H5zM5 11h7a4 4 0 0 1 0 8H5z" /></svg></button>
-      <button type="button" aria-label="Italic" title="Italic" @click="applyStyle({ italic:true })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15 3H8M12 17H5M13 3 7 17" /></svg></button>
-      <label class="spreadsheet-database-color-control" title="Text colour">
-        <span class="spreadsheet-database-color-glyph" aria-hidden="true">A</span>
-        <span class="spreadsheet-database-color-swatch" :style="{ '--spreadsheet-tool-color':fontColor }" aria-hidden="true" />
-        <input v-model="fontColor" class="spreadsheet-database-color-input" type="color" aria-label="Text colour" @change="applyStyle({ fontColor })">
-      </label>
-      <label class="spreadsheet-database-color-control" title="Fill colour">
-        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 10 6-6 6 6-6 6-6-6Z" /><path d="M3 16h14M13.5 12.5c0 1 1.5 2.1 1.5 3a1.5 1.5 0 0 1-3 0c0-.9 1.5-2 1.5-3Z" /></svg>
-        <span class="spreadsheet-database-color-swatch" :style="{ '--spreadsheet-tool-color':fillColor }" aria-hidden="true" />
-        <input v-model="fillColor" class="spreadsheet-database-color-input" type="color" aria-label="Fill colour" @change="applyStyle({ fillColor })">
-      </label>
-      <span class="spreadsheet-tool-separator" />
-      <button type="button" aria-label="Align left" title="Align left" @click="applyStyle({ horizontalAlign:'left' })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14M3 8h9M3 12h14M3 16h9" /></svg></button>
-      <button type="button" aria-label="Align centre" title="Align centre" @click="applyStyle({ horizontalAlign:'center' })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14M5 8h10M3 12h14M5 16h10M10 2v16" /></svg></button>
-      <button type="button" aria-label="Align right" title="Align right" @click="applyStyle({ horizontalAlign:'right' })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14M8 8h9M3 12h14M8 16h9" /></svg></button>
-      <button type="button" aria-label="Wrap text" title="Wrap text" @click="applyStyle({ wrap:true })"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h12a3 3 0 0 1 0 6H8" /><path d="m10 8-3 3 3 3M3 15h7" /></svg></button>
-      <span class="spreadsheet-tool-separator" />
-      <button type="button" aria-label="Freeze" title="Freeze top row" @click="controller.applyFreeze(1, 0)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M6 3v14M4 4l12 12" /></svg><span class="spreadsheet-tool-label">Freeze</span><span aria-hidden="true">⌄</span></button>
-      <button type="button" aria-label="Sort" title="Sort selected typed column" @click="sortDatabaseSelection"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 4v12M2.5 13 5 16l2.5-3M15 16V4m-2.5 3L15 4l2.5 3" /></svg><span class="spreadsheet-tool-label">Sort</span></button>
-      <button type="button" aria-label="Filter" title="Filter" @click="toggleFilter"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14l-5.5 6v5l-3 1v-6z" /></svg><span class="spreadsheet-tool-label">Filter</span></button>
-      <span class="spreadsheet-tool-separator" />
-      <button type="button" aria-label="Chart" title="Chart" :aria-pressed="chartPanelOpen" @click="toggleChartPanel"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17h14M5 15V9M10 15V4M15 15v-6" /></svg><span class="spreadsheet-tool-label">Chart</span></button>
-      <div class="spreadsheet-functions-anchor">
-        <button type="button" aria-label="Functions" title="Functions" :aria-expanded="functionsMenuOpen" @click="functionsMenuOpen = !functionsMenuOpen"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M5 6v11m0-6h8m2-5v11" /><path d="M3 3h14" /></svg><span class="spreadsheet-tool-label">Functions</span><span aria-hidden="true">⌄</span></button>
-        <div v-if="functionsMenuOpen" class="spreadsheet-functions-menu" role="menu">
-          <strong>Functions</strong><button v-for="formula in spreadsheetFunctions" :key="formula.name" type="button" role="menuitem" @click="insertFunctionHint(formula.name)">{{ formula.name }}<small>{{ formula.description }}</small></button>
-        </div>
-      </div>
-    </div>
-    <div v-if="databaseGridViewActive" class="spreadsheet-database-formula-bar" aria-label="Selected typed cell">
-      <span class="spreadsheet-database-name-box">{{ state.databaseSelection?.address || '—' }}</span>
-      <span class="spreadsheet-database-fx" aria-hidden="true">fx</span>
-      <span class="spreadsheet-database-formula-value">{{ state.databaseSelection ? state.databaseSelection.value : 'Select a typed cell' }}</span>
-      <span v-if="state.databaseSelection" class="spreadsheet-database-formula-hint">{{ state.databaseSelection.columnName }} · {{ state.databaseSelection.typeHint }}</span>
-    </div>
-
     <section class="spreadsheet-editor-content">
       <div class="spreadsheet-editor-workarea">
-        <div class="spreadsheet-grid-workspace">
+        <div class="spreadsheet-grid-workspace" @pointerup="refreshSelectedCellStyle" @keyup.capture="refreshSelectedCellStyle">
           <div class="spreadsheet-grid-frame" :class="{ 'spreadsheet-database-mode':databaseTableActive }" @wheel.capture="onGridWheel">
             <div ref="gridRoot" class="spreadsheet-grid" />
             <SpreadsheetFilterHeaderOverlay
@@ -227,13 +104,13 @@
               @apply="applyFilterSelection"
               @clear="clearFilterSelection"
             />
-            <div v-if="toastMessage && !databaseTableActive" class="spreadsheet-sort-toast" role="status" aria-live="polite">{{ toastMessage }}</div>
+            <div v-if="toastMessage" class="spreadsheet-sort-toast" role="status" aria-live="polite">{{ toastMessage }}</div>
             <SpreadsheetChartOverlay v-if="!databaseTableActive" :charts="state.charts" :active-sheet-id="state.activeSheetId" />
-            <section v-if="chartPanelOpen && (!databaseTableActive || databaseGridViewActive)" class="spreadsheet-chart-panel" aria-label="Create a chart">
-        <header class="spreadsheet-chart-panel-header">
+            <section v-if="chartPanelOpen && !databaseTableActive" class="spreadsheet-chart-panel" aria-label="Create a chart">
+        <div class="spreadsheet-chart-panel-header">
           <h2>Chart</h2>
           <button type="button" aria-label="Close chart panel" @click="chartPanelOpen = false">×</button>
-        </header>
+        </div>
         <div class="spreadsheet-chart-panel-body">
           <div class="spreadsheet-chart-field">
             <span class="spreadsheet-chart-field-label">Type</span>
@@ -260,6 +137,7 @@
             </section>
             <div v-if="databaseTableActive && controller.sheetDatabase" class="spreadsheet-database-overlay">
         <SheetDatabaseGridPanel
+          ref="gridPanelRef"
           v-if="!activeDatabaseView || activeDatabaseView.kind === 'grid'"
           :database="databaseForGridView!"
           :sheet-id="state.activeSheetId"
@@ -269,10 +147,14 @@
           :sheets="state.sheets"
           :actor="controller.sheetDatabaseActor"
           :revision="state.databaseRevision"
+          :freeze-header="freezeHeader"
+          :find-query="findQuery"
           :apply-operations="controller.applyDatabaseOperations.bind(controller)"
           @selection-change="captureDatabaseSelection"
           @open-sheet="openDatabaseSheetRow"
-          @cell-edit="edit => controller.recordDatabaseCellEdit(edit)"
+          @create-sheet="controller.addSheet()"
+          @sort-column="sortDatabaseColumn"
+          @filter-column="openDatabaseColumnFilter"
         />
         <component
           :is="activeDatabaseViewComponent"
@@ -293,6 +175,8 @@
           :database="databaseForGridView!"
           :sheet-id="openDatabaseSheetId"
           :row-id="openDatabaseRowId"
+          :initial-docked="openDatabaseSheetId !== state.activeSheetId"
+          :source-sheet-id="state.activeSheetId"
           :collection-id="props.documentFile.collectionId"
           :workbook-path="props.documentFile.path"
           :files-data-source="filesDataSource"
@@ -356,17 +240,37 @@
         <span v-for="metric in summary.metrics" :key="metric">{{ metric }}</span>
       </footer>
     </section>
-    <SheetDatabaseNameDialog
-      :open="sheetNameDialogOpen"
-      title="Rename sheet"
-      :initial-name="sheetNameDialogInitialName"
-      @cancel="cancelRenameSheet"
-      @confirm="confirmRenameSheet"
-    />
+    <Teleport to="body">
+      <div v-if="sheetNameDialogOpen" class="spreadsheet-name-dialog-backdrop" @click.self="cancelRenameSheet">
+        <section class="spreadsheet-name-dialog" role="dialog" aria-modal="true" aria-labelledby="spreadsheet-sheet-name-title" @keydown.esc.stop.prevent="cancelRenameSheet">
+          <div class="spreadsheet-name-dialog-heading">
+            <div><span class="spreadsheet-name-eyebrow">SHEET</span><h2 id="spreadsheet-sheet-name-title">Rename sheet</h2></div>
+            <button type="button" aria-label="Cancel" @click="cancelRenameSheet">×</button>
+          </div>
+          <form @submit.prevent="confirmRenameSheet(sheetNameDraft)">
+            <label class="spreadsheet-name-field"><span>Name</span><input ref="sheetNameInput" v-model="sheetNameDraft" maxlength="120" autocomplete="off" /></label>
+            <footer><button type="button" @click="cancelRenameSheet">Cancel</button><button type="submit" class="spreadsheet-name-primary" :disabled="!sheetNameDraft.trim()">Save</button></footer>
+          </form>
+        </section>
+      </div>
+      <div v-if="renameFileDialogOpen" class="spreadsheet-name-dialog-backdrop" @click.self="cancelRenameFile">
+        <section class="spreadsheet-name-dialog" role="dialog" aria-modal="true" aria-labelledby="spreadsheet-file-name-title" @keydown.esc.stop.prevent="cancelRenameFile">
+          <div class="spreadsheet-name-dialog-heading">
+            <div><span class="spreadsheet-name-eyebrow">FILE</span><h2 id="spreadsheet-file-name-title">Rename file</h2></div>
+            <button type="button" aria-label="Cancel" @click="cancelRenameFile">×</button>
+          </div>
+          <form @submit.prevent="confirmRenameFile">
+            <label class="spreadsheet-name-field"><span>Name</span><input ref="renameFileInput" v-model="renameFileDraft" maxlength="180" autocomplete="off" /></label>
+            <p v-if="renameFileError" class="spreadsheet-name-error" role="alert">{{ renameFileError }}</p>
+            <footer><button type="button" :disabled="renameFileSaving" @click="cancelRenameFile">Cancel</button><button type="submit" class="spreadsheet-name-primary" :disabled="renameFileSaving || !renameFileDraft.trim()">{{ renameFileSaving ? 'Saving…' : 'Rename' }}</button></footer>
+          </form>
+        </section>
+      </div>
+    </Teleport>
     <SpreadsheetConfirmDialog
       :open="deleteSheetDialogOpen"
       title="Delete sheet?"
-      :message="`Delete the sheet “${ deleteSheetName }”? This cannot be undone.`"
+      :message="`Delete the sheet “${ deleteSheetName }”? You can undo this with ⌘Z.`"
       confirm-label="Delete sheet"
       @cancel="cancelDeleteActiveSheet"
       @confirm="confirmDeleteActiveSheet"
@@ -389,7 +293,6 @@ import { SheetDatabaseActorProvider } from './database/SheetDatabaseActorProvide
 import { SheetDatabaseProvider } from './database/SheetDatabaseProvider';
 import { WorkbookSheetDatabaseOpener } from '@pkg/shared/spreadsheet/database/WorkbookSheetDatabaseOpener';
 import SheetDatabaseGridPanel from './database/SheetDatabaseGridPanel.vue';
-import SheetDatabaseNameDialog from './database/SheetDatabaseNameDialog.vue';
 import SpreadsheetConfirmDialog from './SpreadsheetConfirmDialog.vue';
 import SheetDatabaseViewBar from './views/SheetDatabaseViewBar.vue';
 import SheetDatabaseRowCard from './database/SheetDatabaseRowCard.vue';
@@ -405,35 +308,60 @@ import { SpreadsheetUniverSessionFactory } from './SpreadsheetUniverSessionFacto
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import SpreadsheetChartOverlay from './SpreadsheetChartOverlay.vue';
 import SpreadsheetFilterHeaderOverlay from './SpreadsheetFilterHeaderOverlay.vue';
-import SpreadsheetSortFilterToolbar from './SpreadsheetSortFilterToolbar.vue';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import SpreadsheetFileInfoPanel from './chrome/SpreadsheetFileInfoPanel.vue';
 import { SpreadsheetFileInfoPresenter } from './chrome/SpreadsheetFileInfoPresenter';
 import { SpreadsheetDatabaseSelectionPresenter } from './chrome/SpreadsheetDatabaseSelectionPresenter';
 import { SpreadsheetSummaryPresenter } from './chrome/SpreadsheetSummaryPresenter';
+import SpreadsheetDocumentMenuBar from './chrome/SpreadsheetDocumentMenuBar.vue';
+import SpreadsheetFormattingToolbar from './chrome/SpreadsheetFormattingToolbar.vue';
+import SpreadsheetFormulaBar from './chrome/SpreadsheetFormulaBar.vue';
+import SpreadsheetFindBar from './chrome/SpreadsheetFindBar.vue';
+import { SpreadsheetDocumentMenuController } from './chrome/SpreadsheetDocumentMenuController';
+import { SheetViewColumnPolicy } from './views/SheetViewColumnPolicy';
+import './chrome/SpreadsheetDocumentMenuBar.css';
 
 import type { SpreadsheetDatabaseSelection, SpreadsheetEditorSnapshot } from './SpreadsheetEditorController';
 import type { SpreadsheetSortDirection } from './SpreadsheetSortFilterController';
 import type { BrowserTab } from '@pkg/composables/useBrowserTabs';
 import type { SpreadsheetStylePatch } from '@pkg/shared/spreadsheet/SpreadsheetContracts';
 import type { SpreadsheetChartType } from '@pkg/shared/spreadsheet/SpreadsheetChartModelBuilder';
-import type { SheetDbPageGrant, SheetDbView } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
+import type { SheetDbPageGrant, SheetDbView, SheetDbViewKind } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import type { FilesVersion } from '../filesItemTypes';
+import type { SpreadsheetDatabaseFindResult, SpreadsheetDatabaseGridCommandTarget, SpreadsheetDocumentMenuState, SpreadsheetSelectedCellStyleState } from './chrome/SpreadsheetDocumentMenuContracts';
+import type { SpreadsheetDocumentChromePreferences } from './chrome/SpreadsheetDocumentMenuController';
+
+type SpreadsheetMenuAction =
+  | 'save' | 'rename-file' | 'history' | 'restore' | 'toggle-file-info' | 'open-default' | 'download-copy' | 'share' | 'back-to-files'
+  | 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'delete-row' | 'delete-column' | 'find'
+  | 'open-view-settings' | 'save-view-as' | 'edit-view' | 'toggle-formatting-toolbar' | 'toggle-formula-bar' | 'toggle-sites' | 'toggle-database-mode'
+  | 'new-row' | 'new-column' | 'new-sheet' | 'rename-active-sheet' | 'delete-active-sheet' | 'move-sheet-left' | 'move-sheet-right' | 'chart' | 'connect-html-page'
+  | 'bold' | 'italic' | 'currency' | 'percent' | 'date-format' | 'align-left' | 'align-center' | 'align-right' | 'wrap-text' | 'column-settings'
+  | 'sort' | 'filter' | 'toggle-freeze-header';
+
+interface SpreadsheetViewBarTarget {
+  openEditor():void;
+  openEditorForFilter(columnId?:string):void;
+  selectKind(kind:SheetDbViewKind):void;
+  selectSavedView(viewId:string):void;
+  saveCurrentAsNamed():void;
+  sortByColumn(columnId:string, direction:'asc' | 'desc'):boolean;
+  groupByColumn(columnId:string):boolean;
+  dismissTopmostDialog():boolean;
+}
 
 const props = defineProps<{ tabId:string; documentFile:NonNullable<BrowserTab['documentFile']> }>();
 const { isDark } = useTheme();
 const folderReturn = new FilesFolderReturn(openWorkspaceTab);
-const backIcon = '<svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>';
+const menuPreferences = new SpreadsheetDocumentMenuController();
+const chromePreferences = ref<SpreadsheetDocumentChromePreferences>(menuPreferences.load());
+const showFormattingToolbar = computed(() => chromePreferences.value.formattingToolbar);
+const showFormulaBar = computed(() => chromePreferences.value.formulaBar);
+const freezeHeader = computed(() => chromePreferences.value.freezeHeader);
 const gridRoot = ref<HTMLElement | null>(null);
-const fontColor = ref('#000000');
-const fillColor = ref('#fff2cc');
-const borderMode = ref<'none' | 'all' | 'outer' | 'bottom'>('all');
-const numberFormat = ref('$#,##0.00');
-const horizontalAlign = ref<'left' | 'center' | 'right'>('left');
-const verticalAlign = ref<'top' | 'middle' | 'bottom'>('middle');
-const columnWidth = ref(120);
-const freezeRows = ref(1);
-const freezeCols = ref(0);
+const gridPanelRef = ref<SpreadsheetDatabaseGridCommandTarget | null>(null);
+const menuBarRef = ref<{ closeMenu():void } | null>(null);
+const viewBarRef = ref<SpreadsheetViewBarTarget | null>(null);
 const chartPanelOpen = ref(false);
 const chartType = ref<SpreadsheetChartType>('bar');
 const chartTitle = ref('');
@@ -442,20 +370,25 @@ const gridWidth = ref(0);
 const gridHeaderTop = ref(0);
 const toastMessage = ref('');
 const committedRevision = ref(0);
-const activeDock = ref<'sites' | 'info' | null>(null);
-const headerMoreOpen = ref(false);
-const functionsMenuOpen = ref(false);
+const activeDock = ref<'sites' | 'info' | null>(chromePreferences.value.connectedSitesPanel ? 'sites' : chromePreferences.value.fileInfoPanel ? 'info' : null);
+const topMenuOpen = ref(false);
+const findOpen = ref(false);
+const findQuery = ref('');
+const findResult = ref<SpreadsheetDatabaseFindResult>({ total:0, activeIndex:-1 });
+const selectedStyleRevision = ref(0);
 const fileVersionLabel = ref('—');
+const renameFileDialogOpen = ref(false);
+const renameFileDraft = ref('');
+const renameFileError = ref('');
+const renameFileSaving = ref(false);
+const renameFileInput = ref<HTMLInputElement | null>(null);
+const sheetNameDraft = ref('');
+const sheetNameInput = ref<HTMLInputElement | null>(null);
 let historyLookup = 0;
 const chartTypes = [
   { value:'bar', label:'Bar' },
   { value:'line', label:'Line' },
   { value:'pie', label:'Pie' },
-] as const;
-const spreadsheetFunctions = [
-  { name:'SUM', description:'Add values in a range' },
-  { name:'AVERAGE', description:'Find the mean of a range' },
-  { name:'COUNT', description:'Count numeric cells' },
 ] as const;
 const state = ref<SpreadsheetEditorSnapshot>({
   loading:true,
@@ -470,9 +403,12 @@ const state = ref<SpreadsheetEditorSnapshot>({
   remoteUpdate:null,
   remoteUpdateResolving:false,
   databaseAvailable:false,
+  databaseModeActive:false,
   databaseRevision:0,
   databaseActor:{ kind:'person', id:'local-person', name:'You' },
   databaseSelection:null,
+  canUndo:false,
+  canRedo:false,
 });
 let unregisterCloseGuard:(() => void) | undefined;
 let resizeObserver:ResizeObserver | undefined;
@@ -513,6 +449,7 @@ const controller = new SpreadsheetEditorController(
   databaseActorProvider,
 );
 const databaseViewRegistry = new SheetViewRegistry();
+const viewColumnPolicy = new SheetViewColumnPolicy();
 databaseViewRegistry.register('board', SheetBoardView);
 new SheetCalendarTimelineFormRegistrar().register(databaseViewRegistry);
 const activeDatabaseViewId = ref('');
@@ -533,7 +470,6 @@ const databaseForGridView = computed(() => {
 const openDatabaseSheetId = ref('');
 const openDatabaseRowId = ref('');
 const sheetNameDialogOpen = ref(false);
-const sheetNameDialogInitialName = ref('');
 const sheetNameDialogTargetId = ref('');
 const deleteSheetDialogOpen = ref(false);
 const deleteSheetTargetId = ref('');
@@ -543,21 +479,73 @@ const activeSheet = computed(() => state.value.sheets.find(sheet => sheet.id ===
 const activeVisibleSheetIndex = computed(() => visibleSheets.value.findIndex(sheet => sheet.id === state.value.activeSheetId));
 const activeSheetReadOnly = computed(() => activeSheet.value?.readOnly ?? false);
 const supportsSheetStructure = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFile.path));
-const supportsMerges = computed(() => /\.(?:xlsx|xlsm)$/i.test(props.documentFile.path));
-const mergeTooltip = computed(() => supportsMerges.value ? 'Merge or unmerge selected cells' : 'Merging needs an Excel file');
 const fallbackName = computed(() => props.documentFile.path.split('/').at(-1) || 'Spreadsheet');
-const breadcrumbPath = computed(() => props.documentFile.path.split('/').slice(0, -1).filter(Boolean).join(' / '));
-const parentFolderName = computed(() => breadcrumbPath.value.split('/').filter(Boolean).at(-1) ?? '');
 const breadcrumbFileName = computed(() => state.value.fileName || fallbackName.value);
 const fileDescription = computed(() => fileInfoPresenter.describeFile(breadcrumbFileName.value));
 const sheetCountLabel = computed(() => fileInfoPresenter.sheetCountLabel(visibleSheets.value.length));
-const actorName = computed(() => state.value.databaseActor.name || 'You');
-const actorInitial = computed(() => actorName.value.trim().charAt(0).toLocaleUpperCase('en-US') || 'Y');
-const databaseTableActive = computed(() => {
-  void state.value.databaseRevision;
-  return state.value.databaseAvailable && Boolean(controller.sheetDatabase?.isTable(state.value.activeSheetId));
-});
+const databaseTableActive = computed(() => state.value.databaseModeActive);
 const databaseGridViewActive = computed(() => databaseTableActive.value && (!activeDatabaseView.value || activeDatabaseView.value.kind === 'grid'));
+const activeDatabaseTable = computed(() => {
+  void state.value.databaseRevision;
+  return controller.sheetDatabase?.schema().tables.find(table => table.sheetId === state.value.activeSheetId);
+});
+function currentSelectedCellStyle():SpreadsheetSelectedCellStyleState {
+  const selection = state.value.databaseSelection;
+  const sheetId = state.value.activeSheetId;
+  const style = databaseTableActive.value && selection && selection.rowIndex !== undefined && selection.colIndex !== undefined
+    ? controller.sheetDatabase?.document.readCell(sheetId, { row:selection.rowIndex, col:selection.colIndex }).style
+    : controller.readSelectedCellStyle();
+  const numberFormat = style?.numberFormat ?? '';
+  const formatKind = numberFormat.includes('%') ? 'percent' : /\$|€|£|¥/.test(numberFormat) ? 'currency' : /[yd]/i.test(numberFormat) ? 'date' : null;
+  return {
+    bold:Boolean(style?.bold),
+    italic:Boolean(style?.italic),
+    horizontalAlign:style?.horizontalAlign ?? null,
+    numberFormat:formatKind,
+    wrap:Boolean(style?.wrap),
+  };
+}
+const selectedCellStyle = computed<SpreadsheetSelectedCellStyleState>(() => {
+  void selectedStyleRevision.value;
+  void state.value.databaseRevision;
+  return currentSelectedCellStyle();
+});
+const documentMenuState = computed<SpreadsheetDocumentMenuState>(() => {
+  void state.value.databaseRevision;
+  const database = controller.sheetDatabase;
+  const selectedView = databaseTableActive.value ? activeDatabaseView.value : undefined;
+  const selection = state.value.databaseSelection;
+  const sheetViews = database?.schema().views.filter(view => view.sheetId === state.value.activeSheetId) ?? [];
+  const groupColumns = viewColumnPolicy.visible(activeDatabaseTable.value?.columns ?? []).filter(column => column.type === 'status' || column.type === 'person');
+  return {
+    fileName:breadcrumbFileName.value,
+    saveStatus:state.value.save.status === 'saving' ? 'saving' : state.value.save.status === 'saved' ? 'saved' : state.value.save.status === 'error' ? 'error' : 'conflict',
+    saveLabel:state.value.save.label,
+    canUndo:state.value.canUndo,
+    canRedo:state.value.canRedo,
+    canRenameFile:Boolean(props.documentFile.collectionId) && !state.value.loading,
+    canRestorePreviousVersion:Boolean(state.value.save.versionId) && !state.value.loading,
+    canManageSheets:!state.value.loading && supportsSheetStructure.value && !activeSheetReadOnly.value,
+    hasActiveCell:Boolean(selection),
+    hasActiveRow:Boolean(selection?.rowId || selection?.rowIndex !== undefined),
+    hasMultipleColumns:(activeDatabaseTable.value?.columns.length ?? activeSheet.value?.colCount ?? 0) > 1,
+    databaseAvailable:state.value.databaseAvailable && supportsSheetStructure.value,
+    databaseModeActive:databaseTableActive.value,
+    activeViewKind:selectedView?.kind ?? 'grid',
+    activeViewId:databaseTableActive.value ? activeDatabaseViewId.value || ephemeralDatabaseView.value?.id || '' : '',
+    activeViewName:selectedView?.name ?? 'All rows',
+    activeFilterCount:databaseTableActive.value ? selectedView?.filters.length ?? 0 : state.value.sortFilter.active ? 1 : 0,
+    savedViews:sheetViews.map(view => ({ id:view.id, name:view.name, kind:view.kind })),
+    showFormattingToolbar:showFormattingToolbar.value,
+    showFormulaBar:showFormulaBar.value,
+    activeDock:activeDock.value,
+    freezeHeader:freezeHeader.value,
+    sortDirection:selectedView?.sort?.[0]?.direction ?? null,
+    boardGroupOptions:groupColumns.map(column => ({ columnId:column.id, columnName:column.name })),
+    activeBoardGroupColumnId:selectedView?.groupByColumnId ?? '',
+    selectedCellStyle:selectedCellStyle.value,
+  };
+});
 const summary = computed(() => summaryPresenter.present(controller.sheetDatabase, state.value.activeSheetId, activeDatabaseView.value?.id));
 const filePreview = computed(() => fileInfoPresenter.present(controller.sheetDatabase, state.value.activeSheetId));
 
@@ -567,17 +555,55 @@ function sheetRowCount(sheetId:string):number {
 }
 
 function captureDatabaseSelection(selection:SpreadsheetDatabaseSelection):void {
-  const selectionWithLinkedLabel = selectionPresenter.presentAddress(controller.sheetDatabase, state.value.activeSheetId, selection.address) ?? selection;
-  controller.setDatabaseSelection(selectionWithLinkedLabel);
+  controller.setDatabaseSelection(presentDatabaseSelection(selection, true));
+}
+
+function presentDatabaseSelection(selection:SpreadsheetDatabaseSelection | null, preserveFallback = false):SpreadsheetDatabaseSelection | null {
+  if (!selection) return null;
+  const presented = selectionPresenter.presentAddress(controller.sheetDatabase, state.value.activeSheetId, selection.address)
+    ?? (preserveFallback ? selection : null);
+  if (!presented) return null;
+  const column = controller.sheetDatabase?.schema().tables.find(table => table.sheetId === state.value.activeSheetId)?.columns.find(candidate => candidate.id === presented.columnId);
+  return { ...presented, readOnly:Boolean(presented.readOnly || column?.type === 'link' || column?.type === 'rollup') };
+}
+
+function refreshSelectedCellStyle():void {
+  selectedStyleRevision.value += 1;
 }
 
 function toggleDock(dock:'sites' | 'info'):void {
-  activeDock.value = activeDock.value === dock ? null : dock;
-  headerMoreOpen.value = false;
+  setActiveDock(activeDock.value === dock ? null : dock);
 }
 
 function closeDock():void {
-  activeDock.value = null;
+  setActiveDock(null);
+}
+
+function setActiveDock(dock:'sites' | 'info' | null):void {
+  activeDock.value = dock;
+  chromePreferences.value = {
+    ...chromePreferences.value,
+    connectedSitesPanel:dock === 'sites',
+    fileInfoPanel:dock === 'info',
+  };
+  menuPreferences.save(chromePreferences.value);
+}
+
+function toggleFormattingToolbar():void {
+  chromePreferences.value = { ...chromePreferences.value, formattingToolbar:!chromePreferences.value.formattingToolbar };
+  menuPreferences.save(chromePreferences.value);
+}
+
+function toggleFormulaBar():void {
+  chromePreferences.value = { ...chromePreferences.value, formulaBar:!chromePreferences.value.formulaBar };
+  menuPreferences.save(chromePreferences.value);
+  scheduleGridFrameMeasurement();
+}
+
+function toggleFreezeHeader():void {
+  chromePreferences.value = { ...chromePreferences.value, freezeHeader:!chromePreferences.value.freezeHeader };
+  menuPreferences.save(chromePreferences.value);
+  if (!databaseTableActive.value) controller.applyFreeze(freezeHeader.value ? 1 : 0, 0);
 }
 
 async function openFileSection(section:'versions' | 'share-review'):Promise<void> {
@@ -649,6 +675,66 @@ async function openInDefaultApp():Promise<void> {
   }
 }
 
+function openRenameFile():void {
+  const currentName = breadcrumbFileName.value;
+  renameFileDraft.value = currentName.replace(/\.(?:xlsx|xlsm|csv)$/i, '');
+  renameFileError.value = '';
+  renameFileDialogOpen.value = true;
+  void nextTick(() => {
+    renameFileInput.value?.focus({ preventScroll:true });
+    renameFileInput.value?.select();
+  });
+}
+
+function cancelRenameFile():void {
+  if (renameFileSaving.value) return;
+  renameFileDialogOpen.value = false;
+  renameFileError.value = '';
+}
+
+async function confirmRenameFile():Promise<void> {
+  if (renameFileSaving.value) return;
+  const name = renameFileDraft.value.trim();
+  if (!name || name.includes('/') || name.includes('\\') || name === '.' || name === '..') {
+    renameFileError.value = 'Enter a non-empty name without path separators; “.” and “..” are not valid names.';
+    return;
+  }
+  const collectionId = props.documentFile.collectionId;
+  if (!collectionId) {
+    renameFileError.value = 'This file is missing its Files collection, so it cannot be renamed here.';
+    return;
+  }
+  const currentPath = props.documentFile.path;
+  const currentName = currentPath.split('/').at(-1) ?? currentPath;
+  const extension = currentName.match(/\.(?:xlsx|xlsm|csv)$/i)?.[0] ?? '';
+  const baseName = name.replace(/\.(?:xlsx|xlsm|csv)$/i, '');
+  if (!baseName || baseName === '.' || baseName === '..') {
+    renameFileError.value = 'Enter a name before the spreadsheet extension.';
+    return;
+  }
+  const nextName = `${baseName}${extension}`;
+  const nextPath = `${currentPath.slice(0, currentPath.lastIndexOf('/') + 1)}${nextName}`;
+  if (nextPath === currentPath) {
+    renameFileDialogOpen.value = false;
+    return;
+  }
+
+  renameFileSaving.value = true;
+  renameFileError.value = '';
+  try {
+    if (!await controller.saveNow()) throw new Error('Save the current workbook changes before renaming this file.');
+    await filesDataSource.operate('move', collectionId, [{ fileId:props.documentFile.fileId, targetPath:nextPath }]);
+    controller.setFileLocation(nextPath, nextName);
+    renameFileDialogOpen.value = false;
+  }
+  catch (error) {
+    renameFileError.value = error instanceof Error ? error.message : 'Could not rename this spreadsheet.';
+  }
+  finally {
+    renameFileSaving.value = false;
+  }
+}
+
 async function downloadPlainCopy():Promise<void> {
   try {
     const plainCopy = controller.createPlainCopy();
@@ -667,24 +753,47 @@ async function downloadPlainCopy():Promise<void> {
 
 function sortDatabaseSelection():void {
   const selection = state.value.databaseSelection;
-  const table = controller.sheetDatabase?.schema().tables.find(candidate => candidate.sheetId === state.value.activeSheetId);
-  const column = table?.columns.find(candidate => candidate.name === selection?.columnName);
-  const columnIndex = column?.lastKnownIndex;
-  if (columnIndex === undefined) {
-    showToast('Select a typed cell to choose a sort column.');
+  if (databaseTableActive.value) {
+    if (!databaseGridViewActive.value || !selection) {
+      viewBarRef.value?.openEditor();
+      return;
+    }
+    const column = activeDatabaseTable.value?.columns.find(candidate => candidate.id === selection?.columnId)
+      ?? activeDatabaseTable.value?.columns.find(candidate => candidate.name === selection?.columnName)
+      ?? activeDatabaseTable.value?.columns.find(candidate => candidate.lastKnownIndex === selection?.colIndex);
+    if (!column || !viewBarRef.value) {
+      showToast('Select a typed cell to choose a sort column.');
+      return;
+    }
+    const direction = documentMenuState.value.sortDirection === 'asc' ? 'desc' : 'asc';
+    if (viewBarRef.value.sortByColumn(column.id, direction)) showToast(`Sorted this view by ${column.name}. Undo with ⌘Z.`);
+    return;
+  }
+  const columnIndex = state.value.sortFilter.selectedColumn;
+  if (!activeSheet.value) {
+    showToast('Select a sheet before sorting.');
     return;
   }
   runSort('ascending', columnIndex);
 }
 
-function insertFunctionHint(name:string):void {
-  functionsMenuOpen.value = false;
-  showToast(`${name} is available in spreadsheet formulas.`);
+function sortDatabaseColumn(columnId:string, direction:'asc' | 'desc'):void {
+  if (!viewBarRef.value?.sortByColumn(columnId, direction)) return;
+  const column = activeDatabaseTable.value?.columns.find(candidate => candidate.id === columnId);
+  showToast(`Sorted this view by ${column?.name ?? 'column'}. Undo with ⌘Z.`);
+}
+
+function openDatabaseColumnFilter(columnId:string):void {
+  viewBarRef.value?.openEditorForFilter(columnId);
+}
+
+function changeBoardGroup(columnId:string):void {
+  if (viewBarRef.value?.groupByColumn(columnId)) showToast('Board groups updated.');
 }
 
 function useColumnTypes():void {
   if (!state.value.activeSheetId) return;
-  controller.applyDatabaseOperations([{ op:'make-table', sheetId:state.value.activeSheetId }]);
+  if (!controller.setDatabaseMode(true, state.value.activeSheetId)) showToast('This sheet could not be switched to Database mode.');
 }
 
 function backToFiles():void {
@@ -693,7 +802,8 @@ function backToFiles():void {
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', onKeydown, true);
+  window.addEventListener('keydown', onKeydownCapture, true);
+  window.addEventListener('keydown', onEscapeBubble);
   window.addEventListener('resize', scheduleGridFrameMeasurement, { passive:true });
   unregisterCloseGuard = registerBrowserTabCloseGuard(props.tabId, () => controller.saveNow());
   const root = gridRoot.value;
@@ -714,7 +824,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown, true);
+  window.removeEventListener('keydown', onKeydownCapture, true);
+  window.removeEventListener('keydown', onEscapeBubble);
   window.removeEventListener('resize', scheduleGridFrameMeasurement);
   resizeObserver?.disconnect();
   gridLayoutObserver?.disconnect();
@@ -845,14 +956,17 @@ watch(() => state.value.databaseRevision, () => {
   }
   const selection = controller.databaseSelection;
   if (selection && databaseGridViewActive.value) {
-    controller.setDatabaseSelection(selectionPresenter.presentAddress(databaseForGridView.value, state.value.activeSheetId, selection.address));
+    controller.setDatabaseSelection(presentDatabaseSelection(selection));
   }
 });
 
-function selectDatabaseView(viewId:string):void {
+function selectDatabaseView(viewId:string, preserveDatabaseSelection = false):void {
   activeDatabaseViewId.value = viewId;
   if (viewId) ephemeralDatabaseView.value = null;
-  controller.setDatabaseSelection(null);
+  if (!preserveDatabaseSelection) controller.setDatabaseSelection(null);
+  findOpen.value = false;
+  findQuery.value = '';
+  findResult.value = { total:0, activeIndex:-1 };
   closeDatabaseRow();
 }
 
@@ -860,6 +974,9 @@ function selectEphemeralDatabaseView(view:SheetDbView | null):void {
   ephemeralDatabaseView.value = view;
   if (view) activeDatabaseViewId.value = '';
   controller.setDatabaseSelection(null);
+  findOpen.value = false;
+  findQuery.value = '';
+  findResult.value = { total:0, activeIndex:-1 };
   closeDatabaseRow();
 }
 
@@ -898,8 +1015,12 @@ function renameActiveSheet():void {
 
   if (!sheet) return;
   sheetNameDialogTargetId.value = sheet.id;
-  sheetNameDialogInitialName.value = sheet.name;
+  sheetNameDraft.value = sheet.name;
   sheetNameDialogOpen.value = true;
+  void nextTick(() => {
+    sheetNameInput.value?.focus({ preventScroll:true });
+    sheetNameInput.value?.select();
+  });
 }
 
 function confirmRenameSheet(name:string):void {
@@ -912,6 +1033,7 @@ function confirmRenameSheet(name:string):void {
 function cancelRenameSheet():void {
   sheetNameDialogOpen.value = false;
   sheetNameDialogTargetId.value = '';
+  sheetNameDraft.value = '';
 }
 
 function requestDeleteActiveSheet():void {
@@ -948,6 +1070,219 @@ function moveActiveSheet(direction:-1 | 1):void {
   if (targetIndex >= 0) controller.moveSheet(sheet.id, targetIndex);
 }
 
+function handleMenuAction(action:SpreadsheetMenuAction):void {
+  switch (action) {
+    case 'save': saveNow(); return;
+    case 'rename-file': openRenameFile(); return;
+    case 'history': void openFileSection('versions'); return;
+    case 'restore': void restorePreviousVersion(); return;
+    case 'toggle-file-info': toggleDock('info'); return;
+    case 'open-default': void openInDefaultApp(); return;
+    case 'download-copy': void downloadPlainCopy(); return;
+    case 'share': void openFileSection('share-review'); return;
+    case 'back-to-files': backToFiles(); return;
+    case 'undo': controller.undo(); return;
+    case 'redo': controller.redo(); return;
+    case 'cut': void cutSelection(); return;
+    case 'copy': void copySelection(); return;
+    case 'paste': void pasteSelection(); return;
+    case 'delete-row': deleteSelectedRow(); return;
+    case 'delete-column': deleteSelectedColumn(); return;
+    case 'find': void openFind(); return;
+    case 'open-view-settings': viewBarRef.value?.openEditor(); return;
+    case 'save-view-as': viewBarRef.value?.saveCurrentAsNamed(); return;
+    case 'edit-view': viewBarRef.value?.openEditor(); return;
+    case 'toggle-formatting-toolbar': toggleFormattingToolbar(); return;
+    case 'toggle-formula-bar': toggleFormulaBar(); return;
+    case 'toggle-sites': toggleDock('sites'); return;
+    case 'toggle-database-mode': {
+      const enabled = !databaseTableActive.value;
+      if (!enabled) {
+        chartPanelOpen.value = false;
+        closeDatabaseRow();
+        findOpen.value = false;
+        findQuery.value = '';
+        findResult.value = { total:0, activeIndex:-1 };
+      }
+      if (!controller.setDatabaseMode(enabled, state.value.activeSheetId)) showToast('This sheet could not change its column types mode.');
+      return;
+    }
+    case 'new-row': addRow(); return;
+    case 'new-column': addColumn(); return;
+    case 'new-sheet': controller.addSheet(); return;
+    case 'rename-active-sheet': renameActiveSheet(); return;
+    case 'delete-active-sheet': requestDeleteActiveSheet(); return;
+    case 'move-sheet-left': moveActiveSheet(-1); return;
+    case 'move-sheet-right': moveActiveSheet(1); return;
+    case 'chart':
+      if (databaseTableActive.value || !supportsSheetStructure.value) showToast('Turn column types off to insert or view charts.');
+      else toggleChartPanel();
+      return;
+    case 'connect-html-page': toggleDock('sites'); return;
+    case 'bold': applyFormatting({ bold:!selectedCellStyle.value.bold }); return;
+    case 'italic': applyFormatting({ italic:!selectedCellStyle.value.italic }); return;
+    case 'currency': applyFormatting({ numberFormat:'$#,##0.00' }); return;
+    case 'percent': applyFormatting({ numberFormat:'0%' }); return;
+    case 'date-format': applyFormatting({ numberFormat:'yyyy-mm-dd' }); return;
+    case 'align-left': applyFormatting({ horizontalAlign:'left' }); return;
+    case 'align-center': applyFormatting({ horizontalAlign:'center' }); return;
+    case 'align-right': applyFormatting({ horizontalAlign:'right' }); return;
+    case 'wrap-text': applyFormatting({ wrap:!selectedCellStyle.value.wrap }); return;
+    case 'column-settings': gridPanelRef.value?.openSelectedColumnSettings(); return;
+    case 'sort': sortDatabaseSelection(); return;
+    case 'filter': toggleFilter(); return;
+    case 'toggle-freeze-header': toggleFreezeHeader(); return;
+  }
+}
+
+async function addRow():Promise<void> {
+  if (databaseTableActive.value && !databaseGridViewActive.value) {
+    viewBarRef.value?.selectKind('grid');
+    await nextTick();
+  }
+  if (databaseGridViewActive.value) {
+    if (!gridPanelRef.value?.addRowAndFocus()) showToast('Select the Grid view to add a database row.');
+    return;
+  }
+  if (databaseTableActive.value) {
+    showToast('Switch to Grid view to add a database row.');
+    return;
+  }
+  controller.insertRows();
+}
+
+async function addColumn():Promise<void> {
+  if (databaseTableActive.value && !databaseGridViewActive.value) {
+    viewBarRef.value?.selectKind('grid');
+    await nextTick();
+  }
+  if (databaseGridViewActive.value) {
+    gridPanelRef.value?.openAddColumn();
+    return;
+  }
+  if (databaseTableActive.value) {
+    showToast('Switch to Grid view to add a database column.');
+    return;
+  }
+  controller.insertColumns();
+}
+
+function deleteSelectedRow():void {
+  if (databaseGridViewActive.value) {
+    if (!gridPanelRef.value?.deleteSelectedRow()) showToast('Select a database row to delete.');
+    return;
+  }
+  if (!databaseTableActive.value) controller.deleteRows();
+}
+
+function deleteSelectedColumn():void {
+  if (databaseGridViewActive.value) {
+    gridPanelRef.value?.deleteSelectedColumn();
+    return;
+  }
+  if (!databaseTableActive.value) controller.deleteColumns();
+}
+
+async function copySelection():Promise<void> {
+  if (databaseGridViewActive.value) {
+    const text = gridPanelRef.value?.copySelectedCell();
+    if (text === null || text === undefined) return;
+    try { await navigator.clipboard.writeText(text); }
+    catch { showToast('Clipboard access is unavailable.'); }
+    return;
+  }
+  dispatchPlainGridShortcut('c');
+}
+
+async function cutSelection():Promise<void> {
+  if (databaseGridViewActive.value) {
+    const text = gridPanelRef.value?.copySelectedCell();
+    if (text === null || text === undefined) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      gridPanelRef.value?.clearSelectedCell();
+    }
+    catch { showToast('Clipboard access is unavailable; the cell was not cleared.'); }
+    return;
+  }
+  dispatchPlainGridShortcut('x');
+}
+
+async function pasteSelection():Promise<void> {
+  if (databaseGridViewActive.value) {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!gridPanelRef.value?.pasteText(text)) showToast('Select an editable database cell before pasting.');
+    }
+    catch { showToast('Clipboard access is unavailable.'); }
+    return;
+  }
+  dispatchPlainGridShortcut('v');
+}
+
+function dispatchPlainGridShortcut(key:string):void {
+  const root = gridRoot.value;
+  if (!root) return;
+  const target = root.querySelector<HTMLElement>('[contenteditable="true"], textarea, input, [data-u-comp="editor"]') ?? root;
+  target.focus({ preventScroll:true });
+  target.dispatchEvent(new KeyboardEvent('keydown', { key, metaKey:true, bubbles:true, cancelable:true }));
+}
+
+async function selectDatabaseViewType(kind:SheetDbViewKind):Promise<void> {
+  if (kind !== 'grid' && !databaseTableActive.value) {
+    if (!controller.setDatabaseMode(true, state.value.activeSheetId)) {
+      showToast('This sheet could not be switched to Database mode.');
+      return;
+    }
+    await nextTick();
+  }
+  if (databaseTableActive.value) viewBarRef.value?.selectKind(kind);
+}
+
+function selectSavedView(viewId:string):void {
+  viewBarRef.value?.selectSavedView(viewId);
+}
+
+async function openFind():Promise<void> {
+  if (databaseTableActive.value && !databaseGridViewActive.value) {
+    viewBarRef.value?.selectKind('grid');
+    await nextTick();
+  }
+  if (!databaseGridViewActive.value) {
+    showToast('Find is available in Database Grid mode.');
+    return;
+  }
+  findOpen.value = true;
+}
+
+function setFindQuery(query:string):void {
+  findQuery.value = query;
+  findResult.value = gridPanelRef.value?.setFindQuery(query) ?? { total:0, activeIndex:-1 };
+}
+
+function stepFind(delta:1 | -1):void {
+  findResult.value = gridPanelRef.value?.stepFind(delta) ?? { total:0, activeIndex:-1 };
+}
+
+function closeFind():void {
+  findOpen.value = false;
+  findQuery.value = '';
+  findResult.value = gridPanelRef.value?.setFindQuery('') ?? { total:0, activeIndex:-1 };
+  gridPanelRef.value?.focusGrid();
+}
+
+function commitFormulaBarValue(rawValue:string):void {
+  if (rawValue.trim().startsWith('=')) {
+    showToast('Turn column types off to enter spreadsheet formulas.');
+    return;
+  }
+  if (!gridPanelRef.value?.commitFormulaBarValue(rawValue)) showToast('That value could not be committed.');
+}
+
+function focusDatabaseGrid():void {
+  gridPanelRef.value?.focusGrid();
+}
+
 function saveNow():void {
   void controller.saveNow();
 }
@@ -960,18 +1295,29 @@ function reloadRemote():void {
   void controller.reloadRemote();
 }
 
-function applyStyle(style:SpreadsheetStylePatch):void {
-  const selected = state.value.databaseSelection;
-  if (databaseGridViewActive.value && selected) controller.applyStyleAtAddress(selected.address, style);
-  else controller.applyStyle(style);
-}
-
-function applyColumnWidth():void {
-  controller.applyColumnWidth(columnWidth.value);
-}
-
-function applyFreeze():void {
-  controller.applyFreeze(freezeRows.value, freezeCols.value);
+function applyFormatting(style:SpreadsheetStylePatch):void {
+  if (!supportsSheetStructure.value || activeSheetReadOnly.value) return;
+  const selectedStyle = currentSelectedCellStyle();
+  if (style.bold !== undefined || style.italic !== undefined || style.wrap !== undefined) {
+    style = {
+      ...style,
+      ...(style.bold !== undefined ? { bold:!selectedStyle.bold } : {}),
+      ...(style.italic !== undefined ? { italic:!selectedStyle.italic } : {}),
+      ...(style.wrap !== undefined ? { wrap:!selectedStyle.wrap } : {}),
+    };
+  }
+  if (!databaseTableActive.value) {
+    if (controller.applyStyle(style)) refreshSelectedCellStyle();
+    return;
+  }
+  const selection = state.value.databaseSelection;
+  if (!selection || selection.rowIndex === undefined || selection.colIndex === undefined) {
+    showToast('Select a database cell before formatting it.');
+    return;
+  }
+  if (!controller.applyDatabaseCellStyle(state.value.activeSheetId, selection.rowIndex, selection.colIndex, style)) {
+    showToast('That cell could not be formatted.');
+  }
 }
 
 function toggleChartPanel():void {
@@ -979,46 +1325,104 @@ function toggleChartPanel():void {
 }
 
 function insertChart():void {
+  if (databaseTableActive.value || !supportsSheetStructure.value) return;
   if (controller.createChart(chartType.value, chartTitle.value)) chartPanelOpen.value = false;
 }
 
-function onKeydown(event:KeyboardEvent):void {
-  const target = event.target as HTMLElement | null;
+function onEscapeBubble(event:KeyboardEvent):void {
+  if (event.defaultPrevented || event.key !== 'Escape') return;
+  const target = event.target instanceof Element ? event.target : null;
+
+  if (target?.closest('.database-cell-editor, .database-column-menu, .database-grid-popover, .spreadsheet-formula-bar')) return;
+  if (topMenuOpen.value) {
+    menuBarRef.value?.closeMenu();
+    topMenuOpen.value = false;
+    event.preventDefault();
+    return;
+  }
+  if (document.querySelector('dialog[open]')) return;
+  if (viewBarRef.value?.dismissTopmostDialog()) { event.preventDefault(); return; }
+  if (renameFileDialogOpen.value) { cancelRenameFile(); event.preventDefault(); return; }
+  if (sheetNameDialogOpen.value) { cancelRenameSheet(); event.preventDefault(); return; }
+  if (deleteSheetDialogOpen.value) { cancelDeleteActiveSheet(); event.preventDefault(); return; }
+  if (openDatabaseRowId.value) { closeDatabaseRow(); event.preventDefault(); return; }
+  if (findOpen.value) { closeFind(); event.preventDefault(); return; }
+  if (chartPanelOpen.value) { chartPanelOpen.value = false; event.preventDefault(); return; }
+  if (activeDock.value) { closeDock(); event.preventDefault(); }
+}
+
+function onKeydownCapture(event:KeyboardEvent):void {
+  if (event.defaultPrevented) return;
+  const target = event.target instanceof Element ? event.target : null;
   const key = event.key.toLocaleLowerCase('en-US');
 
   if (target?.closest('dialog[open], [role="dialog"][aria-modal="true"]')) return;
   if (key === 'backspace' || key === 'delete') {
-    if (event.metaKey || event.ctrlKey || event.altKey || controller.hasUncommittedEdit()) return;
-    const spreadsheetTarget = target?.closest('.spreadsheet-editor-shell, [data-u-comp="editor"]');
-
-    if (!spreadsheetTarget || target?.closest('input, textarea, select')) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    controller.clearSelectedCells();
+    if (event.metaKey || event.ctrlKey || event.altKey || controller.hasUncommittedEdit() || isEditingTextOrDatabaseCell(event.target)) return;
+    if (target?.closest('.database-row-card, [role="dialog"]')) return;
+    if (databaseGridViewActive.value && target?.closest('.database-grid-panel')) {
+      if (!gridPanelRef.value?.clearSelectedCell()) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (!state.value.databaseModeActive && target?.closest('.spreadsheet-editor-shell, [data-u-comp="editor"]')) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      controller.clearSelectedCells();
+    }
     return;
   }
   if (!(event.metaKey || event.ctrlKey)) return;
 
   if (key === 's') {
     event.preventDefault();
-    event.stopPropagation();
+    event.stopImmediatePropagation();
     saveNow();
     return;
   }
-  // While an actual cell/formula-bar edit is active, keep the text editor's native history.
-  if (controller.hasUncommittedEdit()) return;
-  if (key === 'z') {
-    if (isEditingTextOrDatabaseCell(event.target)) return;
+  if (isEditingTextOrDatabaseCell(event.target) || controller.hasUncommittedEdit()) return;
+  if (key === 'w') {
     event.preventDefault();
-    event.stopPropagation();
+    event.stopImmediatePropagation();
+    backToFiles();
+    return;
+  }
+  if (key === 'f' && databaseGridViewActive.value) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    void openFind();
+    return;
+  }
+  if (key === 'b') {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    applyFormatting({ bold:!selectedCellStyle.value.bold });
+    return;
+  }
+  if (key === 'i') {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    applyFormatting({ italic:!selectedCellStyle.value.italic });
+    return;
+  }
+  if (key === 'enter') {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    addRow();
+    return;
+  }
+  // While an actual cell/formula-bar edit is active, keep the text editor's native history.
+  if (key === 'z') {
+    event.preventDefault();
+    event.stopImmediatePropagation();
     if (event.shiftKey) controller.redo();
     else controller.undo();
     return;
   }
   if (key === 'y' && event.ctrlKey) {
-    if (isEditingTextOrDatabaseCell(event.target)) return;
     event.preventDefault();
-    event.stopPropagation();
+    event.stopImmediatePropagation();
     controller.redo();
   }
 }
@@ -1031,7 +1435,11 @@ function isEditingTextOrDatabaseCell(target:EventTarget | null):boolean {
 }
 
 function toggleFilter():void {
-  controller.toggleFilter(!state.value.sortFilter.enabled);
+  if (databaseTableActive.value) {
+    viewBarRef.value?.openEditorForFilter();
+    return;
+  }
+  if (!databaseTableActive.value) controller.toggleFilter(!state.value.sortFilter.enabled);
 }
 
 function applyFilterSelection(column:number, values:string[]):void {
@@ -1405,9 +1813,133 @@ function onGridWheel(event:WheelEvent):void {
 }
 
 .spreadsheet-error {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
   color: var(--status-error);
   background: var(--bg-error);
   font-size: 12px;
+}
+
+.spreadsheet-error button {
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 5px;
+  padding: 0 5px;
+  color: inherit;
+  background: transparent;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.spreadsheet-name-dialog-backdrop {
+  position: fixed;
+  z-index: 12000;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: 16px;
+  background: rgb(18 25 36 / 30%);
+  backdrop-filter: blur(4px);
+}
+
+.spreadsheet-name-dialog {
+  box-sizing: border-box;
+  width: min(420px, 100%);
+  border: 1px solid var(--border-default);
+  border-radius: 14px;
+  padding: 18px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-lg, 0 24px 70px rgb(15 23 42 / 25%));
+}
+
+.spreadsheet-name-dialog-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.spreadsheet-name-dialog-heading h2 {
+  margin: 5px 0 0;
+  color: var(--text-primary);
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.spreadsheet-name-eyebrow {
+  color: var(--accent-primary);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .1em;
+}
+
+.spreadsheet-name-dialog-heading button,
+.spreadsheet-name-dialog footer button {
+  border: 1px solid var(--border-default);
+  border-radius: 7px;
+  padding: 6px 10px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.spreadsheet-name-dialog-heading button {
+  padding: 3px 9px;
+  color: var(--text-secondary);
+  font-size: 20px;
+}
+
+.spreadsheet-name-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.spreadsheet-name-field input {
+  box-sizing: border-box;
+  width: 100%;
+  border: 1px solid var(--border-default);
+  border-radius: 7px;
+  padding: 8px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  font: inherit;
+}
+
+.spreadsheet-name-error {
+  margin: 9px 0 0;
+  color: var(--status-error);
+  font-size: 12px;
+}
+
+.spreadsheet-name-dialog footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+  border-top: 1px solid var(--border-default);
+  padding-top: 12px;
+}
+
+.spreadsheet-name-dialog footer .spreadsheet-name-primary {
+  border-color: var(--accent-primary);
+  color: var(--text-on-accent, white);
+  background: var(--accent-primary);
+  font-weight: 600;
+}
+
+.spreadsheet-name-dialog button:disabled {
+  cursor: not-allowed;
+  opacity: .55;
 }
 
 .spreadsheet-grid-frame {

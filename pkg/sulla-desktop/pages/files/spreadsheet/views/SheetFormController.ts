@@ -5,6 +5,7 @@
 
 import type { SheetDatabase, SheetDbColumn, SheetDbOperation, SheetDbPageGrant } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 import { SullaFileBookmarkLink } from '@pkg/shared/sullaFileBookmark';
+import { SheetDatabaseDecimalInputParser } from '../database/editors/SheetDatabaseDecimalInputParser';
 
 import type { SheetViewOperationRunner } from './SheetViewRegistry';
 
@@ -30,9 +31,10 @@ export class SheetFormRequestIdGenerator implements SheetFormRequestIdSource {
 /** Validates typed form drafts and issues exactly one idempotent add-row per accepted response. */
 export class SheetFormController {
   private submitted = false;
+  private readonly decimalInputParser = new SheetDatabaseDecimalInputParser();
 
   constructor(
-    private readonly database:SheetDatabase,
+    private readonly databaseSource:SheetDatabase | (() => SheetDatabase),
     private readonly sheetId:string,
     private readonly run:SheetViewOperationRunner,
     private readonly requestIds:SheetFormRequestIdSource = new SheetFormRequestIdGenerator(),
@@ -54,12 +56,12 @@ export class SheetFormController {
   }
 
   fieldControlLabel(column:SheetDbColumn):string {
-    if (column.type === 'person') return 'Person picker';
-    if (column.type === 'files') return 'Drop files or attach';
-    if (column.type === 'date') return 'Date picker';
-    if (column.type === 'status') return 'Status options';
+    if (column.type === 'person') return 'Enter a name; check Agent for an agent';
+    if (column.type === 'files') return 'One Sulla Files path per line';
+    if (column.type === 'date') return column.options.withTime ? 'Date and time' : 'Date';
+    if (column.type === 'status') return 'Choose a status';
     if (column.type === 'checkbox') return 'Yes or no';
-    if (column.type === 'link') return 'Linked record picker';
+    if (column.type === 'link') return column.options.allowMultiple ? 'Choose linked records' : 'Choose a linked record';
     if (column.type === 'rollup') return 'Calculated from linked rows';
     if (column.type === 'currency') return `Amount · ${column.options.currency || 'USD'}`;
     if (column.type === 'number') return 'Number';
@@ -70,6 +72,7 @@ export class SheetFormController {
 
   submit(columns:readonly SheetDbColumn[], drafts:Readonly<Record<string, SheetFormDraftValue>>):SheetFormSubmitResult {
     if (this.submitted) return { ok:false, errors:{ _form:'This response was already added. Choose “Add another” before submitting again.' } };
+    const database = this.database;
     const errors:Record<string, string> = {};
     const values:Record<string, unknown> = {};
     for (const column of columns) {
@@ -90,7 +93,7 @@ export class SheetFormController {
         else values[column.id] = value;
       }
       else if (column.type === 'number' || column.type === 'currency') {
-        const number = typeof value === 'string' ? Number(value) : Number.NaN;
+        const number = typeof value === 'string' ? this.parseNumericValue(value) : Number.NaN;
         if (!Number.isFinite(number)) errors[column.id] = 'Enter a valid number.';
         else values[column.id] = number;
       }
@@ -108,7 +111,7 @@ export class SheetFormController {
       else if (column.type === 'link') {
         const rowIds = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
         const targetSheetId = column.options.linkTargetSheetId;
-        if (!targetSheetId || rowIds.some(rowId => !this.database.getRow(targetSheetId, rowId))) errors[column.id] = 'Choose an available linked row.';
+        if (!targetSheetId || rowIds.some(rowId => !database.getRow(targetSheetId, rowId))) errors[column.id] = 'Choose an available linked row.';
         else values[column.id] = column.options.allowMultiple ? rowIds : rowIds[0];
       }
       else if (column.type === 'files') {
@@ -128,6 +131,14 @@ export class SheetFormController {
   }
 
   reset():void { this.submitted = false; }
+
+  private parseNumericValue(value:string):number {
+    return this.decimalInputParser.parse(value) ?? Number.NaN;
+  }
+
+  private get database():SheetDatabase {
+    return typeof this.databaseSource === 'function' ? this.databaseSource() : this.databaseSource;
+  }
 
   private validUrl(value:string):boolean {
     try {

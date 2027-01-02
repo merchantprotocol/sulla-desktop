@@ -8,12 +8,20 @@ import type { SheetDatabase, SheetDbCellValue, SheetDbColumn, SheetDbRow } from 
 
 /** Presents the active typed cell in the spreadsheet name/formula bar. */
 export class SpreadsheetDatabaseSelectionPresenter {
-  present(row:SheetDbRow, column:SheetDbColumn, database?:SheetDatabase):SpreadsheetDatabaseSelection {
+  present(row:SheetDbRow, column:SheetDbColumn, database?:SheetDatabase, sheetId?:string):SpreadsheetDatabaseSelection {
+    const colIndex = column.lastKnownIndex ?? 0;
+    const rawCell = database && sheetId ? database.document.readCell(sheetId, { row:row.rowIndex, col:colIndex }) : undefined;
     return {
-      address:`${this.columnLetter(column.lastKnownIndex ?? 0)}${row.rowIndex + 1}`,
+      address:`${this.columnLetter(colIndex)}${row.rowIndex + 1}`,
       value:this.valueText(row.values[column.id], column, database),
       columnName:column.name,
       typeHint:this.typeHint(column),
+      rowId:row.rowId,
+      columnId:column.id,
+      rowIndex:row.rowIndex,
+      colIndex,
+      readOnly:Boolean(column.readOnly || column.type === 'rollup'),
+      rawFormula:rawCell?.formula,
     };
   }
 
@@ -24,7 +32,7 @@ export class SpreadsheetDatabaseSelectionPresenter {
     const table = database.schema().tables.find(candidate => candidate.sheetId === sheetId);
     const column = table?.columns.find(candidate => candidate.lastKnownIndex === coordinates.col) ?? table?.columns[coordinates.col];
     const row = database.listRows(sheetId).find(candidate => candidate.rowIndex === coordinates.row);
-    return row && column ? this.present(row, column, database) : null;
+    return row && column ? this.present(row, column, database, sheetId) : null;
   }
 
   private typeHint(column:SheetDbColumn):string {

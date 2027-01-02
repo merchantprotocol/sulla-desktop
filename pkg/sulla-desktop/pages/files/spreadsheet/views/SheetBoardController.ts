@@ -23,6 +23,28 @@ export class SheetBoardController {
     return this.run([{ op:'add-row', sheetId:this.sheetId, values:{ [this.statusColumnId]:destination.id } }]);
   }
 
+  addStatusColumn():boolean {
+    const table = this.database.schema().tables.find(candidate => candidate.sheetId === this.sheetId);
+    if (!table) return false;
+    const name = this.uniqueColumnName(table.columns.map(column => column.name), 'Status');
+    return this.run([{
+      op:'add-column',
+      sheetId:this.sheetId,
+      column:{
+        name,
+        type:'status',
+        options:{
+          statusOptions:[
+            { id:'not-started', label:'Not started', color:'#3b82f6' },
+            { id:'in-progress', label:'In progress', color:'#8b5cf6' },
+            { id:'done', label:'Done', color:'#22c55e' },
+            { id:'on-hold', label:'On hold', color:'#64748b' },
+          ],
+        },
+      },
+    }]);
+  }
+
   move(rowId:string, destination:SheetDbStatusOption):boolean {
     if (!rowId || !this.statusColumnId) return false;
     const row = this.database.getRow(this.sheetId, rowId);
@@ -36,5 +58,25 @@ export class SheetBoardController {
       values:{ [this.statusColumnId]:destination.id },
     };
     return this.run([operation]);
+  }
+
+  renameRow(rowId:string, columnId:string, title:string):boolean {
+    const column = this.database.schema().tables.find(candidate => candidate.sheetId === this.sheetId)
+      ?.columns.find(candidate => candidate.id === columnId && candidate.type === 'text' && !candidate.readOnly);
+    if (!column || !this.database.getRow(this.sheetId, rowId)) return false;
+    return this.run([{ op:'update-row', sheetId:this.sheetId, rowId, values:{ [column.id]:title.trim() } }]);
+  }
+
+  deleteRow(rowId:string):boolean {
+    if (!rowId || !this.database.getRow(this.sheetId, rowId)) return false;
+    return this.run([{ op:'delete-row', sheetId:this.sheetId, rowId }]);
+  }
+
+  private uniqueColumnName(existingNames:readonly string[], baseName:string):string {
+    const used = new Set(existingNames.map(name => name.toLocaleLowerCase('en-US')));
+    if (!used.has(baseName.toLocaleLowerCase('en-US'))) return baseName;
+    let suffix = 2;
+    while (used.has(`${baseName} ${suffix}`.toLocaleLowerCase('en-US'))) suffix += 1;
+    return `${baseName} ${suffix}`;
   }
 }
