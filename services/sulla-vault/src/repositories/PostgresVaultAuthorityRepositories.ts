@@ -143,6 +143,18 @@ export class PostgresIntegrationStateRepository {
     );
   }
 
+  async upsertIfUnset(ownerUserId: string, integrationId: string, accountId: string, client: Queryable = this.db): Promise<boolean> {
+    const res = await client.query<{ active_account_id: string | null }>(
+      `INSERT INTO local_integration_state (owner_user_id, integration_id, active_account_id, updated_at)
+       VALUES ($1, $2, $3, now())
+       ON CONFLICT (owner_user_id, integration_id) DO UPDATE
+       SET active_account_id = EXCLUDED.active_account_id, updated_at = now()
+       WHERE local_integration_state.active_account_id IS NULL
+       RETURNING active_account_id`, [ownerUserId, integrationId, accountId],
+    );
+    return res.rows.length > 0;
+  }
+
   clear(ownerUserId: string, integrationIds: string[], client: Queryable = this.db): Promise<QueryResult> {
     return client.query('DELETE FROM local_integration_state WHERE owner_user_id=$1 AND integration_id=ANY($2::text[])', [ownerUserId, integrationIds]);
   }

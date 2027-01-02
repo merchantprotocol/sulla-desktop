@@ -88,6 +88,11 @@ export class SealedIntegrationPolicy {
     return normalized.length > 0 && SealedIntegrationPolicy.SEALED_SLUGS.has(normalized);
   }
 
+  /** Read-only source list for sync eligibility; callers must not maintain a second sealed list. */
+  getSealedSlugs(): readonly string[] {
+    return [...SealedIntegrationPolicy.SEALED_SLUGS];
+  }
+
   isSealedItemType(value: unknown): boolean {
     const normalized = this.normalize(value);
     return normalized.length > 0 && SealedIntegrationPolicy.SEALED_SLUGS.has(normalized);

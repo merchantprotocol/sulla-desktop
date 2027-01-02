@@ -24,6 +24,9 @@ import type { DomainVaultSyncCodec } from './DomainVaultSyncCodec.js';
 import type { SyncRecord } from './envelope.js';
 import { RemoteItemParser } from './RemoteItemParser.js';
 import { PostgresHeldRecordRepository, type HeldLocalItem, type HeldRow } from '../repositories/PostgresHeldRecordRepository.js';
+import { PostgresPersonalItemRepository } from './sync/repositories/PostgresPersonalItemRepository.js';
+import { SyncItemEligibilityPolicy, type RemoteIntegrationClassification } from './sync/SyncItemEligibilityPolicy.js';
+import type { PostgresIntegrationStateRepository } from '../repositories/PostgresVaultAuthorityRepositories.js';
 
 import type { Queryable } from '../db.js';
 
@@ -42,12 +45,17 @@ export interface HeldSummary {
 }
 
 type Repo = PostgresHeldRecordRepository<SyncRecord>;
+interface SyncWarningLogger { warn(...data: unknown[]): void }
 
 export class HeldRecordService {
   constructor(
     private readonly envelope: DomainVaultSyncCodec,
     private readonly parser: RemoteItemParser = new RemoteItemParser(),
     private readonly repository: (client: Queryable) => Repo = client => new PostgresHeldRecordRepository<SyncRecord>(client),
+    private readonly items: PostgresPersonalItemRepository = new PostgresPersonalItemRepository(),
+    private readonly integrationState?: PostgresIntegrationStateRepository,
+    private readonly eligibility: SyncItemEligibilityPolicy = new SyncItemEligibilityPolicy(),
+    private readonly logger: SyncWarningLogger = console,
   ) {}
 
   async list(client: Queryable, ctx: HeldContext): Promise<HeldSummary[]> {
@@ -56,7 +64,7 @@ export class HeldRecordService {
     for (const row of await repo.listHeld(ctx.userId)) {
       const local = await repo.findItem(ctx.userId, row.record_id, false);
       const proposed = row.held_record
-        ? this.parseHeld(row.held_record, ctx).agentPolicy
+        ? this.parseHeld(row.held_record, ctx, row.record_id).agentPolicy
         : local ? (await this.plaintext(local, ctx, row.record_id)).agentPolicy : null;
       out.push({ id: row.record_id, legacy: !row.held_record, currentPolicy: local && !local.deleted_at ? local.agent_policy : null, proposedPolicy: proposed });
     }
@@ -67,14 +75,55 @@ export class HeldRecordService {
     const repo = this.repository(client);
     const row = await this.heldRow(repo, ctx, recordId);
     const local = await repo.findItem(ctx.userId, recordId, true);
+    if (local && this.eligibility.isLocalRowExcluded(local)) {
+      await repo.release(ctx.userId, recordId, null);
+      return;
+    }
     let revision: number | null = local ? Number(local.revision) : null;
     if (row.held_record) {
       const record = row.held_record;
-      const plaintext = this.parseHeld(record, ctx);
-      const write = local ? repo.replaceItem.bind(repo) : repo.insertItem.bind(repo);
-      revision = await write(ctx.userId, recordId, plaintext.type, record.item!.ciphertext, record.item!.encryptedItemKey, plaintext.agentPolicy);
+      const eligible = this.eligibleHeld(record, ctx, recordId);
+      if (!eligible || eligible.classification.excluded) {
+        await repo.release(ctx.userId, recordId, null);
+        return;
+      }
+      const targetIntegrationRef = await this.collisionSafeRef(client, recordId, eligible.classification.integration?.integrationRef ?? null);
+      const write = local
+        ? await this.items.replaceFromCloud(
+          client, ctx.userId, recordId, eligible.plaintext.type, record.item!.ciphertext, record.item!.encryptedItemKey,
+          eligible.plaintext.agentPolicy, targetIntegrationRef,
+        )
+        : await this.items.insertFromCloud(
+          client, ctx.userId, recordId, eligible.plaintext.type, record.item!.ciphertext, record.item!.encryptedItemKey,
+          eligible.plaintext.agentPolicy, targetIntegrationRef,
+        );
+      revision = Number(write.revision);
+      if (eligible.classification.integration && write.integrationRefPersisted) {
+        await this.integrationState?.upsertIfUnset(
+          ctx.userId, eligible.classification.integration.integrationId, eligible.classification.integration.accountId, client,
+        );
+      }
     } else if (local && !local.deleted_at) {
-      revision = await repo.setItemPolicy(ctx.userId, recordId, (await this.plaintext(local, ctx, recordId)).agentPolicy);
+      const text = await this.plaintextText(local, ctx, recordId);
+      const raw = this.parseRawObject(text);
+      if (raw && this.eligibility.isSealedItemType(raw.type)) {
+        await repo.release(ctx.userId, recordId, null);
+        return;
+      }
+      const plaintext = this.parser.parse(text);
+      const classification = this.eligibility.classifyRemotePlaintext(plaintext);
+      if (classification.excluded) {
+        await repo.release(ctx.userId, recordId, null);
+        return;
+      }
+      const targetIntegrationRef = await this.collisionSafeRef(client, recordId, classification.integration?.integrationRef ?? null);
+      const write = await this.items.updateLegacyHeldInPlace(
+        client, ctx.userId, recordId, plaintext.type, plaintext.agentPolicy, targetIntegrationRef,
+      );
+      revision = Number(write.revision);
+      if (classification.integration && write.integrationRefPersisted) {
+        await this.integrationState?.upsertIfUnset(ctx.userId, classification.integration.integrationId, classification.integration.accountId, client);
+      }
     }
     // Cloud already holds exactly what is now local, so nothing is pushed.
     await repo.release(ctx.userId, recordId, revision);
@@ -103,16 +152,47 @@ export class HeldRecordService {
   }
 
   /** The held record was verified when pulled; verify it again before it can change anything. */
-  private parseHeld(record: SyncRecord, ctx: HeldContext): VaultItemPlaintext {
-    this.envelope.verifyRecord(record, ctx.userKey, { vaultId: ctx.vaultId, scope: 'personal' });
+  private parseHeld(record: SyncRecord, ctx: HeldContext, expectedItemId: string): VaultItemPlaintext {
+    this.envelope.verifyRecord(record, ctx.userKey, { vaultId: ctx.vaultId, scope: 'personal', id: expectedItemId });
     if (record.deleted || !record.item) throw new CloudSyncError('held_record_invalid', 409, 'The held Cloud record has no item body');
-    return this.parser.parse(this.envelope.decryptItem(record.item, ctx.userKey, ctx.userId, record.id));
+    return this.parser.parse(this.envelope.decryptItem(record.item, ctx.userKey, ctx.userId, expectedItemId));
+  }
+
+  private eligibleHeld(
+    record: SyncRecord, ctx: HeldContext, expectedItemId: string,
+  ): { plaintext: VaultItemPlaintext; classification: RemoteIntegrationClassification } | null {
+    this.envelope.verifyRecord(record, ctx.userKey, { vaultId: ctx.vaultId, scope: 'personal', id: expectedItemId });
+    if (record.deleted || !record.item) throw new CloudSyncError('held_record_invalid', 409, 'The held Cloud record has no item body');
+    const text = this.envelope.decryptItem(record.item, ctx.userKey, ctx.userId, expectedItemId);
+    const raw = this.parseRawObject(text);
+    if (raw && this.eligibility.isSealedItemType(raw.type)) return null;
+    const plaintext = this.parser.parse(text);
+    return { plaintext, classification: this.eligibility.classifyRemotePlaintext(plaintext) };
+  }
+
+  private async collisionSafeRef(client: Queryable, itemId: string, integrationRef: string | null): Promise<string | null> {
+    if (integrationRef === null || !await this.items.findLiveIntegrationRefOwner(client, integrationRef, itemId)) return integrationRef;
+    this.logger.warn('Held Cloud approval left a duplicate integration reference unset', { itemId, integrationRef });
+    return null;
+  }
+
+  private parseRawObject(text: string): Record<string, unknown> | null {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private plaintextText(local: HeldLocalItem, ctx: HeldContext, recordId: string): Promise<string> {
+    return decryptItemText(
+      { version: 1, ciphertext: local.ciphertext as never, encryptedItemKey: local.encrypted_item_key as never }, ctx.userKey,
+      { itemId: recordId, ownerId: ctx.userId },
+    );
   }
 
   private async plaintext(local: HeldLocalItem, ctx: HeldContext, recordId: string): Promise<VaultItemPlaintext> {
-    return JSON.parse(await decryptItemText(
-      { version: 1, ciphertext: local.ciphertext as never, encryptedItemKey: local.encrypted_item_key as never }, ctx.userKey,
-      { itemId: recordId, ownerId: ctx.userId },
-    )) as VaultItemPlaintext;
+    return JSON.parse(await this.plaintextText(local, ctx, recordId)) as VaultItemPlaintext;
   }
 }
