@@ -94,19 +94,7 @@ export class HeldRecordDrainService {
     if (applied.activationCandidate) outcome.activationCandidates.set(held.record_id, applied.activationCandidate);
     else if (applied.clearActivationForItemId) outcome.activationCandidates.delete(held.record_id);
 
-    if (!applied.applied && !applied.clearActivationForItemId) {
-      this.setKnown(known, held, prior?.local_revision ?? held.local_revision, true);
-      return;
-    }
-    const current = await this.items.lockForApply(client, userId, held.record_id);
-    let localRevision: number | null = current ? this.number(current.revision) : null;
-    if (!applied.applied && applied.clearActivationForItemId && record.deleted === true && local && !local.deleted_at) {
-      const localChanged = !prior || this.number(prior.local_revision) !== this.number(local.revision);
-      if (localChanged) localRevision = prior ? this.nullableNumber(prior.local_revision) : null;
-    } else if (!applied.applied && applied.clearActivationForItemId && !record.deleted) {
-      localRevision = null;
-    }
-    this.setKnown(known, held, localRevision, false);
+    this.setKnown(known, held, applied.localRevision, false);
   }
 
   private async drainLegacyHold(
@@ -197,7 +185,4 @@ export class HeldRecordDrainService {
     return Number(value ?? 0);
   }
 
-  private nullableNumber(value: string | number | null | undefined): number | null {
-    return value === null || value === undefined ? null : Number(value);
-  }
 }

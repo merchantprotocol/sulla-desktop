@@ -5,11 +5,10 @@
 
 import { randomUUID } from 'node:crypto';
 
-import { DEFAULT_AGENT_POLICY, decryptItemText, encryptItem, type AgentPolicy, type VaultItemPlaintext } from '@sulla/vault-crypto';
+import { DEFAULT_AGENT_POLICY, decryptItemText, encryptItem, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import type { DomainVaultSyncCodec } from '../DomainVaultSyncCodec.js';
-import type { SyncRecord } from '../envelope.js';
-import { PolicyWideningDecision } from '../PolicyWideningDecision.js';
+import { EnvelopeError, type SyncRecord } from '../envelope.js';
 import { RemoteItemParser } from '../RemoteItemParser.js';
 import { SyncItemEligibilityPolicy } from './SyncItemEligibilityPolicy.js';
 import { PostgresPersonalItemRepository } from './repositories/PostgresPersonalItemRepository.js';
@@ -24,6 +23,7 @@ export interface PersonalSyncItemApplyOutcome {
   applied: boolean;
   conflictCopy: boolean;
   activationCandidate: ActivationCandidate | null;
+  localRevision: number | null;
   clearActivationForItemId?: boolean;
 }
 
@@ -37,7 +37,6 @@ export class PersonalSyncItemApplyService {
     private readonly audit: SyncAuditEventDispatcher,
     private readonly eligibility: SyncItemEligibilityPolicy = new SyncItemEligibilityPolicy(),
     private readonly parser: RemoteItemParser = new RemoteItemParser(),
-    private readonly widening: PolicyWideningDecision = new PolicyWideningDecision(),
     private readonly logger: SyncWarningLogger = console,
   ) {}
 
@@ -46,16 +45,18 @@ export class PersonalSyncItemApplyService {
   ): Promise<PersonalSyncItemApplyOutcome> {
     const local = await this.items.lockForApply(client, userId, record.id);
     if (local && this.eligibility.isLocalRowExcluded(local)) {
-      await this.records.remember(client, userId, record, null);
-      return { applied: false, conflictCopy: false, activationCandidate: null, clearActivationForItemId: true };
+      const localRevision = null;
+      await this.records.remember(client, userId, record, localRevision);
+      return { applied: false, conflictCopy: false, activationCandidate: null, localRevision, clearActivationForItemId: true };
     }
 
     const localChanged = Boolean(local && (!prior || this.number(prior.local_revision) !== this.number(local.revision)));
     let revision: number | null = local ? this.number(local.revision) : null;
     if (record.deleted === true) {
       if (local && !local.deleted_at && localChanged) {
-        await this.records.remember(client, userId, record, prior ? this.number(prior.local_revision) : null);
-        return { applied: false, conflictCopy: false, activationCandidate: null, clearActivationForItemId: true };
+        const localRevision = prior && prior.local_revision !== null ? this.number(prior.local_revision) : null;
+        await this.records.remember(client, userId, record, localRevision);
+        return { applied: false, conflictCopy: false, activationCandidate: null, localRevision, clearActivationForItemId: true };
       }
       let applied = false;
       if (local && !local.deleted_at) {
@@ -64,21 +65,23 @@ export class PersonalSyncItemApplyService {
         applied = true;
       }
       await this.records.remember(client, userId, record, revision);
-      return { applied, conflictCopy: false, activationCandidate: null, clearActivationForItemId: true };
+      return { applied, conflictCopy: false, activationCandidate: null, localRevision: revision, clearActivationForItemId: true };
     }
 
-    if (!record.item) throw new Error('Cloud record is missing its item body');
+    if (!record.item) throw new EnvelopeError('malformed_record', 'Cloud record is missing its item body');
     const decryptedText = envelope.decryptItem(record.item, userKey, userId, record.id);
     const raw = this.parseRawObject(decryptedText);
     if (raw && this.eligibility.isSealedItemType(raw.type)) {
-      await this.records.remember(client, userId, record, null);
-      return { applied: false, conflictCopy: false, activationCandidate: null, clearActivationForItemId: true };
+      const localRevision = null;
+      await this.records.remember(client, userId, record, localRevision);
+      return { applied: false, conflictCopy: false, activationCandidate: null, localRevision, clearActivationForItemId: true };
     }
     const plaintext = this.parser.parse(decryptedText);
     const classification = this.eligibility.classifyRemotePlaintext(plaintext);
     if (classification.excluded) {
-      await this.records.remember(client, userId, record, null);
-      return { applied: false, conflictCopy: false, activationCandidate: null, clearActivationForItemId: true };
+      const localRevision = null;
+      await this.records.remember(client, userId, record, localRevision);
+      return { applied: false, conflictCopy: false, activationCandidate: null, localRevision, clearActivationForItemId: true };
     }
 
     let conflictCopy = false;
@@ -95,13 +98,6 @@ export class PersonalSyncItemApplyService {
       await this.items.insertConflictCopy(client, userId, copyId, copy.type, sealed.ciphertext, sealed.encryptedItemKey, copy.agentPolicy);
       await this.writeAudit(client, userId, 'cloud_sync_conflict_copy', copyId);
       conflictCopy = true;
-    }
-
-    const currentPolicy: AgentPolicy = local && !local.deleted_at ? local.agent_policy : { ...DEFAULT_AGENT_POLICY };
-    if (this.widening.widens(currentPolicy, plaintext.agentPolicy)) {
-      await this.records.remember(client, userId, record, revision, record);
-      await this.writeAudit(client, userId, 'cloud_sync_policy_held', local ? record.id : null);
-      return { applied: false, conflictCopy, activationCandidate: null };
     }
 
     let targetIntegrationRef = classification.integration?.integrationRef ?? null;
@@ -131,6 +127,7 @@ export class PersonalSyncItemApplyService {
       : null;
     return {
       applied: true, conflictCopy, activationCandidate,
+      localRevision: revision,
       ...(!activationCandidate ? { clearActivationForItemId: true } : {}),
     };
   }
