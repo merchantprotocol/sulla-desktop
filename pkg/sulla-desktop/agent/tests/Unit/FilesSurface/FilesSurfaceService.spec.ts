@@ -513,7 +513,7 @@ it('keeps service screenshot viewport atomic with concurrent setViewport', async
   const save = vi.spyOn(DesktopTabScreenshotStore.prototype, 'savePng').mockResolvedValue({ path: '/synthetic/screenshot.png', bytes: 13 } as any);
   const { service } = build();
   try {
-    const { surface_id: id } = await service.open('capture', TARGET);
+    const { surface_id: id } = await service.open('capture', TARGET) as { surface_id: string };
     await Promise.all([
       service.screenshot('capture', id, { width: 390, height: 844 }),
       service.setViewport('capture', id, { width: 800, height: 600 }),
