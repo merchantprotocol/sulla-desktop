@@ -32,7 +32,7 @@ import { DesktopSyncCommitBudget } from './sync/DesktopSyncCommitBudget.js';
 import { SyncItemEligibilityPolicy } from './sync/SyncItemEligibilityPolicy.js';
 import { PersonalSyncItemApplyService, type ActivationCandidate } from './sync/PersonalSyncItemApplyService.js';
 import { HeldRecordDrainService } from './sync/HeldRecordDrainService.js';
-import { PostgresIntegrationStateRepository } from '../repositories/PostgresVaultAuthorityRepositories.js';
+import type { PostgresIntegrationStateRepository } from '../repositories/PostgresVaultAuthorityRepositories.js';
 import type { KnownRecordRow } from './sync/repositories/PostgresVerifiedRecordSet.js';
 import type { SyncStateRow } from './sync/repositories/PostgresSyncStateRepository.js';
 
@@ -103,7 +103,7 @@ export class CloudVaultSyncRunner {
   private readonly eligibility: SyncItemEligibilityPolicy;
   private readonly applyService: PersonalSyncItemApplyService;
   private readonly heldDrain: HeldRecordDrainService;
-  private readonly integrationState: PostgresIntegrationStateRepository;
+  private readonly integrationState?: PostgresIntegrationStateRepository;
 
   constructor(
     db: Database,
@@ -117,7 +117,7 @@ export class CloudVaultSyncRunner {
     this.db = session.database;
     this.repos = repos ?? new VaultRepositories(session).cloudSync;
     this.eligibility = new SyncItemEligibilityPolicy();
-    this.integrationState = this.repos.integrationState ?? new PostgresIntegrationStateRepository(this.db);
+    this.integrationState = this.repos.integrationState;
     this.applyService = new PersonalSyncItemApplyService(this.repos.items, this.repos.records, this.repos.audit, this.eligibility);
     this.heldDrain = new HeldRecordDrainService(this.repos.records, this.repos.items, this.applyService, this.eligibility);
   }
@@ -295,6 +295,10 @@ export class CloudVaultSyncRunner {
             const prior = known.get(record.id);
             if (prior && num(prior.generation) === record.generation) continue;
             const outcome = await this.applyService.apply(client, envelope, userId, userKey, record, prior);
+            known.set(record.id, {
+              record_id: record.id, generation: record.generation, deleted: record.deleted, record_mac: record.mac,
+              local_revision: outcome.localRevision, policy_review_pending: false,
+            });
             if (outcome.applied) applied += 1;
             conflictCopies += outcome.conflictCopy ? 1 : 0;
             if (outcome.activationCandidate) activationCandidates.set(record.id, outcome.activationCandidate);
@@ -314,7 +318,7 @@ export class CloudVaultSyncRunner {
             for (const candidate of candidates) {
               if (activated.has(candidate.integrationId)) continue;
               activated.add(candidate.integrationId);
-              await this.integrationState.upsertIfUnset(userId, candidate.integrationId, candidate.accountId, client);
+              await this.integrationState?.upsertIfUnset(userId, candidate.integrationId, candidate.accountId, client);
             }
           }
           await this.repos.state.advancePulledHead(client, userId, head!.seq, head!.mac);

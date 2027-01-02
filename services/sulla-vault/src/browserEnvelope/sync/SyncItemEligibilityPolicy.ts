@@ -98,6 +98,7 @@ export class SyncItemEligibilityPolicy {
 
   private integrationSlugMatches(value: unknown): boolean {
     if (typeof value !== 'string') return false;
+    if (SyncItemEligibilityPolicy.DOUBLE_ENCODED_PERCENT_PATTERN.test(value)) return true;
     if (this.isSyncExcludedSlug(value)) return true;
     let decoded: string;
     try {
