@@ -35,9 +35,90 @@ type proofRequest struct {
 	BodyBase64 string `json:"bodyBase64"`
 }
 
+type proofHeaders struct {
+	values http.Header
+}
+
+func (h *proofHeaders) UnmarshalJSON(data []byte) error {
+	if h == nil {
+		return errors.New("proof headers receiver is nil")
+	}
+	h.values = nil
+	object := strings.TrimSpace(string(data))
+	if len(object) == 0 || object[0] != '{' {
+		return errors.New("proof headers must be a JSON object")
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("decode proof headers: %w", err)
+	}
+	if raw == nil {
+		return errors.New("proof headers must be a JSON object")
+	}
+
+	values := make(http.Header)
+	for name, encoded := range raw {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return errors.New("proof header name must not be empty")
+		}
+		valueJSON := strings.TrimSpace(string(encoded))
+		if len(valueJSON) == 0 {
+			return fmt.Errorf("proof header %q has no value", name)
+		}
+
+		var decoded []string
+		switch valueJSON[0] {
+		case '"':
+			var value string
+			if err := json.Unmarshal(encoded, &value); err != nil {
+				return fmt.Errorf("decode proof header %q: %w", name, err)
+			}
+			decoded = []string{value}
+		case '[':
+			if err := json.Unmarshal(encoded, &decoded); err != nil {
+				return fmt.Errorf("proof header %q must be a string or array of strings: %w", name, err)
+			}
+		default:
+			return fmt.Errorf("proof header %q must be a string or array of strings", name)
+		}
+		if len(decoded) == 0 {
+			return fmt.Errorf("proof header %q must contain at least one value", name)
+		}
+		for _, value := range decoded {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				return fmt.Errorf("proof header %q must not be empty", name)
+			}
+			values.Add(name, value)
+		}
+	}
+	h.values = values
+	return nil
+}
+
+func (h *proofHeaders) Header() http.Header {
+	if h == nil {
+		return nil
+	}
+	return h.values
+}
+
+func (h *proofHeaders) ValidateRequired() error {
+	if h == nil || len(h.values) == 0 {
+		return errors.New("proof provider returned no headers")
+	}
+	for _, name := range []string{"X-Sulla-Device-Id", "X-Sulla-Timestamp", "X-Sulla-Device-Signature"} {
+		if strings.TrimSpace(h.values.Get(name)) == "" {
+			return fmt.Errorf("proof provider returned no required header %q", name)
+		}
+	}
+	return nil
+}
+
 type proofResponse struct {
-	Headers http.Header `json:"headers"`
-	Error   string      `json:"error,omitempty"`
+	Headers *proofHeaders `json:"headers"`
+	Error   string        `json:"error,omitempty"`
 }
 
 func (c *proofSocketClient) sign(method, path string, body []byte) (http.Header, error) {
@@ -50,6 +131,11 @@ func (c *proofSocketClient) sign(method, path string, body []byte) (http.Header,
 	if err != nil {
 		return nil, fmt.Errorf("connect proof IPC socket: %w", err)
 	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	}
 	defer conn.Close()
 	request := proofRequest{Method: method, Path: path, BodyBase64: base64.StdEncoding.EncodeToString(body)}
 	if err := json.NewEncoder(conn).Encode(request); err != nil {
@@ -59,13 +145,13 @@ func (c *proofSocketClient) sign(method, path string, body []byte) (http.Header,
 	if err := json.NewDecoder(io.LimitReader(conn, 64<<10)).Decode(&response); err != nil {
 		return nil, fmt.Errorf("read proof response: %w", err)
 	}
-	if response.Error != "" {
-		return nil, errors.New(response.Error)
+	if message := strings.TrimSpace(response.Error); message != "" {
+		return nil, errors.New(message)
 	}
-	if response.Headers == nil {
-		return nil, errors.New("proof provider returned no headers")
+	if err := response.Headers.ValidateRequired(); err != nil {
+		return nil, err
 	}
-	return response.Headers, nil
+	return response.Headers.Header(), nil
 }
 
 type controlRequest struct {
