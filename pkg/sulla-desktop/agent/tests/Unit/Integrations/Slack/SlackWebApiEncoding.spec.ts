@@ -87,7 +87,9 @@ describe('Slack Web API encoding', () => {
     expect(policy.resolve(' chat.postMessage ')).toBe('json');
     expect(policy.resolve('chat.postmessage')).toBe('form');
     expect(policy.validateMethod(' users.info ')).toBe('users.info');
-    for (const invalid of ['', ' ', '../foo', 'users.info?x=1', 'a/b']) expect(() => policy.resolve(invalid)).toThrow();
+    for (const invalid of ['', ' ', '../foo', 'users.info?x=1', 'a/b', '.', '..', '.foo', 'foo.', 'a..b']) {
+      expect(() => policy.resolve(invalid)).toThrow();
+    }
     expect(serializer.serialize('users.info', {
       absent: undefined, nil: null, nan: Number.NaN, infinity: Number.POSITIVE_INFINITY, invalidDate: new Date(Number.NaN),
       enabled: false, count: 0, big: 12n, when: new Date('2025-01-02T03:04:05.000Z'), nested: { a: 1 }, values: [1, 'x'],
@@ -95,6 +97,34 @@ describe('Slack Web API encoding', () => {
     expect(serializer.serialize('auth.test', null).body).toBe('');
     expect(serializer.serialize('auth.test', undefined).body).toBe('');
     expect(serializer.serialize('auth.test', [] as never).body).toBe('');
+  });
+
+  // Story: Jonathon can use Slack Web API methods safely without malformed runtime method values or unsafe JSON fields.
+  // Asked: 2027-01-01 · Source: Slack Web API form-encoding epic brief and Opus review follow-up
+  // Catches: malformed method values escaping validation or unsafe values reaching Slack in structured JSON bodies.
+  it('rejects non-string and dot-segment methods and removes unsafe JSON entries', () => {
+    const policy = new SlackWebApiEncodingPolicy();
+    const serializer = new SlackWebApiRequestSerializer(policy);
+    for (const invalid of [null, undefined, 123] as never[]) {
+      for (const operation of [() => policy.validateMethod(invalid), () => policy.resolve(invalid)]) {
+        let thrown: unknown;
+        try { operation(); } catch (error) { thrown = error; }
+        expect(thrown).toBeInstanceOf(Error);
+        expect(thrown).not.toBeInstanceOf(TypeError);
+      }
+    }
+    for (const invalid of ['.', '..', '.foo', 'foo.', 'a..b']) {
+      expect(() => policy.validateMethod(invalid)).toThrow();
+      expect(() => policy.resolve(invalid)).toThrow();
+    }
+
+    const unsafeBody: Record<string, unknown> = { keepNull: null, keepFalse: false, keepZero: 0, keepEmpty: '' };
+    Object.defineProperty(unsafeBody, '__proto__', { value: 'unsafe', enumerable: true });
+    unsafeBody.callback = () => undefined;
+    unsafeBody.marker = Symbol('unsafe');
+    expect(serializer.serialize('chat.postMessage', unsafeBody).body).toEqual({
+      keepNull: null, keepFalse: false, keepZero: 0, keepEmpty: '',
+    });
   });
 
   // Story: Jonathon can use existing broker transport constructor call shapes while Slack requests remain correctly serialized.
