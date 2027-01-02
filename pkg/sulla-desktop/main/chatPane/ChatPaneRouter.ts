@@ -80,7 +80,7 @@ export class ChatPaneRouter implements ChatPaneShowPort {
     const invalid = this.invalidItem(request.item);
     if (invalid) return invalid;
 
-    const key = JSON.stringify([callerThreadId, request.scope, this.itemKey(request.item)]);
+    const key = JSON.stringify([callerThreadId, request.scope, this.itemKey(request.item), Boolean(request.reopenIfClosed)]);
     const pending = this.inFlight.get(key);
     if (pending) {
       const shared = await pending;
@@ -114,7 +114,7 @@ export class ChatPaneRouter implements ChatPaneShowPort {
       }
     }
 
-    const result = this.deliver(target.threadId, target.visible, item, request.toolCallId);
+    const result = this.deliver(target.threadId, target.visible, item, request.toolCallId, request.reopenIfClosed);
     this.logger.log(`[chat-pane] ${ result.status } kind=${ item.kind } thread=${ target.threadId } caller=${ callerThreadId }${ item.kind === 'url' ? ` origin=${ this.urls.redact(item.url) }` : '' }`);
     return result;
   }
@@ -144,7 +144,7 @@ export class ChatPaneRouter implements ChatPaneShowPort {
     return this.reject('target-unresolved', 'Could not prove which chat this belongs to, so nothing was shown.');
   }
 
-  private deliver(threadId: string, visible: VisibleChat | null, item: ChatPaneItem, toolCallId?: string): DeliveryResult {
+  private deliver(threadId: string, visible: VisibleChat | null, item: ChatPaneItem, toolCallId?: string, reopenIfClosed?: boolean): DeliveryResult {
     const requestId = this.createRequestId();
     if (!visible) return { status: 'recorded_not_visible', requestId, threadId, deduplicated: false };
 
@@ -154,6 +154,7 @@ export class ChatPaneRouter implements ChatPaneShowPort {
       item,
       origin:  'agent',
       ...(toolCallId ? { toolCallId } : {}),
+      ...(reopenIfClosed ? { reopenIfClosed: true } : {}),
       shownAt: new Date(this.now()).toISOString(),
     };
     const tabIds: string[] = [];
