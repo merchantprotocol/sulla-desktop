@@ -177,8 +177,9 @@ describe('agent container generation and recovery', () => {
     '/home/sulla/.gemini': 'rw,uid=1000,gid=1000,mode=0700',
   };
   /** Docker inspect shape for a container the current launcher created (explicit binds mirrored in Mounts). */
-  const inspected = (id: string, name: string, binds: string[]) => ({
+  const inspected = (id: string, name: string, binds: string[], image?: string) => ({
     Id:         id,
+    Image:      image,
     Name:       `/${ name }`,
     Created:    '2026-12-10T00:00:00Z',
     State:      { Running: false, Status: 'exited', Restarting: false },
@@ -197,6 +198,9 @@ describe('agent container generation and recovery', () => {
     '/mnt/sulla:/mnt/sulla:rslave',
     '/mnt/data/sulla/runtime/git-cache:/opt/sulla/git-cache:ro',
   ];
+  const chatLabels = { ...retainedLabels, 'com.sulla.launch-kind': 'chat' };
+  const chatIdentity = { ...retainedIdentity, launchKind: 'chat' as const };
+  const expectedChatImageId = `sha256:${'a'.repeat(64)}`;
 
   it('restarts the exact stopped container selected for the same task identity', async() => {
     // risk: a parked task silently resumes in an empty layer instead of its retained checkout
@@ -274,6 +278,109 @@ describe('agent container generation and recovery', () => {
     const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
 
     await expect(recovery.find(retainedIdentity)).resolves.toMatchObject({ id: currentId, name: 'sulla-agent-job-0-new' });
+  });
+
+  it('reuses a chat container with the expected image digest, matching case-insensitively', async() => {
+    // risk: a healthy chat workspace is unnecessarily discarded during a routine Desktop restart
+    const id = '1'.repeat(64);
+    const name = 'sulla-agent-chat-0-current';
+    const details = inspected(id, name, currentBinds(name), ` SHA256:${'A'.repeat(64)} `);
+    const runtime = { list: () => Promise.resolve([{ ID: id }]), inspect: () => Promise.resolve({ ...details, Config: { ...details.Config, Labels: chatLabels } }) } as any;
+    const recovery = new AgentContainerWorkspaceRecovery(runtime);
+
+    await expect(recovery.find({ ...chatIdentity, expectedImageId: expectedChatImageId }))
+      .resolves.toMatchObject({ id, name });
+  });
+
+  it.each([
+    ['a different digest', `sha256:${'b'.repeat(64)}`],
+    ['a missing digest', undefined],
+  ])('starts fresh with a recovery notice when a chat container has %s', async(_case, image) => {
+    // risk: a resumed chat keeps running an obsolete runtime image and pins its superseded layers
+    const id = '2'.repeat(64);
+    const name = 'sulla-agent-chat-0-old-image';
+    const details = inspected(id, name, currentBinds(name), image);
+    const runtime = {
+      list:    () => Promise.resolve([{ ID: id }]),
+      inspect: () => Promise.resolve({ ...details, Config: { ...details.Config, Labels: chatLabels } }),
+      start:   vi.fn(async() => {}),
+      remove:  vi.fn(async() => {}),
+    } as any;
+    const log = { warn: vi.fn() };
+    const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, log);
+    const messages = [{ role: 'user', content: 'Continue the chat.' }];
+    const notice = 'The old chat container is unavailable. Continue from the current conversation.';
+
+    await expect(recovery.findForResume({ ...chatIdentity, expectedImageId: expectedChatImageId }, messages, notice)).resolves.toBeUndefined();
+
+    expect(log.warn).toHaveBeenCalledOnce();
+    expect(log.warn.mock.calls[0][0]).toContain('base image changed');
+    expect(messages[0].content).toContain(notice);
+    expect(runtime.start).not.toHaveBeenCalled();
+    expect(runtime.remove).not.toHaveBeenCalled();
+  });
+
+  it('reuses the newest chat container matching the expected image over an older drifted container', async() => {
+    // risk: an older unsupported chat layer hides the valid current layer and loses its workspace
+    const oldId = '3'.repeat(64);
+    const currentId = '4'.repeat(64);
+    const oldName = 'sulla-agent-chat-0-old-image';
+    const currentName = 'sulla-agent-chat-0-current-image';
+    const old = { ...inspected(oldId, oldName, currentBinds(oldName), `sha256:${'b'.repeat(64)}`), Created: '2026-12-09T00:00:00Z' };
+    const current = { ...inspected(currentId, currentName, currentBinds(currentName), expectedChatImageId), Created: '2026-12-11T00:00:00Z' };
+    const runtime = {
+      list:    () => Promise.resolve([{ ID: oldId }, { ID: currentId }]),
+      inspect: (listed: string) => Promise.resolve({ ...(listed === oldId ? old : current), Config: { ...(listed === oldId ? old : current).Config, Labels: chatLabels } }),
+    } as any;
+    const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
+
+    await expect(recovery.find({ ...chatIdentity, expectedImageId: expectedChatImageId }))
+      .resolves.toMatchObject({ id: currentId, name: currentName });
+  });
+
+  it('keeps a delegated container with a different image when an expected digest is provided', async() => {
+    // risk: a resumed coding worker loses its container-local checkout during a Desktop upgrade
+    const id = '5'.repeat(64);
+    const name = 'sulla-agent-job-0-older-image';
+    const details = inspected(id, name, currentBinds(name), `sha256:${'b'.repeat(64)}`);
+    const runtime = { list: () => Promise.resolve([{ ID: id }]), inspect: () => Promise.resolve(details) } as any;
+    const recovery = new AgentContainerWorkspaceRecovery(runtime);
+
+    await expect(recovery.find({ ...retainedIdentity, expectedImageId: expectedChatImageId }))
+      .resolves.toMatchObject({ id, name });
+  });
+
+  it.each([
+    ['without an expected digest', chatIdentity],
+    ['with a non-canonical image tag', { ...chatIdentity, expectedImageId: 'sulla-agent:latest' }],
+  ])('keeps a chat container %s for backward compatibility', async(_case, identity) => {
+    // risk: older callers without an immutable digest stop recovering valid retained workspaces
+    const id = '6'.repeat(64);
+    const name = 'sulla-agent-chat-0-legacy-caller';
+    const details = inspected(id, name, currentBinds(name), `sha256:${'b'.repeat(64)}`);
+    const runtime = { list: () => Promise.resolve([{ ID: id }]), inspect: () => Promise.resolve({ ...details, Config: { ...details.Config, Labels: chatLabels } }) } as any;
+    const recovery = new AgentContainerWorkspaceRecovery(runtime);
+
+    await expect(recovery.find(identity)).resolves.toMatchObject({ id, name });
+  });
+
+  it('evicts a running duplicate on an older image even when the identity expects a newer image', async() => {
+    // risk: a stale duplicate continues running beside the owner's resumed container
+    const id = '7'.repeat(64);
+    const name = 'sulla-agent-job-0-running-old-image';
+    const details = inspected(id, name, currentBinds(name), `sha256:${'b'.repeat(64)}`);
+    details.State = { Running: true, Status: 'running', Restarting: false };
+    const runtime = {
+      list:    () => Promise.resolve([{ ID: id }]),
+      inspect: () => Promise.resolve(details),
+      remove:  vi.fn(async() => {}),
+    } as any;
+    const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
+
+    await expect(recovery.evictRunningDuplicates({ ...retainedIdentity, expectedImageId: expectedChatImageId }))
+      .resolves.toEqual([name]);
+
+    expect(runtime.remove).toHaveBeenCalledExactlyOnceWith(id, true);
   });
 
   it('starts fresh after pruning and tells the resumed task to use its GitHub branch', async() => {
