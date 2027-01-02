@@ -314,6 +314,21 @@ func (s *mapStore) replace(next mapSnapshot) {
 	s.mu.Unlock()
 }
 
+func (s *mapStore) update(fn func(*mapSnapshot) bool) (mapSnapshot, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	next := cloneMapSnapshot(s.current)
+	if !fn(&next) {
+		return cloneMapSnapshot(s.current), s.version
+	}
+	s.current = cloneMapSnapshot(next)
+	s.version++
+	close(s.changed)
+	s.changed = make(chan struct{})
+	return cloneMapSnapshot(s.current), s.version
+}
+
 func (s *mapStore) wait(ctx context.Context, sinceVersion uint64) (mapSnapshot, uint64, error) {
 	s.mu.RLock()
 	current, version, changed := cloneMapSnapshot(s.current), s.version, s.changed

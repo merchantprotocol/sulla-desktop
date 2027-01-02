@@ -124,6 +124,9 @@ func (s *controlServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	noiseConn, err := controlhttpserver.AcceptHTTP(handshakeCtx, w, r, s.keys.MachinePrivate, nil)
 	if err != nil {
+		if s.logf != nil {
+			s.logf("sulla-netshim: ts2021 Noise handshake failed: %v", err)
+		}
 		return
 	}
 	defer noiseConn.Close()
@@ -176,16 +179,22 @@ func (s *controlServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if request.Hostinfo != nil && request.Hostinfo.Hostname != "" {
 		deviceName = request.Hostinfo.Hostname
 	}
-	current := s.store.snapshot()
-	current.Self.NodePubKey = request.NodeKey
-	current.Self.MachinePubKey = machine
-	current.Self.DeviceName = deviceName
-	current.Self.DeviceType = s.deviceType
-	if current.ApprovalState == "" {
-		current.ApprovalState = ApprovalWaiting
-	}
-	current.Self.ApprovalState = current.ApprovalState
-	s.store.replace(current)
+	current, _ := s.store.update(func(current *mapSnapshot) bool {
+		changed := current.Self.NodePubKey != request.NodeKey || current.Self.MachinePubKey != machine || current.Self.DeviceName != deviceName || current.Self.DeviceType != s.deviceType
+		current.Self.NodePubKey = request.NodeKey
+		current.Self.MachinePubKey = machine
+		current.Self.DeviceName = deviceName
+		current.Self.DeviceType = s.deviceType
+		if current.ApprovalState == "" {
+			current.ApprovalState = ApprovalWaiting
+			changed = true
+		}
+		if current.Self.ApprovalState != current.ApprovalState {
+			current.Self.ApprovalState = current.ApprovalState
+			changed = true
+		}
+		return changed
+	})
 	response := tailcfg.RegisterResponse{User: tailcfg.User{ID: tailcfg.UserID(1)}, MachineAuthorized: current.ApprovalState == ApprovalApproved}
 	if current.UserLogin != "" {
 		response.Login = tailcfg.Login{LoginName: current.UserLogin}
@@ -208,17 +217,22 @@ func (s *controlServer) handleMap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var endpointGeneration uint64
-	if s.cloud != nil && !request.ReadOnly {
+	if s.cloud != nil && !request.ReadOnly && !request.DiscoKey.IsZero() {
 		endpointGeneration = s.cloud.queueEndpoints(request.Endpoints)
 	}
 	if machine, ok := s.machineFromRequest(r); ok {
-		current := s.store.snapshot()
-		current.Self.NodePubKey = request.NodeKey
-		current.Self.MachinePubKey = machine
-		if !request.DiscoKey.IsZero() {
-			current.Self.DiscoPubKey = request.DiscoKey
-		}
-		s.store.replace(current)
+		s.store.update(func(current *mapSnapshot) bool {
+			changed := current.Self.NodePubKey != request.NodeKey || current.Self.MachinePubKey != machine
+			current.Self.NodePubKey = request.NodeKey
+			current.Self.MachinePubKey = machine
+			if !request.DiscoKey.IsZero() {
+				if current.Self.DiscoPubKey != request.DiscoKey {
+					current.Self.DiscoPubKey = request.DiscoKey
+					changed = true
+				}
+			}
+			return changed
+		})
 		if !request.ReadOnly && !request.DiscoKey.IsZero() {
 			localRequest := localMapRequest{Machine: machine, NodeKey: request.NodeKey, DiscoKey: request.DiscoKey, Endpoints: append([]netip.AddrPort(nil), request.Endpoints...), EndpointGeneration: endpointGeneration}
 			s.registrationMu.Lock()
@@ -464,24 +478,8 @@ func (s *controlServer) registerWithCloud(ctx context.Context, generation uint64
 	if deviceName == "" {
 		deviceName = s.deviceName
 	}
-	if deviceName == "" {
-		deviceName = "Sulla device"
-	}
-	endpoints := make([]netip.AddrPort, 0, min(len(request.Endpoints), 32))
-	seen := make(map[netip.AddrPort]struct{}, min(len(request.Endpoints), 32))
-	for _, endpoint := range request.Endpoints {
-		if !endpoint.IsValid() {
-			continue
-		}
-		if _, exists := seen[endpoint]; exists {
-			continue
-		}
-		seen[endpoint] = struct{}{}
-		endpoints = append(endpoints, endpoint)
-		if len(endpoints) == 32 {
-			break
-		}
-	}
+	deviceName = s.sanitizeDeviceName(deviceName)
+	endpoints := canonicalEndpoints(request.Endpoints)
 	regRequest := deviceRegisterRequest{DeviceName: deviceName, DeviceType: s.deviceType, NodePubKey: request.NodeKey, DiscoPubKey: request.DiscoKey, MachinePubKey: request.Machine, Endpoints: endpoints}
 	registration, err := s.cloud.register(attemptCtx, regRequest)
 	if err != nil {
@@ -641,9 +639,12 @@ func (s *controlServer) handleSetDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snapshot := s.store.snapshot()
-	certDomain := strings.TrimSuffix(snapshot.CertDomain, ".")
-	expectedName := "_acme-challenge." + certDomain
-	if certDomain == "" || request.Type != "TXT" || strings.TrimSuffix(request.Name, ".") != expectedName {
+	certDomain := strings.TrimSuffix(strings.TrimSpace(snapshot.CertDomain), ".")
+	requestName := strings.TrimSuffix(strings.TrimSpace(request.Name), ".")
+	challengePrefix := "_acme-challenge."
+	hasChallengePrefix := len(requestName) >= len(challengePrefix) && strings.EqualFold(requestName[:len(challengePrefix)], challengePrefix)
+	challengeDomain := normalizeDNSChallengeDomain(request.Name)
+	if certDomain == "" || request.Type != "TXT" || !hasChallengePrefix || !strings.EqualFold(challengeDomain, certDomain) {
 		http.Error(w, "DNS challenge is outside this device certificate domain", http.StatusForbidden)
 		return
 	}
@@ -656,6 +657,25 @@ func (s *controlServer) handleSetDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, tailcfg.SetDNSResponse{})
+}
+
+func (s *controlServer) sanitizeDeviceName(deviceName string) string {
+	deviceName = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\x00' {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(deviceName))
+	runes := []rune(deviceName)
+	if len(runes) > 200 {
+		deviceName = string(runes[:200])
+	} else {
+		deviceName = string(runes)
+	}
+	if deviceName == "" {
+		return "Sulla device"
+	}
+	return deviceName
 }
 
 func (s *controlServer) handleHealth(w http.ResponseWriter, r *http.Request) {
