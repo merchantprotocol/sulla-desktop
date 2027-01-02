@@ -9,18 +9,18 @@ vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsM
   get: async(key: string, fallback: unknown) => edge.settings.get(key) ?? fallback,
   set: async(key: string, value: unknown) => { edge.settings.set(key, value); },
 } }));
-vi.mock('@pkg/main/cloud/cloudSettings', () => ({
+vi.mock('../../../../main/cloud/cloudSettings', () => ({
   getCloudPreferences: async() => ({ ...edge.preferences }),
   setCloudPreferences: async(patch: object) => { Object.assign(edge.preferences, patch); },
 }));
-vi.mock('@pkg/main/cloud/vaultSyncV3/containerClient', () => ({ VaultSyncContainer: { status: async() => ({ configured: true }) } }));
-vi.mock('@pkg/main/devicesCloudApi', () => ({ DevicesCloudApi: { getState: () => ({ registered: true }) } }));
-vi.mock('@pkg/main/cloud/device/DeviceSyncGate', () => ({ DeviceSyncGate: class { allowsSync = () => true; } }));
+vi.mock('../../../../main/cloud/vaultSyncV3/containerClient', () => ({ VaultSyncContainer: { status: async() => ({ configured: true }) } }));
+vi.mock('../../../../main/devicesCloudApi', () => ({ DevicesCloudApi: { getState: () => ({ registered: true }) } }));
+vi.mock('../../../../main/cloud/device/DeviceSyncGate', () => ({ DeviceSyncGate: class { allowsSync = () => true; } }));
 vi.mock('@pkg/main/firstRun/pendingCredentials', () => ({ pendingSullaCloudSessionFlusher: { flushPendingSullaCloudSession: async() => undefined } }));
-vi.mock('@pkg/main/cloud/vaultSyncV3', () => ({ VaultSyncV3: {
+vi.mock('../../../../main/cloud/vaultSyncV3', () => ({ VaultSyncV3: {
   syncNow: async() => { edge.pulls++; return edge.deferred ? { skipped: 'locked' } : { lastSyncAt: '2027-01-02T00:00:00Z' }; },
 } }));
-vi.mock('@pkg/main/cloud/cloudLifecycle', () => ({
+vi.mock('../../../../main/cloud/cloudLifecycle', () => ({
   startCloudServices: async(options?: { notifyAdoption?: boolean }) => {
     edge.starts++;
     // Bound the old self-notification behavior so a regression cannot starve CI.
@@ -42,6 +42,8 @@ it.each([false, true])('avoids startup self-notification with deferred=%s', asyn
   edge.pulls = 0; edge.starts = 0; edge.wakeups = []; edge.deferred = deferred;
   await vaultSyncAdoptionService.onExistingCloudVaultAdopted('adopted');
   await Promise.all(edge.wakeups);
+  expect(edge.settings.get('cloudSyncVaultAdoptionAutoEnabled')).toBe(true);
+  expect(edge.preferences).toEqual({ enabled: true, vault: true });
   expect({ starts: edge.starts, pulls: edge.pulls }).toEqual({ starts: 1, pulls: 1 });
   if (deferred) {
     edge.deferred = false;
