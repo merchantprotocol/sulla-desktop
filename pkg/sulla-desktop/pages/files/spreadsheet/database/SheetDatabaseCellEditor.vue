@@ -249,22 +249,23 @@ function onEditorKeydown(event:KeyboardEvent):void {
 function commitDraft():boolean {
   const current = props.value ?? { type:'empty' as const };
   const raw = textDraft.value;
-  if (!raw.trim()) { emit('commit', { type:'empty' }); return true; }
-  if (props.column.type === 'number' || props.column.type === 'currency') {
+  let nextValue:SheetDbCellValue;
+  if (!raw.trim()) nextValue = { type:'empty' };
+  else if (props.column.type === 'number' || props.column.type === 'currency') {
     const number = decimalParser.parse(raw);
     if (number === null) return false;
-    emit('commit', props.column.type === 'currency' ? { type:'currency', value:number } : { type:'number', value:number });
-    return true;
+    nextValue = props.column.type === 'currency' ? { type:'currency', value:number } : { type:'number', value:number };
   }
-  if (props.column.type === 'date') {
+  else if (props.column.type === 'date') {
     const date = new Date(raw);
     if (Number.isNaN(date.getTime())) return false;
-    emit('commit', { type:'date', iso:props.column.options.withTime ? date.toISOString() : raw.slice(0, 10) });
-    return true;
+    nextValue = { type:'date', iso:props.column.options.withTime ? date.toISOString() : raw.slice(0, 10) };
   }
-  const nextValue:SheetDbCellValue = props.column.type === 'url' ? { type:'url', text:raw }
-    : props.column.type === 'contact' ? { type:'contact', text:raw }
-      : { type:'text', text:raw };
+  else {
+    nextValue = props.column.type === 'url' ? { type:'url', text:raw }
+      : props.column.type === 'contact' ? { type:'contact', text:raw }
+        : { type:'text', text:raw };
+  }
   if (JSON.stringify(nextValue) !== JSON.stringify(current)) emit('commit', nextValue);
   else emit('cancel');
   return true;

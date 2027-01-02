@@ -434,14 +434,6 @@ export class SpreadsheetEditorController {
     }
   }
 
-  setDatabaseCellFormula(sheetId:string, row:number, col:number, rawFormula:string):boolean {
-    const formula = rawFormula.trim().replace(/^=/, '').trim();
-    const table = this.database?.schema().tables.find(candidate => candidate.sheetId === sheetId);
-    const column = table?.columns.find(candidate => candidate.lastKnownIndex === col) ?? table?.columns[col];
-    if (!formula || !Number.isInteger(row) || row < 0 || !Number.isInteger(col) || col < 0 || !table || !column || column.readOnly || column.type === 'link' || column.type === 'rollup' || row <= table.headerRow || !this.database?.listRows(sheetId).some(candidate => candidate.rowIndex === row) || !this.isDatabaseModeActive(sheetId)) return false;
-    return this.applyGridEdits([{ op:'set-cell', sheetId, address:{ row, col }, input:`=${formula}` }], true);
-  }
-
   private async replayDatabaseConflict(
     conflict:{ currentVersion:string | null },
     description:string,
@@ -727,13 +719,13 @@ export class SpreadsheetEditorController {
     this.publish({ error:'' });
   }
 
-  private applyGridEdits(edits:readonly SpreadsheetEdit[], allowDatabaseFormula = false):boolean {
+  private applyGridEdits(edits:readonly SpreadsheetEdit[]):boolean {
     if (!this.document || !this.scheduler || this.disposed || this.reloadInProgress) return false;
     if (this.rollbackFailed) {
       this.publish({ error:'The previous edit could not be rolled back safely. Reload this spreadsheet before editing again.' });
       return false;
     }
-    if (edits.some(edit => this.isTypedCellEdit(edit) && this.isDatabaseModeActive(edit.sheetId) && !(allowDatabaseFormula && edit.op === 'set-cell'))) {
+    if (edits.some(edit => this.isTypedCellEdit(edit) && this.isDatabaseModeActive(edit.sheetId))) {
       this.publish({ error:'Typed records must be edited in the database grid so their values and activity are saved together.' });
       return false;
     }

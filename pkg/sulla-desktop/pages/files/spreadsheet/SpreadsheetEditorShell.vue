@@ -1272,11 +1272,8 @@ function closeFind():void {
 }
 
 function commitFormulaBarValue(rawValue:string):void {
-  const selection = state.value.databaseSelection;
-  const row = selection?.rowIndex;
-  const col = selection?.colIndex;
-  if (rawValue.trim().startsWith('=') && selection && row !== undefined && col !== undefined && Number.isInteger(row) && Number.isInteger(col) && !selection.readOnly) {
-    if (!controller.setDatabaseCellFormula(state.value.activeSheetId, row, col, rawValue)) showToast('That formula could not be committed.');
+  if (rawValue.trim().startsWith('=')) {
+    showToast('Turn column types off to enter spreadsheet formulas.');
     return;
   }
   if (!gridPanelRef.value?.commitFormulaBarValue(rawValue)) showToast('That value could not be committed.');
