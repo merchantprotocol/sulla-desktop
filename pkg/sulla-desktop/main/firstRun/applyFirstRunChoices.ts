@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
-import { setCloudPreferences } from '@pkg/main/cloud/cloudSettings';
+import { vaultSyncAdoptionService } from '@pkg/main/cloud/VaultSyncAdoptionService';
 import { getFirstRunState } from '@pkg/main/firstRun/firstRunState';
 
 const APPLIED_KEY = 'firstRunChoicesAppliedV1';
@@ -20,7 +20,7 @@ async function applyOnce(): Promise<boolean> {
   await SullaSettingsModel.set('sullaSubscribeToUpdates', choices.sullaSubscribeToUpdates === true, 'boolean');
   await SullaSettingsModel.set('sullaCloudLinked', choices.accountLinked === true, 'boolean');
   if (choices.cloudPreferences && typeof choices.cloudPreferences === 'object') {
-    await setCloudPreferences(choices.cloudPreferences as Record<string, unknown>);
+    await vaultSyncAdoptionService.applyFirstRunPreferences(choices.cloudPreferences as Record<string, unknown>);
   }
   // Credentials collected by first run may still be waiting in memory for the
   // vault. Choose from those plus durable integration accounts, never from a

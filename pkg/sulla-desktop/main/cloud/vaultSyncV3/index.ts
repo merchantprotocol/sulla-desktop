@@ -32,6 +32,7 @@ import { ContainerSyncError, VaultSyncContainer, type HeldPolicyChange, type Pre
 
 import Logging from '@pkg/utils/logging';
 import { SyncDriverHealth } from '../syncDriverHealth';
+import type { VaultPullObserver } from './DesktopVaultPullRefreshCoordinator';
 
 const console = Logging.background;
 
@@ -66,6 +67,11 @@ class VaultSyncV3Impl {
   private dirtyObservedAt: number | null = null;
   private inFlight: Promise<VaultSyncStatus> | null = null;
   private status: VaultSyncStatus = { kind: 'vault' };
+  private pullObserver: VaultPullObserver | null = null;
+
+  setPullObserver(observer: VaultPullObserver | null): void {
+    this.pullObserver = observer;
+  }
 
   start(): void {
     if (this.reconcileTimer) return;
@@ -169,6 +175,14 @@ class VaultSyncV3Impl {
       this.health.attempted();
       const before = this.health.snapshot();
       const result = await this.run();
+      const pulled = this.lastCounts.pulled;
+      if (pulled > 0) {
+        try {
+          await this.pullObserver?.onRecordsApplied(pulled);
+        } catch (error) {
+          console.warn('[VaultSyncV3] Desktop post-pull refresh failed:', error);
+        }
+      }
       if (!result.lastError && result.lastSyncAt) {
         const local = await VaultSyncContainer.status().catch(() => null);
         if (this.health.succeeded(local?.pendingChanges ?? 0)) console.log('[VaultSyncV3] back online; sync resumed');
@@ -193,7 +207,14 @@ class VaultSyncV3Impl {
    * keeps the local one, which the sync that follows pushes to Cloud.
    */
   async decideHeld(recordId: string, decision: 'approve' | 'reject'): Promise<boolean> {
-    if (decision === 'approve') await VaultSyncContainer.heldApprove(recordId);
+    if (decision === 'approve') {
+      await VaultSyncContainer.heldApprove(recordId);
+      try {
+        await this.pullObserver?.onRecordsApplied(1);
+      } catch (error) {
+        console.warn('[VaultSyncV3] Desktop held-record refresh failed:', error);
+      }
+    }
     else await VaultSyncContainer.heldReject(recordId);
     this.syncNow().catch(() => undefined);
     return true;

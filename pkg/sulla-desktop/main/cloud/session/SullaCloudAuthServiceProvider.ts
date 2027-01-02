@@ -202,6 +202,10 @@ export class SullaCloudAuthServiceProvider {
           lifecycle.serviceStatuses().some(({ name, status }) => name === 'vault' && status === 'ready');
       },
       containerVaultStatus: containerStatus,
+      onExistingCloudVaultAdopted: async(disposition, context) => {
+        const { vaultSyncAdoptionService } = await import('../VaultSyncAdoptionService');
+        await vaultSyncAdoptionService.onExistingCloudVaultAdopted(disposition, context);
+      },
       trace:                (area, message, details) => firstRunTrace(area, message, details),
       logger,
       sleep:                ms => new Promise(resolve => setTimeout(resolve, ms)),
@@ -271,6 +275,10 @@ export class SullaCloudAuthServiceProvider {
       containerStatus,
       enrollment,
       publishUnlocked:       publishVaultUnlocked,
+      onExistingCloudVaultReady: async disposition => {
+        const { vaultSyncAdoptionService } = await import('../VaultSyncAdoptionService');
+        await vaultSyncAdoptionService.onExistingCloudVaultAdopted(disposition, { vaultUnlocked: disposition === 'adopted' });
+      },
       trace:                 (message, detail) => firstRunTrace('vault', message, detail),
       logger,
       createRunner:          dependencies => new FirstRunVaultCreation(dependencies),
