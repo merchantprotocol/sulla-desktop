@@ -298,7 +298,10 @@ function viewLabel(kind:SheetDbViewKind):string {
 onMounted(() => {
   updateCompactState();
   if (bar.value) {
-    barResizeObserver = new ResizeObserver(updateCompactState);
+    barResizeObserver = new ResizeObserver(() => {
+      updateCompactState();
+      if (openMenu.value) void nextTick(positionDropdown);
+    });
     barResizeObserver.observe(bar.value);
   }
   document.addEventListener('pointerdown', onOutsidePointerDown);
