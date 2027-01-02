@@ -285,6 +285,26 @@ describe('Files surface renderer shim: pre-navigation install (round 2)', () => 
     expect(debuggerApi.listeners).toHaveLength(0);
     expect(debuggerApi.sendCommand).toHaveBeenLastCalledWith('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }, undefined);
   });
+  // Story: Jonathon can close crashed Files surfaces without leaking their guard registration
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, no leaked slots; Opus MF-R2
+  // Catches: destroyed WebContents debugger access throwing during cleanup or retaining the registration
+  it('cleans destroyed contents without accessing the dead debugger', async() => {
+    const { debuggerApi, wc } = contents();
+    const shim = new FilesSurfaceRendererShim();
+    await shim.installCdpGuards(wc);
+    wc.isDestroyed = () => true;
+    const remove = vi.spyOn(debuggerApi, 'removeListener').mockImplementation(() => { throw new Error('Object has been destroyed'); });
+    debuggerApi.sendCommand.mockClear();
+    expect(() => shim.removeCdpGuards(wc)).not.toThrow();
+    expect(remove).not.toHaveBeenCalled();
+    expect(debuggerApi.sendCommand).not.toHaveBeenCalled();
+    // Reusing the synthetic wrapper must install anew: cleanup removed its registration.
+    wc.isDestroyed = () => false;
+    remove.mockRestore();
+    await shim.installCdpGuards(wc);
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Page.enable', undefined, undefined);
+  });
+
 });
 
 describe('bounded guards', () => {

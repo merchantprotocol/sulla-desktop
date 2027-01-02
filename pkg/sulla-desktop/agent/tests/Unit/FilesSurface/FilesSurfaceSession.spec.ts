@@ -497,10 +497,12 @@ describe('FilesSurfaceSession dispose', () => {
   // Asked: 2026-12-31 · Source: Product Owner brief "QA path · agents can drive a real Files editor"
   // Catches: a crashed/destroyed renderer staying listed as a live surface
   it('calls onTerminated when the renderer is destroyed and refuses further input', async() => {
-    const { session, contents, terminated } = await ready();
+    const { session, contents, terminated, shim } = await ready();
     contents.destroyed = true;
     contents.emit('destroyed');
     expect(terminated).toHaveBeenCalledTimes(1);
+    expect(shim.removeCdpGuards).toHaveBeenCalledWith(contents);
+    expect(contents.emulated.at(-1)).toBe('cleared');
     await expect(session.press('a')).rejects.toThrow('Files surface is closed');
   });
 
@@ -717,4 +719,21 @@ describe('capture recovery', () => {
     await session.screenshot();
     expect(screenshots.placements.map(p => p.resized)).toEqual([true,true]);
   });
+});
+
+// Story: Jonathon can apply numbered and bulleted list shortcuts in the real Files editor
+// Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, keyboard reliability; Opus MF-R1
+// Catches: shifted shortcut digits remapped to symbols and rejected before reaching the editor
+it.each([
+  ['7', { meta: true, shift: true }, 12, 55],
+  ['8', { meta: true, shift: true }, 12, 56],
+  ['7', { ctrl: true, shift: true }, 10, 55],
+  ['8', { ctrl: true, shift: true }, 10, 56],
+])('dispatches modified Shift+%s without symbol remapping', async(key, modifiers, mask, virtualKey) => {
+  const { session, contents } = await ready();
+  await session.press(key, modifiers);
+  expect(contents.keyEvents()).toEqual([
+    expect.objectContaining({ type: 'keyDown', key, code: `Digit${key}`, windowsVirtualKeyCode: virtualKey, modifiers: mask }),
+    expect.objectContaining({ type: 'keyUp', key, code: `Digit${key}`, windowsVirtualKeyCode: virtualKey, modifiers: mask }),
+  ]);
 });
