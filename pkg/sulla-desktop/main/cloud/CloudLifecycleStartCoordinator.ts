@@ -9,23 +9,41 @@ export class CloudLifecycleStartCoordinator {
   private generation = 0;
   private rerunRequested = false;
   private inFlight: Promise<void> | null = null;
+  private inFlightGeneration: number | null = null;
 
   start(operation: (alreadyStarted: boolean) => Promise<void>): Promise<void> {
-    if (this.inFlight) {
+    const generation = this.generation;
+    if (this.inFlight && this.inFlightGeneration === generation) {
       this.rerunRequested = true;
       return this.inFlight;
     }
-    const generation = this.generation;
-    const wrapped = Promise.resolve().then(async() => {
-      let alreadyStarted = this.started;
-      do {
-        this.rerunRequested = false;
-        await operation(alreadyStarted);
-        if (generation === this.generation) this.started = true;
-        alreadyStarted = this.started;
-      } while (this.rerunRequested && generation === this.generation);
-    }).finally(() => { this.inFlight = null });
+    const previous = this.inFlight;
+    let wrapped!: Promise<void>;
+    wrapped = (async() => {
+      try {
+        // A reset supersedes the old run, but keep its side effects serialized
+        // before starting the next signed-in generation.
+        if (previous) await previous.catch(() => undefined);
+        let alreadyStarted = generation === this.generation && this.started;
+        let rerunRequestedBeforeFirstOperation = this.rerunRequested;
+        do {
+          this.rerunRequested = false;
+          await operation(alreadyStarted);
+          if (generation === this.generation) this.started = true;
+          alreadyStarted = generation === this.generation && this.started;
+          const rerunRequested = rerunRequestedBeforeFirstOperation || this.rerunRequested;
+          rerunRequestedBeforeFirstOperation = false;
+          if (!rerunRequested || generation !== this.generation) break;
+        } while (true);
+      } finally {
+        if (this.inFlight === wrapped) {
+          this.inFlight = null;
+          this.inFlightGeneration = null;
+        }
+      }
+    })();
     this.inFlight = wrapped;
+    this.inFlightGeneration = generation;
     return wrapped;
   }
 

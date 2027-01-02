@@ -36,7 +36,10 @@ export class VaultSyncAdoptionService {
   private pendingTrustedCheck = false;
   private pendingAdoptionPull = false;
   private adoptionFlow: Promise<void> | null = null;
+  private adoptionFlowRerunRequested = false;
   private sessionReadyFlow: Promise<void> | null = null;
+  private sessionReadyRerunRequested = false;
+  private stateGeneration = 0;
 
   constructor(private readonly ports: VaultSyncAdoptionPorts) {}
 
@@ -68,35 +71,38 @@ export class VaultSyncAdoptionService {
   }
 
   async onExistingCloudVaultAdopted(disposition: 'adopted' | 'trusted', context?: { vaultUnlocked?: boolean }): Promise<void> {
+    const generation = this.stateGeneration;
     if (disposition === 'trusted') {
       if (context?.vaultUnlocked !== true) {
         if (!this.pendingTrustedCheck) this.ports.logger.log('[VaultSyncAdoption] Trusted device adoption deferred until the local vault unlocks');
-        this.pendingTrustedCheck = true;
+        this.setPendingTrustedCheck(true, generation);
         return;
       }
-      if (!await this.isConfiguredAndTrusted()) return;
+      if (await this.trustedDisposition(generation) !== 'ready' || !this.isCurrentGeneration(generation)) return;
     }
 
     let mayAdopt: boolean;
     try {
       mayAdopt = await this.runSerialized(async() => {
+        if (!this.isCurrentGeneration(generation)) return false;
         const [vaultOptedOut, enabledOptedOut] = await Promise.all([
           this.readBoolean('cloudSyncVaultUserOptedOut'),
           this.readBoolean('cloudSyncEnabledUserOptedOut'),
         ]);
+        if (!this.isCurrentGeneration(generation)) return false;
         if (vaultOptedOut || enabledOptedOut) {
-          this.pendingTrustedCheck = false;
+          this.setPendingTrustedCheck(false, generation);
           this.ports.logger.log('[VaultSyncAdoption] Existing Cloud vault adoption skipped because the owner opted out');
           return false;
         }
         return true;
       });
     } catch (error) {
-      this.pendingTrustedCheck = true;
+      this.setPendingTrustedCheck(true, generation);
       this.ports.logger.warn('[VaultSyncAdoption] Preference transition failed; adoption will retry when the vault is ready:', error instanceof Error ? error.name : 'unknown error');
       return;
     }
-    if (!mayAdopt) return;
+    if (!mayAdopt || !this.isCurrentGeneration(generation)) return;
 
     // Preference listeners can start VaultSyncV3 synchronously. Adopt the session before enabling those listeners.
     try {
@@ -104,79 +110,147 @@ export class VaultSyncAdoptionService {
     } catch (error) {
       this.ports.logger.warn('[VaultSyncAdoption] Pending Sulla Cloud session could not be flushed before enabling sync:', error);
     }
+    if (!this.isCurrentGeneration(generation)) return;
 
     let shouldAdopt: boolean;
     try {
       shouldAdopt = await this.runSerialized(async() => {
+        if (!this.isCurrentGeneration(generation)) return false;
         const [vaultOptedOut, enabledOptedOut] = await Promise.all([
           this.readBoolean('cloudSyncVaultUserOptedOut'),
           this.readBoolean('cloudSyncEnabledUserOptedOut'),
         ]);
+        if (!this.isCurrentGeneration(generation)) return false;
         if (vaultOptedOut || enabledOptedOut) {
-          this.pendingTrustedCheck = false;
+          this.setPendingTrustedCheck(false, generation);
           this.ports.logger.log('[VaultSyncAdoption] Existing Cloud vault adoption cancelled because the owner opted out during session adoption');
           return false;
         }
         await this.ports.setSetting('cloudSyncVaultAdoptionAutoEnabled', true, 'boolean');
+        if (!this.isCurrentGeneration(generation)) return false;
         await this.ports.setCloudPreferences({ enabled: true, vault: true });
         return true;
       });
     } catch (error) {
-      this.pendingTrustedCheck = true;
+      this.setPendingTrustedCheck(true, generation);
       this.ports.logger.warn('[VaultSyncAdoption] Preference transition failed; adoption will retry when the vault is ready:', error instanceof Error ? error.name : 'unknown error');
       return;
     }
-    if (!shouldAdopt) return;
-    this.pendingTrustedCheck = false;
+    if (!shouldAdopt || !this.isCurrentGeneration(generation)) return;
+    this.setPendingTrustedCheck(false, generation);
     await this.runAdoptionFlow(false);
   }
 
   onVaultUnlockedOrSessionReady(): Promise<void> {
-    if (this.sessionReadyFlow) return this.sessionReadyFlow;
-    const work = this.drainDeferredAdoption();
-    this.sessionReadyFlow = work.finally(() => { this.sessionReadyFlow = null });
-    return this.sessionReadyFlow;
+    if (this.sessionReadyFlow) {
+      this.sessionReadyRerunRequested = true;
+      return this.sessionReadyFlow;
+    }
+    const generation = this.stateGeneration;
+    let flow!: Promise<void>;
+    flow = (async() => {
+      try {
+        do {
+          this.sessionReadyRerunRequested = false;
+          try {
+            await this.drainDeferredAdoption(generation);
+          } catch (error) {
+            if (!this.sessionReadyRerunRequested || !this.isCurrentGeneration(generation)) throw error;
+            this.ports.logger.warn('[VaultSyncAdoption] Readiness follow-up failed; retrying after another readiness signal:', error);
+          }
+        } while (this.sessionReadyRerunRequested && this.isCurrentGeneration(generation));
+      } finally {
+        if (this.sessionReadyFlow === flow) this.sessionReadyFlow = null;
+      }
+    })();
+    this.sessionReadyFlow = flow;
+    return flow;
   }
 
-  private async drainDeferredAdoption(): Promise<void> {
-    const hadPendingPull = this.pendingAdoptionPull;
-    if (this.pendingTrustedCheck && await this.isConfiguredAndTrusted()) {
-      this.pendingTrustedCheck = false;
-      await this.onExistingCloudVaultAdopted('trusted', { vaultUnlocked: true });
+  private async drainDeferredAdoption(generation: number): Promise<void> {
+    if (this.pendingTrustedCheck) {
+      const disposition = await this.trustedDisposition(generation);
+      if (!this.isCurrentGeneration(generation)) return;
+      if (disposition === 'ready') await this.onExistingCloudVaultAdopted('trusted', { vaultUnlocked: true });
     }
+    if (!this.isCurrentGeneration(generation)) return;
+    const adoptionFlow = this.adoptionFlow;
+    if (adoptionFlow) {
+      this.adoptionFlowRerunRequested = true;
+      await adoptionFlow;
+      if (!this.isCurrentGeneration(generation)) return;
+    }
+    const hadPendingPull = this.pendingAdoptionPull;
     if (!hadPendingPull || !this.pendingAdoptionPull) return;
     const shouldRetry = await this.runSerialized(async() => {
+      if (!this.isCurrentGeneration(generation)) return false;
       const [vaultOptedOut, enabledOptedOut] = await Promise.all([
         this.readBoolean('cloudSyncVaultUserOptedOut'),
         this.readBoolean('cloudSyncEnabledUserOptedOut'),
       ]);
+      if (!this.isCurrentGeneration(generation)) return false;
       return !vaultOptedOut && !enabledOptedOut;
     });
+    if (!this.isCurrentGeneration(generation)) return;
     if (!shouldRetry) {
-      this.pendingAdoptionPull = false;
+      this.setPendingAdoptionPull(false, generation);
       return;
     }
     await this.retryPendingAdoptionPull();
   }
 
-  private async isConfiguredAndTrusted(): Promise<boolean> {
+  private async trustedDisposition(generation: number): Promise<'ready' | 'not_configured' | 'deferred'> {
     try {
       const status = await this.ports.containerStatus();
-      return status.configured && await this.ports.syncAllowed();
+      if (!this.isCurrentGeneration(generation)) return 'deferred';
+      if (!status.configured) {
+        this.setPendingTrustedCheck(false, generation);
+        return 'not_configured';
+      }
+      if (!await this.ports.syncAllowed()) {
+        this.setPendingTrustedCheck(true, generation);
+        return 'deferred';
+      }
+      this.setPendingTrustedCheck(false, generation);
+      return 'ready';
     } catch (error) {
+      this.setPendingTrustedCheck(true, generation);
       this.ports.logger.warn('[VaultSyncAdoption] Could not verify configured vault adoption:', error);
-      return false;
+      return 'deferred';
     }
   }
 
   private runAdoptionFlow(flushSession = true): Promise<void> {
-    if (this.adoptionFlow) return this.adoptionFlow;
-    const flow = this.flushStartAndPull(flushSession);
-    this.adoptionFlow = flow.finally(() => { this.adoptionFlow = null });
-    return this.adoptionFlow;
+    const generation = this.stateGeneration;
+    return this.trackAdoptionFlow(() => this.flushStartAndPull(flushSession, generation), generation);
   }
 
-  private async flushStartAndPull(flushSession = true): Promise<void> {
+  private trackAdoptionFlow(operation: () => Promise<void>, generation: number): Promise<void> {
+    if (this.adoptionFlow) {
+      this.adoptionFlowRerunRequested = true;
+      return this.adoptionFlow;
+    }
+    let flow!: Promise<void>;
+    flow = (async() => {
+      try {
+        do {
+          this.adoptionFlowRerunRequested = false;
+          try {
+            await operation();
+          } catch (error) {
+            if (!this.adoptionFlowRerunRequested || !this.isCurrentGeneration(generation)) throw error;
+            this.ports.logger.warn('[VaultSyncAdoption] Adoption flow failed; retrying after another readiness signal:', error);
+          }
+        } while (this.adoptionFlowRerunRequested && this.isCurrentGeneration(generation));
+      } finally {
+        if (this.adoptionFlow === flow) this.adoptionFlow = null;
+      }
+    })();
+    this.adoptionFlow = flow;
+    return flow;
+  }
+
+  private async flushStartAndPull(flushSession = true, generation = this.stateGeneration): Promise<void> {
     if (flushSession) {
       try {
         await this.ports.flushPendingSullaCloudSession();
@@ -184,62 +258,96 @@ export class VaultSyncAdoptionService {
         this.ports.logger.warn('[VaultSyncAdoption] Pending Sulla Cloud session could not be flushed before the first pull:', error);
       }
     }
+    if (!this.isCurrentGeneration(generation)) return;
     try {
       await this.ports.startCloudServices();
     } catch (error) {
       this.ports.logger.warn('[VaultSyncAdoption] Cloud services did not fully start before the first pull:', error);
     }
-    await this.pullAndTrackCompletion();
+    if (!this.isCurrentGeneration(generation)) return;
+    await this.pullAndTrackCompletion(generation);
   }
 
   private retryPendingAdoptionPull(): Promise<void> {
-    if (this.adoptionFlow) return this.adoptionFlow;
-    const flow = (async() => {
+    const generation = this.stateGeneration;
+    return this.trackAdoptionFlow(async() => {
       try {
         await this.ports.flushPendingSullaCloudSession();
       } catch (error) {
         this.ports.logger.warn('[VaultSyncAdoption] Pending Sulla Cloud session retry failed before the pull:', error instanceof Error ? error.name : 'unknown error');
       }
-      await this.pullAndTrackCompletion();
-    })();
-    this.adoptionFlow = flow.finally(() => { this.adoptionFlow = null });
-    return this.adoptionFlow;
+      if (!this.isCurrentGeneration(generation)) return;
+      try {
+        await this.ports.startCloudServices();
+      } catch (error) {
+        this.ports.logger.warn('[VaultSyncAdoption] Cloud services did not fully start before the retry pull:', error);
+      }
+      if (!this.isCurrentGeneration(generation)) return;
+      await this.pullAndTrackCompletion(generation);
+    }, generation);
   }
 
-  private async pullAndTrackCompletion(): Promise<void> {
+  private async pullAndTrackCompletion(generation: number): Promise<void> {
     let shouldPull: boolean;
     try {
       shouldPull = await this.runSerialized(async() => {
+        if (!this.isCurrentGeneration(generation)) return false;
         const [vaultOptedOut, enabledOptedOut] = await Promise.all([
           this.readBoolean('cloudSyncVaultUserOptedOut'),
           this.readBoolean('cloudSyncEnabledUserOptedOut'),
         ]);
+        if (!this.isCurrentGeneration(generation)) return false;
         return !vaultOptedOut && !enabledOptedOut;
       });
     } catch (error) {
-      this.pendingAdoptionPull = true;
+      this.setPendingAdoptionPull(true, generation);
       this.ports.logger.warn('[VaultSyncAdoption] Could not confirm Cloud sync preferences before pull:', error instanceof Error ? error.name : 'unknown error');
       return;
     }
+    if (!this.isCurrentGeneration(generation)) return;
     if (!shouldPull) {
-      this.pendingAdoptionPull = false;
+      this.setPendingAdoptionPull(false, generation);
       return;
     }
     try {
       if (!await this.ports.syncAllowed()) {
-        this.pendingAdoptionPull = true;
+        this.setPendingAdoptionPull(true, generation);
         return;
       }
+      if (!this.isCurrentGeneration(generation)) return;
       const result = await this.ports.syncNow();
-      this.pendingAdoptionPull = !result || !result.lastSyncAt || Boolean(result.lastError) || Boolean(result.skipped);
+      this.setPendingAdoptionPull(!result || !result.lastSyncAt || Boolean(result.lastError) || Boolean(result.skipped), generation);
     } catch (error) {
-      this.pendingAdoptionPull = true;
+      this.setPendingAdoptionPull(true, generation);
       this.ports.logger.warn('[VaultSyncAdoption] Immediate Cloud vault pull failed; it will retry when ready:', error instanceof Error ? error.name : 'unknown error');
     }
   }
 
+  reset(): void {
+    this.stateGeneration++;
+    this.pendingTrustedCheck = false;
+    this.pendingAdoptionPull = false;
+    this.adoptionFlowRerunRequested = false;
+    this.sessionReadyRerunRequested = false;
+    this.adoptionFlow = null;
+    this.sessionReadyFlow = null;
+  }
+
+  private isCurrentGeneration(generation: number): boolean {
+    return generation === this.stateGeneration;
+  }
+
+  private setPendingTrustedCheck(pending: boolean, generation: number): void {
+    if (this.isCurrentGeneration(generation)) this.pendingTrustedCheck = pending;
+  }
+
+  private setPendingAdoptionPull(pending: boolean, generation: number): void {
+    if (this.isCurrentGeneration(generation)) this.pendingAdoptionPull = pending;
+  }
+
   private async readBoolean(key: string): Promise<boolean> {
-    return (await this.ports.getSetting(key, false)) === true;
+    const value = await this.ports.getSetting(key, false);
+    return value === true || (typeof value === 'string' && value.trim().toLowerCase() === 'true');
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {

@@ -32,6 +32,7 @@ export class DesktopVaultPullRefreshCoordinator implements VaultPullObserver {
   private rerunNeeded = false;
   private pendingModelRefresh = false;
   private pendingRefreshInFlight: Promise<void> | null = null;
+  private pendingRefreshRerunRequested = false;
   private lifecycleSubscriptionsInstalled = false;
 
   static createDefault(
@@ -60,13 +61,18 @@ export class DesktopVaultPullRefreshCoordinator implements VaultPullObserver {
       this.rerunNeeded = true;
       return this.inFlight;
     }
-    const wrapped = Promise.resolve().then(async() => {
-      await this.runRefreshes();
-      while (this.rerunNeeded) {
-        this.rerunNeeded = false;
-        await this.refreshAfterPull();
+    let wrapped!: Promise<void>;
+    wrapped = (async() => {
+      try {
+        const pendingRefresh = this.pendingRefreshInFlight;
+        if (pendingRefresh) await pendingRefresh.catch(error => {
+          this.ports.logger.warn('[VaultSyncV3] Pending model refresh failed before pull refresh:', error);
+        });
+        await this.runRefreshes();
+      } finally {
+        if (this.inFlight === wrapped) this.inFlight = null;
       }
-    }).finally(() => { this.inFlight = null });
+    })();
     this.inFlight = wrapped;
     return wrapped;
   }
@@ -120,6 +126,7 @@ export class DesktopVaultPullRefreshCoordinator implements VaultPullObserver {
     }
     this.pendingModelRefresh = !complete;
     this.invalidateAiStatus();
+    if (!complete) await this.ensureLifecycleSubscriptions();
   }
 
   private async ensureLifecycleSubscriptions(): Promise<void> {
@@ -139,20 +146,40 @@ export class DesktopVaultPullRefreshCoordinator implements VaultPullObserver {
   }
 
   private drainPendingModelRefresh(): Promise<void> {
-    if (!this.pendingModelRefresh || this.pendingRefreshInFlight) return this.pendingRefreshInFlight ?? Promise.resolve();
-    const work = (async() => {
-      let modelProvider: DesktopVaultPullRefreshModelProvider;
+    if (!this.pendingModelRefresh) return this.pendingRefreshInFlight ?? Promise.resolve();
+    if (this.pendingRefreshInFlight) {
+      this.pendingRefreshRerunRequested = true;
+      return this.pendingRefreshInFlight;
+    }
+    let work!: Promise<void>;
+    work = (async() => {
       try {
-        modelProvider = await this.ports.getModelProviderService();
-      } catch (error) {
-        this.ports.logger.warn('[VaultSyncV3] Model provider is still unavailable after lifecycle readiness:', error);
-        return;
+        do {
+          this.pendingRefreshRerunRequested = false;
+          const activeRefresh = this.inFlight;
+          if (activeRefresh) await activeRefresh.catch(error => {
+            this.ports.logger.warn('[VaultSyncV3] Pull refresh failed before pending model refresh:', error);
+          });
+          if (this.pendingModelRefresh) await this.runPendingModelRefresh();
+        } while (this.pendingRefreshRerunRequested && this.pendingModelRefresh);
+      } finally {
+        if (this.pendingRefreshInFlight === work) this.pendingRefreshInFlight = null;
       }
-      if (!modelProvider.isInitialized()) return;
-      await this.refreshInitializedModelProvider(modelProvider);
     })();
-    this.pendingRefreshInFlight = work.finally(() => { this.pendingRefreshInFlight = null });
-    return this.pendingRefreshInFlight;
+    this.pendingRefreshInFlight = work;
+    return work;
+  }
+
+  private async runPendingModelRefresh(): Promise<void> {
+    let modelProvider: DesktopVaultPullRefreshModelProvider;
+    try {
+      modelProvider = await this.ports.getModelProviderService();
+    } catch (error) {
+      this.ports.logger.warn('[VaultSyncV3] Model provider is still unavailable after lifecycle readiness:', error);
+      return;
+    }
+    if (!modelProvider.isInitialized()) return;
+    await this.refreshInitializedModelProvider(modelProvider);
   }
 
   private invalidateAiStatus(): void {

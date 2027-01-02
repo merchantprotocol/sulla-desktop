@@ -335,6 +335,12 @@ export class IntegrationService {
     } catch (err) {
       console.warn('[IntegrationService] Could not clear Grok model catalog cache:', err);
     }
+    try {
+      const { modelDiscoveryService } = await import('../languagemodels/ModelDiscoveryService');
+      modelDiscoveryService.clearCache();
+    } catch (err) {
+      console.warn('[IntegrationService] Could not clear model discovery cache:', err);
+    }
   }
 
   /** Get the active/default account_id for an integration */
