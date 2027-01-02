@@ -360,15 +360,12 @@ function installPrefsListener() {
 }
 
 /** Called after a successful sign-in and after restoring a saved session. */
-export async function startCloudServices(): Promise<void> {
+export async function startCloudServices(options?: { notifyAdoption?: boolean }): Promise<void> {
   await cloudLifecycleStartCoordinator.start(async alreadyStarted => {
     if (alreadyStarted && signedIn) {
       const freshPreferences = await getCloudPreferences();
       await applySyncPreferences(freshPreferences).catch(err => console.warn('[CloudLifecycle] sync preference refresh failed:', err));
       broadcast();
-      void vaultSyncAdoptionService.onVaultUnlockedOrSessionReady().catch(error => {
-        console.warn('[CloudLifecycle] Deferred vault adoption retry failed:', error);
-      });
       return;
     }
     signedIn = true;
@@ -387,11 +384,13 @@ export async function startCloudServices(): Promise<void> {
     if (deviceId && syncGate.allowsSync(DevicesCloudApi.getState())) getChannel().start();
     await applySyncPreferences(freshPreferences).catch(err => console.warn('[CloudLifecycle] sync services start failed:', err));
     broadcast();
+    void startConversationServersA2a().catch(err => console.warn('[CloudLifecycle] Cross-Desktop A2A startup failed:', err instanceof Error ? err.message : 'unknown error'));
+  });
+  if (options?.notifyAdoption !== false && signedIn) {
     void vaultSyncAdoptionService.onVaultUnlockedOrSessionReady().catch(error => {
       console.warn('[CloudLifecycle] Deferred vault adoption retry failed:', error);
     });
-    void startConversationServersA2a().catch(err => console.warn('[CloudLifecycle] Cross-Desktop A2A startup failed:', err instanceof Error ? err.message : 'unknown error'));
-  });
+  }
 }
 
 export async function stopCloudServices(): Promise<void> {

@@ -18,6 +18,7 @@ export class CloudLifecycleStartCoordinator {
       return this.inFlight;
     }
     const previous = this.inFlight;
+    let settled = false;
     let wrapped!: Promise<void>;
     wrapped = (async() => {
       try {
@@ -37,14 +38,17 @@ export class CloudLifecycleStartCoordinator {
           if (!rerunRequested || generation !== this.generation) break;
         } while (true);
       } finally {
+        settled = true;
         if (this.inFlight === wrapped) {
           this.inFlight = null;
           this.inFlightGeneration = null;
         }
       }
     })();
-    this.inFlight = wrapped;
-    this.inFlightGeneration = generation;
+    if (!settled) {
+      this.inFlight = wrapped;
+      this.inFlightGeneration = generation;
+    }
     return wrapped;
   }
 

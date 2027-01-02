@@ -147,6 +147,7 @@ export class VaultSyncAdoptionService {
       return this.sessionReadyFlow;
     }
     const generation = this.stateGeneration;
+    let settled = false;
     let flow!: Promise<void>;
     flow = (async() => {
       try {
@@ -160,10 +161,11 @@ export class VaultSyncAdoptionService {
           }
         } while (this.sessionReadyRerunRequested && this.isCurrentGeneration(generation));
       } finally {
+        settled = true;
         if (this.sessionReadyFlow === flow) this.sessionReadyFlow = null;
       }
     })();
-    this.sessionReadyFlow = flow;
+    if (!settled) this.sessionReadyFlow = flow;
     return flow;
   }
 
@@ -176,12 +178,10 @@ export class VaultSyncAdoptionService {
     if (!this.isCurrentGeneration(generation)) return;
     const adoptionFlow = this.adoptionFlow;
     if (adoptionFlow) {
-      this.adoptionFlowRerunRequested = true;
       await adoptionFlow;
       if (!this.isCurrentGeneration(generation)) return;
     }
-    const hadPendingPull = this.pendingAdoptionPull;
-    if (!hadPendingPull || !this.pendingAdoptionPull) return;
+    if (!this.pendingAdoptionPull) return;
     const shouldRetry = await this.runSerialized(async() => {
       if (!this.isCurrentGeneration(generation)) return false;
       const [vaultOptedOut, enabledOptedOut] = await Promise.all([
@@ -230,6 +230,7 @@ export class VaultSyncAdoptionService {
       this.adoptionFlowRerunRequested = true;
       return this.adoptionFlow;
     }
+    let settled = false;
     let flow!: Promise<void>;
     flow = (async() => {
       try {
@@ -243,10 +244,11 @@ export class VaultSyncAdoptionService {
           }
         } while (this.adoptionFlowRerunRequested && this.isCurrentGeneration(generation));
       } finally {
+        settled = true;
         if (this.adoptionFlow === flow) this.adoptionFlow = null;
       }
     })();
-    this.adoptionFlow = flow;
+    if (!settled) this.adoptionFlow = flow;
     return flow;
   }
 
@@ -403,7 +405,7 @@ class LazyVaultSyncAdoptionPorts implements VaultSyncAdoptionPorts {
 
   async startCloudServices(): Promise<void> {
     const { startCloudServices } = await import('./cloudLifecycle');
-    await startCloudServices();
+    await startCloudServices({ notifyAdoption: false });
   }
 
   async syncNow(): Promise<VaultSyncAdoptionStatus | undefined> {
