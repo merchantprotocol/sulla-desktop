@@ -248,7 +248,7 @@
             <button type="button" aria-label="Cancel" @click="cancelRenameSheet">×</button>
           </div>
           <form @submit.prevent="confirmRenameSheet(sheetNameDraft)">
-            <label class="spreadsheet-name-field"><span>Name</span><input v-model="sheetNameDraft" maxlength="120" autocomplete="off" /></label>
+            <label class="spreadsheet-name-field"><span>Name</span><input ref="sheetNameInput" v-model="sheetNameDraft" maxlength="120" autocomplete="off" /></label>
             <footer><button type="button" @click="cancelRenameSheet">Cancel</button><button type="submit" class="spreadsheet-name-primary" :disabled="!sheetNameDraft.trim()">Save</button></footer>
           </form>
         </section>
@@ -260,7 +260,7 @@
             <button type="button" aria-label="Cancel" @click="cancelRenameFile">×</button>
           </div>
           <form @submit.prevent="confirmRenameFile">
-            <label class="spreadsheet-name-field"><span>Name</span><input v-model="renameFileDraft" maxlength="180" autocomplete="off" /></label>
+            <label class="spreadsheet-name-field"><span>Name</span><input ref="renameFileInput" v-model="renameFileDraft" maxlength="180" autocomplete="off" /></label>
             <p v-if="renameFileError" class="spreadsheet-name-error" role="alert">{{ renameFileError }}</p>
             <footer><button type="button" :disabled="renameFileSaving" @click="cancelRenameFile">Cancel</button><button type="submit" class="spreadsheet-name-primary" :disabled="renameFileSaving || !renameFileDraft.trim()">{{ renameFileSaving ? 'Saving…' : 'Rename' }}</button></footer>
           </form>
@@ -381,7 +381,9 @@ const renameFileDialogOpen = ref(false);
 const renameFileDraft = ref('');
 const renameFileError = ref('');
 const renameFileSaving = ref(false);
+const renameFileInput = ref<HTMLInputElement | null>(null);
 const sheetNameDraft = ref('');
+const sheetNameInput = ref<HTMLInputElement | null>(null);
 let historyLookup = 0;
 const chartTypes = [
   { value:'bar', label:'Bar' },
@@ -514,7 +516,7 @@ const documentMenuState = computed<SpreadsheetDocumentMenuState>(() => {
   const selectedView = databaseTableActive.value ? activeDatabaseView.value : undefined;
   const selection = state.value.databaseSelection;
   const sheetViews = database?.schema().views.filter(view => view.sheetId === state.value.activeSheetId) ?? [];
-  const statusColumns = viewColumnPolicy.visible(activeDatabaseTable.value?.columns ?? []).filter(column => column.type === 'status');
+  const groupColumns = viewColumnPolicy.visible(activeDatabaseTable.value?.columns ?? []).filter(column => column.type === 'status' || column.type === 'person');
   return {
     fileName:breadcrumbFileName.value,
     saveStatus:state.value.save.status === 'saving' ? 'saving' : state.value.save.status === 'saved' ? 'saved' : state.value.save.status === 'error' ? 'error' : 'conflict',
@@ -539,7 +541,7 @@ const documentMenuState = computed<SpreadsheetDocumentMenuState>(() => {
     activeDock:activeDock.value,
     freezeHeader:freezeHeader.value,
     sortDirection:selectedView?.sort?.[0]?.direction ?? null,
-    boardGroupOptions:statusColumns.map(column => ({ columnId:column.id, columnName:column.name })),
+    boardGroupOptions:groupColumns.map(column => ({ columnId:column.id, columnName:column.name })),
     activeBoardGroupColumnId:selectedView?.groupByColumnId ?? '',
     selectedCellStyle:selectedCellStyle.value,
   };
@@ -678,6 +680,10 @@ function openRenameFile():void {
   renameFileDraft.value = currentName.replace(/\.(?:xlsx|xlsm|csv)$/i, '');
   renameFileError.value = '';
   renameFileDialogOpen.value = true;
+  void nextTick(() => {
+    renameFileInput.value?.focus({ preventScroll:true });
+    renameFileInput.value?.select();
+  });
 }
 
 function cancelRenameFile():void {
@@ -689,8 +695,8 @@ function cancelRenameFile():void {
 async function confirmRenameFile():Promise<void> {
   if (renameFileSaving.value) return;
   const name = renameFileDraft.value.trim();
-  if (!name || name.includes('/') || name === '.' || name === '..') {
-    renameFileError.value = 'Enter a non-empty name without slashes; “.” and “..” are not valid names.';
+  if (!name || name.includes('/') || name.includes('\\') || name === '.' || name === '..') {
+    renameFileError.value = 'Enter a non-empty name without path separators; “.” and “..” are not valid names.';
     return;
   }
   const collectionId = props.documentFile.collectionId;
@@ -701,7 +707,12 @@ async function confirmRenameFile():Promise<void> {
   const currentPath = props.documentFile.path;
   const currentName = currentPath.split('/').at(-1) ?? currentPath;
   const extension = currentName.match(/\.(?:xlsx|xlsm|csv)$/i)?.[0] ?? '';
-  const nextName = `${name}${extension}`;
+  const baseName = name.replace(/\.(?:xlsx|xlsm|csv)$/i, '');
+  if (!baseName || baseName === '.' || baseName === '..') {
+    renameFileError.value = 'Enter a name before the spreadsheet extension.';
+    return;
+  }
+  const nextName = `${baseName}${extension}`;
   const nextPath = `${currentPath.slice(0, currentPath.lastIndexOf('/') + 1)}${nextName}`;
   if (nextPath === currentPath) {
     renameFileDialogOpen.value = false;
@@ -713,8 +724,7 @@ async function confirmRenameFile():Promise<void> {
   try {
     if (!await controller.saveNow()) throw new Error('Save the current workbook changes before renaming this file.');
     await filesDataSource.operate('move', collectionId, [{ fileId:props.documentFile.fileId, targetPath:nextPath }]);
-    props.documentFile.path = nextPath;
-    state.value.fileName = nextName;
+    controller.setFileLocation(nextPath, nextName);
     renameFileDialogOpen.value = false;
   }
   catch (error) {
@@ -792,7 +802,8 @@ function backToFiles():void {
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', onKeydown);
+  window.addEventListener('keydown', onKeydownCapture, true);
+  window.addEventListener('keydown', onEscapeBubble);
   window.addEventListener('resize', scheduleGridFrameMeasurement, { passive:true });
   unregisterCloseGuard = registerBrowserTabCloseGuard(props.tabId, () => controller.saveNow());
   const root = gridRoot.value;
@@ -813,7 +824,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown);
+  window.removeEventListener('keydown', onKeydownCapture, true);
+  window.removeEventListener('keydown', onEscapeBubble);
   window.removeEventListener('resize', scheduleGridFrameMeasurement);
   resizeObserver?.disconnect();
   gridLayoutObserver?.disconnect();
@@ -948,10 +960,10 @@ watch(() => state.value.databaseRevision, () => {
   }
 });
 
-function selectDatabaseView(viewId:string):void {
+function selectDatabaseView(viewId:string, preserveDatabaseSelection = false):void {
   activeDatabaseViewId.value = viewId;
   if (viewId) ephemeralDatabaseView.value = null;
-  controller.setDatabaseSelection(null);
+  if (!preserveDatabaseSelection) controller.setDatabaseSelection(null);
   findOpen.value = false;
   findQuery.value = '';
   findResult.value = { total:0, activeIndex:-1 };
@@ -1005,6 +1017,10 @@ function renameActiveSheet():void {
   sheetNameDialogTargetId.value = sheet.id;
   sheetNameDraft.value = sheet.name;
   sheetNameDialogOpen.value = true;
+  void nextTick(() => {
+    sheetNameInput.value?.focus({ preventScroll:true });
+    sheetNameInput.value?.select();
+  });
 }
 
 function confirmRenameSheet(name:string):void {
@@ -1256,6 +1272,13 @@ function closeFind():void {
 }
 
 function commitFormulaBarValue(rawValue:string):void {
+  const selection = state.value.databaseSelection;
+  const row = selection?.rowIndex;
+  const col = selection?.colIndex;
+  if (rawValue.trim().startsWith('=') && selection && row !== undefined && col !== undefined && Number.isInteger(row) && Number.isInteger(col) && !selection.readOnly) {
+    if (!controller.setDatabaseCellFormula(state.value.activeSheetId, row, col, rawValue)) showToast('That formula could not be committed.');
+    return;
+  }
   if (!gridPanelRef.value?.commitFormulaBarValue(rawValue)) showToast('That value could not be committed.');
 }
 
@@ -1287,7 +1310,7 @@ function applyFormatting(style:SpreadsheetStylePatch):void {
     };
   }
   if (!databaseTableActive.value) {
-    controller.applyStyle(style);
+    if (controller.applyStyle(style)) refreshSelectedCellStyle();
     return;
   }
   const selection = state.value.databaseSelection;
@@ -1309,91 +1332,100 @@ function insertChart():void {
   if (controller.createChart(chartType.value, chartTitle.value)) chartPanelOpen.value = false;
 }
 
-function onKeydown(event:KeyboardEvent):void {
+function onEscapeBubble(event:KeyboardEvent):void {
+  if (event.defaultPrevented || event.key !== 'Escape') return;
+  const target = event.target instanceof Element ? event.target : null;
+
+  if (target?.closest('.database-cell-editor, .database-column-menu, .database-grid-popover, .spreadsheet-formula-bar')) return;
+  if (topMenuOpen.value) {
+    menuBarRef.value?.closeMenu();
+    topMenuOpen.value = false;
+    event.preventDefault();
+    return;
+  }
+  if (document.querySelector('dialog[open]')) return;
+  if (viewBarRef.value?.dismissTopmostDialog()) { event.preventDefault(); return; }
+  if (renameFileDialogOpen.value) { cancelRenameFile(); event.preventDefault(); return; }
+  if (sheetNameDialogOpen.value) { cancelRenameSheet(); event.preventDefault(); return; }
+  if (deleteSheetDialogOpen.value) { cancelDeleteActiveSheet(); event.preventDefault(); return; }
+  if (openDatabaseRowId.value) { closeDatabaseRow(); event.preventDefault(); return; }
+  if (findOpen.value) { closeFind(); event.preventDefault(); return; }
+  if (chartPanelOpen.value) { chartPanelOpen.value = false; event.preventDefault(); return; }
+  if (activeDock.value) { closeDock(); event.preventDefault(); }
+}
+
+function onKeydownCapture(event:KeyboardEvent):void {
   if (event.defaultPrevented) return;
   const target = event.target instanceof Element ? event.target : null;
   const key = event.key.toLocaleLowerCase('en-US');
 
-  if (key === 'escape') {
-    if (target?.closest('.database-cell-editor, .database-column-menu, .database-grid-popover, .spreadsheet-formula-bar')) return;
-    if (topMenuOpen.value) {
-      menuBarRef.value?.closeMenu();
-      topMenuOpen.value = false;
-      event.preventDefault();
-      return;
-    }
-    if (document.querySelector('dialog[open]')) return;
-    if (viewBarRef.value?.dismissTopmostDialog()) { event.preventDefault(); return; }
-    if (renameFileDialogOpen.value) { cancelRenameFile(); event.preventDefault(); return; }
-    if (sheetNameDialogOpen.value) { cancelRenameSheet(); event.preventDefault(); return; }
-    if (deleteSheetDialogOpen.value) { cancelDeleteActiveSheet(); event.preventDefault(); return; }
-    if (openDatabaseRowId.value) { closeDatabaseRow(); event.preventDefault(); return; }
-    if (findOpen.value) { closeFind(); event.preventDefault(); return; }
-    if (chartPanelOpen.value) { chartPanelOpen.value = false; event.preventDefault(); return; }
-    if (activeDock.value) { closeDock(); event.preventDefault(); }
-    return;
-  }
   if (target?.closest('dialog[open], [role="dialog"][aria-modal="true"]')) return;
   if (key === 'backspace' || key === 'delete') {
     if (event.metaKey || event.ctrlKey || event.altKey || controller.hasUncommittedEdit() || isEditingTextOrDatabaseCell(event.target)) return;
-    const excluded = target?.closest('.database-row-card, [role="dialog"], input, textarea, select, [contenteditable=""], [contenteditable="true"]');
-    if (excluded) return;
+    if (target?.closest('.database-row-card, [role="dialog"]')) return;
     if (databaseGridViewActive.value && target?.closest('.database-grid-panel')) {
       if (!gridPanelRef.value?.clearSelectedCell()) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
     }
-    else if (!state.value.databaseModeActive && target?.closest('.spreadsheet-editor-shell, [data-u-comp="editor"]')) controller.clearSelectedCells();
-    else return;
-    event.preventDefault();
-    event.stopPropagation();
+    if (!state.value.databaseModeActive && target?.closest('.spreadsheet-editor-shell, [data-u-comp="editor"]')) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      controller.clearSelectedCells();
+    }
     return;
   }
   if (!(event.metaKey || event.ctrlKey)) return;
 
   if (key === 's') {
     event.preventDefault();
-    event.stopPropagation();
+    event.stopImmediatePropagation();
     saveNow();
     return;
   }
   if (isEditingTextOrDatabaseCell(event.target) || controller.hasUncommittedEdit()) return;
   if (key === 'w') {
     event.preventDefault();
-    event.stopPropagation();
+    event.stopImmediatePropagation();
     backToFiles();
     return;
   }
   if (key === 'f' && databaseGridViewActive.value) {
     event.preventDefault();
-    event.stopPropagation();
+    event.stopImmediatePropagation();
     void openFind();
     return;
   }
   if (key === 'b') {
     event.preventDefault();
+    event.stopImmediatePropagation();
     applyFormatting({ bold:!selectedCellStyle.value.bold });
     return;
   }
   if (key === 'i') {
     event.preventDefault();
+    event.stopImmediatePropagation();
     applyFormatting({ italic:!selectedCellStyle.value.italic });
     return;
   }
   if (key === 'enter') {
     event.preventDefault();
+    event.stopImmediatePropagation();
     addRow();
     return;
   }
   // While an actual cell/formula-bar edit is active, keep the text editor's native history.
   if (key === 'z') {
     event.preventDefault();
-    event.stopPropagation();
+    event.stopImmediatePropagation();
     if (event.shiftKey) controller.redo();
     else controller.undo();
     return;
   }
   if (key === 'y' && event.ctrlKey) {
     event.preventDefault();
-    event.stopPropagation();
+    event.stopImmediatePropagation();
     controller.redo();
   }
 }

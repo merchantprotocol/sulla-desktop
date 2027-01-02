@@ -70,10 +70,12 @@
         v-if="openMenu"
         ref="dropdown"
         class="spreadsheet-menu-drop sm-drop"
+        :class="{ 'is-compact':isCompact }"
         :style="dropdownPosition"
         role="menu"
         :aria-label="`${openMenu} menu`"
         @pointerdown.stop
+        @keydown.esc.stop.prevent="closeMenu"
       >
         <div class="sm-mobile-menu-switcher" role="group" aria-label="Choose menu">
           <button v-for="menu in menus" :key="menu" type="button" :class="{ active:openMenu === menu }" @click="switchMenu(menu)">{{ menu }}</button>
@@ -102,9 +104,9 @@
           <button role="menuitem" type="button" @click="run('copy')"><i class="sm-chk" />Copy <kbd>⌘C</kbd></button>
           <button role="menuitem" type="button" @click="run('paste')"><i class="sm-chk" />Paste <kbd>⌘V</kbd></button>
           <hr />
-          <button role="menuitem" type="button" :disabled="!state.canManageSheets || !state.hasActiveRow" @click="run('delete-row')"><i class="sm-chk" />Delete selected row <kbd>⌫</kbd></button>
+          <button role="menuitem" type="button" :disabled="!state.canManageSheets || !state.hasActiveRow" @click="run('delete-row')"><i class="sm-chk" />Delete selected row</button>
           <button role="menuitem" type="button" :disabled="!state.canManageSheets || !state.hasMultipleColumns" @click="run('delete-column')"><i class="sm-chk" />Delete selected column</button>
-          <button role="menuitem" type="button" :disabled="!state.databaseModeActive" @click="run('find')"><i class="sm-chk" />Find &amp; replace <kbd>⌘F</kbd></button>
+          <button role="menuitem" type="button" :disabled="!state.databaseModeActive" @click="run('find')"><i class="sm-chk" />Find…</button>
         </template>
 
         <template v-else-if="openMenu === 'View'">
@@ -213,6 +215,8 @@ const dropdown = ref<HTMLElement | null>(null);
 const triggerElements = new Map<SpreadsheetTopMenuId, HTMLElement>();
 const openMenu = ref<SpreadsheetTopMenuId | null>(null);
 const dropdownPosition = ref({ left:'8px', top:'52px' });
+const isCompact = ref(false);
+let barResizeObserver:ResizeObserver | undefined;
 
 watch(openMenu, async menu => {
   emit('open-change', menu !== null);
@@ -237,8 +241,13 @@ function switchMenu(menu:SpreadsheetTopMenuId):void {
   void nextTick(positionDropdown);
 }
 
+function updateCompactState():void {
+  isCompact.value = Boolean(bar.value && bar.value.clientWidth <= 640);
+}
+
 function positionDropdown():void {
   const compact = compactTrigger.value;
+  updateCompactState();
   const compactVisible = Boolean(compact?.getClientRects().length && window.getComputedStyle(compact).display !== 'none');
   const anchor = (compactVisible ? compact : triggerElements.get(openMenu.value ?? 'File'))?.getBoundingClientRect();
   const menu = dropdown.value;
@@ -287,11 +296,17 @@ function viewLabel(kind:SheetDbViewKind):string {
 }
 
 onMounted(() => {
+  updateCompactState();
+  if (bar.value) {
+    barResizeObserver = new ResizeObserver(updateCompactState);
+    barResizeObserver.observe(bar.value);
+  }
   document.addEventListener('pointerdown', onOutsidePointerDown);
   window.addEventListener('resize', positionDropdown, { passive:true });
   window.addEventListener('scroll', positionDropdown, { passive:true, capture:true });
 });
 onBeforeUnmount(() => {
+  barResizeObserver?.disconnect();
   document.removeEventListener('pointerdown', onOutsidePointerDown);
   window.removeEventListener('resize', positionDropdown);
   window.removeEventListener('scroll', positionDropdown, true);
