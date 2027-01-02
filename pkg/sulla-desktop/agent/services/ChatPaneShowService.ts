@@ -56,6 +56,7 @@ export class ChatPaneShowService {
       return router.show({
         callerThreadId: input.callerThreadId,
         scope:          'ancestry',
+        reopenIfClosed: true,
         toolCallId:     input.toolCallId,
         item:           { kind: 'url', url: verdict.url, ...(title ? { title } : {}) },
       });
@@ -69,6 +70,7 @@ export class ChatPaneShowService {
       // Artifacts are thread-scoped: only the caller's own chat can load them,
       // so they never climb to a lead or root chat.
       scope:          'own-thread',
+      reopenIfClosed: true,
       toolCallId:     input.toolCallId,
       item:           { kind: 'artifact', artifactId: requested, ...(title ? { title } : {}) },
       authorize:      targetThreadId => this.authorizeArtifact(targetThreadId, requested, title),

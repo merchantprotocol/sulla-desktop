@@ -25,6 +25,7 @@ export class ChatArtifactPaneRouterPresenter implements ChatArtifactPanePresente
     return router.show({
       callerThreadId: threadId,
       scope:          'own-thread',
+      reopenIfClosed: true,
       ...(toolCallId ? { toolCallId } : {}),
       item:           { kind: 'artifact', artifactId: artifact.id, title: artifact.name.slice(0, 200) },
     });

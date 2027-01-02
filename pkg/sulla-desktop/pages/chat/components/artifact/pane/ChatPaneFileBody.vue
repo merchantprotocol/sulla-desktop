@@ -59,7 +59,7 @@
           </div>
           <InlineHtmlPreview
             ref="htmlPreviewComponent"
-            :key="'html-' + view.document.versionId"
+            :key="`${view.document.fileId}:${view.document.versionId}`"
             class="cpane-html"
             :file-id="view.document.fileId"
             :name="view.document.name"
@@ -75,7 +75,7 @@
         </div>
         <div v-else-if="view.body.kind === 'image'" class="cpane-well cpane-image">
           <InlineImagePreview
-            :key="'image-' + view.document.versionId"
+            :key="`${view.document.fileId}:${view.document.versionId}`"
             :file-id="view.document.fileId"
             :name="view.document.name"
             :path="view.document.path"
@@ -87,18 +87,18 @@
         </div>
         <ChatPanePdfBody
           v-else-if="view.body.kind === 'pdf'"
-          :key="'pdf-' + view.document.versionId"
+          :key="`${view.document.fileId}:${view.document.versionId}`"
           :bytes="view.body.bytes"
           :loader="view.body.loader"
           @open-in-tab="emit('open-in-tab')"
         />
         <div v-else-if="view.body.kind === 'media'" class="cpane-well cpane-media">
-          <audio v-if="view.body.mediaType === 'audio'" :key="'audio-' + view.document.versionId" :src="view.body.source" :aria-label="'Audio: ' + view.document.name" controls preload="metadata" />
-          <video v-else :key="'video-' + view.document.versionId" :src="view.body.source" :aria-label="'Video: ' + view.document.name" controls preload="metadata" playsinline />
+          <audio v-if="view.body.mediaType === 'audio'" :key="`${view.document.fileId}:${view.document.versionId}`" :src="view.body.source" :aria-label="'Audio: ' + view.document.name" controls preload="metadata" />
+          <video v-else :key="`${view.document.fileId}:${view.document.versionId}`" :src="view.body.source" :aria-label="'Video: ' + view.document.name" controls preload="metadata" playsinline />
         </div>
         <div v-else class="cpane-text">
           <InlineTextPreview
-            :key="'text-' + view.document.versionId"
+            :key="`${view.document.fileId}:${view.document.versionId}`"
             :kind="view.body.textKind"
             :content="view.body.content"
             :file-name="view.document.name"
@@ -340,6 +340,11 @@ watch(
   () => props.fileId,
   nextFileId => {
     if (!nextFileId || nextFileId === activeFileId.value) return;
+    watcher.stop();
+    props.services.fileLoader.cancel(requestId);
+    releaseCurrent();
+    releaseCurrent = () => undefined;
+    view.value = null;
     htmlView.value = 'desktop';
     downloadAction.state.error = '';
     filesAppOpenFailed.value = false;
