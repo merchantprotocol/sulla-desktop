@@ -7,7 +7,8 @@ vi.mock('electron', () => ({
   webContents:   { fromId: vi.fn(() => null) },
 }));
 // The trusted-host check needs a live Electron window; the bridge's grant logic is what these specs exercise.
-vi.mock('@pkg/window/agentWindowTrust', () => ({ isAgentWindowSender: () => true }));
+const trust = vi.hoisted(() => vi.fn((_sender: unknown, _channel: string) => true));
+vi.mock('@pkg/window/agentWindowTrust', () => ({ isAgentWindowSenderForChannel: trust }));
 
 import { BrightlineJobsWorkbook } from '../../../Support/Spreadsheets/Database/BrightlineJobsWorkbook';
 import { SheetDatabaseLocator } from '../../../Support/Spreadsheets/Database/SheetDatabaseLocator';
@@ -196,5 +197,37 @@ describe.skipIf(!core.built)('Connected page grants on the real database core (C
 
     await expect(page.request('addRow', { requestId: 'booking-2', values: { [granted[0]]: 'Sneaky', [granted[1]]: 'Done' } })).rejects.toThrow(/does not match this page grant/);
     expect(page.uploads).toEqual([]);
+  });
+});
+
+describe('connected Files surface host boundary', () => {
+  // Story: Jonathon can reliably drive hidden Files editors without hangs or leaked state
+  // Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, Q1 and nine secondary fixes
+  // Catches: valid connected pages being blocked or hostile frames reaching grant resolution
+  it.each(['app','subframe','https','malformed','untrusted'])('fails closed for %s hosts and allows app main frames', async(kind) => {
+    trust.mockReturnValue(kind !== 'untrusted');
+    const handlers = new Map<string, any>();
+    const tokens = new FilesPreviewTokenRegistry();
+    const resolve = vi.fn(async() => ({}));
+    const service = new SheetDbPageBridgeService({} as any, tokens, { resolve } as any);
+    service.register({ handle: (channel: string, handler: any) => handlers.set(channel, handler) } as any);
+    const frame = { url: kind === 'https' ? 'https://example.invalid' : kind === 'malformed' ? 'not a URL' : 'app://./agent.html?tabHost=1' };
+    const sender = { id: 700, mainFrame: frame, once: vi.fn() };
+    const event = { sender, senderFrame: kind === 'subframe' ? { ...frame } : frame };
+    const previewToken = tokens.issue('synthetic-collection', 'QA', 'page.html', false, { rootFileId: 'synthetic-page', rootCacheEpoch: 1 });
+    try {
+      if (kind === 'app') {
+        const { bridgeToken } = await handlers.get('sheetdb:page:open')(event, { previewToken });
+        expect(bridgeToken).toEqual(expect.any(String));
+        expect(resolve).toHaveBeenCalled();
+        expect(handlers.get('sheetdb:page:close')(event, { bridgeToken })).toEqual({ closed: true });
+        expect(trust.mock.calls.map(call => call[1])).toContain('sheetdb:page:close');
+      } else {
+        for (const channel of ['sheetdb:page:open','sheetdb:page:request','sheetdb:page:close']) {
+          await expect(Promise.resolve().then(() => handlers.get(channel)(event, { previewToken, bridgeToken: 'synthetic' }))).rejects.toThrow(/Untrusted sheet page host/);
+        }
+        expect(resolve).not.toHaveBeenCalled();
+      }
+    } finally { trust.mockReturnValue(true); service.dispose(); }
   });
 });
