@@ -197,7 +197,7 @@ export class InternalTabViewManager {
     const timingQuery = this.isChatTabOpenTimingDescriptor(tab.descriptor) ? '&tabOpenTiming=1' : '';
     const url = agentWindowUrl(`tabHost=1&tabId=${ encodeURIComponent(tabId) }&windowKey=${ encodeURIComponent(tab.windowKey) }&startupId=${ encodeURIComponent(AppStartupTelemetry.startupId) }${ timingQuery }`);
     this.tabOpenTelemetry.mark(tabId, 'loadURLStart');
-    void view.webContents.loadURL(url).catch(() => undefined);
+    void Promise.resolve(view.webContents.loadURL(url)).catch(() => undefined);
   }
 
   /** Mount a non-tab-strip Paper renderer for agent QA, parked beyond the owner window. */

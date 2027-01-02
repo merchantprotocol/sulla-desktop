@@ -48,7 +48,9 @@ export class FilesSurfaceRendererShim {
     const listener = this.targetMessageListeners.get(contents);
     if (listener) {
       this.targetMessageListeners.delete(contents);
-      contents.debugger.removeListener('message', listener);
+      if (!contents.isDestroyed()) {
+        try { contents.debugger.removeListener('message', listener); } catch { /* destroyed */ }
+      }
     }
     if (!contents.isDestroyed() && contents.debugger.isAttached()) {
       void this.sendBounded(contents, 'Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }).catch(() => undefined);
