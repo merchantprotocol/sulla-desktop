@@ -44,7 +44,7 @@ describe('Spreadsheet document menus', () => {
       await wrapper.vm.$nextTick();
       expect(document.body.querySelector('[role="menu"][aria-label="Data menu"]')).not.toBeNull();
 
-      document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true }));
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles:true }));
       await wrapper.vm.$nextTick();
       expect(document.body.querySelector('[role="menu"]')).toBeNull();
     }
