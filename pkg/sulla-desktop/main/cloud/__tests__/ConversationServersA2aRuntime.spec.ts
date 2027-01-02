@@ -162,7 +162,7 @@ describe('ConversationServersA2aRuntime', () => {
       archiveAgent: async() => undefined,
     }, {
       listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName: 'Agent' }],
-    }, new CloudOrgMembershipOrgIdSource(new CloudOrgMembershipSource(async() => new Response('{}', { status: 503 }))), logger);
+    }, new CloudOrgMembershipOrgIdSource(new CloudOrgMembershipSource(async() => new Response('{}', { status: 503 }), { sleep: async() => undefined })), logger);
     const events = new RuntimeEventSources();
     const listener = fakeListener();
     const retryScheduler = new ManualRetryScheduler();
