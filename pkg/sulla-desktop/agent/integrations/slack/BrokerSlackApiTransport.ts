@@ -7,6 +7,7 @@ import { getIntegrationService } from '../../services/IntegrationService';
 import { VaultAskFirstApprovalBridge } from '../../services/VaultAskFirstApprovalBridge';
 import type { VaultAskFirstExecutor } from '../../services/VaultAskFirstApprovalTypes';
 import type { SlackApiTransport, SlackApiTransportRequest, SlackApiTransportResponse } from './SlackApiTransport';
+import { SlackWebApiRequestSerializer } from './SlackWebApiRequestSerializer';
 
 type SlackAccountSource = Pick<ReturnType<typeof getIntegrationService>, 'getAccounts'>;
 type CredentialBrokerSource = Pick<VaultBrokerServiceProvider, 'requireConfiguredCredentialBroker'>;
@@ -17,6 +18,7 @@ export class BrokerSlackApiTransport implements SlackApiTransport {
     private readonly brokers: CredentialBrokerSource = configuredVaultBrokerProvider,
     private readonly accounts: () => SlackAccountSource = getIntegrationService,
     private readonly approvalBridge: VaultAskFirstExecutor = VaultAskFirstApprovalBridge.createDesktop(),
+    private readonly serializer: SlackWebApiRequestSerializer = new SlackWebApiRequestSerializer(),
   ) {}
 
   async call(input: SlackApiTransportRequest): Promise<SlackApiTransportResponse> {
@@ -25,9 +27,10 @@ export class BrokerSlackApiTransport implements SlackApiTransport {
     if (!input.executionContext || input.executionContext.credential_scope?.integration_id !== 'slack' || input.executionContext.credential_scope.account_id !== input.accountId) {
       throw new Error('slack.web-api requires a signed credential scope for the requested Slack account');
     }
+    const serialized = this.serializer.serialize(input.method, input.body);
     const broker = this.brokers.requireConfiguredCredentialBroker();
     const executionContext = input.executionContext;
-    const url = `https://slack.com/api/${ input.method }`;
+    const url = `https://slack.com/api/${ serialized.method }`;
     const signal = (input as SlackApiTransportRequest & { signal?: AbortSignal }).signal;
     const result = await this.approvalBridge.executeWithApproval({
       conversationId:   executionContext.thread_id,
@@ -35,7 +38,7 @@ export class BrokerSlackApiTransport implements SlackApiTransport {
       integrationLabel: 'Slack',
       signal,
       fallbackRequest:  {
-        method: 'POST',
+        method: serialized.httpMethod,
         url,
         ref: { integrationId: 'slack', accountId: input.accountId },
       },
@@ -44,9 +47,9 @@ export class BrokerSlackApiTransport implements SlackApiTransport {
           operation:    'slack.web-api',
           ref:          { integrationId: 'slack', accountId: input.accountId },
           url,
-          method:       'POST',
-          headers:      { 'content-type': 'application/json; charset=utf-8' },
-          body:         input.body,
+          method:       serialized.httpMethod,
+          headers:      { 'content-type': serialized.contentType },
+          body:         serialized.body,
           injections:   [{ field: 'bot_token', target: 'header', name: 'authorization', scheme: 'Bearer' }],
           responseType: 'json',
           ...(approvalId ? { approvalId } : {}),
