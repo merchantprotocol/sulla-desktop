@@ -39,8 +39,9 @@ vi.mock('node:child_process', async original => ({
     } else if (args[0] === 'docker' && args[1] === 'run') {
       const versionLabel = args.find((arg, index) => args[index - 1] === '--label' && arg.startsWith('com.sulla.host-relay.version='));
       const image = args[args.indexOf('--entrypoint') + 2];
+      const resolvedId = /^sha256:[a-f0-9]{64}$/i.test(image) ? image.toLowerCase() : docker.imageId;
 
-      docker.container = { version: versionLabel!.split('=')[1], running: true, imageId: docker.imageId };
+      docker.container = { version: versionLabel!.split('=')[1], running: true, imageId: resolvedId };
       docker.createdImages.push(image);
     } else if (args[0] === 'docker' && args[1] === 'start' && docker.container) {
       docker.container.running = true;
@@ -129,5 +130,21 @@ describe('host relay base-image reconciliation', () => {
     expect(docker.createdImages).toEqual([currentImage]);
     expect(docker.container?.imageId).toBe(imageId('d'));
     expect(docker.calls.filter(args => args[0] === 'docker' && args[1] === 'rm')).toHaveLength(1);
+  });
+
+  it('uses an already-resolved sha256 image ID directly without calling docker image inspect', async() => {
+    // risk: ensureAgentImage() returns sha256:... directly; re-inspecting it fails when only tags are cached or mocked
+    const firstId = imageId('1');
+    const secondId = imageId('2');
+
+    await startHostRelay(firstId);
+    await startHostRelay(firstId);
+    expect(docker.createdImages).toEqual([firstId]);
+    expect(docker.calls.filter(args => args[0] === 'docker' && args[1] === 'image' && args[2] === 'inspect')).toHaveLength(0);
+
+    await startHostRelay(secondId);
+    expect(docker.createdImages).toEqual([firstId, secondId]);
+    expect(docker.container?.imageId).toBe(secondId);
+    expect(docker.calls.filter(args => args[0] === 'docker' && args[1] === 'image' && args[2] === 'inspect')).toHaveLength(0);
   });
 });

@@ -928,10 +928,13 @@ exit 1`;
   // created by an older build with a writable bind is replaced, not reused.
   const relayVolume = nativeRuntime ? [] : ['--volume', '/run/sulla-host-relay:/run/sulla-host-relay:ro'];
   // Resolve tags to the immutable image ID Docker stores on the container.
-  // Comparing IDs (rather than tag strings) avoids recreating on an alias while
-  // still rolling a legacy relay forward when Desktop's target image changes.
-  const imageId = (await guestQuery(['docker', 'image', 'inspect', '--format', '{{.Id}}', image])).stdout.trim();
-  if (!/^sha256:[a-f0-9]{64}$/i.test(imageId)) throw new Error(`Could not resolve host relay base image ID for ${ image }`);
+  // Callers backed by ensureAgentImage() already pass a sha256:... image ID,
+  // so use it directly without a redundant `docker image inspect` round-trip.
+  const imageIdPattern = /^sha256:[a-f0-9]{64}$/i;
+  const imageId = (imageIdPattern.test(image)
+    ? image
+    : (await guestQuery(['docker', 'image', 'inspect', '--format', '{{.Id}}', image])).stdout.trim()).toLowerCase();
+  if (!imageIdPattern.test(imageId)) throw new Error(`Could not resolve host relay base image ID for ${ image }`);
   const bridgeVersion = crypto.createHash('sha256').update(bridge).update(healthProbe).update('compose-project:sulla;compose-service:host-relay')
     .update(`volumes:${ relayVolume.join(' ') }`).digest('hex').slice(0, 12);
   const inspectRelay = () => guestQuery(['docker', 'inspect', '--format',
@@ -939,7 +942,7 @@ exit 1`;
     .then(({ stdout }) => {
       const [version = '', running = '', currentImageId = ''] = stdout.trim().split(' ');
 
-      return { version, running: running === 'true', imageId: currentImageId };
+      return { version, running: running === 'true', imageId: currentImageId.toLowerCase() };
     })
     .catch(() => null);
   const current = await inspectRelay();
