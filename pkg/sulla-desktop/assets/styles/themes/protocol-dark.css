@@ -26,6 +26,7 @@
   --bg-surface-alt: #1c2128;     /* Level 200 — nested panels, terminal bars */
   /* Chat header, browser toolbar and active tab share this; lighter than the titlebar and rail. */
   --bg-chrome-active: var(--bg-surface);
+  --bg-chrome: #080b10; /* Dark menu/title chrome against the protocol page surface. */
   --bg-surface-hover: #21262d;   /* Level 300 — hover, active, elevated */
   --bg-elevated: #21262d;        /* Level 300 — modals, dropdowns, popovers */
   --bg-header: rgba(13, 17, 23, 0.85);
