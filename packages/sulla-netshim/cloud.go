@@ -57,6 +57,7 @@ type cloudClient struct {
 	desiredEndpoints   []string
 	lastEndpointWrite  time.Time
 	endpointTimer      *time.Timer
+	endpointCancel     context.CancelFunc
 }
 
 func newCloudClient(cfg Config, store *mapStore, repo *stateRepository, cache *netmapCache, observer interface{ OnSnapshot(mapSnapshot) }) (*cloudClient, error) {
@@ -80,20 +81,7 @@ func (c *cloudClient) setAuth(token, deviceID string, proof DeviceSessionProof) 
 	}
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return errors.New("Cloud client is stopped")
-	}
-	oldCancel, oldDone := c.streamCancel, c.streamDone
-	if oldCancel != nil {
-		oldCancel()
-	}
-	if c.streamConn != nil {
-		_ = c.streamConn.Close(websocket.StatusNormalClosure, "auth updated")
-		c.streamConn = nil
-	}
-	c.mu.Unlock()
+	oldDone := c.stopStreamLocked()
 	if oldDone != nil {
 		<-oldDone
 	}
@@ -112,6 +100,31 @@ func (c *cloudClient) setAuth(token, deviceID string, proof DeviceSessionProof) 
 		c.runStream(ctx)
 	}()
 	return nil
+}
+
+func (c *cloudClient) stopStream() {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if oldDone := c.stopStreamLocked(); oldDone != nil {
+		<-oldDone
+	}
+}
+
+// stopStreamLocked requires authMu and returns the previous stream's completion channel.
+func (c *cloudClient) stopStreamLocked() <-chan struct{} {
+	c.mu.Lock()
+	if c.streamCancel != nil {
+		c.streamCancel()
+	}
+	if c.streamConn != nil {
+		_ = c.streamConn.Close(websocket.StatusNormalClosure, "auth updated")
+		c.streamConn = nil
+	}
+	oldDone := c.streamDone
+	c.streamCancel = nil
+	c.streamDone = nil
+	c.mu.Unlock()
+	return oldDone
 }
 
 func (c *cloudClient) credentialsSnapshot() (cloudCredentials, error) {
@@ -236,11 +249,20 @@ func copyHeaders(destination, source http.Header) {
 }
 
 func (c *cloudClient) setDNSChallenge(ctx context.Context, recordName, value string) error {
-	domain := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(recordName), "_acme-challenge."), "."))
+	domain := normalizeDNSChallengeDomain(recordName)
 	if domain == "" || value == "" {
 		return errors.New("invalid ACME DNS challenge")
 	}
 	return c.requestJSON(ctx, http.MethodPost, "/net/v1/dns-challenge", map[string]string{"recordName": domain, "value": value}, nil)
+}
+
+func normalizeDNSChallengeDomain(recordName string) string {
+	domain := strings.TrimSuffix(strings.TrimSpace(recordName), ".")
+	const challengePrefix = "_acme-challenge."
+	if len(domain) >= len(challengePrefix) && strings.EqualFold(domain[:len(challengePrefix)], challengePrefix) {
+		domain = domain[len(challengePrefix):]
+	}
+	return domain
 }
 
 func (c *cloudClient) approveDevice(ctx context.Context, deviceID, action string) error {
@@ -296,13 +318,24 @@ func (c *cloudClient) queueEndpoints(endpoints []netip.AddrPort) uint64 {
 }
 
 func canonicalEndpointStrings(endpoints []netip.AddrPort) []string {
-	values := make([]string, 0, min(len(endpoints), 32))
+	values := canonicalEndpoints(endpoints)
+	stringValues := make([]string, 0, len(values))
+	for _, endpoint := range values {
+		stringValues = append(stringValues, endpoint.String())
+	}
+	return stringValues
+}
+
+func canonicalEndpoints(endpoints []netip.AddrPort) []netip.AddrPort {
+	values := make([]netip.AddrPort, 0, len(endpoints))
 	for _, endpoint := range endpoints {
 		if endpoint.IsValid() {
-			values = append(values, endpoint.String())
+			values = append(values, endpoint)
 		}
 	}
-	slices.Sort(values)
+	slices.SortFunc(values, func(left, right netip.AddrPort) int {
+		return strings.Compare(left.String(), right.String())
+	})
 	values = slices.Compact(values)
 	if len(values) > 32 {
 		values = values[:32]
@@ -349,9 +382,9 @@ func (c *cloudClient) flushEndpoints(generation uint64) {
 	}
 	endpoints := make([]string, len(c.desiredEndpoints))
 	copy(endpoints, c.desiredEndpoints)
-	c.endpointMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	c.endpointCancel = cancel
+	c.endpointMu.Unlock()
 	credentials, err := c.credentialsSnapshot()
 	if err == nil {
 		path := "/net/v1/devices/" + url.PathEscape(credentials.deviceID) + "/endpoints"
@@ -361,12 +394,16 @@ func (c *cloudClient) flushEndpoints(generation uint64) {
 	c.mu.RLock()
 	closed = c.closed
 	c.mu.RUnlock()
-	if err == nil {
-		c.lastEndpointWrite = time.Now()
-	} else if !closed && generation == c.endpointGeneration && c.endpointTimer == nil {
-		c.endpointTimer = time.AfterFunc(endpointDebounce, func() { c.flushEndpoints(generation) })
+	if generation == c.endpointGeneration {
+		c.endpointCancel = nil
+		if err == nil {
+			c.lastEndpointWrite = time.Now()
+		} else if !closed && c.endpointTimer == nil {
+			c.endpointTimer = time.AfterFunc(endpointDebounce, func() { c.flushEndpoints(generation) })
+		}
 	}
 	c.endpointMu.Unlock()
+	cancel()
 	if err != nil && c.logf != nil {
 		c.logf("sulla-netshim: endpoint update deferred: %v", err)
 	}
@@ -467,7 +504,10 @@ func (c *cloudClient) streamOnce(ctx context.Context) error {
 }
 
 func (c *cloudClient) applyRegistration(reg cloudRegistration, req deviceRegisterRequest) error {
-	if current := c.store.snapshot(); current.Revision > reg.Revision {
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	current := c.store.snapshot()
+	if current.Revision > reg.Revision {
 		return nil
 	}
 	self := reg.Self
@@ -510,12 +550,28 @@ func (c *cloudClient) applyRegistration(reg cloudRegistration, req deviceRegiste
 	if certDomain == "" {
 		certDomain = dnsName
 	}
-	next := mapSnapshot{Revision: reg.Revision, EventSeq: c.store.snapshot().EventSeq + 1, Self: self, Peers: approvedPeers(reg.Peers), ApprovalState: reg.ApprovalState, AccountLabel: reg.AccountLabel, DNSName: dnsName, CertDomain: certDomain, UserLogin: login, CloudReachable: true, UpdatedAt: time.Now()}
-	c.publish(next)
+	next := mapSnapshot{Revision: reg.Revision, EventSeq: current.EventSeq + 1, Self: self, Peers: approvedPeers(reg.Peers), ApprovalState: reg.ApprovalState, AccountLabel: reg.AccountLabel, DNSName: dnsName, CertDomain: certDomain, UserLogin: login, CloudReachable: true, UpdatedAt: time.Now()}
+	c.publishLocked(next)
 	return nil
 }
 
 func (c *cloudClient) applyStreamMessage(message cloudStreamMessage) error {
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	if message.Type == "approval-request" || message.Type == "approval-resolved" {
+		updatedAt := time.Now()
+		c.store.update(func(current *mapSnapshot) bool {
+			if message.Revision != 0 && message.Revision < current.Revision {
+				return false
+			}
+			current.Revision = max(current.Revision, message.Revision)
+			current.EventSeq++
+			current.CloudReachable = true
+			current.UpdatedAt = updatedAt
+			return true
+		})
+		return nil
+	}
 	current := c.store.snapshot()
 	if message.Revision != 0 && message.Revision < current.Revision {
 		return nil
@@ -565,13 +621,10 @@ func (c *cloudClient) applyStreamMessage(message cloudStreamMessage) error {
 		if message.ApprovalState != ApprovalApproved {
 			next.Peers = nil
 		}
-	case "approval-request", "approval-resolved":
-		c.store.replace(next)
-		return nil
 	default:
 		return fmt.Errorf("unknown Cloud stream message type %q", message.Type)
 	}
-	c.publish(next)
+	c.publishLocked(next)
 	return nil
 }
 
@@ -588,14 +641,41 @@ func approvedPeers(peers []cloudDevice) []cloudDevice {
 func (c *cloudClient) publish(snapshot mapSnapshot) {
 	c.publishMu.Lock()
 	defer c.publishMu.Unlock()
-	if current := c.store.snapshot(); snapshot.Revision < current.Revision {
-		return
-	}
+	c.publishLocked(snapshot)
+}
+
+func (c *cloudClient) publishLocked(snapshot mapSnapshot) {
 	if snapshot.ApprovalState == "" {
 		snapshot.ApprovalState = ApprovalWaiting
 	}
 	snapshot.UpdatedAt = time.Now()
-	c.store.replace(snapshot)
+	committed := false
+	snapshot, _ = c.store.update(func(current *mapSnapshot) bool {
+		if snapshot.Revision < current.Revision {
+			return false
+		}
+		if snapshot.Self.NodePubKey.IsZero() {
+			snapshot.Self.NodePubKey = current.Self.NodePubKey
+		}
+		if snapshot.Self.MachinePubKey.IsZero() {
+			snapshot.Self.MachinePubKey = current.Self.MachinePubKey
+		}
+		if snapshot.Self.DiscoPubKey.IsZero() {
+			snapshot.Self.DiscoPubKey = current.Self.DiscoPubKey
+		}
+		if snapshot.Self.DeviceName == "" {
+			snapshot.Self.DeviceName = current.Self.DeviceName
+		}
+		if snapshot.Self.DeviceType == "" {
+			snapshot.Self.DeviceType = current.Self.DeviceType
+		}
+		*current = cloneMapSnapshot(snapshot)
+		committed = true
+		return true
+	})
+	if !committed {
+		return
+	}
 	if c.observer != nil {
 		c.observer.OnSnapshot(cloneMapSnapshot(snapshot))
 	}
@@ -612,13 +692,33 @@ func (c *cloudClient) publish(snapshot mapSnapshot) {
 }
 
 func (c *cloudClient) setCloudReachable(reachable bool) {
-	current := c.store.snapshot()
-	if current.CloudReachable == reachable {
-		return
+	c.store.update(func(current *mapSnapshot) bool {
+		if current.CloudReachable == reachable {
+			return false
+		}
+		current.CloudReachable = reachable
+		current.UpdatedAt = time.Now()
+		return true
+	})
+}
+
+func (c *cloudClient) resetEndpoints() {
+	c.endpointMu.Lock()
+	if c.endpointTimer != nil {
+		c.endpointTimer.Stop()
+		c.endpointTimer = nil
 	}
-	current.CloudReachable = reachable
-	current.UpdatedAt = time.Now()
-	c.store.replace(current)
+	if c.endpointCancel != nil {
+		c.endpointCancel()
+		c.endpointCancel = nil
+	}
+	c.desiredEndpoints = nil
+	c.lastEndpointWrite = time.Time{}
+	c.endpointGeneration++
+	c.endpointMu.Unlock()
+
+	c.endpointFlushMu.Lock()
+	c.endpointFlushMu.Unlock()
 }
 
 func (c *cloudClient) close() {
@@ -637,6 +737,10 @@ func (c *cloudClient) close() {
 	if c.endpointTimer != nil {
 		c.endpointTimer.Stop()
 		c.endpointTimer = nil
+	}
+	if c.endpointCancel != nil {
+		c.endpointCancel()
+		c.endpointCancel = nil
 	}
 	c.endpointGeneration++
 	c.endpointMu.Unlock()

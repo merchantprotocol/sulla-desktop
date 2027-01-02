@@ -116,24 +116,32 @@ func (s *Shim) UpdateAuth(token, deviceID string, proof DeviceSessionProof) erro
 	}
 	s.control.onAuthUpdated()
 	if resetApproval {
-		network := s.store.snapshot()
-		previousSelf := network.Self
-		network.Self = cloudDevice{NodePubKey: previousSelf.NodePubKey, MachinePubKey: previousSelf.MachinePubKey, DiscoPubKey: previousSelf.DiscoPubKey, DeviceName: previousSelf.DeviceName, DeviceType: previousSelf.DeviceType, ApprovalState: ApprovalWaiting}
-		network.Peers = nil
-		network.ApprovalState = ApprovalWaiting
-		network.AccountLabel = ""
-		network.DNSName = ""
-		network.CertDomain = ""
-		network.UserLogin = ""
-		network.Revision = 0
-		network.EventSeq++
-		network.CloudReachable = false
-		network.UpdatedAt = time.Now()
-		s.store.replace(network)
+		s.cloud.stopStream()
+		s.cloud.resetEndpoints()
+		s.cloud.publishMu.Lock()
+		network, _ := s.store.update(func(network *mapSnapshot) bool {
+			previousSelf := network.Self
+			network.Self = cloudDevice{NodePubKey: previousSelf.NodePubKey, MachinePubKey: previousSelf.MachinePubKey, DiscoPubKey: previousSelf.DiscoPubKey, DeviceName: previousSelf.DeviceName, DeviceType: previousSelf.DeviceType, ApprovalState: ApprovalWaiting}
+			network.Peers = nil
+			network.ApprovalState = ApprovalWaiting
+			network.AccountLabel = ""
+			network.DNSName = ""
+			network.CertDomain = ""
+			network.UserLogin = ""
+			network.Revision = 0
+			network.EventSeq++
+			network.CloudReachable = false
+			network.UpdatedAt = time.Now()
+			return true
+		})
+		if err := s.repo.setApprovalState(ApprovalWaiting); err != nil && s.cloud.logf != nil {
+			s.cloud.logf("sulla-netshim: persist account-switch approval reset: %v", err)
+		}
 		if err := s.cloud.cache.clear(); err != nil && s.cloud.logf != nil {
 			s.cloud.logf("sulla-netshim: clear previous account netmap cache: %v", err)
 		}
 		s.derp.OnSnapshot(network)
+		s.cloud.publishMu.Unlock()
 	}
 	if err := s.cloud.setAuth(token, deviceID, proof); err != nil {
 		return err
