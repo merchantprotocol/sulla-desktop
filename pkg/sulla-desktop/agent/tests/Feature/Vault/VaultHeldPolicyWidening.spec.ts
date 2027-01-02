@@ -279,8 +279,8 @@ describe('personal Cloud auto-enable and legacy hold migration', () => {
     await rig.pull();
     expect(await rig.item(forgedTypeId)).toBeUndefined();
     const repository = new PostgresPersonalItemRepository();
-    expect(await repository.listLive(database, rig.userId)).toEqual([]);
-    expect(await repository.listForCommit(database, rig.userId)).toEqual([]);
+    expect(await repository.listLive(database as unknown as Database, rig.userId)).toEqual([]);
+    expect(await repository.listForCommit(database as unknown as Database, rig.userId)).toEqual([]);
     expect((await rig.runner.status()).pendingChanges).toBe(0);
     expect(await rig.commit()).toEqual([]);
   });
@@ -379,7 +379,7 @@ describe('personal Cloud auto-enable and legacy hold migration', () => {
     const repository = new PostgresPersonalItemRepository();
     await database.query('BEGIN');
     try {
-      const write = await repository.insertFromCloud(database, rig.userId, id, body.type, sealed.ciphertext, sealed.encryptedItemKey, body.agentPolicy, ref);
+      const write = await repository.insertFromCloud(database as unknown as Database, rig.userId, id, body.type, sealed.ciphertext, sealed.encryptedItemKey, body.agentPolicy, ref);
       expect(write.integrationRefPersisted).toBe(false);
       expect((await rig.item(id)).integration_ref).toBeNull();
       expect((await rig.plaintextOf(id)).name).toBe('Remote preserved');
