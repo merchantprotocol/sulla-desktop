@@ -20,6 +20,9 @@ vi.mock('@pkg/window/internalTabViewManager', () => ({
   InternalTabViewManager: { getInstance: () => { throw new Error('specs inject the tab manager') } },
 }));
 
+import { AgentScreenshotCapture } from '@pkg/main/browserTabs/AgentScreenshotCapture';
+import { DesktopTabScreenshotStore } from '@pkg/main/desktopTabs/DesktopTabScreenshotStore';
+
 import { FilesSurfaceService } from '@pkg/main/filesSurface/FilesSurfaceService';
 
 /** Electron's default session: shared by every internal tab, including hidden Files surfaces. */
@@ -496,4 +499,29 @@ describe('initialization deadlines and global capacity', () => {
     expect(service.closeCaller('deadline')).toBe(0);
     await vi.advanceTimersByTimeAsync(10000);
   });
+});
+
+// Story: Jonathon can screenshot a requested viewport without concurrent resize changing its capture
+// Asked: 2027-01-01 · Source: Files QA-PATH.md / PO Feature Brief, atomic screenshot(viewport)
+// Catches: the service splitting resize and capture into two separately queued operations
+it('keeps service screenshot viewport atomic with concurrent setViewport', async() => {
+  const placements: unknown[] = [];
+  const capture = vi.spyOn(AgentScreenshotCapture.prototype, 'capture').mockImplementation(async(_contents, place) => {
+    placements.push(place().parkedViewport);
+    return { base64: Buffer.from('synthetic-png').toString('base64') } as any;
+  });
+  const save = vi.spyOn(DesktopTabScreenshotStore.prototype, 'savePng').mockResolvedValue({ path: '/synthetic/screenshot.png', bytes: 13 } as any);
+  const { service } = build();
+  try {
+    const { surface_id: id } = await service.open('capture', TARGET);
+    await Promise.all([
+      service.screenshot('capture', id, { width: 390, height: 844 }),
+      service.setViewport('capture', id, { width: 800, height: 600 }),
+    ]);
+    expect(placements).toEqual([{ width: 390, height: 844 }]);
+  } finally {
+    service.closeCaller('capture');
+    capture.mockRestore();
+    save.mockRestore();
+  }
 });

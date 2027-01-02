@@ -83,6 +83,8 @@ describe('InternalTabViewManager.createAgentFilesSurface', () => {
     expect(owner.focus).not.toHaveBeenCalled();
     expect(owner.show).not.toHaveBeenCalled();
     expect(view.webContents.focus).not.toHaveBeenCalled();
+    instance.notifyTabUpdate(contents as any, 'surface-1', DESCRIPTOR);
+    instance.notifyChatRunning(contents as any, 'surface-1', true);
     view.webContents.listeners['did-finish-load']?.();
     view.webContents.listeners['render-process-gone']?.({}, { reason: 'crashed' });
     expect(owner.webContents.send).not.toHaveBeenCalled();
