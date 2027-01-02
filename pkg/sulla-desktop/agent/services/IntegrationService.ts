@@ -297,6 +297,52 @@ export class IntegrationService {
 
   // ─── Account management ───────────────────────────────────────────
 
+  /** Invalidate the active-account selection for one integration or all integrations. */
+  clearActiveAccountCache(integrationId?: string): void {
+    if (integrationId !== undefined) {
+      this.activeAccountCache.delete(integrationId);
+      this.activeAccountInflight.delete(integrationId);
+      return;
+    }
+    this.activeAccountCache.clear();
+    this.activeAccountInflight.clear();
+  }
+
+  /** Clear account and provider model catalogs after Cloud applies remote vault records. */
+  async invalidateCachesAfterVaultPull(): Promise<void> {
+    this.clearActiveAccountCache();
+    try {
+      const { clearBrokeredModelListCache } = await import('./brokeredModelList');
+      clearBrokeredModelListCache();
+    } catch (err) {
+      console.warn('[IntegrationService] Could not clear brokered model-list cache:', err);
+    }
+    try {
+      const { clearCodexModelCatalogCache } = await import('../languagemodels/codexModelCatalog');
+      clearCodexModelCatalogCache();
+    } catch (err) {
+      console.warn('[IntegrationService] Could not clear Codex model catalog cache:', err);
+    }
+    try {
+      const { clearClaudeModelCatalogCache } = await import('../languagemodels/claudeModelCatalog');
+      clearClaudeModelCatalogCache();
+    } catch (err) {
+      console.warn('[IntegrationService] Could not clear Claude model catalog cache:', err);
+    }
+    try {
+      const { grokModelCatalog } = await import('../languagemodels/GrokModelCatalog');
+      grokModelCatalog.clear();
+    } catch (err) {
+      console.warn('[IntegrationService] Could not clear Grok model catalog cache:', err);
+    }
+    try {
+      const { modelDiscoveryService } = await import('../languagemodels/ModelDiscoveryService');
+      modelDiscoveryService.clearCache();
+    } catch (err) {
+      console.warn('[IntegrationService] Could not clear model discovery cache:', err);
+    }
+  }
+
   /** Get the active/default account_id for an integration */
   async getActiveAccountId(integrationId: string, options: MetadataReadOptions = {}): Promise<string> {
     if (usesContainerVaultAuthority()) {
@@ -316,12 +362,16 @@ export class IntegrationService {
           const metadata = await this.getLocalMetadata(integrationId, undefined, options.agentContext);
           const accountId = this.implicitAccountId(metadata, integrationId);
           if (!accountId) throw new Error(`No local vault account is configured for ${ integrationId }`);
-          this.activeAccountCache.set(integrationId, { accountId, expiresAt: Date.now() + 60_000 });
+          if (this.activeAccountInflight.get(integrationId) === pending) {
+            this.activeAccountCache.set(integrationId, { accountId, expiresAt: Date.now() + 60_000 });
+          }
           return accountId;
         })();
         this.activeAccountInflight.set(integrationId, pending);
       }
-      try { return await pending; } finally { this.activeAccountInflight.delete(integrationId); }
+      try { return await pending } finally {
+        if (this.activeAccountInflight.get(integrationId) === pending) this.activeAccountInflight.delete(integrationId);
+      }
     }
     return IntegrationValueModel.getDefaultAccountId(integrationId);
   }

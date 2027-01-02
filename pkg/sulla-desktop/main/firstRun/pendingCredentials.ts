@@ -344,6 +344,94 @@ async function writeEntry(entry: PendingCredential): Promise<void> {
   if (entry.activate !== false) await service.setConnectionStatus(entry.integrationId, true, entry.accountId);
 }
 
+interface PendingSullaCloudSessionFlusherPorts {
+  findPending(): [string, PendingCredential] | undefined;
+  isCurrent(key: string, entry: PendingCredential): boolean;
+  write(entry: PendingCredential): Promise<void>;
+  complete(key: string, entry: PendingCredential): boolean;
+  expire(key: string, entry: PendingCredential): boolean;
+  notifyAdopted(): Promise<void>;
+}
+
+type PendingSullaCloudSessionFlushResult = 'adopted' | 'expired' | 'none';
+
+/** Flushes only the pending Sulla Cloud session, without waiting for Postgres-backed vault readiness. */
+export class PendingSullaCloudSessionFlusher {
+  private inFlight: Promise<PendingSullaCloudSessionFlushResult> | null = null;
+
+  constructor(private readonly ports: PendingSullaCloudSessionFlusherPorts) {}
+
+  flushPendingSullaCloudSession(): Promise<PendingSullaCloudSessionFlushResult> {
+    if (this.inFlight) return this.inFlight;
+    const wrapped = Promise.resolve().then(() => this.flushOnePendingSession()).finally(() => { this.inFlight = null });
+    this.inFlight = wrapped;
+    return wrapped;
+  }
+
+  notifySessionAdopted(): void {
+    void this.ports.notifyAdopted().catch(error => {
+      console.warn('[pendingCredentials] Cloud session adopted but follow-up notification failed:', error);
+    });
+  }
+
+  private async flushOnePendingSession(): Promise<PendingSullaCloudSessionFlushResult> {
+    const pendingSession = this.ports.findPending();
+    if (!pendingSession) return 'none';
+    const [key, entry] = pendingSession;
+    if (!this.ports.isCurrent(key, entry)) return 'none';
+    firstRunTrace('pending', 'saving pending Sulla Cloud session directly into the vault container', { integrationId: 'sulla-cloud', accountId: entry.accountId });
+    try {
+      await this.ports.write(entry);
+      const completed = this.ports.complete(key, entry);
+      if (completed) {
+        firstRunTrace('pending', 'Sulla Cloud session adopted by the vault container', { integrationId: 'sulla-cloud', status: 'success' });
+        this.notifySessionAdopted();
+        void import('@pkg/main/sullaCloudAuth').then(({ signalSullaCloudStartupRestore }) => signalSullaCloudStartupRestore()).catch(() => undefined);
+      }
+      return completed ? 'adopted' : 'none';
+    } catch (error) {
+      if (error instanceof PendingSessionExpiredError) {
+        if (this.ports.expire(key, entry)) return 'expired';
+        return 'none';
+      }
+      firstRunTrace('pending', 'direct Sulla Cloud session adoption failed; the pending session remains queued', { integrationId: 'sulla-cloud', status: 'failed', errorName: error instanceof Error ? error.name : 'unknown' });
+      throw error;
+    }
+  }
+}
+
+export const pendingSullaCloudSessionFlusher = new PendingSullaCloudSessionFlusher({
+  findPending: () => {
+    dropForeignEntries();
+    return [...pending.entries()].find(([, entry]) => entry.integrationId === 'sulla-cloud');
+  },
+  isCurrent: (key, entry) => pending.get(key) === entry,
+  write: writeEntry,
+  complete: (key, entry) => {
+    if (pending.get(key) !== entry) return false;
+    unsyncedWrites.delete(key);
+    unsyncedDeletes.add(deleteKey(entry.integrationId, entry.accountId));
+    scheduleDurableSync();
+    pending.delete(key);
+    wipeEntry(entry);
+    return true;
+  },
+  expire: (key, entry) => {
+    if (pending.get(key) !== entry) return false;
+    pending.delete(key);
+    unsyncedWrites.delete(key);
+    unsyncedDeletes.add(deleteKey(entry.integrationId, entry.accountId));
+    scheduleDurableSync();
+    wipeEntry(entry);
+    returnToCloudSignIn();
+    return true;
+  },
+  notifyAdopted: async() => {
+    const { vaultSyncAdoptionService } = await import('@pkg/main/cloud/VaultSyncAdoptionService');
+    await vaultSyncAdoptionService.onVaultUnlockedOrSessionReady();
+  },
+});
+
 export async function flushPendingCredentials(): Promise<PendingCredentialFlushResult> {
   if (flushRun) return flushRun;
   flushRun = (async() => {
@@ -360,6 +448,22 @@ export async function flushPendingCredentials(): Promise<PendingCredentialFlushR
       for (const [key, entry] of snapshot) {
         // Cleared or dropped (sign-out, another account) since the snapshot: never write it.
         if (pending.get(key) !== entry) continue;
+        if (entry.integrationId === 'sulla-cloud') {
+          try {
+            const result = await pendingSullaCloudSessionFlusher.flushPendingSullaCloudSession();
+            if (result === 'adopted') {
+              flushed.push(entry.integrationId);
+              madeProgress = true;
+            } else if (result === 'expired') {
+              madeProgress = true;
+            }
+          } catch (error) {
+            firstRunTrace('pending', 'saving sign-in into the vault failed; will retry', { integrationId: entry.integrationId, accountId: entry.accountId, error });
+            failed.push(entry.integrationId);
+            failures[entry.integrationId] = classifyIntegrationSaveFailure(error);
+          }
+          continue;
+        }
         try {
           firstRunTrace('pending', 'saving sign-in into the vault', { integrationId: entry.integrationId, accountId: entry.accountId });
           await writeEntry(entry);
@@ -384,17 +488,7 @@ export async function flushPendingCredentials(): Promise<PendingCredentialFlushR
           wipeEntry(entry);
           flushed.push(entry.integrationId);
           madeProgress = true;
-          if (entry.integrationId === 'sulla-cloud') {
-            void import('@pkg/main/sullaCloudAuth').then(({ signalSullaCloudStartupRestore }) => signalSullaCloudStartupRestore());
-          }
         } catch (error) {
-          if (error instanceof PendingSessionExpiredError && entry.integrationId === 'sulla-cloud') {
-            if (pending.get(key) === entry) pending.delete(key);
-            wipeEntry(entry);
-            returnToCloudSignIn();
-            madeProgress = true;
-            continue;
-          }
           firstRunTrace('pending', 'saving sign-in into the vault failed; will retry', { integrationId: entry.integrationId, accountId: entry.accountId, error });
           failed.push(entry.integrationId);
           failures[entry.integrationId] = classifyIntegrationSaveFailure(error);

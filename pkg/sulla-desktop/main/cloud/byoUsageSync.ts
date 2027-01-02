@@ -51,6 +51,7 @@ class ByoUsageSyncImpl {
   private failures = 0;
 
   start(): void {
+    if (this.running) return;
     this.running = true;
     this.schedule(0);
   }

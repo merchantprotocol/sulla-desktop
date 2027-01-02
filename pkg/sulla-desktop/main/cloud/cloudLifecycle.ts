@@ -52,6 +52,10 @@ import { ConversationServersA2aAgentChangeSource, ConversationServersA2aListener
 import { ConversationServerA2aThreadLedgerRepository } from '@pkg/agent/services/ConversationServerA2aCursorRepository';
 import { getDesktopDeviceId } from '../deviceIdentity';
 import { getFilesAppTeardownBus } from '../filesApp/FilesAppTeardownBus';
+import { firstRunAiConnectionStatusRegistry } from '@pkg/main/FirstRunAiConnectionStatusRegistry';
+import { CloudLifecycleStartCoordinator } from './CloudLifecycleStartCoordinator';
+import { vaultSyncAdoptionService } from './VaultSyncAdoptionService';
+import { DesktopVaultPullRefreshCoordinator } from './vaultSyncV3/DesktopVaultPullRefreshCoordinator';
 
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import { InboundWakeHold, inboundWakeHold } from '@pkg/main/power/InboundWakeHold';
@@ -61,6 +65,11 @@ import { openUrlInApp } from '@pkg/window';
 import Logging from '@pkg/utils/logging';
 
 const console = Logging.background;
+const cloudLifecycleStartCoordinator = new CloudLifecycleStartCoordinator();
+const desktopVaultPullRefreshCoordinator = DesktopVaultPullRefreshCoordinator.createDefault(
+  () => firstRunAiConnectionStatusRegistry.invalidate(),
+  console,
+);
 
 let channel: SecureDesktopChannel | null = null;
 let signedIn = false;
@@ -291,7 +300,7 @@ async function applySyncPreferences(prefs: CloudPreferences): Promise<void> {
   const deviceTrusted = syncGate.allowsSync(DevicesCloudApi.getState());
   if (prefs.vault && deviceTrusted) VaultSyncV3.start(); else VaultSyncV3.stop();
   if (prefs.files && deviceTrusted) {
-    FilesSyncV1.start();
+    if (!FilesSyncV1.driverHealth().running) FilesSyncV1.start();
     (await import('./orgFiles/OrgFilesDesktopRuntime')).OrgFilesDesktopRuntime.current().start();
   } else {
     FilesSyncV1.stop();
@@ -319,6 +328,16 @@ const syncGate = new DeviceSyncGate(
 function installPrefsListener() {
   if (prefsListenerInstalled) return;
   prefsListenerInstalled = true;
+  VaultSyncV3.setPullObserver(desktopVaultPullRefreshCoordinator);
+  void import('@pkg/agent/services/ServiceLifecycleManager').then(({ getServiceLifecycleManager }) => {
+    getServiceLifecycleManager().on('vault:state', (unlocked: boolean) => {
+      if (!unlocked || !signedIn || !syncGate.allowsSync(DevicesCloudApi.getState())) return;
+      VaultSyncV3.onVaultUnlocked();
+      vaultSyncAdoptionService.onVaultUnlockedOrSessionReady().catch(error => {
+        console.warn('[CloudLifecycle] Deferred vault adoption follow-up failed:', error);
+      });
+    });
+  }).catch(error => console.warn('[CloudLifecycle] Vault lifecycle adoption listener could not be installed:', error));
   onCloudPreferencesChanged((prefs, changed) => {
     if (!signedIn) return;
     DevicesCloudApi.heartbeat().catch(() => undefined);
@@ -331,51 +350,75 @@ function installPrefsListener() {
     // Revoked from the dashboard (or key refused): stop the channel, vault and files sync; heartbeats keep
     // polling so a restore (or a re-link) brings them back without a restart.
     syncGate.apply(state, signedIn).catch(() => undefined);
+    if (signedIn && syncGate.allowsSync(state)) {
+      vaultSyncAdoptionService.onVaultUnlockedOrSessionReady().catch(error => {
+        console.warn('[CloudLifecycle] Device trust adoption retry failed:', error);
+      });
+    }
     broadcast();
   });
 }
 
 /** Called after a successful sign-in and after restoring a saved session. */
-export async function startCloudServices(): Promise<void> {
-  signedIn = true;
-  CloudLiveEvents.start();
-  startSyncDriverSupervisor();
-  networkResume.start();
-  a2aWakeCatchUp.start();
-  installPrefsListener();
-  const prefs = await getCloudPreferences();
-  const deviceId = await DevicesCloudApi.register();
-  DevicesCloudApi.startHeartbeat();
-  VaultDeviceApproval.start();
-  // The channel needs the key enrolled first; if registration failed it
-  // retries on its own backoff.
-  if (deviceId && syncGate.allowsSync(DevicesCloudApi.getState())) getChannel().start();
-  await applySyncPreferences(prefs).catch(err => console.warn('[CloudLifecycle] sync services start failed:', err));
-  broadcast();
-  void startConversationServersA2a().catch(err => console.warn('[CloudLifecycle] Cross-Desktop A2A startup failed:', err instanceof Error ? err.message : 'unknown error'));
+export async function startCloudServices(options?: { notifyAdoption?: boolean }): Promise<void> {
+  await cloudLifecycleStartCoordinator.start(async alreadyStarted => {
+    if (alreadyStarted && signedIn) {
+      const freshPreferences = await getCloudPreferences();
+      await applySyncPreferences(freshPreferences).catch(err => console.warn('[CloudLifecycle] sync preference refresh failed:', err));
+      broadcast();
+      return;
+    }
+    signedIn = true;
+    CloudLiveEvents.start();
+    startSyncDriverSupervisor();
+    networkResume.start();
+    a2aWakeCatchUp.start();
+    installPrefsListener();
+    const registered = DevicesCloudApi.getState().registered;
+    const deviceId = registered ? await getDesktopDeviceId() : await DevicesCloudApi.register();
+    DevicesCloudApi.startHeartbeat();
+    VaultDeviceApproval.start();
+    // Read only after registration: register() itself reports current preferences.
+    const freshPreferences = await getCloudPreferences();
+    // The channel needs the key enrolled first; if registration failed it retries on its own backoff.
+    if (deviceId && syncGate.allowsSync(DevicesCloudApi.getState())) getChannel().start();
+    await applySyncPreferences(freshPreferences).catch(err => console.warn('[CloudLifecycle] sync services start failed:', err));
+    broadcast();
+    void startConversationServersA2a().catch(err => console.warn('[CloudLifecycle] Cross-Desktop A2A startup failed:', err instanceof Error ? err.message : 'unknown error'));
+  });
+  if (options?.notifyAdoption !== false && signedIn) {
+    void vaultSyncAdoptionService.onVaultUnlockedOrSessionReady().catch(error => {
+      console.warn('[CloudLifecycle] Deferred vault adoption retry failed:', error);
+    });
+  }
 }
 
 export async function stopCloudServices(): Promise<void> {
   signedIn = false;
-  getFilesAppTeardownBus().emit('authority-changed');
-  await stopConversationServersA2a();
-  CloudLiveEvents.stop();
-  stopSyncDriverSupervisor();
-  a2aWakeCatchUp.stop();
-  networkResume.stop();
-  channel?.stop();
-  VaultDeviceApproval.stop();
-  VaultSyncV3.stop();
-  FilesSyncV1.stop();
-  (await import('./orgFiles/OrgFilesDesktopRuntime')).OrgFilesDesktopRuntime.currentOrNull()?.stop();
-  DeviceInstallSync.stop();
-  CloudRuntimeProjectionSync.stop();
-  CloudDataSync.stop();
-  ByoUsageSync.stop();
-  await stopConversationSync().catch(() => undefined);
-  ConversationSyncService.stop();
-  DevicesCloudApi.stopHeartbeat();
-  broadcast();
+  try {
+    getFilesAppTeardownBus().emit('authority-changed');
+    await stopConversationServersA2a();
+    CloudLiveEvents.stop();
+    stopSyncDriverSupervisor();
+    a2aWakeCatchUp.stop();
+    networkResume.stop();
+    channel?.stop();
+    VaultDeviceApproval.stop();
+    VaultSyncV3.stop();
+    FilesSyncV1.stop();
+    (await import('./orgFiles/OrgFilesDesktopRuntime')).OrgFilesDesktopRuntime.currentOrNull()?.stop();
+    DeviceInstallSync.stop();
+    CloudRuntimeProjectionSync.stop();
+    CloudDataSync.stop();
+    ByoUsageSync.stop();
+    await stopConversationSync().catch(() => undefined);
+    ConversationSyncService.stop();
+    DevicesCloudApi.stopHeartbeat();
+    broadcast();
+  } finally {
+    cloudLifecycleStartCoordinator.reset();
+    vaultSyncAdoptionService.reset();
+  }
 }
 
 export function handleSystemResume(): void {
@@ -420,6 +463,7 @@ function broadcast() {
 
 /** IPC for Settings → Sulla Cloud. Human-driven only. */
 export function initCloudConnectionEvents(): void {
+  VaultSyncV3.setPullObserver(desktopVaultPullRefreshCoordinator);
   const ipc = getIpcMainProxy(console);
 
   ipc.handle('sulla-cloud-connection:get-status', async() => getCloudConnectionStatus());
@@ -441,11 +485,12 @@ export function initCloudConnectionEvents(): void {
   });
 
   ipc.handle('sulla-cloud-connection:set-preferences', async(_e: unknown, patch: Partial<Record<keyof CloudPreferences, unknown>>) => {
-    await setCloudPreferences(patch ?? {});
+    const preferences = patch ?? {};
+    await vaultSyncAdoptionService.recordExplicitUserPreferencePatchAndApply(preferences, () => setCloudPreferences(preferences));
     return getCloudConnectionStatus();
   });
   ipc.handle('sulla-cloud-connection:enable-recommended', async() => {
-    await enableRecommendedCloudPreferences();
+    await vaultSyncAdoptionService.recordExplicitUserPreferencePatchAndApply({ enabled: true }, () => enableRecommendedCloudPreferences());
     return getCloudConnectionStatus();
   });
 

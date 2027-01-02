@@ -16,25 +16,23 @@
 import { randomUUID, createHash } from 'node:crypto';
 
 import { HeadChainLinkPolicy } from '@sulla/domain';
-import {
-  DEFAULT_AGENT_POLICY, decryptItemText, encryptItem,
-  type AgentPolicy, type VaultItemPlaintext,
-} from '@sulla/vault-crypto';
+import { decryptItemText } from '@sulla/vault-crypto';
 
 import { CloudSyncError } from './CloudSyncError.js';
 import { EnvelopeError, type SyncBundle, type SyncHead, type SyncRecord } from './envelope.js';
 import type { DomainVaultSyncCodec } from './DomainVaultSyncCodec.js';
 import { HeldRecordService, type HeldSummary } from './HeldRecordService.js';
-import { PolicyWideningDecision } from './PolicyWideningDecision.js';
-import { RemoteItemParser } from './RemoteItemParser.js';
 import { DomainVaultSyncCodecProvider } from './DomainVaultSyncCodecProvider.js';
 import { bundleFields, itemRecordFields, tombstoneFields, type LocalAccountRow, type LocalRecoveryRow } from './exportBuilder.js';
 import { ensureSyncSchema } from './schema.js';
 import { CloudSyncRepositories } from './sync/CloudSyncRepositories.js';
 import { VaultRepositories } from '../repositories/VaultRepositories.js';
 import { VaultProfileSessionFactory } from '../profiles/VaultProfileSessionFactory.js';
-import type { SyncAuditAction } from './sync/repositories/SyncAuditEventDispatcher.js';
 import { DesktopSyncCommitBudget } from './sync/DesktopSyncCommitBudget.js';
+import { SyncItemEligibilityPolicy } from './sync/SyncItemEligibilityPolicy.js';
+import { PersonalSyncItemApplyService, type ActivationCandidate } from './sync/PersonalSyncItemApplyService.js';
+import { HeldRecordDrainService } from './sync/HeldRecordDrainService.js';
+import type { PostgresIntegrationStateRepository } from '../repositories/PostgresVaultAuthorityRepositories.js';
 import type { KnownRecordRow } from './sync/repositories/PostgresVerifiedRecordSet.js';
 import type { SyncStateRow } from './sync/repositories/PostgresSyncStateRepository.js';
 
@@ -102,8 +100,10 @@ export class CloudVaultSyncRunner {
   private readonly pending = new Map<string, PendingSend>();
   private stateVersion = 0;
   private tail: Promise<unknown> = Promise.resolve();
-  private readonly widening = new PolicyWideningDecision();
-  private readonly remoteItems = new RemoteItemParser();
+  private readonly eligibility: SyncItemEligibilityPolicy;
+  private readonly applyService: PersonalSyncItemApplyService;
+  private readonly heldDrain: HeldRecordDrainService;
+  private readonly integrationState?: PostgresIntegrationStateRepository;
 
   constructor(
     db: Database,
@@ -116,6 +116,10 @@ export class CloudVaultSyncRunner {
     const session = new VaultProfileSessionFactory(db, false).legacy();
     this.db = session.database;
     this.repos = repos ?? new VaultRepositories(session).cloudSync;
+    this.eligibility = new SyncItemEligibilityPolicy();
+    this.integrationState = this.repos.integrationState;
+    this.applyService = new PersonalSyncItemApplyService(this.repos.items, this.repos.records, this.repos.audit, this.eligibility);
+    this.heldDrain = new HeldRecordDrainService(this.repos.records, this.repos.items, this.applyService, this.eligibility);
   }
 
   private async env() {
@@ -162,18 +166,31 @@ export class CloudVaultSyncRunner {
   /** Local sync status for Desktop > Profile. Metadata only. */
   async status(): Promise<Record<string, unknown>> {
     await ensureSyncSchema(this.db);
-    return this.authority.withUnlockedUserKey(async({ userId }) => {
+    return this.authority.withUnlockedUserKey(async({ userId, userKey }) => {
       const state = await this.state(userId);
       if (!state) return { configured: false };
-      const review = await this.repos.pending.policyReviewCount(this.db, userId);
       // Local edits Cloud doesn't have yet: main debounces a push when this is non-zero.
-      const pending = await this.repos.pending.pendingChangeCount(this.db, userId);
+      const pendingCount = num(await this.repos.pending.pendingChangeCount(this.db, userId, this.eligibility.getSyncExcludedSlugs()));
+      let pending = pendingCount;
+      if (pendingCount > 0 && typeof this.repos.pending.listDirtyLiveCandidates === 'function') {
+        const candidates = await this.repos.pending.listDirtyLiveCandidates(this.db, userId, this.eligibility.getSyncExcludedSlugs());
+        let backupBound = 0;
+        for (const row of candidates) {
+          const text = await decryptItemText(
+            { version: 1, ciphertext: row.ciphertext as never, encryptedItemKey: row.encrypted_item_key as never }, userKey,
+            { itemId: row.id, ownerId: userId },
+          );
+          if (this.eligibility.isLocalPlaintextExcluded(text)) backupBound += 1;
+        }
+        pending = Math.max(0, pendingCount - backupBound);
+      }
+      const review = await this.repos.pending.policyReviewCount(this.db, userId);
       const account = await this.account(userId);
       const recovery = BUNDLE_V2_UPLOAD_ENABLED ? await this.recovery(userId) : null;
       return {
         configured: true, vaultId: state.vault_id, headSeq: num(state.head_seq), lastPushAt: state.last_push_at,
         lastPullAt: state.last_pull_at, lastError: state.last_error, policyReviewPending: num(review),
-        pendingChanges: num(pending),
+        pendingChanges: pending,
         // The master password (or KDF) changed since the last upload: the Cloud bundle needs a rewrap.
         bundleStale: Boolean(account && state.bundle_sha && wrapFingerprint(account, recovery) !== state.bundle_sha),
       };
@@ -260,96 +277,61 @@ export class CloudVaultSyncRunner {
         assertCurrent();
         let applied = 0;
         let conflictCopies = 0;
-        if (deltas.length) this.authority.invalidateCredentialReads?.();
+        const hasPendingHeld = [...known.values()].some(row => row.policy_review_pending);
+        const mayMutate = deltas.length > 0 || hasPendingHeld;
+        if (mayMutate) this.authority.invalidateCredentialReads?.();
         try { await this.transaction(async client => {
           if (remoteBundle && remoteBundle.bundleGeneration > num(state.bundle_generation)) {
             // Cloud's bundle is a password-wrapped copy for other devices. This
             // Desktop must retain its locally authoritative user-key wrapping.
             await this.repos.state.recordBundleGeneration(client, userId, remoteBundle.bundleGeneration);
           }
+          const activationCandidates = new Map<string, ActivationCandidate>();
+          const drained = await this.heldDrain.drain(client, userId, userKey, state.vault_id, envelope, known, deltas);
+          applied += drained.drained;
+          conflictCopies += drained.conflictCopies;
+          for (const [itemId, candidate] of drained.activationCandidates) activationCandidates.set(itemId, candidate);
           for (const record of deltas) {
             const prior = known.get(record.id);
             if (prior && num(prior.generation) === record.generation) continue;
-            const outcome = await this.applyRecord(client, envelope, userId, userKey, record, prior);
-            applied += 1;
+            const outcome = await this.applyService.apply(client, envelope, userId, userKey, record, prior);
+            known.set(record.id, {
+              record_id: record.id, generation: record.generation, deleted: record.deleted, record_mac: record.mac,
+              local_revision: outcome.localRevision, policy_review_pending: false,
+            });
+            if (outcome.applied) applied += 1;
             conflictCopies += outcome.conflictCopy ? 1 : 0;
+            if (outcome.activationCandidate) activationCandidates.set(record.id, outcome.activationCandidate);
+            else if (outcome.clearActivationForItemId) activationCandidates.delete(record.id);
+          }
+          if (activationCandidates.size > 0) {
+            const candidates = [...activationCandidates.values()].sort((left, right) => {
+              const integrationOrder = left.integrationId < right.integrationId ? -1 : left.integrationId > right.integrationId ? 1 : 0;
+              if (integrationOrder !== 0) return integrationOrder;
+              const leftDefault = left.accountId === 'default' ? 0 : 1;
+              const rightDefault = right.accountId === 'default' ? 0 : 1;
+              if (leftDefault !== rightDefault) return leftDefault - rightDefault;
+              const accountOrder = left.accountId < right.accountId ? -1 : left.accountId > right.accountId ? 1 : 0;
+              return accountOrder || (left.itemId < right.itemId ? -1 : left.itemId > right.itemId ? 1 : 0);
+            });
+            const activated = new Set<string>();
+            for (const candidate of candidates) {
+              if (activated.has(candidate.integrationId)) continue;
+              activated.add(candidate.integrationId);
+              await this.integrationState?.upsertIfUnset(userId, candidate.integrationId, candidate.accountId, client);
+            }
           }
           await this.repos.state.advancePulledHead(client, userId, head!.seq, head!.mac);
           assertCurrent();
-        }); } finally { if (deltas.length) this.authority.invalidateCredentialReads?.(); }
+        }); } finally { if (mayMutate || applied > 0) this.authority.invalidateCredentialReads?.(); }
         this.stateVersion += 1;
         return { applied, conflictCopies, headSeq: head.seq, syncPaused };
       });
     });
   }
 
-  private async applyRecord(
-    client: pg.PoolClient, envelope: DomainVaultSyncCodec, userId: string, userKey: Uint8Array, record: SyncRecord, prior: KnownRow | undefined,
-  ): Promise<{ conflictCopy: boolean }> {
-    const local = await this.repos.items.lockForApply(client, userId, record.id);
-    const localChanged = Boolean(local && (!prior || num(prior.local_revision) !== num(local.revision)));
-    let conflictCopy = false;
-    let revision: number | null = local ? num(local.revision) : null;
-
-    if (record.deleted) {
-      if (local && !local.deleted_at && localChanged) {
-        // Edited here, deleted there: keep the local edit; the next commit writes it over the tombstone.
-        await this.remember(client, userId, record, prior ? num(prior.local_revision) : null);
-        return { conflictCopy: false };
-      }
-      if (local && !local.deleted_at) {
-        revision = num(await this.repos.items.softDelete(client, userId, record.id));
-        await this.audit(client, userId, 'cloud_sync_item_deleted', record.id);
-      }
-      await this.remember(client, userId, record, revision);
-      return { conflictCopy: false };
-    }
-
-    if (!record.item) throw new EnvelopeError('malformed_record', 'Cloud record is missing its item body');
-    const plaintext = this.remoteItems.parse(envelope.decryptItem(record.item, userKey, userId, record.id));
-    if (local && !local.deleted_at && localChanged) {
-      // Both sides changed with no human present: keep both. Cloud keeps the id; the local version becomes a copy.
-      const mine = JSON.parse(await decryptItemText(
-        { version: 1, ciphertext: local.ciphertext as never, encryptedItemKey: local.encrypted_item_key as never }, userKey,
-        { itemId: record.id, ownerId: userId },
-      )) as VaultItemPlaintext;
-      const copyId = randomUUID();
-      const copy: VaultItemPlaintext = { ...mine, name: `${ mine.name } (conflict copy)`, agentPolicy: { ...DEFAULT_AGENT_POLICY }, integration: undefined };
-      const sealed = await encryptItem(JSON.stringify(copy), userKey, { itemId: copyId, ownerId: userId });
-      await this.repos.items.insertConflictCopy(client, userId, copyId, copy.type, sealed.ciphertext, sealed.encryptedItemKey, copy.agentPolicy);
-      await this.audit(client, userId, 'cloud_sync_conflict_copy', copyId);
-      conflictCopy = true;
-    }
-
-    // Agent access never widens from a remote edit until the owner approves it. A held record
-    // touches nothing local: no ciphertext, no policy column. It waits in held_record.
-    const currentPolicy: AgentPolicy = local && !local.deleted_at ? local.agent_policy : { ...DEFAULT_AGENT_POLICY };
-    if (this.widening.widens(currentPolicy, plaintext.agentPolicy)) {
-      await this.remember(client, userId, record, revision, record);
-      await this.audit(client, userId, 'cloud_sync_policy_held', local ? record.id : null);
-      return { conflictCopy };
-    }
-    if (local) {
-      revision = num(await this.repos.items.replaceFromCloud(
-        client, userId, record.id, plaintext.type, record.item!.ciphertext, record.item!.encryptedItemKey, plaintext.agentPolicy,
-      ));
-      await this.audit(client, userId, 'cloud_sync_item_updated', record.id);
-    } else {
-      revision = num(await this.repos.items.insertFromCloud(
-        client, userId, record.id, plaintext.type, record.item!.ciphertext, record.item!.encryptedItemKey, plaintext.agentPolicy,
-      ));
-      await this.audit(client, userId, 'cloud_sync_item_created', record.id);
-    }
-    await this.remember(client, userId, record, revision);
-    return { conflictCopy };
-  }
-
   private remember(client: pg.PoolClient, userId: string, record: Pick<SyncRecord, 'id' | 'generation' | 'deleted' | 'mac'>, localRevision: number | null, held: SyncRecord | null = null) {
     return this.repos.records.remember(client, userId, record, localRevision, held);
-  }
-
-  private audit(client: pg.PoolClient, userId: string, action: SyncAuditAction, itemId: string | null) {
-    return this.repos.audit.record(client, userId, action, itemId);
   }
 
   /** Items whose pulled change would widen agent access and is waiting for the owner. */
@@ -377,7 +359,10 @@ export class CloudVaultSyncRunner {
         const state = await this.state(userId);
         if (!state) throw new CloudSyncError('sync_not_configured', 409, 'Cloud sync is not turned on');
         if (mutatesCredentialRows) this.authority.invalidateCredentialReads?.(); try { const result = await this.transaction(async client => {
-          const out = await work(client, new HeldRecordService(envelope), { userId, userKey, vaultId: state.vault_id });
+          const out = await work(
+            client, new HeldRecordService(envelope, undefined, undefined, this.repos.items, this.integrationState, this.eligibility),
+            { userId, userKey, vaultId: state.vault_id },
+          );
           assertCurrent();
           return out;
         }); this.stateVersion += 1; return result; } finally { if (mutatesCredentialRows) this.authority.invalidateCredentialReads?.(); }
@@ -421,7 +406,16 @@ export class CloudVaultSyncRunner {
       throw new CloudSyncError('password_kdf_missing', 409, (error as Error).message);
     }
     const bundle = envelope.buildBundle(fields, userKey);
-    const items = await this.repos.items.listLive(this.db, userId);
+    const candidates = await this.repos.items.listLive(this.db, userId, this.eligibility.getSyncExcludedSlugs());
+    const items: typeof candidates = [];
+    for (const row of candidates) {
+      if (this.eligibility.isLocalRowExcluded(row)) continue;
+      const text = await decryptItemText(
+        { version: 1, ciphertext: row.ciphertext as never, encryptedItemKey: row.encrypted_item_key as never }, userKey,
+        { itemId: row.id, ownerId: userId },
+      );
+      if (!this.eligibility.isLocalPlaintextExcluded(text)) items.push(row);
+    }
     const records = items.map(row => envelope.buildRecord(itemRecordFields(row, { vaultId, generation: 1 }), userKey));
     const head = envelope.buildHead({ vaultId, scope: 'personal', seq: 1, records, prevHeadMac: '' }, userKey);
     const body = Buffer.from(JSON.stringify({ bundle, scope: 'personal', records, head }));
@@ -455,18 +449,24 @@ export class CloudVaultSyncRunner {
 
   private async prepareCommit(envelope: DomainVaultSyncCodec, userId: string, userKey: Uint8Array, state: StateRow, deviceId: string) {
     const known = await this.known(userId);
-    const rows = await this.repos.items.listForCommit(this.db, userId);
+    const rows = await this.repos.items.listForCommit(this.db, userId, this.eligibility.getSyncExcludedSlugs());
     const writes: Array<{ id: string; baseGeneration: number; record: SyncRecord }> = [];
     const revisions = new Map<string, number>();
     let bytes = 0;
     for (const row of rows) {
       if (this.commitBudget.isFull(writes.length, bytes)) break;
+      if (this.eligibility.isLocalRowExcluded(row)) continue;
       const prior = known.get(row.id);
       // A held id waits for the owner: neither the local version nor its delete goes up meanwhile.
       if (prior?.policy_review_pending) continue;
       const base = prior ? num(prior.generation) : 0;
       let record: SyncRecord | null = null;
       if (!row.deleted_at && (!prior || prior.deleted || num(prior.local_revision) !== num(row.revision))) {
+        const text = await decryptItemText(
+          { version: 1, ciphertext: row.ciphertext as never, encryptedItemKey: row.encrypted_item_key as never }, userKey,
+          { itemId: row.id, ownerId: userId },
+        );
+        if (this.eligibility.isLocalPlaintextExcluded(text)) continue;
         record = envelope.buildRecord(itemRecordFields(row, { vaultId: state.vault_id, generation: base + 1 }), userKey);
       } else if (row.deleted_at && prior && !prior.deleted) {
         record = envelope.buildRecord(tombstoneFields(row.id, { vaultId: state.vault_id, generation: base + 1 }), userKey);

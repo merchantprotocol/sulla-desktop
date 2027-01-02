@@ -33,6 +33,7 @@ import { createClerkSettingsService } from '@pkg/main/ClerkSettingsService';
 import { flushPendingCredentials, pendingIntegrationIds, queuePendingCredential } from '@pkg/main/firstRun/pendingCredentials';
 import { firstRunTrace } from '@pkg/main/firstRun/firstRunTrace';
 import { FirstRunAiConnectionStatusCache } from '@pkg/main/FirstRunAiConnectionStatusCache';
+import { firstRunAiConnectionStatusRegistry } from '@pkg/main/FirstRunAiConnectionStatusRegistry';
 import { classifyIntegrationSaveFailure, integrationSaveFailureMessage } from '@pkg/main/integrationSaveFailure';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import Logging from '@pkg/utils/logging';
@@ -784,6 +785,7 @@ export function initIntegrationOAuthEvents(): void {
       return { pending, connected: pending.length > 0, loading: true };
     }
   });
+  firstRunAiConnectionStatusRegistry.register(aiConnectionStatusCache);
   // Integration account mutations arrive on this existing renderer→main event.
   ipcMainProxy.on('integration-value-changed' as any, () => aiConnectionStatusCache.invalidate());
 

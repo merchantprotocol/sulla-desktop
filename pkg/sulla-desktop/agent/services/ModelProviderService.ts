@@ -551,6 +551,29 @@ class ModelProviderService {
     return this.getState();
   }
 
+  /** Adopt a provider discovered from synced vault data without writing back to that data. */
+  private async adoptReconciledPrimary(providerId: string): Promise<void> {
+    let existingModel = '';
+    try {
+      const values = await getIntegrationService().getFormValues(providerId);
+      existingModel = values.find(value => value.property === 'model')?.value || '';
+    } catch {
+      // The provider can be selected before its synced form values are readable.
+    }
+    this.state.primaryProvider = providerId;
+    this.state.activeModelId = existingModel;
+    this.state.modelMode = 'remote';
+    try {
+      await SullaSettingsModel.set('primaryProvider', providerId, 'string');
+      await SullaSettingsModel.set('modelMode', 'remote', 'string');
+      await SullaSettingsModel.set('remoteProvider', providerId, 'string');
+      await SullaSettingsModel.set('remoteModel', existingModel, 'string');
+    } catch (error) {
+      console.warn('[ModelProviderService] Could not persist reconciled primary provider locally:', error instanceof Error ? error.name : 'unknown');
+    }
+    await this.broadcastChange();
+  }
+
   /**
    * Pick a usable primary provider from the accounts that actually exist.
    * During first run credentials may still be waiting in memory for the vault,
@@ -586,7 +609,20 @@ class ModelProviderService {
       : selectedProvider === this.state.primaryProvider ? 'kept-primary' : selectedProvider ? 'connected-priority' : 'none';
 
     if (selectedProvider) {
-      if (selectedProvider !== this.state.primaryProvider) await this.selectModel(selectedProvider, '');
+      if (selectedProvider !== this.state.primaryProvider) await this.adoptReconciledPrimary(selectedProvider);
+      else if (!this.state.activeModelId) {
+        try {
+          const values = await integrationService.getFormValues(selectedProvider);
+          const existingModel = values.find(value => value.property === 'model')?.value || '';
+          if (existingModel) {
+            this.state.activeModelId = existingModel;
+            await SullaSettingsModel.set('remoteModel', existingModel, 'string');
+          }
+        } catch {
+          // Connection reconciliation must not fail when provider form values are unavailable.
+        }
+        await this.broadcastChange();
+      }
       const fallback = candidates.find(id => connected.has(id) && id !== selectedProvider) || selectedProvider;
       if (!connected.has(this.state.secondaryProvider)) await this.setSecondaryProvider(fallback);
       firstRunTrace('models', 'providers reconciled', { candidates, connected: [...connected], lookupUnknown, primary: selectedProvider, secondary: this.state.secondaryProvider, reason });

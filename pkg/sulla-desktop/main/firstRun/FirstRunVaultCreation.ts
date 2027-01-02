@@ -45,6 +45,8 @@ export interface FirstRunVaultCreationDependencies {
   readonly publishUnlocked: () => Promise<void>;
   /** Drop the in-memory key once an existing Cloud vault was adopted. */
   readonly zeroKey: () => void;
+  /** Notify Cloud sync after an existing Cloud vault was adopted or trusted. */
+  readonly onExistingCloudVaultReady?: (disposition: 'adopted' | 'trusted') => Promise<void>;
   readonly trace: (message: string, detail?: Record<string, unknown>) => void;
   readonly logError: (message: string) => void;
 }
@@ -169,10 +171,23 @@ export class FirstRunVaultCreation {
         return;
       }
       if (disposition === 'recovery') { this.wait('the existing Cloud vault needs recovery'); return }
-      if (disposition === 'trusted') { this.wait('this computer is trusted; waiting for the existing Cloud vault to sync'); return }
+      if (disposition === 'trusted') {
+        try {
+          await this.deps.onExistingCloudVaultReady?.('trusted');
+        } catch (error) {
+          this.deps.logError(`[SullaCloudAuth] Could not defer sync after trusting the Cloud vault: ${ error instanceof Error ? error.message : String(error) }`);
+        }
+        this.wait('this computer is trusted; waiting for the existing Cloud vault to sync');
+        return;
+      }
       if (disposition === 'adopted') {
         this.deps.zeroKey();
         this.deps.trace('existing Cloud vault adopted and unlocked');
+        try {
+          await this.deps.onExistingCloudVaultReady?.('adopted');
+        } catch (error) {
+          this.deps.logError(`[SullaCloudAuth] Could not start sync after adopting the Cloud vault: ${ error instanceof Error ? error.message : String(error) }`);
+        }
         return;
       }
       creating = true;
