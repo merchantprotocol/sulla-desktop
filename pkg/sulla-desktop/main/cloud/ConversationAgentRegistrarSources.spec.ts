@@ -100,7 +100,7 @@ describe('CloudOrgMembershipOrgIdSource', () => {
   });
 
   it('propagates membership lookup errors instead of converting them into no orgs', async() => { // risk: availability; Cloud failures must trigger the registrar retry path rather than archive all registrations
-    const source = new CloudOrgMembershipOrgIdSource(new CloudOrgMembershipSource(async() => new Response('{}', { status: 503 })));
+    const source = new CloudOrgMembershipOrgIdSource(new CloudOrgMembershipSource(async() => new Response('{}', { status: 503 }), { sleep: async() => undefined }));
 
     await expect(source.listOrgIds()).rejects.toThrow('Could not list Sulla Cloud organizations (503)');
   });
