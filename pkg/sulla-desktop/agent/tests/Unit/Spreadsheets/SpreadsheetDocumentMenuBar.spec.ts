@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // @vitest-environment jsdom
 import { mount } from '@vue/test-utils';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import SpreadsheetDocumentMenuBar from '../../../../pages/files/spreadsheet/chrome/SpreadsheetDocumentMenuBar.vue';
 import type { SpreadsheetDocumentMenuState } from '../../../../pages/files/spreadsheet/chrome/SpreadsheetDocumentMenuContracts';
@@ -69,13 +69,12 @@ describe('Spreadsheet document menus', () => {
     expect(reopened.formattingToolbar).toBe(false);
     expect(reopened.formulaBar).toBe(false);
   });
-});
-
 
   // Story: Jonathon can change view and bar settings from View and reach sort/filter from Data, so saved spreadsheet controls remain available from the consolidated menus.
   // Asked: 2027-01-01 · Source: Epic E frozen feature brief E2, approved card 03f99a24.
   // Catches: menu actions failing to reach the view, saved-view, visibility, sort, or filter handlers.
   it('dispatches saved-view, bar visibility, sort, and filter actions from their menus', async() => {
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
     const wrapper = mount(SpreadsheetDocumentMenuBar, {
       attachTo:document.body,
       props:{
@@ -95,7 +94,9 @@ describe('Spreadsheet document menus', () => {
       const checkboxes = [...document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitemcheckbox"]')];
       checkboxes.find(button => button.textContent?.includes('Formatting toolbar'))?.click();
       await wrapper.vm.$nextTick();
-      checkboxes.find(button => button.textContent?.includes('Formula'))?.click();
+      await topLevel.findAll('button').find(button => button.text() === 'View')!.trigger('click');
+      const formulaCheckboxes = [...document.body.querySelectorAll<HTMLButtonElement>('button[role=menuitemcheckbox]')];
+      formulaCheckboxes.find(button => button.textContent?.includes('Formula'))?.click();
       await wrapper.vm.$nextTick();
       expect(wrapper.emitted('action')).toContainEqual(['toggle-formatting-toolbar']);
       expect(wrapper.emitted('action')).toContainEqual(['toggle-formula-bar']);
@@ -105,11 +106,15 @@ describe('Spreadsheet document menus', () => {
       (dataMenu.querySelector('button[role="menuitem"]') as HTMLButtonElement).click();
       await wrapper.vm.$nextTick();
       expect(wrapper.emitted('action')).toContainEqual(['sort']);
+      await topLevel.findAll('button').find(button => button.text() === 'Data')!.trigger('click');
       [...document.body.querySelectorAll<HTMLButtonElement>('[role="menu"][aria-label="Data menu"] button')].find(button => button.textContent?.includes('Filter'))?.click();
       await wrapper.vm.$nextTick();
       expect(wrapper.emitted('action')).toContainEqual(['filter']);
     }
     finally {
       wrapper.unmount();
+      vi.unstubAllGlobals();
     }
   });
+
+});
