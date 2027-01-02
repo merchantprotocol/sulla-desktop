@@ -35,7 +35,7 @@ test('120 related specs stay native; 121 routes all native candidates into overf
   const fixture = new InventoryFixture();
   const ordinary = await AgentRelatedPlan.create(fixture.make(120, 3));
   assert.deepEqual(ordinary, { sha: fixture.sha, route: 'native', relatedCount: 120,
-    related: Array.from({ length: 120 }, (_, i) => `spec${i}.spec.ts`) });
+    related: Array.from({ length: 120 }, (_, i) => `spec${i}.spec.ts`).sort() });
   const overflow = await AgentRelatedPlan.create(fixture.make(121, 3));
   assert.equal(overflow.route, 'overflow');
   assert.equal(overflow.related.length, 121);
