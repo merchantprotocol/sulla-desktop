@@ -103,6 +103,12 @@ class SyncRig {
     this.served = [];
   }
 
+  async markSyncedDeleted(id: string): Promise<void> {
+    const record = this.codec.buildRecord({ id, vaultId: this.vaultId, scope: 'personal', kind: 'item', generation: 1, deleted: true }, this.userKey);
+    await database.query(`UPDATE items SET deleted_at=now() WHERE id=$1`, [id]);
+    await database.query(`UPDATE cloud_vault_sync_records SET deleted=true,record_mac=$2 WHERE record_id=$1`, [id, record.mac]);
+  }
+
   async tombstone(id: string): Promise<void> {
     this.served = [this.codec.buildRecord({ id, vaultId: this.vaultId, scope: 'personal', kind: 'item', generation: 2, deleted: true } as never, this.userKey)];
   }
@@ -300,7 +306,8 @@ describe('personal Cloud auto-enable and legacy hold migration', () => {
   it.each([false, true])('preserves a colliding local account (deleted=%s) without aborting pull', async(deleted) => {
     const rig = await new SyncRig().setup();
     const local = await rig.seedSyncedItem(login('Local', onlyMe()));
-    await database.query(`UPDATE items SET integration_ref=$3,deleted_at=CASE WHEN $2 THEN now() ELSE NULL END WHERE id=$1`, [local, deleted, `github/${rig.userId}`]);
+    await database.query(`UPDATE items SET integration_ref=$2 WHERE id=$1`, [local, `github/${rig.userId}`]);
+    if (deleted) await rig.markSyncedDeleted(local);
     const id = randomUUID();
     await rig.cloudEdits(id, { ...login('Remote', agentsPolicy()), integration: { integrationId: 'github', accountId: rig.userId, properties: {} } } as VaultItemPlaintext);
     await rig.pull();

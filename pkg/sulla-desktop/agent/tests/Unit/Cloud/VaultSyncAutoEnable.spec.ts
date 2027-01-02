@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
+import { CloudLifecycleStartCoordinator } from '../../../../main/cloud/CloudLifecycleStartCoordinator';
 import { VaultSyncAdoptionService, type VaultSyncAdoptionPorts } from '../../../../main/cloud/VaultSyncAdoptionService';
 import { DesktopVaultPullRefreshCoordinator, type DesktopVaultPullRefreshLifecycleListeners } from '../../../../main/cloud/vaultSyncV3/DesktopVaultPullRefreshCoordinator';
 
@@ -131,4 +132,223 @@ describe('post-pull refresh', () => {
     expect(listeners).toBeDefined();
     expect({ cacheFresh, connectionFresh, selectedSyncedProvider, aiStatusFresh }).toEqual({ cacheFresh: true, connectionFresh: true, selectedSyncedProvider: true, aiStatusFresh: true });
   });
+});
+
+// Story: Jonathon can auto-enable adopted sync without duplicating Cloud service startup.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5
+// Catches: concurrent preference changes booting services twice or losing the latest preference refresh.
+it('coalesces startup while refreshing the latest preferences after an in-flight start', async() => {
+  const coordinator = new CloudLifecycleStartCoordinator();
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let initialStarts = 0;
+  let preferences = 'old';
+  let appliedPreferences = '';
+  const operation = async(alreadyStarted: boolean) => {
+    if (!alreadyStarted) { initialStarts++; await blocked; }
+    appliedPreferences = preferences;
+  };
+  const first = coordinator.start(operation);
+  await Promise.resolve();
+  preferences = 'new';
+  const second = coordinator.start(operation);
+  release();
+  await Promise.all([first, second]);
+  expect(initialStarts).toBe(1);
+  expect(appliedPreferences).toBe('new');
+});
+
+// Story: Jonathon's persisted opt-out is respected after bootstrap reads boolean settings as strings.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5; Opus MF-1
+// Catches: serialized 'true' flags being treated as false and re-enabling disabled sync.
+it.each(['cloudSyncVaultUserOptedOut', 'cloudSyncEnabledUserOptedOut'])('honors string-encoded %s', async(key) => {
+  const h = adoptionHarness();
+  h.settings.set(key, '  TrUe  ');
+  await h.service.onExistingCloudVaultAdopted('adopted');
+  expect(h.preferences).toEqual({ enabled: false, vault: false });
+  expect(h.synced).toBe(false);
+});
+
+// Story: Jonathon's Cloud startup restarts after a stop even if the prior start is still in flight.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5; Opus MF-2
+// Catches: reset dropping the new start behind the obsolete in-flight promise.
+it('runs the new startup request after reset during an older start', async() => {
+  const coordinator = new CloudLifecycleStartCoordinator();
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let newServicesRunning = false;
+  const old = coordinator.start(async() => { await blocked; });
+  await Promise.resolve();
+  coordinator.reset();
+  const restarted = coordinator.start(async(alreadyStarted) => {
+    expect(alreadyStarted).toBe(false);
+    newServicesRunning = true;
+  });
+  release();
+  await Promise.all([old, restarted]);
+  expect(newServicesRunning).toBe(true);
+});
+
+// Story: Jonathon's deferred adoption restarts Cloud services before retrying a skipped pull.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5; Opus MF-3
+// Catches: retry pulling once without starting ongoing synchronization after services have stopped.
+it('starts Cloud services on a deferred adoption retry', async() => {
+  const h = adoptionHarness();
+  let servicesRunning = false;
+  let allowed = false;
+  const successfulPull = h.ports.syncNow;
+  h.ports.startCloudServices = async() => { servicesRunning = true; };
+  h.ports.syncAllowed = async() => allowed;
+  h.ports.syncNow = async() => {
+    expect(servicesRunning).toBe(true);
+    return successfulPull();
+  };
+  await h.service.onExistingCloudVaultAdopted('adopted');
+  servicesRunning = false;
+  allowed = true;
+  await h.service.onVaultUnlockedOrSessionReady();
+  expect(h.synced).toBe(true);
+});
+
+// Story: Jonathon's trusted adoption retries an inconclusive local readiness probe rather than abandoning sync.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5; Opus SF-1
+// Catches: a temporary readiness exception permanently discarding a trusted adoption request.
+it('retains trusted adoption after an unknown readiness result', async() => {
+  const h = adoptionHarness();
+  h.ports.syncAllowed = async() => { throw new Error('synthetic readiness unavailable'); };
+  await h.service.onExistingCloudVaultAdopted('trusted', { vaultUnlocked: true });
+  h.ports.syncAllowed = async() => true;
+  await h.service.onVaultUnlockedOrSessionReady();
+  expect(h.preferences).toEqual({ enabled: true, vault: true });
+  expect(h.synced).toBe(true);
+});
+
+// Story: Jonathon's stopped session cannot re-enable sync after sign-out.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5; Opus SF-1
+// Catches: a delayed session flush or deferred readiness event reviving obsolete adoption.
+it('discards adoption work across reset while the session flush is pending', async() => {
+  const h = adoptionHarness();
+  let release!: () => void;
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  h.ports.flushPendingSullaCloudSession = async() => {
+    entered();
+    await new Promise<void>(resolve => { release = resolve; });
+  };
+  const adopting = h.service.onExistingCloudVaultAdopted('adopted');
+  await started;
+  h.service.reset();
+  release();
+  await adopting;
+  await h.service.onVaultUnlockedOrSessionReady();
+  expect(h.preferences).toEqual({ enabled: false, vault: false });
+  expect(h.effects).toEqual([]);
+});
+
+// Story: Jonathon's newest signed-in session owns Cloud startup after repeated resets.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5; Opus MF-2
+// Catches: obsolete queued startup running or overlapping the previous session's side effects.
+it('serializes reset generations and drops the superseded middle startup', async() => {
+  const coordinator = new CloudLifecycleStartCoordinator();
+  const effects: string[] = [];
+  let release!: () => void;
+  const first = coordinator.start(async() => {
+    effects.push('old-start');
+    await new Promise<void>(resolve => { release = resolve; });
+    effects.push('old-end');
+  });
+  coordinator.reset();
+  const middle = coordinator.start(async() => { effects.push('obsolete'); });
+  coordinator.reset();
+  const latest = coordinator.start(async(alreadyStarted) => {
+    expect(alreadyStarted).toBe(false);
+    effects.push('latest');
+  });
+  expect(effects).toEqual(['old-start']);
+  release();
+  await Promise.all([first, middle, latest]);
+  expect(effects).toEqual(['old-start', 'old-end', 'latest']);
+  await coordinator.start(async(alreadyStarted) => { expect(alreadyStarted).toBe(true); effects.push('refresh'); });
+  expect(effects.at(-1)).toBe('refresh');
+});
+
+// Story: Jonathon's failed post-pull model refresh recovers on readiness without a busy retry loop.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC4; Opus SF-3
+// Catches: immediate endless retries, missing failure subscriptions, or overlapping model reconciliation.
+it('defers failed initialized reconciliation until readiness and serializes a concurrent pull', async() => {
+  let listeners!: DesktopVaultPullRefreshLifecycleListeners;
+  let fail = true;
+  let attempts = 0;
+  let selected = false;
+  let active = 0;
+  let maximumActive = 0;
+  let release!: () => void;
+  let entered!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const coordinator = new DesktopVaultPullRefreshCoordinator({
+    getIntegrationService: () => ({ invalidateCachesAfterVaultPull: async() => undefined }),
+    invalidateAiConnectionStatus: () => undefined,
+    getModelProviderService: () => ({
+      isInitialized: () => true,
+      notifyProviderConnectionChanged: async() => undefined,
+      reconcilePrimaryProvider: async() => {
+        attempts++;
+        if (fail) throw new Error('synthetic transient failure');
+        active++;
+        maximumActive = Math.max(maximumActive, active);
+        entered();
+        await blocked;
+        selected = true;
+        active--;
+      },
+    }),
+    subscribeLifecycleEvents: installed => { listeners = installed; },
+    logger: { warn: vi.fn() },
+  });
+  await coordinator.onRecordsApplied(1);
+  expect(attempts).toBe(1);
+  expect(selected).toBe(false);
+  expect(listeners).toBeDefined();
+  fail = false;
+  listeners.onServiceReady('model-provider');
+  await started;
+  const concurrentPull = coordinator.onRecordsApplied(2);
+  listeners.onVaultState(true);
+  release();
+  await concurrentPull;
+  expect(selected).toBe(true);
+  expect(maximumActive).toBe(1);
+  // A new event after completion must not be dropped in a stale in-flight microtask gap.
+  selected = false;
+  await coordinator.onRecordsApplied(1);
+  expect(selected).toBe(true);
+});
+
+// Story: Jonathon's readiness signal during a pending pull is retained so credentials appear without another unlock.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5; Opus MF-3
+// Catches: a readiness wakeup lost behind the in-flight adoption pull.
+it('retains a readiness event arriving during an adoption pull', async() => {
+  const h = adoptionHarness();
+  let release!: () => void;
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const successfulPull = h.ports.syncNow;
+  let first = true;
+  h.ports.syncNow = async() => {
+    if (first) {
+      first = false;
+      entered();
+      await new Promise<void>(resolve => { release = resolve; });
+      return { skipped: 'session-not-ready' };
+    }
+    return successfulPull();
+  };
+  const adopting = h.service.onExistingCloudVaultAdopted('adopted');
+  await started;
+  const readiness = h.service.onVaultUnlockedOrSessionReady();
+  const duplicateReadiness = h.service.onVaultUnlockedOrSessionReady();
+  release();
+  await Promise.all([adopting, readiness, duplicateReadiness]);
+  expect(h.synced).toBe(true);
 });

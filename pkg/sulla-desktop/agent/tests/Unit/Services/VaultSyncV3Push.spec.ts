@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const boundary = vi.hoisted(() => ({
-  status: vi.fn(), pull: vi.fn(), prepare: vi.fn(), send: vi.fn(),
+  status: vi.fn(), pull: vi.fn(), prepare: vi.fn(), send: vi.fn(), heldApprove: vi.fn(),
   prefs: vi.fn(), signedIn: vi.fn(), userId: vi.fn(), deviceId: vi.fn(),
   operations: [] as string[],
 }));
@@ -15,6 +15,7 @@ vi.mock('@pkg/main/cloud/vaultSyncV3/containerClient', () => {
     pull = boundary.pull;
     prepare = boundary.prepare;
     send = boundary.send;
+    heldApprove = boundary.heldApprove;
   }
   return {
     VaultSyncContainer: new FakeVaultContainer(),
@@ -73,4 +74,24 @@ describe('VaultSyncV3 verified Cloud bundle push', () => {
     expect(boundary.operations).not.toContain('users.write');
     expect(boundary.operations).not.toContain('rewrap');
   });
+});
+
+afterEach(() => VaultSyncV3.setPullObserver(null));
+
+// Story: Jonathon gets immediate account refresh after a pull or legacy held approval.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC4
+// Catches: successful record application failing to notify the desktop refresh observer.
+it.each(['pull', 'approve'])('refreshes desktop accounts after %s without pending local writes', async(mode) => {
+  boundary.prefs.mockResolvedValue({ enabled: true, vault: true });
+  boundary.signedIn.mockResolvedValue(true);
+  boundary.userId.mockResolvedValue('synthetic-user');
+  boundary.deviceId.mockResolvedValue('synthetic-device');
+  boundary.status.mockResolvedValue({ configured: true, pendingChanges: 0 });
+  boundary.pull.mockResolvedValue({ applied: mode === 'pull' ? 2 : 0, conflictCopies: 0, headSeq: 5 });
+  boundary.heldApprove.mockResolvedValue({ ok: true });
+  const applied: number[] = [];
+  VaultSyncV3.setPullObserver({ onRecordsApplied: count => { applied.push(count); } });
+  if (mode === 'approve') await VaultSyncV3.decideHeld('synthetic-item', 'approve');
+  await VaultSyncV3.syncNow();
+  expect(applied).toEqual(mode === 'pull' ? [2] : [1]);
 });
