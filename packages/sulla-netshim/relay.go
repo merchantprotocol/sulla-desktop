@@ -92,7 +92,7 @@ func (r *cloudRelay) setAuth() error {
 }
 
 func (r *cloudRelay) SendPacket(peer key.NodePublic, payload []byte) error {
-	if peer.IsZero() || len(payload) == 0 || len(payload)+37 > relayBatchLimit || len(payload) > 65535 {
+	if peer.IsZero() || len(payload) == 0 || len(payload)+37 > relayBatchLimit || len(payload) > 32<<10 {
 		return errors.New("DERP packet is outside Cloud relay frame limits")
 	}
 	packet := relayPacket{peer: peer, payload: append([]byte(nil), payload...)}
@@ -115,6 +115,7 @@ func (r *cloudRelay) run(ctx context.Context) {
 	attempt := 0
 	for ctx.Err() == nil {
 		startedAt := time.Now()
+		approvedBefore := r.cloud.store.snapshot().ApprovalState == ApprovalApproved
 		if err := r.streamOnce(ctx); err != nil && ctx.Err() == nil && r.logf != nil {
 			r.logf("sulla-netshim: Cloud relay disconnected: %v", err)
 		}
@@ -132,14 +133,34 @@ func (r *cloudRelay) run(ctx context.Context) {
 			ceiling = 5 * time.Second
 		}
 		delay := time.Second + time.Duration(rng.Int63n(max(int64(time.Second), int64(ceiling-time.Second)+1)))
-		timer := time.NewTimer(delay)
+		retry, approved := r.waitForRetry(ctx, delay, approvedBefore)
+		if !retry {
+			return
+		}
+		if approved {
+			attempt = 0
+		} else {
+			attempt++
+		}
+	}
+}
+
+func (r *cloudRelay) waitForRetry(ctx context.Context, delay time.Duration, approvedBefore bool) (bool, bool) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		watch := r.cloud.store.watch()
+		snapshot, _ := r.cloud.store.snapshotWithVersion()
+		if !approvedBefore && snapshot.ApprovalState == ApprovalApproved {
+			return true, true
+		}
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return
+			return false, false
+		case <-watch:
 		case <-timer.C:
+			return true, false
 		}
-		attempt++
 	}
 }
 
@@ -254,7 +275,7 @@ func (r *cloudRelay) encodeBatch(packets []relayPacket) ([]byte, error) {
 	frame[0] = relayVersion
 	binary.BigEndian.PutUint16(frame[1:3], uint16(len(packets)))
 	for _, packet := range packets {
-		if packet.peer.IsZero() || len(packet.payload) == 0 || len(packet.payload) > 65535 || len(frame)+34+len(packet.payload) > relayBatchLimit {
+		if packet.peer.IsZero() || len(packet.payload) == 0 || len(packet.payload) > 32<<10 || len(frame)+34+len(packet.payload) > relayBatchLimit {
 			return nil, errors.New("Cloud relay batch exceeds its frame limits")
 		}
 		frame = packet.peer.AppendTo(frame)
@@ -283,7 +304,7 @@ func (r *cloudRelay) decodeBatch(frame []byte) error {
 		position += 32
 		length := int(binary.BigEndian.Uint16(frame[position : position+2]))
 		position += 2
-		if length == 0 || length > len(frame)-position {
+		if length == 0 || length > 32<<10 || length > len(frame)-position {
 			return errors.New("Cloud relay frame has an invalid packet length")
 		}
 		payload := append([]byte(nil), frame[position:position+length]...)

@@ -280,6 +280,7 @@ func (r *stateRepository) saveLocked() error {
 type mapStore struct {
 	mu      sync.RWMutex
 	current mapSnapshot
+	version uint64
 	changed chan struct{}
 }
 
@@ -288,32 +289,45 @@ func newMapStore(initial mapSnapshot) *mapStore {
 }
 
 func (s *mapStore) snapshot() mapSnapshot {
+	snapshot, _ := s.snapshotWithVersion()
+	return snapshot
+}
+
+func (s *mapStore) snapshotWithVersion() (mapSnapshot, uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return cloneMapSnapshot(s.current)
+	return cloneMapSnapshot(s.current), s.version
+}
+
+func (s *mapStore) watch() <-chan struct{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.changed
 }
 
 func (s *mapStore) replace(next mapSnapshot) {
 	s.mu.Lock()
 	s.current = cloneMapSnapshot(next)
+	s.version++
 	close(s.changed)
 	s.changed = make(chan struct{})
 	s.mu.Unlock()
 }
 
-func (s *mapStore) wait(ctx context.Context, revision int64) (mapSnapshot, error) {
+func (s *mapStore) wait(ctx context.Context, sinceVersion uint64) (mapSnapshot, uint64, error) {
 	s.mu.RLock()
-	current, changed := cloneMapSnapshot(s.current), s.changed
-	if current.Revision > revision {
+	current, version, changed := cloneMapSnapshot(s.current), s.version, s.changed
+	if version > sinceVersion {
 		s.mu.RUnlock()
-		return current, nil
+		return current, version, nil
 	}
 	s.mu.RUnlock()
 	select {
 	case <-ctx.Done():
-		return mapSnapshot{}, ctx.Err()
+		return mapSnapshot{}, sinceVersion, ctx.Err()
 	case <-changed:
-		return s.snapshot(), nil
+		next, version := s.snapshotWithVersion()
+		return next, version, nil
 	}
 }
 
