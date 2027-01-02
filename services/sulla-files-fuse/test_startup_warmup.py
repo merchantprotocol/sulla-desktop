@@ -20,6 +20,9 @@ class WarmupApi:
             {"path": "Projects", "kind": "directory", "size": 0},
         ], "nextCursor": None}, '"root"'
 
+    async def roots(self):
+        return []
+
     async def entry(self, collection_id, path):
         return {"kind": "directory", "collection_id": "qa-collection", "path": "QA"}
 

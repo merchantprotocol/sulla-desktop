@@ -36,6 +36,9 @@ class ScriptedApi:
             raise outcome
         return outcome, '"r1"'
 
+    async def roots(self):
+        return []
+
     async def read_to_file(self, file_id, file):
         file.write(b"synthetic")
         return "v1", "synthetic-hash"

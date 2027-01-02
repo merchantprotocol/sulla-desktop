@@ -14,6 +14,9 @@ class ListingApi:
     async def directory_page(self, collection_id, path, cursor=None, etag=None):
         return {"rootCollectionId": "home", "entries": list(self.entries), "nextCursor": None}, '"r"'
 
+    async def roots(self):
+        return []
+
 
 class Reply:
     def __call__(self, token, name, attrs, offset):

@@ -45,6 +45,9 @@ class Api:
             raise OSError(errno.ENOENT, "not found")
         return dict(self.entry_row)
 
+    async def roots(self):
+        return []
+
 
 async def no_actor(self, ctx):
     return None
@@ -54,12 +57,16 @@ def make(content=b"", **api_options):
     adapter, _ = load_adapter()
     adapter.SPOOL_DIR = tempfile.mkdtemp()
     adapter.pyfuse3.FileInfo = lambda fh: types.SimpleNamespace(fh=fh)
+    api_options.setdefault("entry_row", {"id": "file-1", "kind": "file", "versionId": "v1",
+                                          "sourceHash": hashlib.sha256(content).hexdigest(), "size": len(content)})
     api = Api(content, **api_options)
     operations = adapter.SullaFiles(api)
     operations.nodes[adapter.pyfuse3.ROOT_INODE].update({"collectionId": "home", "collectionRoot": True})
     operations._actor = types.MethodType(no_actor, operations)
     inode = operations._node("f.txt", False)
-    operations.nodes[inode].update({"id": "file-1", "collectionId": "home", "directory": False})
+    operations.nodes[inode].update({"id": "file-1", "collectionId": "home", "directory": False,
+                                    "versionId": "v1", "sourceHash": hashlib.sha256(content).hexdigest(),
+                                    "size": len(content)})
     return adapter, api, operations, inode
 
 
@@ -139,7 +146,7 @@ class ConcurrentCreateTests(unittest.TestCase):
         adapter, api, ops, _ = make(
             b"winner bytes",
             create_error=OSError(errno.EEXIST, "already exists"),
-            entry_row={"id": "existing-file", "kind": "file", "size": 12})
+            entry_row={"id": "existing-file", "kind": "file", "current_version_id": "v1", "size": 12})
         info, _attrs = asyncio.run(ops.create(adapter.pyfuse3.ROOT_INODE, b"same.bin", 0o644,
                                               os.O_WRONLY | os.O_CREAT | os.O_TRUNC, None))
         handle = ops.handles[info.fh]

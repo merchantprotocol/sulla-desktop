@@ -1564,14 +1564,23 @@ class SullaFiles(pyfuse3.Operations):
                     temporary = tempfile.TemporaryFile(mode="w+b", dir=SPOOL_DIR)
                     try:
                         if not truncating:
-                            version_id, source_hash = await self.api.read_to_file(node["id"], temporary)
-                            node["size"] = temporary.tell()
+                            cached = False
                             try:
                                 cache = self._cache()
-                                put = getattr(cache, "put", None) if cache else None
-                                if callable(put): put(version_id, source_hash, temporary, temporary.tell())
+                                get = getattr(cache, "get", None) if cache else None
+                                cached = (callable(get) and version_id and source_hash
+                                          and get(version_id, source_hash, int(node.get("size") or 0), temporary))
                             except Exception as error:
-                                emit("read-cache-write-failed", logging.WARNING, error=str(error))
+                                emit("read-cache-read-failed", logging.WARNING, error=str(error))
+                            if not cached:
+                                version_id, source_hash = await self.api.read_to_file(node["id"], temporary)
+                                node["size"] = temporary.tell()
+                                try:
+                                    cache = self._cache()
+                                    put = getattr(cache, "put", None) if cache else None
+                                    if callable(put): put(version_id, source_hash, temporary, temporary.tell())
+                                except Exception as error:
+                                    emit("read-cache-write-failed", logging.WARNING, error=str(error))
                         if (truncating or writable) and not version_id:
                             raise OSError(errno.EAGAIN, "Cannot establish the Files write base")
                     except BaseException:
@@ -1602,6 +1611,7 @@ class SullaFiles(pyfuse3.Operations):
         self.handles[handle] = {
             "inode": inode, "fileId": node.get("id"), "file": temporary, "size": initial_size if remote_read else temporary.tell() if data is None else len(data),
             "versionId": version_id, "sourceHash": source_hash, "dirty": False, "failedErrno": None,
+            "truncatePending": bool(flags & os.O_TRUNC),
             "append": bool(flags & os.O_APPEND),
             "remoteRead": remote_read,
             "metadata": metadata,
@@ -1723,6 +1733,7 @@ class SullaFiles(pyfuse3.Operations):
             raise pyfuse3.FUSEError(errno.EIO)
         handle["size"] = max(handle["size"], end)
         handle["dirty"] = True
+        handle["truncatePending"] = False
         if not handle.get("oversize"):
             handle["failedErrno"] = None
         return len(buf)
@@ -1757,6 +1768,7 @@ class SullaFiles(pyfuse3.Operations):
             os.ftruncate(handle["file"].fileno(), size)
             handle["size"] = size
             handle["dirty"] = True
+            handle["truncatePending"] = False
             handle["failedErrno"] = None
             handle["oversize"] = False
         unsupported = fields.update_mode or fields.update_uid or fields.update_gid or fields.update_atime or fields.update_mtime
@@ -1832,6 +1844,13 @@ class SullaFiles(pyfuse3.Operations):
 
     @traced("flush", lambda s, a: s._handle_info(a[0]))
     async def flush(self, fh):
+        handle = self.handles.get(fh)
+        if handle is not None and handle.get("truncatePending") and not handle.get("failedErrno"):
+            node = self.nodes.get(handle["inode"], {})
+            if node.get("versionId") == handle.get("versionId"):
+                return
+            # A changed base must still surface as a conflict, even before the first write.
+            handle["truncatePending"] = False
         await self._commit(fh)
 
     @traced("fsync", lambda s, a: s._handle_info(a[0]))
