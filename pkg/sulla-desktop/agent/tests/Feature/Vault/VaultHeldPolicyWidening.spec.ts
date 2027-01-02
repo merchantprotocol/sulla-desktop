@@ -55,7 +55,6 @@ class SyncRig {
   readonly userKey = randomBytes(32);
   readonly commits: Array<{ writes: Array<{ id: string; baseGeneration: number; record: SyncRecord }> }> = [];
   private served: SyncRecord[] = [];
-  private headSeq = 1;
   private codec!: DomainVaultSyncCodec;
   runner!: CloudVaultSyncRunner;
 
@@ -160,7 +159,8 @@ class SyncRig {
           `SELECT record_id,generation,deleted,record_mac FROM cloud_vault_sync_records WHERE owner_user_id=$1`, [this.userId])).rows;
         for (const k of known) merged.set(k.record_id, { id: k.record_id, generation: Number(k.generation), deleted: k.deleted, mac: k.record_mac } as SyncRecord);
         for (const r of this.served) merged.set(r.id, r);
-        const head = this.codec.buildHead({ vaultId: this.vaultId, scope: 'personal', seq: this.headSeq + 1, records: merged.values(), prevHeadMac: HEAD_MAC }, this.userKey);
+        const state = (await database.query<{head_seq: string; head_mac: string}>(`SELECT head_seq,head_mac FROM cloud_vault_sync_state WHERE owner_user_id=$1`, [this.userId])).rows[0];
+        const head = this.codec.buildHead({ vaultId: this.vaultId, scope: 'personal', seq: Number(state.head_seq) + 1, records: merged.values(), prevHeadMac: state.head_mac }, this.userKey);
         return { status: 200, headers: {}, body: { head, records: this.served, nextCursor: '', syncPaused: false } };
       },
     };
@@ -228,7 +228,7 @@ describe('personal Cloud auto-enable and legacy hold migration', () => {
       await rig.cloudEdits(id, login('Restored', agentsPolicy()));
       await rig.hold(id);
     }
-    await database.query(`UPDATE cloud_vault_sync_records SET record_mac='mismatch' WHERE record_id=$1`, [bad]);
+    await database.query(`UPDATE cloud_vault_sync_records SET held_record=jsonb_set(held_record,'{mac}',to_jsonb(repeat('b',43))) WHERE record_id=$1`, [bad]);
     await rig.pull();
     expect((await rig.plaintextOf(bad)).name).toBe('Bad');
     expect((await rig.plaintextOf(good)).name).toBe('Restored');
@@ -266,8 +266,12 @@ describe('personal Cloud auto-enable and legacy hold migration', () => {
       await rig.pull();
       expect(await rig.item(id)).toBeUndefined();
       const local = await rig.seedSyncedItem(login('Excluded local fixture', onlyMe()));
-      await database.query(`UPDATE items SET integration_ref=$2,revision=revision+1 WHERE id=$1`, [local, `${integrationId}/synthetic`]);
+      await database.query(`UPDATE items SET integration_ref=$2,revision=revision+1 WHERE id=$1`, [local, `${integrationId}/${rig.userId}`]);
     }
+    const forgedTypeId = randomUUID();
+    await rig.cloudEdits(forgedTypeId, { ...login('Forged type fixture', onlyMe()), type: slug } as VaultItemPlaintext);
+    await rig.pull();
+    expect(await rig.item(forgedTypeId)).toBeUndefined();
     const repository = new PostgresPersonalItemRepository();
     expect(await repository.listLive(database, rig.userId)).toEqual([]);
     expect(await repository.listForCommit(database, rig.userId)).toEqual([]);
@@ -296,13 +300,13 @@ describe('personal Cloud auto-enable and legacy hold migration', () => {
   it.each([false, true])('preserves a colliding local account (deleted=%s) without aborting pull', async(deleted) => {
     const rig = await new SyncRig().setup();
     const local = await rig.seedSyncedItem(login('Local', onlyMe()));
-    await database.query(`UPDATE items SET integration_ref='github/account',deleted_at=CASE WHEN $2 THEN now() ELSE NULL END WHERE id=$1`, [local, deleted]);
+    await database.query(`UPDATE items SET integration_ref=$3,deleted_at=CASE WHEN $2 THEN now() ELSE NULL END WHERE id=$1`, [local, deleted, `github/${rig.userId}`]);
     const id = randomUUID();
-    await rig.cloudEdits(id, { ...login('Remote', agentsPolicy()), integration: { integrationId: 'github', accountId: 'account', properties: {} } } as VaultItemPlaintext);
+    await rig.cloudEdits(id, { ...login('Remote', agentsPolicy()), integration: { integrationId: 'github', accountId: rig.userId, properties: {} } } as VaultItemPlaintext);
     await rig.pull();
     expect((await rig.plaintextOf(id)).name).toBe('Remote');
-    expect((await rig.item(local)).integration_ref).toBe('github/account');
-    expect((await rig.item(id)).integration_ref).toBe(deleted ? 'github/account' : null);
+    expect((await rig.item(local)).integration_ref).toBe(`github/${rig.userId}`);
+    expect((await rig.item(id)).integration_ref).toBe(deleted ? `github/${rig.userId}` : null);
     expect(await rig.commit()).toEqual([]);
   });
 
@@ -324,11 +328,11 @@ describe('personal Cloud auto-enable and legacy hold migration', () => {
   it.each(['sulla-cloud', 'clerk'])('rejects forged ordinary payloads overwriting local %s rows', async(slug) => {
     const rig = await new SyncRig().setup();
     const id = await rig.seedSyncedItem(login('Device only', onlyMe()));
-    await database.query(`UPDATE items SET integration_ref=$2 WHERE id=$1`, [id, `${slug}/synthetic`]);
+    await database.query(`UPDATE items SET integration_ref=$2 WHERE id=$1`, [id, `${slug}/${rig.userId}`]);
     await rig.cloudEdits(id, login('Forged overwrite', agentsPolicy()));
     await rig.pull();
     expect((await rig.plaintextOf(id)).name).toBe('Device only');
-    expect((await rig.item(id)).integration_ref).toBe(`${slug}/synthetic`);
+    expect((await rig.item(id)).integration_ref).toBe(`${slug}/${rig.userId}`);
     await rig.humanSaves(id, login('Local edit', onlyMe()));
     expect(await rig.commit()).toEqual([]);
     expect((await rig.runner.status()).pendingChanges).toBe(0);
@@ -339,18 +343,45 @@ describe('personal Cloud auto-enable and legacy hold migration', () => {
   // Catches: sealed row overwrites or conflict copies stealing canonical account references.
   it('keeps canonical integration wiring while preserving a conflicting local edit as a copy', async() => {
     const rig = await new SyncRig().setup();
-    const payload = { ...login('Original', agentsPolicy()), integration: { integrationId: 'github', accountId: 'account', properties: {} } } as VaultItemPlaintext;
+    const payload = { ...login('Original', agentsPolicy()), integration: { integrationId: 'github', accountId: rig.userId, properties: {} } } as VaultItemPlaintext;
     const id = await rig.seedSyncedItem(payload);
-    await database.query(`UPDATE items SET integration_ref='github/account' WHERE id=$1`, [id]);
+    await database.query(`UPDATE items SET integration_ref=$2 WHERE id=$1`, [id, `github/${rig.userId}`]);
     await rig.humanSaves(id, { ...payload, name: 'Unsynced local edit' });
     await rig.cloudEdits(id, { ...payload, name: 'Remote edit' });
     await rig.pull();
     expect((await rig.plaintextOf(id)).name).toBe('Remote edit');
-    expect((await rig.item(id)).integration_ref).toBe('github/account');
+    expect((await rig.item(id)).integration_ref).toBe(`github/${rig.userId}`);
     const copies = (await database.query<{ id: string; integration_ref: string | null }>(`SELECT id,integration_ref FROM items WHERE owner_user_id=$1 AND id<>$2`, [rig.userId, id])).rows;
     expect(copies).toHaveLength(1);
     expect(copies[0].integration_ref).toBeNull();
     expect((await rig.plaintextOf(copies[0].id)).name).toBe('Unsynced local edit (conflict copy)');
+  });
+
+
+  // Story: Jonathon can pull colliding account records without aborting the transaction.
+  // Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC6
+  // Catches: a unique violation leaving the transaction aborted instead of saving the item without a ref.
+  it('recovers an index collision at the repository SAVEPOINT and keeps the transaction usable', async() => {
+    const rig = await new SyncRig().setup();
+    const local = await rig.seedSyncedItem(login('Local owner', onlyMe()));
+    const ref = `github/${rig.userId}`;
+    await database.query(`UPDATE items SET integration_ref=$2 WHERE id=$1`, [local, ref]);
+    const id = randomUUID();
+    const body = login('Remote preserved', agentsPolicy());
+    const sealed = await encryptItem(JSON.stringify(body), rig.userKey, { itemId: id, ownerId: rig.userId });
+    const repository = new PostgresPersonalItemRepository();
+    await database.query('BEGIN');
+    try {
+      const write = await repository.insertFromCloud(database, rig.userId, id, body.type, sealed.ciphertext, sealed.encryptedItemKey, body.agentPolicy, ref);
+      expect(write.integrationRefPersisted).toBe(false);
+      expect((await rig.item(id)).integration_ref).toBeNull();
+      expect((await rig.plaintextOf(id)).name).toBe('Remote preserved');
+      expect((await rig.item(local)).integration_ref).toBe(ref);
+      await database.query('COMMIT');
+    } catch (error) {
+      await database.query('ROLLBACK');
+      throw error;
+    }
   });
 
 });
