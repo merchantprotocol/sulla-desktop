@@ -20,9 +20,12 @@
           :status-column-id="statusColumnId"
           :status-options="allOptions"
           :hidden-column-ids="hiddenColumnIds"
+          :focus-title="focusRowId === row.rowId"
           @open="emit('open', $event)"
           @open-linked-row="forwardLinkedRow"
           @move="forwardMove"
+          @rename="forwardRename"
+          @delete-row="emit('delete-row', $event)"
         />
       </div>
       <div :style="{ height:`${visible.after}px` }" aria-hidden="true" />
@@ -33,8 +36,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
+import { SheetDatabaseStatusColorResolver } from '../chrome/SheetDatabaseStatusColorResolver';
 import SheetBoardCard from './SheetBoardCard.vue';
 import { SheetBoardVirtualizer } from './SheetBoardVirtualizer';
 
@@ -48,21 +52,25 @@ const props = defineProps<{
   allOptions:readonly SheetDbStatusOption[];
   hiddenColumnIds:readonly string[];
   valueColumn?:SheetDbColumn;
+  focusRowId?:string;
 }>();
 const emit = defineEmits<{
   open:[rowId:string];
   'open-linked-row':[sheetId:string, rowId:string];
   move:[rowId:string, option:SheetDbStatusOption];
+  rename:[rowId:string, columnId:string, title:string];
+  'delete-row':[rowId:string];
   'add-row':[option:SheetDbStatusOption];
 }>();
-const virtualizer = new SheetBoardVirtualizer();
+const virtualizer = new SheetBoardVirtualizer(126);
+const statusColors = new SheetDatabaseStatusColorResolver();
 const scrollRoot = ref<HTMLElement | null>(null);
 const scrollTop = ref(0);
 const viewportHeight = ref(620);
 let resizeObserver:ResizeObserver | undefined;
 const visible = computed(() => virtualizer.window(scrollTop.value, viewportHeight.value, props.rows.length));
 const visibleRows = computed(() => props.rows.slice(visible.value.start, visible.value.end));
-const statusStyle = computed(() => ({ '--lane-color':props.option.color || 'var(--accent-primary)' }));
+const statusStyle = computed(() => ({ '--lane-color':statusColors.resolve(props.option.color) }));
 const totalValue = computed(() => props.rows.reduce((total, row) => {
   const value = props.valueColumn ? row.values[props.valueColumn.id] : undefined;
   return total + (value?.type === 'currency' || value?.type === 'number' ? value.value : 0);
@@ -101,6 +109,10 @@ function forwardLinkedRow(sheetId:string, rowId:string):void {
   emit('open-linked-row', sheetId, rowId);
 }
 
+function forwardRename(rowId:string, columnId:string, title:string):void {
+  emit('rename', rowId, columnId, title);
+}
+
 onMounted(() => {
   refreshWindow();
   if (scrollRoot.value) {
@@ -109,8 +121,16 @@ onMounted(() => {
   }
 });
 onBeforeUnmount(() => resizeObserver?.disconnect());
-watch(() => props.rows.length, () => {
-  if (scrollRoot.value) scrollRoot.value.scrollTop = 0;
+watch([() => props.focusRowId, () => props.rows.length], ([focusRowId]) => {
+  const root = scrollRoot.value;
+  if (!root) return;
+  if (focusRowId && props.rows.some(row => row.rowId === focusRowId)) {
+    void nextTick(() => {
+      root.scrollTop = root.scrollHeight;
+      refreshWindow();
+    });
+    return;
+  }
   refreshWindow();
 });
 </script>
@@ -123,7 +143,7 @@ watch(() => props.rows.length, () => {
 .sheet-board-lane-count{color:var(--text-secondary);font-size:12px;font-variant-numeric:tabular-nums}
 .sheet-board-lane-total{margin-left:auto;color:var(--text-secondary);font-size:11.5px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .sheet-board-lane-scroll{min-height:0;flex:1;overflow-y:auto;overscroll-behavior:contain;padding:0 0 4px}
-.sheet-board-virtual-item{height:116px;box-sizing:border-box;padding-bottom:8px}
+.sheet-board-virtual-item{height:126px;box-sizing:border-box;padding-bottom:8px}
 .sheet-board-lane-empty{margin:14px 3px 6px;color:var(--text-secondary);font-size:12px;text-align:center}
 .sheet-board-lane-add{display:flex;width:100%;height:30px;align-items:center;gap:6px;margin-top:6px;border:0;border-radius:8px;padding:0 8px;color:var(--text-secondary);background:transparent;text-align:left;font-size:12.5px;cursor:pointer}
 .sheet-board-lane-add:hover{color:var(--text-primary);background:var(--bg-surface-hover)}
