@@ -21,6 +21,7 @@ export interface QuotaWaitNoticeDecision {
 
 export interface QuotaWaitNotifierActions {
   resolveAccountKey?(providerId: string, accountRef?: string): Promise<string | undefined>;
+  alternativeProvider?(providerId: string): Promise<string | undefined>;
   switchAgents?(providerId: string, accountRef?: string): Promise<{ count: number; providerId?: string }>;
   resumeSwitched?(providerId: string, accountRef?: string): Promise<void>;
   reportAction?(message: string): Promise<void>;
@@ -132,7 +133,19 @@ export class QuotaWaitNotifier {
       const reset = this.formatter.localTime(event.untilMs);
       const title = `${provider} quota wait until ${reset}`;
       const condition = `${provider} quota is used up on the connected account`;
-      const question = `${condition}. Sulla paused ${count} ${noun} until ${reset}. Options: wait / switch those agents to another provider (e.g. Claude) / try now.`;
+      let alternative: string | undefined;
+      if (this.actions.alternativeProvider) {
+        try {
+          const providerId = await this.actions.alternativeProvider(event.providerId);
+          const label = providerId?.trim() ? this.formatter.providerLabel(providerId) : undefined;
+          if (label?.toLowerCase() !== provider.toLowerCase()) alternative = label;
+        } catch { /* An unavailable lookup should not prevent a quota notice. */ }
+      } else {
+        alternative = provider.toLowerCase() === 'claude' ? 'Codex' : 'Claude';
+      }
+      const example = alternative ? ` (e.g. ${alternative})` : '';
+      const suchAs = alternative ? `, such as ${alternative}` : '';
+      const question = `${condition}. Sulla paused ${count} ${noun} until ${reset}. Options: wait / switch those agents to another provider${example} / try now.`;
       await this.decisions.requestQuestion({
         conversationId: target.conversationId,
         channel: target.channel,
@@ -142,7 +155,7 @@ export class QuotaWaitNotifier {
           header: 'Quota wait',
           options: [
             { label: 'wait', description: 'Keep the affected agents parked until the provider wait clears.' },
-            { label: 'switch', description: 'Move affected agents to another connected provider, such as Claude.' },
+            { label: 'switch', description: `Move affected agents to another connected provider${suchAs}.` },
             { label: 'try now', description: 'Clear this provider/account wait and resume the agents.' },
           ],
         }],
