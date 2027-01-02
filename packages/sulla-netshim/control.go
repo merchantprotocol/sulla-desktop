@@ -8,7 +8,7 @@ package netshim
 
 import (
 	"context"
-	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -22,18 +22,17 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
-	"tailscale.com/control/controlbase"
-	"tailscale.com/net/netutil"
+	"tailscale.com/control/controlhttp/controlhttpcommon"
+	"tailscale.com/control/controlhttp/controlhttpserver"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/key"
+	"tailscale.com/util/zstdframe"
 )
 
 const (
-	controlUpgradePath     = "/ts2021"
-	controlHandshakeHeader = "X-Tailscale-Handshake"
-	controlUpgradeValue    = "tailscale-control-protocol"
-	maxControlBody         = 4 << 20
+	controlUpgradePath = "/ts2021"
+	maxControlBody     = 4 << 20
 )
 
 type machineIdentityContextKey struct{}
@@ -50,9 +49,17 @@ type controlServer struct {
 	listener           net.Listener
 	logf               func(string, ...any)
 	registrationMu     sync.Mutex
+	authGeneration     uint64
+	authReady          bool
+	latestMapRequest   *localMapRequest
+	registeredAuthGen  uint64
 	registeredDeviceID string
 	registeredNodeKey  key.NodePublic
 	registeredDiscoKey key.DiscoPublic
+	registrationCancel context.CancelFunc
+	registrationWake   chan struct{}
+	registrationStop   context.CancelFunc
+	registrationDone   chan struct{}
 	connMu             sync.Mutex
 	connections        map[net.Conn]struct{}
 	closing            bool
@@ -63,11 +70,21 @@ func newControlServer(repo *stateRepository, cloud *cloudClient, store *mapStore
 	if deviceType == "" {
 		deviceType = "mac"
 	}
-	return &controlServer{repo: repo, cloud: cloud, store: store, derp: derp, keys: keys, deviceName: cfg.DeviceName, deviceType: deviceType, logf: cfg.Logf, connections: make(map[net.Conn]struct{})}
+	return &controlServer{repo: repo, cloud: cloud, store: store, derp: derp, keys: keys, deviceName: cfg.DeviceName, deviceType: deviceType, logf: cfg.Logf, connections: make(map[net.Conn]struct{}), registrationWake: make(chan struct{}, 1)}
 }
 
 func (s *controlServer) serve(listener net.Listener) <-chan error {
 	s.listener = listener
+	registrationCtx, stopRegistration := context.WithCancel(context.Background())
+	registrationDone := make(chan struct{})
+	s.registrationMu.Lock()
+	s.registrationStop = stopRegistration
+	s.registrationDone = registrationDone
+	s.registrationMu.Unlock()
+	go func() {
+		defer close(registrationDone)
+		s.registrationLoop(registrationCtx)
+	}()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/key", s.handleKey)
 	mux.HandleFunc(controlUpgradePath, s.handleUpgrade)
@@ -89,56 +106,31 @@ func (s *controlServer) handleKey(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	response := tailcfg.OverTLSPublicKeyResponse{PublicKey: s.keys.MachinePublic}
+	response := tailcfg.OverTLSPublicKeyResponse{PublicKey: s.keys.MachinePublic, LegacyPublicKey: s.keys.MachinePublic}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(response)
 }
 
 func (s *controlServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet || !strings.EqualFold(r.Header.Get("Upgrade"), controlUpgradeValue) {
-		http.Error(w, "ts2021 upgrade required", http.StatusUpgradeRequired)
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	encoded := r.Header.Get(controlHandshakeHeader)
-	if encoded == "" {
-		http.Error(w, "missing Tailscale handshake", http.StatusBadRequest)
+	if !strings.EqualFold(r.Header.Get("Upgrade"), controlhttpcommon.UpgradeHeaderValue) {
+		http.Error(w, "upgrade required", http.StatusUpgradeRequired)
 		return
 	}
-	init, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(init) != 101 {
-		http.Error(w, "invalid Tailscale handshake", http.StatusBadRequest)
-		return
-	}
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		http.Error(w, "HTTP/1 connection hijacking unavailable", http.StatusBadRequest)
-		return
-	}
-	w.Header().Set("Upgrade", controlUpgradeValue)
-	w.Header().Set("Connection", "upgrade")
-	w.WriteHeader(http.StatusSwitchingProtocols)
-	conn, buffered, err := hijacker.Hijack()
+	handshakeCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	noiseConn, err := controlhttpserver.AcceptHTTP(handshakeCtx, w, r, s.keys.MachinePrivate, nil)
 	if err != nil {
 		return
 	}
-	defer conn.Close()
-	if err := buffered.Flush(); err != nil {
+	defer noiseConn.Close()
+	if !s.trackConnection(noiseConn) {
 		return
 	}
-	conn = netutil.NewDrainBufConn(conn, buffered.Reader)
-	if !s.trackConnection(conn) {
-		return
-	}
-	defer s.untrackConnection(conn)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	noiseConn, err := controlbase.Server(ctx, conn, s.keys.MachinePrivate, init)
-	cancel()
-	if err != nil {
-		if s.logf != nil {
-			s.logf("sulla-netshim: ts2021 handshake failed: %v", err)
-		}
-		return
-	}
+	defer s.untrackConnection(noiseConn)
 	baseCtx := context.WithValue(context.Background(), machineIdentityContextKey{}, noiseConn.Peer())
 	(&http2.Server{}).ServeConn(noiseConn, &http2.ServeConnOpts{Context: baseCtx, Handler: s})
 }
@@ -216,7 +208,7 @@ func (s *controlServer) handleMap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var endpointGeneration uint64
-	if s.cloud != nil {
+	if s.cloud != nil && !request.ReadOnly {
 		endpointGeneration = s.cloud.queueEndpoints(request.Endpoints)
 	}
 	if machine, ok := s.machineFromRequest(r); ok {
@@ -227,68 +219,103 @@ func (s *controlServer) handleMap(w http.ResponseWriter, r *http.Request) {
 			current.Self.DiscoPubKey = request.DiscoKey
 		}
 		s.store.replace(current)
-		if err := s.registerWithCloud(r.Context(), machine, request, endpointGeneration); err != nil && s.logf != nil {
-			s.logf("sulla-netshim: Cloud registration pending: %v", err)
+		if !request.ReadOnly && !request.DiscoKey.IsZero() {
+			localRequest := localMapRequest{Machine: machine, NodeKey: request.NodeKey, DiscoKey: request.DiscoKey, Endpoints: append([]netip.AddrPort(nil), request.Endpoints...), EndpointGeneration: endpointGeneration}
+			s.registrationMu.Lock()
+			s.latestMapRequest = &localRequest
+			s.registrationMu.Unlock()
+			s.signalRegistration()
 		}
 	}
-	current := s.store.snapshot()
+	current, lastVersion := s.store.snapshotWithVersion()
 	response := s.buildMapResponse(current)
 	w.Header().Set("Content-Type", "application/json")
+	frameWriter := newMapFrameWriter(w, request.Compress)
 	if !request.Stream {
-		_ = writeMapResponse(w, response)
+		_ = frameWriter.write(response)
 		return
 	}
-	if err := encodeMapResponse(w, response); err != nil {
+	if err := frameWriter.write(response); err != nil {
 		return
-	}
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
 	}
 	previous := current
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
 	for {
-		waitCtx, cancelWait := context.WithCancel(r.Context())
-		updates := make(chan struct {
-			snapshot mapSnapshot
-			err      error
-		}, 1)
-		go func(revision int64) {
-			next, err := s.store.wait(waitCtx, revision)
-			updates <- struct {
-				snapshot mapSnapshot
-				err      error
-			}{snapshot: next, err: err}
-		}(previous.Revision)
-		select {
-		case <-r.Context().Done():
-			cancelWait()
-			return
-		case <-ticker.C:
-			cancelWait()
-			if err := json.NewEncoder(w).Encode(tailcfg.MapResponse{KeepAlive: true}); err != nil {
-				return
-			}
-		case update := <-updates:
-			cancelWait()
-			if update.err != nil {
-				return
-			}
-			next := update.snapshot
-			if s.sameMapState(previous, next) {
-				previous = next
-				continue
-			}
-			delta := s.mapDelta(previous, next)
-			if err := encodeMapResponse(w, delta); err != nil {
-				return
-			}
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
+		watch := s.store.watch()
+		next, version := s.store.snapshotWithVersion()
+		if version != lastVersion {
+			if !s.sameMapState(previous, next) {
+				if err := frameWriter.write(s.mapDelta(previous, next)); err != nil {
+					return
+				}
 			}
 			previous = next
+			lastVersion = version
+			continue
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if err := frameWriter.write(&tailcfg.MapResponse{KeepAlive: true}); err != nil {
+				return
+			}
+		case <-watch:
 		}
 	}
+}
+
+type mapFrameWriter struct {
+	writer   http.ResponseWriter
+	flusher  http.Flusher
+	compress string
+}
+
+func newMapFrameWriter(writer http.ResponseWriter, compress string) *mapFrameWriter {
+	flusher, _ := writer.(http.Flusher)
+	return &mapFrameWriter{writer: writer, flusher: flusher, compress: compress}
+}
+
+func (w *mapFrameWriter) write(response *tailcfg.MapResponse) error {
+	payload, err := json.Marshal(response)
+	if err != nil {
+		return err
+	}
+	if response.PacketFilter != nil && len(response.PacketFilter) == 0 {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(payload, &fields); err != nil {
+			return err
+		}
+		fields["PacketFilter"] = json.RawMessage("[]")
+		payload, err = json.Marshal(fields)
+		if err != nil {
+			return err
+		}
+	}
+	if w.compress == "zstd" {
+		payload = zstdframe.AppendEncode(nil, payload)
+	}
+	var header [4]byte
+	binary.LittleEndian.PutUint32(header[:], uint32(len(payload)))
+	n, err := w.writer.Write(header[:])
+	if err != nil {
+		return err
+	}
+	if n != len(header) {
+		return io.ErrShortWrite
+	}
+	n, err = w.writer.Write(payload)
+	if err != nil {
+		return err
+	}
+	if n != len(payload) {
+		return io.ErrShortWrite
+	}
+	if w.flusher != nil {
+		w.flusher.Flush()
+	}
+	return nil
 }
 
 func (s *controlServer) sameMapState(previous, next mapSnapshot) bool {
@@ -300,43 +327,186 @@ func (s *controlServer) sameMapState(previous, next mapSnapshot) bool {
 		reflect.DeepEqual(previous.Peers, next.Peers)
 }
 
-func (s *controlServer) registerWithCloud(ctx context.Context, machine key.MachinePublic, request tailcfg.MapRequest, endpointGeneration uint64) error {
-	if s.cloud == nil || request.DiscoKey.IsZero() {
-		return nil
+func (s *controlServer) onAuthUpdated() {
+	s.registrationMu.Lock()
+	s.authGeneration++
+	s.authReady = false
+	if s.registrationCancel != nil {
+		s.registrationCancel()
+		s.registrationCancel = nil
 	}
-	credentials, err := s.cloud.credentialsSnapshot()
-	if err != nil {
-		return err
+	s.registeredAuthGen = 0
+	s.registeredDeviceID = ""
+	s.registeredNodeKey = key.NodePublic{}
+	s.registeredDiscoKey = key.DiscoPublic{}
+	s.registrationMu.Unlock()
+	s.signalRegistration()
+}
+
+func (s *controlServer) onAuthReady() {
+	s.registrationMu.Lock()
+	s.authReady = true
+	s.registrationMu.Unlock()
+	s.signalRegistration()
+}
+
+func (s *controlServer) signalRegistration() {
+	select {
+	case s.registrationWake <- struct{}{}:
+	default:
 	}
+}
+
+func (s *controlServer) registrationTarget() (uint64, localMapRequest, bool) {
 	s.registrationMu.Lock()
 	defer s.registrationMu.Unlock()
-	if s.registeredDeviceID == credentials.deviceID && s.registeredNodeKey == request.NodeKey && s.registeredDiscoKey == request.DiscoKey {
+	if !s.authReady || s.latestMapRequest == nil || s.latestMapRequest.DiscoKey.IsZero() || s.cloud == nil {
+		return 0, localMapRequest{}, false
+	}
+	request := *s.latestMapRequest
+	request.Endpoints = append([]netip.AddrPort(nil), request.Endpoints...)
+	return s.authGeneration, request, true
+}
+
+func (s *controlServer) registrationNeeded(generation uint64, deviceID string, request localMapRequest) bool {
+	s.registrationMu.Lock()
+	defer s.registrationMu.Unlock()
+	if generation != s.authGeneration || !s.authReady || s.latestMapRequest == nil {
+		return false
+	}
+	return s.registeredAuthGen != generation || s.registeredDeviceID != deviceID || s.registeredNodeKey != request.NodeKey || s.registeredDiscoKey != request.DiscoKey
+}
+
+func (s *controlServer) registrationLoop(ctx context.Context) {
+	backoff := 2 * time.Second
+	for ctx.Err() == nil {
+		generation, request, ok := s.registrationTarget()
+		if !ok {
+			if !s.waitForRegistration(ctx, 0) {
+				return
+			}
+			backoff = 2 * time.Second
+			continue
+		}
+		credentials, err := s.cloud.credentialsSnapshot()
+		if err == nil && !s.registrationNeeded(generation, credentials.deviceID, request) {
+			if !s.waitForRegistration(ctx, 0) {
+				return
+			}
+			backoff = 2 * time.Second
+			continue
+		}
+		if err == nil {
+			err = s.registerWithCloud(ctx, generation, credentials.deviceID, request)
+		}
+		if err == nil {
+			backoff = 2 * time.Second
+			continue
+		}
+		if s.logf != nil && ctx.Err() == nil {
+			s.logf("sulla-netshim: Cloud registration pending: %v", err)
+		}
+		woken := s.waitForRegistration(ctx, backoff)
+		if ctx.Err() != nil {
+			return
+		}
+		if woken {
+			backoff = 2 * time.Second
+		} else if backoff < 30*time.Second {
+			backoff *= 2
+			if backoff > 30*time.Second {
+				backoff = 30 * time.Second
+			}
+		}
+	}
+}
+
+func (s *controlServer) waitForRegistration(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-s.registrationWake:
+			return true
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-s.registrationWake:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func (s *controlServer) registerWithCloud(ctx context.Context, generation uint64, deviceID string, request localMapRequest) error {
+	attemptCtx, cancel := context.WithCancel(ctx)
+	s.registrationMu.Lock()
+	if generation != s.authGeneration || !s.authReady || s.latestMapRequest == nil || s.latestMapRequest.Machine != request.Machine || s.latestMapRequest.NodeKey != request.NodeKey || s.latestMapRequest.DiscoKey != request.DiscoKey {
+		s.registrationMu.Unlock()
+		cancel()
 		return nil
 	}
+	s.registrationCancel = cancel
+	s.registrationMu.Unlock()
+	defer func() {
+		cancel()
+		s.registrationMu.Lock()
+		s.registrationCancel = nil
+		s.registrationMu.Unlock()
+	}()
+
 	snapshot := s.store.snapshot()
 	deviceName := snapshot.Self.DeviceName
 	if deviceName == "" {
 		deviceName = s.deviceName
 	}
-	regRequest := deviceRegisterRequest{
-		DeviceName:    deviceName,
-		DeviceType:    s.deviceType,
-		NodePubKey:    request.NodeKey,
-		DiscoPubKey:   request.DiscoKey,
-		MachinePubKey: machine,
-		Endpoints:     append([]netip.AddrPort(nil), request.Endpoints...),
+	if deviceName == "" {
+		deviceName = "Sulla device"
 	}
-	registration, err := s.cloud.register(ctx, regRequest)
+	endpoints := make([]netip.AddrPort, 0, min(len(request.Endpoints), 32))
+	seen := make(map[netip.AddrPort]struct{}, min(len(request.Endpoints), 32))
+	for _, endpoint := range request.Endpoints {
+		if !endpoint.IsValid() {
+			continue
+		}
+		if _, exists := seen[endpoint]; exists {
+			continue
+		}
+		seen[endpoint] = struct{}{}
+		endpoints = append(endpoints, endpoint)
+		if len(endpoints) == 32 {
+			break
+		}
+	}
+	regRequest := deviceRegisterRequest{DeviceName: deviceName, DeviceType: s.deviceType, NodePubKey: request.NodeKey, DiscoPubKey: request.DiscoKey, MachinePubKey: request.Machine, Endpoints: endpoints}
+	registration, err := s.cloud.register(attemptCtx, regRequest)
 	if err != nil {
 		return err
 	}
+	if registration.DeviceID != deviceID {
+		return errors.New("Cloud registration returned a different device identity")
+	}
+
+	s.registrationMu.Lock()
+	if generation != s.authGeneration || !s.authReady || s.latestMapRequest == nil || s.latestMapRequest.Machine != request.Machine || s.latestMapRequest.NodeKey != request.NodeKey || s.latestMapRequest.DiscoKey != request.DiscoKey {
+		s.registrationMu.Unlock()
+		return nil
+	}
 	if err := s.cloud.applyRegistration(registration, regRequest); err != nil {
+		s.registrationMu.Unlock()
 		return err
 	}
-	s.cloud.noteRegisteredEndpoints(regRequest.Endpoints, endpointGeneration)
-	s.registeredDeviceID = registration.DeviceID
+	s.cloud.noteRegisteredEndpoints(regRequest.Endpoints, request.EndpointGeneration)
+	s.registeredAuthGen = generation
+	s.registeredDeviceID = deviceID
 	s.registeredNodeKey = request.NodeKey
 	s.registeredDiscoKey = request.DiscoKey
+	s.registrationMu.Unlock()
+	s.cloud.nudgeStream()
 	return nil
 }
 
@@ -371,7 +541,10 @@ func (s *controlServer) nodeFromCloud(device cloudDevice, snapshot mapSnapshot, 
 	if self {
 		authorized = snapshot.ApprovalState == ApprovalApproved
 	}
-	node := &tailcfg.Node{ID: tailcfg.NodeID(device.NodeID), StableID: tailcfg.StableNodeID(device.DeviceID), Key: device.NodePubKey, Machine: device.MachinePubKey, DiscoKey: device.DiscoPubKey, Endpoints: append([]netip.AddrPort(nil), device.Endpoints...), MachineAuthorized: authorized}
+	node := &tailcfg.Node{ID: tailcfg.NodeID(device.NodeID), StableID: tailcfg.StableNodeID(device.DeviceID), User: tailcfg.UserID(1), Key: device.NodePubKey, Machine: device.MachinePubKey, DiscoKey: device.DiscoPubKey, Endpoints: append([]netip.AddrPort(nil), device.Endpoints...), HomeDERP: tailcfg.DERPRegionID(900), MachineAuthorized: authorized}
+	if device.DeviceName != "" {
+		node.Hostinfo = (&tailcfg.Hostinfo{Hostname: device.DeviceName}).View()
+	}
 	if !device.NodePubKey.IsZero() {
 		node.Cap = tailcfg.CurrentCapabilityVersion
 	}
@@ -413,11 +586,14 @@ func (s *controlServer) mapDelta(previous, next mapSnapshot) *tailcfg.MapRespons
 	response := &tailcfg.MapResponse{}
 	if previous.ApprovalState != next.ApprovalState || previous.AccountLabel != next.AccountLabel || !reflect.DeepEqual(previous.Self, next.Self) {
 		response.Node = s.nodeFromCloud(next.Self, next, true)
-		response.PacketFilter = s.packetFilter(next, next.ApprovalState == ApprovalApproved)
 	}
 	before := make(map[int64]cloudDevice, len(previous.Peers))
-	for _, peer := range previous.Peers {
-		before[peer.NodeID] = peer
+	if previous.ApprovalState == ApprovalApproved {
+		for _, peer := range previous.Peers {
+			if peer.ApprovalState == ApprovalApproved {
+				before[peer.NodeID] = peer
+			}
+		}
 	}
 	after := make(map[int64]cloudDevice, len(next.Peers))
 	for _, peer := range next.Peers {
@@ -433,14 +609,22 @@ func (s *controlServer) mapDelta(previous, next mapSnapshot) *tailcfg.MapRespons
 			response.PeersRemoved = append(response.PeersRemoved, tailcfg.NodeID(nodeID))
 		}
 	}
-	if previous.CertDomain != next.CertDomain || previous.UserLogin != next.UserLogin {
+	if len(response.PeersChanged) > 0 || len(response.PeersRemoved) > 0 || !reflect.DeepEqual(previous.Peers, next.Peers) || previous.ApprovalState != next.ApprovalState || previous.AccountLabel != next.AccountLabel || !reflect.DeepEqual(previous.Self, next.Self) {
+		response.PacketFilter = s.packetFilter(next, next.ApprovalState == ApprovalApproved)
+	}
+	if previous.CertDomain != next.CertDomain || previous.UserLogin != next.UserLogin || previous.AccountLabel != next.AccountLabel {
 		certDomains := []string{}
 		if next.CertDomain != "" {
 			certDomains = append(certDomains, strings.TrimSuffix(next.CertDomain, "."))
 		}
 		response.DNSConfig = &tailcfg.DNSConfig{CertDomains: certDomains, Proxied: true}
-		if next.UserLogin != "" {
-			response.UserProfiles = []tailcfg.UserProfile{{ID: tailcfg.UserID(1), LoginName: next.UserLogin}}
+		profileName := next.UserLogin
+		if profileName == "" && next.AccountLabel != "" {
+			profileName = "acct-" + next.AccountLabel + "@sulla"
+		}
+		response.UserProfiles = []tailcfg.UserProfile{}
+		if profileName != "" {
+			response.UserProfiles = append(response.UserProfiles, tailcfg.UserProfile{ID: tailcfg.UserID(1), LoginName: profileName})
 		}
 	}
 	return response
@@ -467,7 +651,7 @@ func (s *controlServer) handleSetDNS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Cloud DNS challenge service is unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if err := s.cloud.setDNSChallenge(r.Context(), expectedName, request.Value); err != nil {
+	if err := s.cloud.setDNSChallenge(r.Context(), certDomain, request.Value); err != nil {
 		http.Error(w, "Cloud DNS challenge update failed", http.StatusBadGateway)
 		return
 	}
@@ -530,31 +714,8 @@ func writeJSON(w http.ResponseWriter, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func writeMapResponse(w http.ResponseWriter, response *tailcfg.MapResponse) error {
-	return encodeMapResponse(w, response)
-}
-
-func encodeMapResponse(w io.Writer, response *tailcfg.MapResponse) error {
-	b, err := json.Marshal(response)
-	if err != nil {
-		return err
-	}
-	if response.PacketFilter != nil && len(response.PacketFilter) == 0 {
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(b, &fields); err != nil {
-			return err
-		}
-		fields["PacketFilter"] = json.RawMessage("[]")
-		b, err = json.Marshal(fields)
-		if err != nil {
-			return err
-		}
-	}
-	_, err = w.Write(append(b, '\n'))
-	return err
-}
-
 func (s *controlServer) shutdown(ctx context.Context, done <-chan error) error {
+	s.stopRegistrationLoop()
 	if s.server == nil {
 		return nil
 	}
@@ -578,6 +739,19 @@ func (s *controlServer) shutdown(ctx context.Context, done <-chan error) error {
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+func (s *controlServer) stopRegistrationLoop() {
+	s.registrationMu.Lock()
+	stop, done := s.registrationStop, s.registrationDone
+	s.registrationStop = nil
+	s.registrationMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if done != nil {
+		<-done
 	}
 }
 

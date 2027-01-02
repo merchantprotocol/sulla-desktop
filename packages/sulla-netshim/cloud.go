@@ -48,6 +48,7 @@ type cloudClient struct {
 	streamCancel context.CancelFunc
 	streamDone   chan struct{}
 	streamConn   *websocket.Conn
+	streamWake   chan struct{}
 	closed       bool
 
 	endpointMu         sync.Mutex
@@ -70,7 +71,7 @@ func newCloudClient(cfg Config, store *mapStore, repo *stateRepository, cache *n
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &cloudClient{baseURL: base, httpClient: client, logf: cfg.Logf, store: store, repo: repo, cache: cache, observer: observer}, nil
+	return &cloudClient{baseURL: base, httpClient: client, logf: cfg.Logf, store: store, repo: repo, cache: cache, observer: observer, streamWake: make(chan struct{}, 1)}, nil
 }
 
 func (c *cloudClient) setAuth(token, deviceID string, proof DeviceSessionProof) error {
@@ -123,6 +124,13 @@ func (c *cloudClient) credentialsSnapshot() (cloudCredentials, error) {
 		return cloudCredentials{}, errors.New("Cloud auth is not configured")
 	}
 	return c.credentials, nil
+}
+
+func (c *cloudClient) nudgeStream() {
+	select {
+	case c.streamWake <- struct{}{}:
+	default:
+	}
 }
 
 func (c *cloudClient) register(ctx context.Context, req deviceRegisterRequest) (cloudRegistration, error) {
@@ -228,10 +236,11 @@ func copyHeaders(destination, source http.Header) {
 }
 
 func (c *cloudClient) setDNSChallenge(ctx context.Context, recordName, value string) error {
-	if !strings.HasPrefix(recordName, "_acme-challenge.") || value == "" {
+	domain := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(recordName), "_acme-challenge."), "."))
+	if domain == "" || value == "" {
 		return errors.New("invalid ACME DNS challenge")
 	}
-	return c.requestJSON(ctx, http.MethodPost, "/net/v1/dns-challenge", map[string]string{"recordName": recordName, "value": value}, nil)
+	return c.requestJSON(ctx, http.MethodPost, "/net/v1/dns-challenge", map[string]string{"recordName": domain, "value": value}, nil)
 }
 
 func (c *cloudClient) approveDevice(ctx context.Context, deviceID, action string) error {
@@ -243,12 +252,16 @@ func (c *cloudClient) approveDevice(ctx context.Context, deviceID, action string
 
 func (c *cloudClient) listDevices(ctx context.Context) ([]Device, error) {
 	var response struct {
-		Devices []Device `json:"devices"`
+		Devices []cloudListedDevice `json:"devices"`
 	}
 	if err := c.requestJSON(ctx, http.MethodGet, "/net/v1/devices", nil, &response); err != nil {
 		return nil, err
 	}
-	return response.Devices, nil
+	devices := make([]Device, 0, len(response.Devices))
+	for _, listed := range response.Devices {
+		devices = append(devices, listed.toDevice())
+	}
+	return devices, nil
 }
 
 func (c *cloudClient) queueEndpoints(endpoints []netip.AddrPort) uint64 {
@@ -283,14 +296,18 @@ func (c *cloudClient) queueEndpoints(endpoints []netip.AddrPort) uint64 {
 }
 
 func canonicalEndpointStrings(endpoints []netip.AddrPort) []string {
-	values := make([]string, 0, len(endpoints))
+	values := make([]string, 0, min(len(endpoints), 32))
 	for _, endpoint := range endpoints {
 		if endpoint.IsValid() {
 			values = append(values, endpoint.String())
 		}
 	}
 	slices.Sort(values)
-	return slices.Compact(values)
+	values = slices.Compact(values)
+	if len(values) > 32 {
+		values = values[:32]
+	}
+	return values
 }
 
 func (c *cloudClient) noteRegisteredEndpoints(endpoints []netip.AddrPort, generation uint64) {
@@ -330,7 +347,8 @@ func (c *cloudClient) flushEndpoints(generation uint64) {
 		c.endpointMu.Unlock()
 		return
 	}
-	endpoints := append([]string(nil), c.desiredEndpoints...)
+	endpoints := make([]string, len(c.desiredEndpoints))
+	copy(endpoints, c.desiredEndpoints)
 	c.endpointMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -383,9 +401,12 @@ func (c *cloudClient) runStream(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-c.streamWake:
+			timer.Stop()
+			attempt = 0
 		case <-timer.C:
+			attempt++
 		}
-		attempt++
 	}
 }
 
@@ -453,6 +474,21 @@ func (c *cloudClient) applyRegistration(reg cloudRegistration, req deviceRegiste
 	if self.NodeID == 0 {
 		self = cloudDevice{DeviceID: reg.DeviceID, NodeID: reg.NodeID, NodeLabel: reg.NodeLabel, NodePubKey: req.NodePubKey, MachinePubKey: req.MachinePubKey, DiscoPubKey: req.DiscoPubKey, IP4: reg.AssignedIP4, Endpoints: append([]netip.AddrPort(nil), req.Endpoints...), DeviceName: req.DeviceName, DeviceType: req.DeviceType, ApprovalState: reg.ApprovalState}
 	}
+	if self.IP4 == "" {
+		self.IP4 = reg.AssignedIP4
+	}
+	if self.DeviceName == "" {
+		self.DeviceName = req.DeviceName
+	}
+	if self.NodePubKey.IsZero() {
+		self.NodePubKey = req.NodePubKey
+	}
+	if self.MachinePubKey.IsZero() {
+		self.MachinePubKey = req.MachinePubKey
+	}
+	if self.DiscoPubKey.IsZero() {
+		self.DiscoPubKey = req.DiscoPubKey
+	}
 	if self.ApprovalState == "" {
 		self.ApprovalState = reg.ApprovalState
 	}
@@ -491,8 +527,8 @@ func (c *cloudClient) applyStreamMessage(message cloudStreamMessage) error {
 	next.UpdatedAt = time.Now()
 	switch message.Type {
 	case "snapshot":
-		if message.Self.NodeID > 0 {
-			next.Self = message.Self
+		if message.Self.hasSnapshotData() {
+			next = message.Self.applyTo(next)
 		}
 		if message.Self.ApprovalState != "" {
 			next.ApprovalState = message.Self.ApprovalState
@@ -616,4 +652,12 @@ type deviceRegisterRequest struct {
 	DiscoPubKey   key.DiscoPublic   `json:"discoPubKey"`
 	MachinePubKey key.MachinePublic `json:"machinePubKey"`
 	Endpoints     []netip.AddrPort  `json:"endpoints"`
+}
+
+func (r deviceRegisterRequest) MarshalJSON() ([]byte, error) {
+	if r.Endpoints == nil {
+		r.Endpoints = make([]netip.AddrPort, 0)
+	}
+	type wireDeviceRegisterRequest deviceRegisterRequest
+	return json.Marshal(wireDeviceRegisterRequest(r))
 }

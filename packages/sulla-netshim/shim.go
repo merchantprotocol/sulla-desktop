@@ -26,6 +26,7 @@ type Shim struct {
 	control    *controlServer
 	listener   net.Listener
 	serveDone  <-chan error
+	authMu     sync.Mutex
 	stopOnce   sync.Once
 	stopErr    error
 }
@@ -107,10 +108,13 @@ func (s *Shim) UpdateAuth(token, deviceID string, proof DeviceSessionProof) erro
 	if token == "" || deviceID == "" || proof == nil {
 		return errors.New("Cloud auth requires an access token, device ID, and DeviceSessionProof callback")
 	}
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
 	resetApproval, err := s.repo.bindIdentity(jwtSubject(token), deviceID)
 	if err != nil {
 		return err
 	}
+	s.control.onAuthUpdated()
 	if resetApproval {
 		network := s.store.snapshot()
 		previousSelf := network.Self
@@ -134,6 +138,7 @@ func (s *Shim) UpdateAuth(token, deviceID string, proof DeviceSessionProof) erro
 	if err := s.cloud.setAuth(token, deviceID, proof); err != nil {
 		return err
 	}
+	s.control.onAuthReady()
 	return s.relay.setAuth()
 }
 
@@ -196,12 +201,12 @@ func jwtSubject(token string) string {
 func (s *Shim) Stop() error {
 	s.stopOnce.Do(func() {
 		s.relay.close()
-		s.cloud.close()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if err := s.control.shutdown(ctx, s.serveDone); err != nil {
 			s.stopErr = err
 		}
+		s.cloud.close()
 		if err := s.derp.close(); err != nil && s.stopErr == nil {
 			s.stopErr = err
 		}
