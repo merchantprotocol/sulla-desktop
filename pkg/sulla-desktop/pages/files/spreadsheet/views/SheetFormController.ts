@@ -54,12 +54,12 @@ export class SheetFormController {
   }
 
   fieldControlLabel(column:SheetDbColumn):string {
-    if (column.type === 'person') return 'Person picker';
-    if (column.type === 'files') return 'Drop files or attach';
-    if (column.type === 'date') return 'Date picker';
-    if (column.type === 'status') return 'Status options';
+    if (column.type === 'person') return 'Enter a name; check Agent for an agent';
+    if (column.type === 'files') return 'One Sulla Files path per line';
+    if (column.type === 'date') return column.options.withTime ? 'Date and time' : 'Date';
+    if (column.type === 'status') return 'Choose a status';
     if (column.type === 'checkbox') return 'Yes or no';
-    if (column.type === 'link') return 'Linked record picker';
+    if (column.type === 'link') return column.options.allowMultiple ? 'Choose linked records' : 'Choose a linked record';
     if (column.type === 'rollup') return 'Calculated from linked rows';
     if (column.type === 'currency') return `Amount · ${column.options.currency || 'USD'}`;
     if (column.type === 'number') return 'Number';
@@ -90,7 +90,7 @@ export class SheetFormController {
         else values[column.id] = value;
       }
       else if (column.type === 'number' || column.type === 'currency') {
-        const number = typeof value === 'string' ? Number(value) : Number.NaN;
+        const number = typeof value === 'string' ? this.parseNumericValue(value) : Number.NaN;
         if (!Number.isFinite(number)) errors[column.id] = 'Enter a valid number.';
         else values[column.id] = number;
       }
@@ -128,6 +128,11 @@ export class SheetFormController {
   }
 
   reset():void { this.submitted = false; }
+
+  private parseNumericValue(value:string):number {
+    const normalized = value.replace(/[$€£¥,\s]/g, '');
+    return normalized ? Number(normalized) : Number.NaN;
+  }
 
   private validUrl(value:string):boolean {
     try {

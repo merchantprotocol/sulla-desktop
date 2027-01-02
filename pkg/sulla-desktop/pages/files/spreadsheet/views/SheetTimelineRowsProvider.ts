@@ -5,6 +5,7 @@
 
 import type { SheetDatabase, SheetDbColumn, SheetDbRow, SheetDbView } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
+import { SheetDatabaseStatusColorResolver } from '../chrome/SheetDatabaseStatusColorResolver';
 import { SheetDateValue } from './SheetDateValue';
 import { SheetViewColumnPolicy } from './SheetViewColumnPolicy';
 
@@ -49,8 +50,9 @@ export class SheetTimelineRowsProvider {
   private readonly minimumBarDays = 2;
   private readonly columnPolicy = new SheetViewColumnPolicy();
   private readonly dates = new SheetDateValue();
+  private readonly statusColors = new SheetDatabaseStatusColorResolver();
 
-  load(database:SheetDatabase, sheetId:string, view:SheetDbView):SheetTimelineSnapshot {
+  load(database:SheetDatabase, sheetId:string, view:SheetDbView, windowStart?:string):SheetTimelineSnapshot {
     const hidden = new Set(view.hiddenColumnIds ?? []);
     const columns = this.columnPolicy.visible(database.schema().tables.find(table => table.sheetId === sheetId)?.columns ?? [])
       .filter(column => !hidden.has(column.id));
@@ -70,7 +72,8 @@ export class SheetTimelineRowsProvider {
       ? database.listRows(sheetId, { viewId:view.id, filters:view.filters }).flatMap(row => this.item(row, startColumn, endColumn, statusColumn))
       : [];
     const todayDay = this.todayKey();
-    const axisStart = this.dates.addDays(todayDay, -2);
+    const defaultStart = this.dates.addDays(todayDay, -2);
+    const axisStart = windowStart && this.isValidDay(windowStart) ? windowStart : defaultStart;
     const axisEnd = this.dates.addDays(axisStart, 16);
     const axisDays = Array.from({ length:17 }, (_value, index) => this.dates.addDays(axisStart, index));
     const groups = this.stackGroups(this.groups(groupByColumn, raw, axisStart, axisEnd));
@@ -127,7 +130,7 @@ export class SheetTimelineRowsProvider {
   }
 
   private statusGroups(column:SheetDbColumn, items:readonly SheetTimelineItem[]):SheetTimelineGroup[] {
-    const groups = (column.options.statusOptions ?? []).map(option => ({ id:option.id, label:option.label, items:[] as SheetTimelineItem[], stackCount:1, kind:'status' as const, color:option.color }));
+    const groups = (column.options.statusOptions ?? []).map(option => ({ id:option.id, label:option.label, items:[] as SheetTimelineItem[], stackCount:1, kind:'status' as const, color:this.statusColors.resolve(option.color) }));
     const byId = new Map(groups.map(group => [group.id, group] as const));
     const unassigned:SheetTimelineItem[] = [];
     for (const item of items) {
@@ -170,7 +173,13 @@ export class SheetTimelineRowsProvider {
     const option = status && value?.type === 'status'
       ? status.options.statusOptions?.find(candidate => candidate.id === value.optionId)
       : undefined;
-    return option?.color || '';
+    return this.statusColors.resolve(option?.color);
+  }
+
+  private isValidDay(value:string):boolean {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
   }
 
   private todayKey():string {

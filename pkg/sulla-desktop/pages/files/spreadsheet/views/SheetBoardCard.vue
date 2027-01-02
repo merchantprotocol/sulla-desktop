@@ -5,11 +5,24 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <article class="sheet-board-card" draggable="true" @dragstart="startDrag">
-    <button type="button" class="sheet-board-card-open" :aria-label="`Open ${title}`" @click="emit('open', row.rowId)">
+  <article class="sheet-board-card" :draggable="!editingTitle" @dragstart="startDrag">
+    <button v-if="!editingTitle" type="button" class="sheet-board-card-open" :aria-label="`Open ${title}`" @click="emit('open', row.rowId)">
       <span v-if="rowIdentifier" class="sheet-board-card-number">{{ rowIdentifier }}</span>
       <strong>{{ title }}</strong>
     </button>
+    <input
+      v-else
+      ref="titleInput"
+      v-model="titleDraft"
+      class="sheet-board-card-title-input"
+      :aria-label="`Edit title for ${title}`"
+      placeholder="Enter a title"
+      @blur="saveTitle"
+      @keydown.enter.stop.prevent="saveTitle"
+      @keydown.esc.stop.prevent="cancelTitle"
+      @dragstart.stop.prevent
+      @mousedown.stop
+    />
     <button
       v-if="linkedColumn && linkedValue?.type === 'link' && linkedRowId"
       type="button"
@@ -27,24 +40,30 @@
       <span v-if="photoCount > 0" class="sheet-board-card-photos" :aria-label="`${photoCount} photos`"><span aria-hidden="true">▧</span>{{ photoCount }}</span>
       <strong class="sheet-board-card-amount">{{ amountLabel }}</strong>
     </div>
-    <details class="sheet-board-card-menu" @click.stop>
-      <summary :aria-label="`Move ${title} to another status`" title="Move card">···</summary>
-      <div class="sheet-board-card-menu-items" role="menu" :aria-label="`Move ${title}`">
-        <button
-          v-for="option in statusOptions"
-          :key="option.id"
-          type="button"
-          role="menuitem"
-          :disabled="option.id === currentOptionId"
-          @click.stop="moveTo(option, $event)"
-        >{{ option.label }}</button>
+    <div ref="menuRoot" class="sheet-board-card-menu" @click.stop>
+      <button type="button" class="sheet-board-card-menu-trigger" :aria-label="`Actions for ${title}`" aria-haspopup="menu" :aria-expanded="menuOpen" title="Card actions" @click="toggleMenu">···</button>
+      <div v-if="menuOpen" class="sheet-board-card-menu-items" role="menu" :aria-label="`Actions for ${title}`">
+        <button type="button" role="menuitem" @click="openCard">Open card</button>
+        <button type="button" role="menuitem" :aria-expanded="moveMenuOpen" @click="moveMenuOpen = !moveMenuOpen">Move to…</button>
+        <div v-if="moveMenuOpen" class="sheet-board-card-move-options" role="group" aria-label="Move to status">
+          <button
+            v-for="option in statusOptions"
+            :key="option.id"
+            type="button"
+            role="menuitemradio"
+            :aria-checked="option.id === currentOptionId"
+            :disabled="option.id === currentOptionId"
+            @click.stop="moveTo(option)"
+          >{{ option.label }}</button>
+        </div>
+        <button type="button" role="menuitem" class="danger" @click="requestDelete">Delete row</button>
       </div>
-    </details>
+    </div>
   </article>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import type { SheetDbCellValue, SheetDbColumn, SheetDbRow, SheetDbStatusOption } from '@pkg/shared/spreadsheet/database/SheetDatabaseContracts';
 
@@ -54,17 +73,25 @@ const props = defineProps<{
   statusColumnId:string;
   statusOptions:readonly SheetDbStatusOption[];
   hiddenColumnIds:readonly string[];
+  focusTitle?:boolean;
 }>();
 const emit = defineEmits<{
   open:[rowId:string];
   'open-linked-row':[sheetId:string, rowId:string];
   move:[rowId:string, option:SheetDbStatusOption];
+  rename:[rowId:string, columnId:string, title:string];
+  'delete-row':[rowId:string];
 }>();
+const menuRoot = ref<HTMLElement | null>(null);
+const titleInput = ref<HTMLInputElement | null>(null);
+const menuOpen = ref(false);
+const moveMenuOpen = ref(false);
+const editingTitle = ref(false);
+const titleDraft = ref('');
 const visibleColumns = computed(() => props.columns.filter(column => !props.hiddenColumnIds.includes(column.id)));
 const idColumn = computed(() => visibleColumns.value.find(column => /^(?:row\s*)?(?:id|number|key|#)$/i.test(column.name.trim())));
-const primaryColumn = computed(() => visibleColumns.value.find(column => column.primary) ?? visibleColumns.value.find(column => column.type === 'text'));
-const titleColumn = computed(() => primaryColumn.value?.id !== idColumn.value?.id ? primaryColumn.value
-  : visibleColumns.value.find(column => column.type === 'text' && column.id !== idColumn.value?.id));
+const titleColumn = computed(() => visibleColumns.value.find(column => column.primary && column.type === 'text' && !column.readOnly && column.id !== idColumn.value?.id)
+  ?? visibleColumns.value.find(column => column.type === 'text' && !column.readOnly && column.id !== idColumn.value?.id));
 const titleValue = computed(() => textValue(titleColumn.value ? props.row.values[titleColumn.value.id] : undefined));
 const rowIdentifier = computed(() => textValue(idColumn.value ? props.row.values[idColumn.value.id] : undefined));
 const title = computed(() => titleValue.value || 'Untitled');
@@ -126,16 +153,90 @@ function formatAmount(value:SheetDbCellValue | undefined, column:SheetDbColumn |
 }
 
 function startDrag(event:DragEvent):void {
+  if (editingTitle.value || (event.target as HTMLElement | null)?.closest('.sheet-board-card-menu')) {
+    event.preventDefault();
+    return;
+  }
   if (!event.dataTransfer) return;
   event.dataTransfer.effectAllowed = 'move';
   event.dataTransfer.setData('text/plain', props.row.rowId);
 }
 
-function moveTo(option:SheetDbStatusOption, event:MouseEvent):void {
-  const menu = (event.currentTarget as HTMLElement).closest('details');
-  if (menu) menu.open = false;
+function moveTo(option:SheetDbStatusOption):void {
+  closeMenu();
   emit('move', props.row.rowId, option);
 }
+
+function toggleMenu():void {
+  menuOpen.value = !menuOpen.value;
+  moveMenuOpen.value = false;
+}
+
+function closeMenu():void {
+  menuOpen.value = false;
+  moveMenuOpen.value = false;
+}
+
+function openCard():void {
+  closeMenu();
+  emit('open', props.row.rowId);
+}
+
+function requestDelete():void {
+  closeMenu();
+  emit('delete-row', props.row.rowId);
+}
+
+async function beginTitleEdit():Promise<void> {
+  if (!titleColumn.value) {
+    emit('open', props.row.rowId);
+    return;
+  }
+  editingTitle.value = true;
+  titleDraft.value = titleValue.value;
+  await nextTick();
+  titleInput.value?.focus();
+  titleInput.value?.select();
+}
+
+function saveTitle():void {
+  if (!editingTitle.value) return;
+  const nextTitle = titleDraft.value.trim();
+  editingTitle.value = false;
+  if (nextTitle && nextTitle !== titleValue.value && titleColumn.value) {
+    emit('rename', props.row.rowId, titleColumn.value.id, nextTitle);
+  }
+}
+
+function cancelTitle():void {
+  editingTitle.value = false;
+  titleDraft.value = titleValue.value;
+}
+
+function closeMenuOnOutside(event:MouseEvent):void {
+  if (event.target instanceof Node && !menuRoot.value?.contains(event.target)) closeMenu();
+}
+
+function closeMenuOnEscape(event:KeyboardEvent):void {
+  if (event.key !== 'Escape' || !menuOpen.value) return;
+  closeMenu();
+  event.stopPropagation();
+}
+
+watch(() => props.focusTitle, focus => {
+  if (focus) void beginTitleEdit();
+});
+
+onMounted(() => {
+  document.addEventListener('click', closeMenuOnOutside);
+  document.addEventListener('keydown', closeMenuOnEscape);
+  if (props.focusTitle) void beginTitleEdit();
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener('click', closeMenuOnOutside);
+  document.removeEventListener('keydown', closeMenuOnEscape);
+});
 </script>
 
 <style scoped>
@@ -145,6 +246,7 @@ function moveTo(option:SheetDbStatusOption, event:MouseEvent):void {
 .sheet-board-card-open{display:flex;min-width:0;flex-direction:column;align-items:stretch;gap:2px;border:0;padding:0;color:var(--text-primary);background:transparent;text-align:left;cursor:pointer}
 .sheet-board-card-open strong{display:-webkit-box;overflow:hidden;font-size:13px;font-weight:500;line-height:1.35;letter-spacing:-.01em;text-overflow:ellipsis;-webkit-box-orient:vertical;-webkit-line-clamp:2}
 .sheet-board-card-number{color:var(--text-secondary);font-family:var(--font-mono,ui-monospace,monospace);font-size:11px;font-variant-numeric:tabular-nums}
+.sheet-board-card-title-input{width:100%;min-height:28px;box-sizing:border-box;border:1px solid var(--accent-primary);border-radius:5px;padding:3px 6px;color:var(--text-primary);background:var(--bg-surface);font:inherit;font-size:13px}
 .sheet-board-card-link{display:flex;max-width:100%;min-width:0;align-self:flex-start;align-items:center;gap:5px;overflow:hidden;border:1px solid var(--border-default);border-radius:999px;padding:2px 8px;color:var(--text-primary);background:var(--bg-surface);font-size:11px;line-height:1.35;cursor:pointer}
 .sheet-board-card-link>span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sheet-board-card-link:hover{border-color:var(--border-focus);background:var(--bg-surface-hover)}
@@ -155,13 +257,14 @@ function moveTo(option:SheetDbStatusOption, event:MouseEvent):void {
 .sheet-board-card-photos{display:inline-flex;flex:0 0 auto;align-items:center;gap:3px}
 .sheet-board-card-amount{min-width:0;margin-left:auto;overflow:hidden;color:var(--text-primary);font-size:11px;font-weight:500;font-variant-numeric:tabular-nums;text-overflow:ellipsis;white-space:nowrap}
 .sheet-board-card-menu{position:absolute;top:6px;right:6px;z-index:2}
-.sheet-board-card-menu summary{display:grid;width:22px;height:22px;place-items:center;border-radius:5px;color:var(--text-secondary);background:var(--bg-page,var(--bg-surface));font-size:15px;line-height:1;list-style:none;cursor:pointer;opacity:0}
-.sheet-board-card-menu summary::-webkit-details-marker{display:none}
-.sheet-board-card:hover .sheet-board-card-menu summary,.sheet-board-card-menu:focus-within summary,.sheet-board-card-menu[open] summary{opacity:1}
-.sheet-board-card-menu summary:hover{color:var(--text-primary);background:var(--bg-surface-hover)}
-.sheet-board-card-menu-items{position:absolute;top:24px;right:0;display:flex;min-width:130px;max-height:220px;flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:8px;padding:4px;background:var(--bg-surface);box-shadow:var(--shadow-md,0 6px 20px rgb(15 23 42 / 16%))}
+.sheet-board-card-menu-trigger{display:grid;width:24px;height:24px;place-items:center;border:0;border-radius:5px;padding:0;color:var(--text-secondary);background:var(--bg-page,var(--bg-surface));font-size:15px;line-height:1;cursor:pointer;opacity:0}
+.sheet-board-card:hover .sheet-board-card-menu-trigger,.sheet-board-card-menu:focus-within .sheet-board-card-menu-trigger{opacity:1}
+.sheet-board-card-menu-trigger:hover{color:var(--text-primary);background:var(--bg-surface-hover)}
+.sheet-board-card-menu-items{position:absolute;top:27px;right:0;display:flex;min-width:150px;max-height:260px;flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:8px;padding:4px;background:var(--bg-surface);box-shadow:var(--shadow-md,0 6px 20px rgb(15 23 42 / 16%))}
 .sheet-board-card-menu-items button{border:0;border-radius:5px;padding:6px 8px;color:var(--text-primary);background:transparent;text-align:left;font-size:11px;cursor:pointer}
 .sheet-board-card-menu-items button:hover:not(:disabled){background:var(--bg-surface-hover)}
 .sheet-board-card-menu-items button:disabled{color:var(--text-secondary);opacity:.6}
-@media(max-width:600px){.sheet-board-card-menu summary{opacity:1}}
+.sheet-board-card-menu-items button.danger{color:var(--status-error)}
+.sheet-board-card-move-options{display:flex;max-height:150px;flex-direction:column;overflow:auto;border-top:1px solid var(--border-default);padding-top:3px}
+@media(max-width:600px){.sheet-board-card-menu-trigger{opacity:1}}
 </style>
