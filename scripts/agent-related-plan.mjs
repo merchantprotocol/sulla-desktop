@@ -49,7 +49,7 @@ export class AgentRelatedPlan {
 
   static async create({ sha, root, changed, specs, imports = new DirectTestImports() }) {
     const related = this.inventory(root, specs);
-    if (related.length <= this.limit) return { sha, route: 'native', relatedCount: related.length };
+    if (related.length <= this.limit) return { sha, route: 'native', relatedCount: related.length, related };
     const changedPaths = new Set(changed);
     const changedAbsolute = new Set(changed.map(path => resolve(root, path)));
     const direct = [];
@@ -76,7 +76,15 @@ export class AgentRelatedPlan {
     if (!/^[a-f0-9]{40}$/.test(expectedSha ?? '') || plan.sha !== expectedSha) {
       throw new Error('Agent-test plan is missing or belongs to a different commit');
     }
-    if (plan.route === 'native') return plan;
+    if (plan.route === 'native') {
+      if (plan.related !== undefined && (!Array.isArray(plan.related) || plan.related.length > this.limit
+        || !plan.related.every(path => typeof path === 'string'
+          && /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(path) && !path.split('/').includes('..'))
+        || new Set(plan.related).size !== plan.related.length)) {
+        throw new Error('Untrusted agent-test native plan');
+      }
+      return plan;
+    }
     if (plan.route !== 'overflow' || !Array.isArray(plan.related) || plan.related.length <= this.limit
       || !Array.isArray(plan.direct) || !plan.related.every(path => typeof path === 'string'
         && /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(path) && !path.split('/').includes('..'))
