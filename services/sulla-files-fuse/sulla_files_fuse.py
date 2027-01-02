@@ -1151,7 +1151,8 @@ class SullaFiles(pyfuse3.Operations):
         if inode is not None and cached_node is not None and (cached_node.get("collectionRoot") or not cached_node.get("stale")) and (parent_inode != pyfuse3.ROOT_INODE or cached_node.get("collectionId")):
             return inode
         inode = await self._refresh_node(path, parent.get("collectionId"))
-        if parent_inode == pyfuse3.ROOT_INODE:
+        if (parent_inode == pyfuse3.ROOT_INODE and not parent.get("collectionId")
+                and not self.nodes[inode].get("collectionRoot")):
             parent["collectionId"] = self.nodes[inode]["collectionId"]
         return inode
 
@@ -1392,9 +1393,15 @@ class SullaFiles(pyfuse3.Operations):
             if page is None:
                 break
             if page.get("rootCollectionId"):
-                collection_id = page["rootCollectionId"]
-                directory["collectionId"] = collection_id
-                self.nodes[pyfuse3.ROOT_INODE]["collectionId"] = collection_id
+                page_collection_id = page["rootCollectionId"]
+                if fh == pyfuse3.ROOT_INODE and not directory.get("collectionRoot"):
+                    collection_id = page_collection_id
+                    directory["collectionId"] = collection_id
+                    self.nodes[pyfuse3.ROOT_INODE]["collectionId"] = collection_id
+                elif (fh != pyfuse3.ROOT_INODE
+                      and (not directory.get("collectionId") or directory["collectionId"] == page_collection_id)):
+                    collection_id = page_collection_id
+                    directory["collectionId"] = collection_id
             self.directory_etags[directory_path] = marker
             for row in page["entries"]:
                 total += 1
