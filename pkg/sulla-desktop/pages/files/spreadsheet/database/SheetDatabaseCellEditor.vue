@@ -70,7 +70,7 @@
             </label>
             <p v-if="filteredTargetRows.length === 0" class="database-cell-empty-hint">No matching rows.</p>
           </div>
-          <button v-if="column.options.allowMultiple" class="database-cell-popover-done" type="button" @click="closePopover">Done</button>
+          <button v-if="column.options.allowMultiple" class="database-cell-popover-done" type="button" @click="closePopover()">Done</button>
         </template>
         <template v-else-if="column.type === 'person'">
           <div class="database-cell-popover-title">Person or agent</div>
@@ -96,7 +96,7 @@
           <div v-if="selectedFilePaths.length" class="database-cell-selected-files">
             <span v-for="path in selectedFilePaths" :key="path">{{ path }} <button type="button" :aria-label="`Remove ${path}`" @click="toggleFile(path)">×</button></span>
           </div>
-          <button class="database-cell-popover-done" type="button" @click="closePopover">Done</button>
+          <button class="database-cell-popover-done" type="button" @click="closePopover()">Done</button>
         </template>
       </div>
     </Teleport>
@@ -227,7 +227,7 @@ function onEditorKeydown(event:KeyboardEvent):void {
     if (event.key === 'Tab') {
       event.preventDefault();
       event.stopPropagation();
-      closePopover();
+      closePopover(false);
       emit('navigate', 0, event.shiftKey ? -1 : 1);
     }
     return;
@@ -292,11 +292,12 @@ function onOutsidePointerDown(event:PointerEvent):void {
   if (editorRoot.value?.contains(target) || popoverRoot.value?.contains(target)) return;
   closePopover();
 }
-function closePopover():void {
+function closePopover(exitEditor = true):void {
   popoverOpen.value = false;
   fileProvider.value?.cancel();
-  if (props.column.type === 'person' && personDraft.value.trim()) commitPerson();
-  if (props.column.type === 'date') commitDraft();
+  if (props.column.type === 'person' && personDraft.value.trim()) { commitPerson(); return; }
+  if (props.column.type === 'date') { commitDraft(); return; }
+  if (exitEditor && (props.column.type === 'link' || props.column.type === 'files' || props.column.type === 'status' || props.column.type === 'person')) emit('cancel');
 }
 function onPopoverEscape():void {
   popoverOpen.value = false;
@@ -311,7 +312,7 @@ function onPopoverEscape():void {
   void nextTick(() => editorRoot.value?.querySelector<HTMLElement>('button')?.focus({ preventScroll:true }));
 }
 function onPopoverTab(event:KeyboardEvent):void {
-  closePopover();
+  closePopover(false);
   emit('navigate', 0, event.shiftKey ? -1 : 1, true, !event.shiftKey);
 }
 function cancel():void { popoverOpen.value = false; emit('cancel'); }
