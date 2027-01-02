@@ -742,7 +742,7 @@ export class SpreadsheetEditorController {
       return false;
     }
 
-    const touchedTableSheetIds = new Set(edits.flatMap(edit => this.database?.isTable(edit.sheetId) ? [edit.sheetId] : []));
+    const touchedTableSheetIds = new Set(edits.flatMap(edit => edit.sheetId && this.database?.isTable(edit.sheetId) ? [edit.sheetId] : []));
 
     const beforeEditCount = this.document.editCount;
 
