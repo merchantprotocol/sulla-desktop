@@ -70,7 +70,7 @@ vi.mock('@pkg/backend/sullaRuntime/state', async original => ({
 import { startHostRelay } from '../../../services/AgentContainerLauncher';
 
 const imageId = (value: string) => `sha256:${ value.repeat(64) }`;
-const oldImage = 'ghcr.io/merchantprotocol/sulla-agent:sha-97a2497d';
+const oldImage = 'ghcr.io/praxeic/sulla-agent:sha-97a2497d';
 const currentImage = 'ghcr.io/praxeic/sulla-agent:sha-b1332927';
 const currentImageAlias = 'ghcr.io/praxeic/sulla-agent:current';
 
