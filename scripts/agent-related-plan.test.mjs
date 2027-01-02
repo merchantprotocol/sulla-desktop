@@ -34,10 +34,54 @@ test('120 related specs stay native; 121 routes all native candidates into overf
   // risk: an off-by-one silently changes ordinary PR coverage or skips overflow
   const fixture = new InventoryFixture();
   const ordinary = await AgentRelatedPlan.create(fixture.make(120, 3));
-  assert.deepEqual(ordinary, { sha: fixture.sha, route: 'native', relatedCount: 120 });
+  assert.deepEqual(ordinary, { sha: fixture.sha, route: 'native', relatedCount: 120,
+    related: Array.from({ length: 120 }, (_, i) => `spec${i}.spec.ts`) });
   const overflow = await AgentRelatedPlan.create(fixture.make(121, 3));
   assert.equal(overflow.route, 'overflow');
   assert.equal(overflow.related.length, 121);
+});
+
+// Story: Jonathon's changed-test PR checks reuse the related test inventory already computed by planning so spreadsheet regressions finish within the CI shard budget
+// Asked: 2027-01-01 · Source: Epic E Chunk G CI follow-up in the manager brief
+// Catches: each shard recomputing Vitest's related graph instead of running the exact planned specs
+test('native related plan is reused as an explicit Vitest run selection', async() => {
+  const fixture = new InventoryFixture();
+  const plan = { sha: fixture.sha, route: 'native', relatedCount: 2, related: ['one.spec.ts', 'two.spec.ts'] };
+  const beforePlan = process.env.SULLA_AGENT_TEST_PLAN;
+  const beforeSha = process.env.GITHUB_SHA;
+  const beforeExit = process.exitCode;
+  const calls = [];
+  try {
+    process.env.SULLA_AGENT_TEST_PLAN = AgentRelatedPlan.serialize(plan);
+    process.env.GITHUB_SHA = fixture.sha;
+    await new PerPrTestRunner({
+      selector: { select: async() => ['changed.ts'] },
+      vitestArgs: ['--shard=2/4'],
+      processRunner: { run: async(command, args) => { calls.push([command, args]); } },
+      output: { log() {}, error: value => { throw new Error(value); } },
+    }).run();
+    assert.deepEqual(calls[1], ['yarn', ['vitest', 'run', '--config', 'vitest.agent.config.mts',
+      'one.spec.ts', 'two.spec.ts', '--shard=2/4']]);
+  } finally {
+    if (beforePlan === undefined) delete process.env.SULLA_AGENT_TEST_PLAN;
+    else process.env.SULLA_AGENT_TEST_PLAN = beforePlan;
+    if (beforeSha === undefined) delete process.env.GITHUB_SHA;
+    else process.env.GITHUB_SHA = beforeSha;
+    process.exitCode = beforeExit;
+  }
+});
+
+// Story: Jonathon's CI shards execute only the trusted related-test inventory emitted by the planner
+// Asked: 2027-01-01 · Source: Epic E Chunk G CI follow-up in the manager brief
+// Catches: an untrusted native plan injecting traversal, option-like, or duplicate test paths into Vitest
+test('native related plans reject untrusted and duplicate test paths', () => {
+  const sha = 'd'.repeat(40);
+  for (const related of [['../outside.spec.ts'], ['--reporter=dot'], ['safe.spec.ts', 'safe.spec.ts']]) {
+    assert.throws(() => AgentRelatedPlan.parse(JSON.stringify({ sha, route: 'native', relatedCount: related.length, related }), sha),
+      /Untrusted agent-test native plan/);
+  }
+  assert.deepEqual(AgentRelatedPlan.parse(JSON.stringify({ sha, route: 'native', relatedCount: 0 }), sha),
+    { sha, route: 'native', relatedCount: 0 });
 });
 
 test('375 related specs retain all ten changed specs and dedupe the capped importer set', async() => {
