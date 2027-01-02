@@ -15,6 +15,7 @@ export interface SheetDatabaseGridKeyboardState {
   selected:boolean;
   editing:boolean;
   readOnly:boolean;
+  type?:string;
 }
 
 /** Owns the keyboard mapping for the typed grid; component code supplies the state transitions. */
@@ -58,7 +59,7 @@ export class SheetDatabaseGridKeyboardController {
       actions.clear();
       return true;
     }
-    if (!state.readOnly && key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    if (!state.readOnly && state.type !== 'checkbox' && key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault();
       event.stopPropagation();
       actions.edit(key);

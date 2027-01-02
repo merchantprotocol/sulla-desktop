@@ -143,7 +143,15 @@
           </template>
         </section>
 
-        <section v-if="effectiveType === 'status'" class="database-inline-column-options"><div class="database-inline-column-title">Status options</div><span>New · In progress · Done</span><small>Edit or add statuses from the column menu.</small></section>
+        <section v-if="effectiveType === 'status'" class="database-inline-column-options">
+          <div class="database-inline-column-title">Status options</div>
+          <div v-for="(option, index) in statusOptionsDraft" :key="option.id" class="database-status-option-editor">
+            <input v-model="option.label" :aria-label="`Status option ${index + 1}`" maxlength="60" />
+            <input v-model="option.color" :aria-label="`Color for ${option.label}`" type="color" />
+            <button type="button" :aria-label="`Remove ${option.label}`" @click="statusOptionsDraft.splice(index, 1)">×</button>
+          </div>
+          <button class="database-add-option" type="button" @click="addStatusOption">＋ Add option</button>
+        </section>
         <label v-if="effectiveType === 'currency'" class="database-form-field"><span>Currency</span><select v-model="currency"><option v-for="code in currencyCodes" :key="code" :value="code">{{ code }}</option></select></label>
         <label v-if="effectiveType === 'date'" class="database-check-line"><input v-model="withTime" type="checkbox" /> Include time of day</label>
         <label v-if="effectiveType === 'contact'" class="database-form-field"><span>Contact type</span><select v-model="contactKind"><option value="either">Phone or email</option><option value="phone">Phone</option><option value="email">Email</option></select></label>
@@ -493,7 +501,7 @@ function onGridKeydown(event:KeyboardEvent):void {
     addRowAndFocus();
     return;
   }
-  const state = { selected:Boolean(row && column), editing:Boolean(activeEdit.value), readOnly:Boolean(column?.readOnly || column?.type === 'rollup') };
+  const state = { selected:Boolean(row && column), editing:Boolean(activeEdit.value), readOnly:Boolean(column?.readOnly || column?.type === 'rollup'), type:column?.type };
   keyboardController.handle(event, state, {
     move:(rowDelta, columnDelta, wrapColumns, addAtEnd) => moveSelection(rowDelta, columnDelta, wrapColumns, addAtEnd),
     edit:initialText => row && column ? startEdit(row.rowId, column.id, initialText) : undefined,
@@ -685,7 +693,7 @@ function openAddColumnPopover(anchor:HTMLElement):void {
   rollupLinkColumnId.value = linkColumns.value[0]?.id ?? '';
   rollupTargetColumnId.value = '';
   rollupAggregate.value = 'count';
-  statusOptionsDraft.value = [];
+  statusOptionsDraft.value = statusDefaults();
   showAddColumn.value = true;
 }
 function positionAddColumnPopover():void {
@@ -857,59 +865,4 @@ function onMenuViewportChange():void {
 
 </script>
 
-<style scoped>
-.database-grid-panel{position:absolute;inset:0;display:flex;min-width:0;min-height:0;flex-direction:column;color:var(--text-primary);background:var(--bg-surface)}
-.database-grid-toolbar{display:flex;flex:0 0 auto;align-items:center;justify-content:space-between;gap:14px;border-bottom:1px solid var(--border-default);padding:9px 14px}
-.database-grid-heading,.database-grid-actions{display:flex;align-items:center;gap:10px}.database-grid-heading{font-size:12px}.database-grid-heading span:last-child{color:var(--text-secondary)}
-.database-live-dot{width:8px;height:8px;border-radius:50%;background:var(--status-success,#22a06b)}
-.database-grid-actions button,.database-column-heading>button,.database-add-head button,.database-expand-cell button{border:1px solid var(--border-default);border-radius:6px;padding:5px 8px;color:var(--text-primary);background:var(--bg-surface);font-size:12px;cursor:pointer}
-.database-grid-actions button:hover,.database-column-heading>button:hover,.database-add-head button:hover,.database-expand-cell button:hover{background:var(--bg-surface-hover)}
-.database-table-scroll{flex:1 1 auto;min-height:0;overflow:auto}.database-table{width:max-content;min-width:100%;border-collapse:separate;border-spacing:0;font-size:13px}
-.database-table th,.database-table td{position:relative;min-width:150px;max-width:280px;border-right:1px solid var(--border-default);border-bottom:1px solid var(--border-default);padding:8px 10px;text-align:left;vertical-align:middle}
-.database-table th{position:relative;z-index:2;background:var(--bg-surface-hover);font-weight:600}.database-table thead.database-table-head-frozen th{position:sticky;top:0}.database-table th:first-child,.database-table td:first-child{position:sticky;z-index:1;left:0;min-width:48px;max-width:48px;background:var(--bg-surface)}.database-table th:first-child{z-index:3;background:var(--bg-surface-hover)}
-.database-expand-head,.database-expand-cell{width:48px}.database-expand-cell{vertical-align:middle;color:var(--text-secondary);font-size:10px}.database-expand-cell button{padding:2px 5px}.database-column-heading{position:relative;display:flex;align-items:center;gap:7px;min-width:125px}.database-column-icon{display:inline-grid;width:19px;height:19px;flex:0 0 auto;place-items:center;border-radius:5px;color:var(--text-secondary);background:var(--bg-surface);font-size:10px}.database-column-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.database-column-heading>button{margin-left:auto;padding:1px 5px;color:var(--text-secondary)}.database-add-head,.database-add-cell{min-width:42px!important;width:42px}.database-column-menu{position:fixed;z-index:1100;display:flex;width:244px;max-height:min(360px,calc(100dvh - 16px));flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:9px;padding:5px;background:var(--bg-surface);box-shadow:var(--shadow-md,0 8px 28px rgb(15 23 42 / 16%))}.database-column-menu button{border:0;border-radius:5px;padding:7px 8px;color:var(--text-primary);background:transparent;text-align:left;font-size:12px;cursor:pointer}.database-column-menu button:hover{background:var(--bg-surface-hover)}.database-menu-label{padding:6px 8px;color:var(--text-secondary);font-size:10px;text-transform:uppercase;letter-spacing:.08em}.database-column-menu .database-danger{margin-top:4px;border-top:1px solid var(--border-default);color:var(--status-error)}
-.database-grid-panel:focus{outline:none}.database-cell{padding:5px 8px!important}
-.database-row-gutter{display:flex;min-height:25px;align-items:center;justify-content:space-between;gap:4px;background:var(--bg-surface)}.database-row-gutter button{border:0;border-radius:5px;padding:2px 4px;color:var(--text-secondary);background:transparent;cursor:pointer}.database-row-gutter button:hover{color:var(--text-primary);background:var(--bg-surface-hover)}
-.database-row-gutter-menu{position:fixed;z-index:1100;display:flex;flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:8px;padding:4px;background:var(--bg-surface);box-shadow:var(--shadow-md,0 8px 28px rgb(15 23 42 / 16%))}.database-row-gutter-menu button{border:0;border-radius:5px;padding:7px 8px;color:var(--text-primary);background:transparent;text-align:left;font-size:12px;cursor:pointer}.database-row-gutter-menu button:hover{background:var(--bg-surface-hover)}.database-row-gutter-menu .database-danger{color:var(--status-error)}
-.database-cell-hit-area{position:relative;box-sizing:border-box}.database-cell-edit-trigger{position:absolute;right:3px;top:50%;z-index:1;transform:translateY(-50%);border:1px solid var(--border-default);border-radius:5px;padding:2px 5px;color:var(--text-secondary);background:var(--bg-surface);opacity:0;cursor:pointer}.database-cell:hover .database-cell-edit-trigger,.database-cell-edit-trigger:focus-visible{opacity:1}
-.database-add-row-cell{min-width:0!important;border-right:0!important;padding:3px 8px!important}.database-add-row-footer{width:100%;border:0;border-radius:6px;padding:8px 10px;color:var(--text-secondary);background:transparent;text-align:left;font-size:12px;cursor:pointer}.database-add-row-footer:hover{color:var(--accent-primary);background:var(--bg-surface-hover)}
-.database-cell-find-match{background:color-mix(in srgb,var(--accent-primary) 6%,var(--bg-surface))}.database-cell-find-active{box-shadow:inset 0 0 0 2px var(--accent-primary);background:color-mix(in srgb,var(--accent-primary) 12%,var(--bg-surface))}
-.database-add-sheet-cta{align-self:flex-start;border:1px solid var(--border-default);border-radius:7px;padding:6px 9px;color:var(--accent-primary);background:var(--bg-surface);font-size:12px;cursor:pointer}.database-inline-column-options{display:flex;flex-direction:column;gap:4px;border:1px solid var(--border-default);border-radius:8px;padding:9px;background:var(--bg-surface-hover);font-size:12px}.database-inline-column-options>span,.database-inline-column-options>small{color:var(--text-secondary)}.database-inline-column-title{font-weight:600}.database-inline-column-options .database-form-field{margin:2px 0}
-.database-table thead:not(.database-table-head-frozen) th{position:static}
-.database-cell-hit-area{display:block;width:100%;min-height:28px;border:0;border-radius:5px;padding:4px 5px;color:inherit;background:transparent;text-align:left;cursor:text}.database-cell-hit-area:hover{background:var(--bg-surface-hover)}.database-cell-editing{background:var(--bg-surface-hover)}.database-empty-row td{text-align:center;color:var(--text-secondary);padding:25px}
-.database-dialog-backdrop{position:absolute;z-index:20;inset:0;display:grid;place-items:center;padding:18px;background:rgb(18 25 36 / 28%);backdrop-filter:blur(4px)}.database-column-dialog{display:flex;width:min(560px,100%);max-height:min(760px,calc(100% - 20px));flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:14px;padding:18px;background:var(--bg-surface);box-shadow:var(--shadow-lg,0 24px 70px rgb(15 23 42 / 25%))}.database-dialog-header{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px}.database-dialog-header h2{margin:5px 0 0;font-size:20px;font-weight:600}.database-dialog-header>button{border:1px solid var(--border-default);border-radius:8px;padding:4px 10px;color:var(--text-secondary);background:var(--bg-surface);font-size:22px;cursor:pointer}.database-eyebrow{color:var(--text-secondary);font-size:10px;font-weight:700;letter-spacing:.13em}.database-form-field{display:flex;flex-direction:column;gap:6px;margin:10px 0;color:var(--text-secondary);font-size:12px}.database-form-field input,.database-form-field select,.database-status-option-editor input:not([type=color]){min-width:0;border:1px solid var(--border-default);border-radius:7px;padding:8px;color:var(--text-primary);background:var(--bg-surface);font:inherit}.database-form-field small{color:var(--text-secondary)}.database-check-line{display:flex;align-items:center;gap:7px;margin-top:6px}.database-config-box{margin-top:10px;border:1px solid var(--border-default);border-radius:9px;padding:11px}.database-config-box h3{margin:0 0 9px;font-size:13px}.database-status-option-editor{display:flex;align-items:center;gap:8px;margin:6px 0}.database-status-option-editor input:not([type=color]){flex:1}.database-status-option-editor input[type=color]{width:30px;height:30px;border:0;background:transparent}.database-status-option-editor button,.database-add-option{border:0;border-radius:6px;padding:6px;color:var(--text-secondary);background:var(--bg-surface-hover);cursor:pointer}.database-add-option{margin-top:6px}.database-dialog-footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px;border-top:1px solid var(--border-default);padding-top:12px}.database-dialog-footer button{border:1px solid var(--border-default);border-radius:7px;padding:7px 11px;color:var(--text-primary);background:var(--bg-surface);cursor:pointer}.database-dialog-footer .database-primary{border-color:var(--accent-primary);color:var(--text-on-accent,white);background:var(--accent-primary);font-weight:600}
-
-.database-add-head button{width:100%;height:100%;border:0;padding:0;color:var(--text-secondary);background:transparent;font-size:16px}
-.database-add-head button:hover{color:var(--text-primary);background:var(--bg-surface-hover)}
-.database-cell-selected{box-shadow:inset 0 0 0 2px var(--accent-primary);z-index:1}
-.database-cell-selected .database-cell-hit-area{border-radius:2px}
-.database-column-menu button{display:flex;align-items:center;gap:8px}
-.database-add-column-popover{position:fixed;z-index:1200;top:8px;left:8px;box-sizing:border-box;display:flex;width:min(540px,calc(100vw - 16px));max-height:calc(100dvh - 16px);flex-direction:column;overflow:auto;border:1px solid var(--border-default);border-radius:11px;padding:10px;color:var(--text-primary);background:var(--bg-surface);box-shadow:var(--shadow-lg,0 18px 46px rgb(15 23 42 / 22%))}
-.database-popover-header{flex:0 0 auto;margin:2px 2px 7px}
-.database-add-column-popover .database-form-field{margin:4px 0 8px}
-.database-add-column-popover .database-form-field>span,.database-link-picker-label{color:var(--text-secondary);font-size:11px}
-.database-add-column-popover .database-form-field input{box-sizing:border-box;width:100%;height:34px;padding:7px 9px}
-.database-type-list{display:grid;grid-template-columns:1fr 1fr;gap:2px;max-height:min(440px,calc(100dvh - 340px));overflow:auto;margin:0 -2px;padding:0 2px}
-.database-type-list button{display:flex;min-width:0;align-items:flex-start;gap:10px;border:1px solid transparent;border-radius:8px;padding:7px 8px;color:var(--text-primary);background:transparent;text-align:left;cursor:pointer}
-.database-type-list button:hover,.database-type-list button.selected{border-color:var(--border-default);background:var(--bg-surface-hover)}
-.database-type-icon-tile{display:grid;width:26px;height:26px;flex:0 0 auto;place-items:center;border:1px solid var(--border-default);border-radius:7px;color:var(--text-secondary);background:var(--bg-surface)}
-.database-type-copy{display:flex;min-width:0;flex:1;flex-direction:column;gap:2px;padding-top:1px}
-.database-type-copy b{font-size:12px;font-weight:500;line-height:1.35}
-.database-type-copy small{color:var(--text-secondary);font-size:11px;line-height:1.35}
-.database-type-selected{flex:0 0 auto;color:var(--accent-primary);font-size:12px}
-.database-link-target-picker{display:flex;flex:0 0 auto;flex-direction:column;gap:6px;margin:4px 0 6px;border-radius:9px;padding:8px 10px;background:var(--bg-surface-hover)}
-.database-link-target-segments{display:flex;flex-wrap:wrap;gap:5px}
-.database-link-target-segments button{min-height:26px;border:1px solid var(--border-default);border-radius:7px;padding:3px 9px;color:var(--text-secondary);background:var(--bg-surface);font-size:11px;cursor:pointer}
-.database-link-target-segments button.selected{border-color:var(--border-focus);box-shadow:inset 0 0 0 1px var(--border-focus);color:var(--text-primary);font-weight:600}
-.database-link-target-segments button:disabled{opacity:.75;cursor:not-allowed}
-.database-two-way-note{margin:0;color:var(--text-secondary);font-size:11px;line-height:1.4}
-.database-two-way-note b{color:var(--text-primary);font-weight:500}
-.database-link-target-picker .database-check-line{margin:1px 0 0;color:var(--text-secondary);font-size:11px}
-.database-link-target-picker .database-check-line input{margin:0}
-.database-add-column-popover .database-dialog-footer{flex:0 0 auto;margin-top:5px;padding-top:9px}
-.database-add-column-popover .database-dialog-footer button{font-size:12px}
-.database-add-column-popover .database-primary:disabled{opacity:.5;cursor:not-allowed}
-
-@media (max-width:650px){.database-grid-toolbar{align-items:flex-start;flex-direction:column;gap:8px;padding:9px 10px}.database-grid-actions{width:100%}.database-grid-actions button{flex:1}.database-table th,.database-table td{min-width:130px;padding:7px 8px}.database-table th:first-child,.database-table td:first-child{min-width:42px;max-width:42px}.database-dialog-backdrop{position:fixed;z-index:100;padding:10px;background:rgb(18 25 36 / 30%)}.database-column-dialog{max-height:calc(100% - 12px);padding:14px}}
-@media (max-width:480px){.database-add-column-popover{top:auto!important;right:8px!important;bottom:8px;left:8px!important;width:auto!important;max-height:calc(100dvh - 16px);border-radius:14px}.database-type-list{grid-template-columns:1fr;max-height:min(360px,calc(100dvh - 360px))}}
-</style>
+<style scoped src="./SheetDatabaseGridPanel.css"></style>

@@ -50,7 +50,7 @@
         role="dialog"
         :aria-label="`${column.name} picker`"
         @keydown.tab.prevent.stop="onPopoverTab"
-        @keydown.esc.stop.prevent="closePopover"
+        @keydown.esc.stop.prevent="onPopoverEscape"
         @pointerdown.stop
       >
         <template v-if="column.type === 'status'">
@@ -168,12 +168,31 @@ const filteredPeople = computed(() => {
 });
 const fileProvider = computed(() => props.filesDataSource ? new SheetDatabaseFilesPickerProvider(props.filesDataSource, props.collectionId) : undefined);
 
-onMounted(() => {
+onMounted(async () => {
   document.addEventListener('pointerdown', onOutsidePointerDown, true);
   window.addEventListener('resize', positionPopover);
   window.addEventListener('scroll', positionPopover, true);
-  editorRoot.value?.querySelector<HTMLElement>('input, select, textarea, button')?.focus({ preventScroll:true });
   if (props.initialText !== undefined) textDraft.value = props.initialText;
+  if (props.column.type === 'status' || props.column.type === 'link' || props.column.type === 'person' || props.column.type === 'files') {
+    if (props.initialText !== undefined) {
+      if (props.column.type === 'status') newStatusLabel.value = props.initialText;
+      else if (props.column.type === 'link') linkSearch.value = props.initialText;
+      else if (props.column.type === 'person') {
+        personSearch.value = props.initialText;
+        personDraft.value = props.initialText;
+      }
+      else fileSearch.value = props.initialText;
+    }
+    popoverOpen.value = true;
+    await nextTick();
+    positionPopover();
+    const selector = props.initialText === undefined ? 'input, button'
+      : props.column.type === 'status' ? '[aria-label="New status name"]'
+        : props.column.type === 'person' ? '[aria-label="Person name"]' : 'input[type="search"]';
+    popoverRoot.value?.querySelector<HTMLElement>(selector)?.focus({ preventScroll:true });
+    return;
+  }
+  editorRoot.value?.querySelector<HTMLElement>('input, select, textarea, button')?.focus({ preventScroll:true });
 });
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onOutsidePointerDown, true);
@@ -278,6 +297,18 @@ function closePopover():void {
   fileProvider.value?.cancel();
   if (props.column.type === 'person' && personDraft.value.trim()) commitPerson();
   if (props.column.type === 'date') commitDraft();
+}
+function onPopoverEscape():void {
+  popoverOpen.value = false;
+  fileProvider.value?.cancel();
+  if (props.column.type === 'person') {
+    const current = props.value;
+    personDraft.value = current?.type === 'person' ? current.text.replace(/^agent:/i, '') : '';
+    personIsAgent.value = current?.type === 'person' && /^agent:/i.test(current.text);
+    personSearch.value = '';
+  }
+  if (props.column.type === 'status') newStatusLabel.value = '';
+  void nextTick(() => editorRoot.value?.querySelector<HTMLElement>('button')?.focus({ preventScroll:true }));
 }
 function onPopoverTab(event:KeyboardEvent):void {
   closePopover();
