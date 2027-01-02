@@ -89,3 +89,27 @@ jobs:
       - name: Build and test runtime-agent
         working-directory: src/runtime-agent
         run: go build ./... && go vet ./... && go test ./...
+
+  # Protect the networking shim on PRs, including the packaged daemon build.
+  sulla-netshim-go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/sulla-netshim
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: packages/sulla-netshim/go.mod
+          cache: false
+      - name: Go module path is praxeic
+        run: grep -qx 'module github.com/praxeic/sulla-desktop/packages/sulla-netshim' go.mod
+      - name: Build sulla-netshim
+        run: go build -mod=readonly ./...
+      - name: Build packaged sulla-netd
+        run: go build -mod=readonly -tags=ts_omit_captiveportal,ts_omit_clientupdate,ts_omit_logtail ./cmd/sulla-netd
+      - name: Vet sulla-netshim
+        run: go vet ./...
+      - name: Test sulla-netshim with race detector
+        run: go test -race ./...
