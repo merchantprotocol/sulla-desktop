@@ -7,7 +7,6 @@ import (
 	"net/netip"
 	"time"
 
-	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
 
@@ -82,6 +81,106 @@ type cloudDevice struct {
 	ApprovalState string            `json:"approvalState,omitempty"`
 }
 
+type cloudSelfSnapshot struct {
+	cloudDevice
+	AssignedIP4  *string `json:"assignedIp4,omitempty"`
+	AccountLabel *string `json:"acctLabel,omitempty"`
+	DNSName      *string `json:"dnsName,omitempty"`
+	CertDomain   *string `json:"certDomain,omitempty"`
+	UserLogin    *string `json:"userLogin,omitempty"`
+}
+
+func (s cloudSelfSnapshot) applyTo(snapshot mapSnapshot) mapSnapshot {
+	device := s.cloudDevice
+	previous := snapshot.Self
+	if device.DeviceID == "" {
+		device.DeviceID = previous.DeviceID
+	}
+	if device.NodeID == 0 {
+		device.NodeID = previous.NodeID
+	}
+	if device.NodeLabel == "" {
+		device.NodeLabel = previous.NodeLabel
+	}
+	if device.NodePubKey.IsZero() {
+		device.NodePubKey = previous.NodePubKey
+	}
+	if device.MachinePubKey.IsZero() {
+		device.MachinePubKey = previous.MachinePubKey
+	}
+	if device.DiscoPubKey.IsZero() {
+		device.DiscoPubKey = previous.DiscoPubKey
+	}
+	if device.IP4 == "" && s.AssignedIP4 != nil {
+		device.IP4 = *s.AssignedIP4
+	}
+	if device.IP4 == "" {
+		device.IP4 = previous.IP4
+	}
+	if device.Endpoints == nil {
+		device.Endpoints = previous.Endpoints
+	}
+	if device.DeviceName == "" {
+		device.DeviceName = previous.DeviceName
+	}
+	if device.DeviceType == "" {
+		device.DeviceType = previous.DeviceType
+	}
+	if device.ApprovalState == "" {
+		device.ApprovalState = previous.ApprovalState
+	}
+	snapshot.Self = device
+	if s.AccountLabel != nil {
+		snapshot.AccountLabel = *s.AccountLabel
+	}
+	if s.DNSName != nil {
+		snapshot.DNSName = *s.DNSName
+	}
+	if s.CertDomain != nil && *s.CertDomain != "" {
+		snapshot.CertDomain = *s.CertDomain
+	} else if snapshot.DNSName != "" {
+		snapshot.CertDomain = snapshot.DNSName
+	} else if s.CertDomain != nil {
+		snapshot.CertDomain = ""
+	}
+	if s.UserLogin != nil {
+		snapshot.UserLogin = *s.UserLogin
+	}
+	return snapshot
+}
+
+func (s cloudSelfSnapshot) hasSnapshotData() bool {
+	return s.NodeID > 0 || s.DeviceID != "" || s.DeviceName != "" || s.AssignedIP4 != nil || s.AccountLabel != nil || s.DNSName != nil || s.CertDomain != nil || s.UserLogin != nil
+}
+
+type cloudListedDevice struct {
+	DeviceID      string `json:"deviceId"`
+	NodeID        int64  `json:"nodeId"`
+	DeviceName    string `json:"deviceName,omitempty"`
+	Name          string `json:"name,omitempty"`
+	DeviceType    string `json:"deviceType,omitempty"`
+	Type          string `json:"type,omitempty"`
+	ApprovalState string `json:"approvalState"`
+	AssignedIP4   string `json:"assignedIp4,omitempty"`
+	IP4           string `json:"ip4,omitempty"`
+}
+
+func (d cloudListedDevice) toDevice() Device {
+	name := d.DeviceName
+	if name == "" {
+		name = d.Name
+	}
+	deviceType := d.DeviceType
+	if deviceType == "" {
+		deviceType = d.Type
+	}
+	ip4 := d.AssignedIP4
+	if ip4 == "" {
+		ip4 = d.IP4
+	}
+	return Device{DeviceID: d.DeviceID, NodeID: d.NodeID, Name: name, Type: deviceType, State: d.ApprovalState, IP4: ip4}
+}
+
 type cloudRegistration struct {
 	Revision      int64         `json:"revision"`
 	DeviceID      string        `json:"deviceId"`
@@ -98,14 +197,14 @@ type cloudRegistration struct {
 }
 
 type cloudStreamMessage struct {
-	Type          string        `json:"type"`
-	Revision      int64         `json:"revision"`
-	Self          cloudDevice   `json:"self,omitempty"`
-	Peers         []cloudDevice `json:"peers,omitempty"`
-	Peer          cloudDevice   `json:"peer,omitempty"`
-	NodeID        int64         `json:"nodeId,omitempty"`
-	DeviceID      string        `json:"deviceId,omitempty"`
-	ApprovalState string        `json:"approvalState,omitempty"`
+	Type          string            `json:"type"`
+	Revision      int64             `json:"revision"`
+	Self          cloudSelfSnapshot `json:"self,omitempty"`
+	Peers         []cloudDevice     `json:"peers,omitempty"`
+	Peer          cloudDevice       `json:"peer,omitempty"`
+	NodeID        int64             `json:"nodeId,omitempty"`
+	DeviceID      string            `json:"deviceId,omitempty"`
+	ApprovalState string            `json:"approvalState,omitempty"`
 }
 
 type mapSnapshot struct {
@@ -145,5 +244,9 @@ type tailcfgKeyState struct {
 }
 
 type localMapRequest struct {
-	Request tailcfg.MapRequest
+	Machine            key.MachinePublic
+	NodeKey            key.NodePublic
+	DiscoKey           key.DiscoPublic
+	Endpoints          []netip.AddrPort
+	EndpointGeneration uint64
 }
