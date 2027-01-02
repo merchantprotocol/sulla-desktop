@@ -7,25 +7,38 @@
 <template>
   <div class="database-card-backdrop" :class="{ 'is-docked':isDocked }" @click.self="emit('close')">
     <section class="database-row-card" role="dialog" :aria-modal="!isDocked" :aria-label="`Row details: ${rowTitle}`">
-      <header class="database-row-card-header">
+      <div class="database-row-card-header">
         <div class="database-row-card-heading">
           <span class="database-eyebrow">{{ sheetName(activeSheetId) }} · ROW {{ row?.rowIndex === undefined ? '' : row.rowIndex + 1 }}</span>
-          <h2>{{ rowTitle }}</h2>
+          <div v-if="editingTitle && titleColumn" class="database-row-card-title-editor">
+            <SheetDatabaseCellEditor
+              :column="titleColumn"
+              :value="row?.values[titleColumn.id]"
+              :database="rawDatabase"
+              @commit="saveTitle(titleColumn, $event)"
+              @cancel="editingTitle = false"
+            />
+          </div>
+          <h2 v-else class="database-row-card-title-heading"><button type="button" class="database-row-card-title-button" aria-label="Edit row title" :disabled="!titleColumn || titleColumn.readOnly" @click="editingTitle = true">{{ rowTitle }}</button></h2>
           <div class="database-row-card-summary">
             <span v-if="rowIdentifier" class="database-row-identifier">{{ rowIdentifier }}</span>
             <template v-for="(column, index) in summaryColumns" :key="column.id">
               <span v-if="rowIdentifier || index > 0" class="database-summary-divider">·</span>
               <span v-if="column.type === 'date'" class="database-summary-date">{{ row ? presenter.dateMeta(row.values[column.id], column) : '' }}</span>
+              <span v-else-if="column.type === 'status' && row?.values[column.id]?.type === 'status'" class="database-status-pill" :style="statusStyle(column, row?.values[column.id])">
+                <span class="database-status-dot" />{{ statusLabel(row?.values[column.id]) }}
+              </span>
               <SheetDatabaseCellView v-else :column="displayColumns.get(column.id) ?? column" :value="row?.values[column.id]" @open-row="openRow" />
             </template>
           </div>
         </div>
         <div class="database-row-card-actions">
-          <button v-if="!isDocked && neighbors.previous" type="button" aria-label="Previous row" title="Previous row" @click="navigate(neighbors.previous)">⌃</button>
-          <button v-if="!isDocked && neighbors.next" type="button" aria-label="Next row" title="Next row" @click="navigate(neighbors.next)">⌄</button>
+          <button v-if="!isDocked && neighbors.previous" type="button" class="database-card-nav-btn" aria-label="Previous row" title="Previous row" @click="navigate(neighbors.previous)">⌃</button>
+          <button v-if="!isDocked && neighbors.next" type="button" class="database-card-nav-btn" aria-label="Next row" title="Next row" @click="navigate(neighbors.next)">⌄</button>
+          <button type="button" class="database-card-delete-btn" aria-label="Delete row" title="Delete row" @click="deleteRowDialogOpen = true">Delete</button>
           <button type="button" aria-label="Close row details" @click="emit('close')">×</button>
         </div>
-      </header>
+      </div>
       <div class="database-row-card-body" :class="{ 'is-docked':isDocked }">
         <div class="database-row-fields">
           <template v-for="column in fields" :key="column.id">
@@ -40,12 +53,29 @@
                   @commit="saveCell(column, $event)"
                   @cancel="editingColumnId = ''"
                 />
-                <SheetDatabaseCellView
-                  v-else-if="column.type === 'link' && row?.values[column.id]?.type === 'link'"
-                  :column="displayColumns.get(column.id) ?? column"
-                  :value="row?.values[column.id]"
-                  @open-row="openRow"
-                />
+                <button v-else-if="column.type === 'status' && row?.values[column.id]?.type === 'status'" type="button" class="database-row-status-button" :disabled="column.readOnly" @click="editingColumnId = column.id">
+                  <span class="database-status-pill" :style="statusStyle(column, row?.values[column.id])"><span class="database-status-dot" />{{ statusLabel(row?.values[column.id]) }}</span>
+                </button>
+                <button v-else-if="column.type === 'checkbox'" type="button" class="database-row-checkbox-button" :aria-checked="checkboxChecked(column)" :disabled="column.readOnly" role="checkbox" @click="toggleCheckbox(column)">
+                  <span class="database-checkbox-view" :aria-label="checkboxChecked(column) ? 'Checked' : 'Unchecked'"><span :class="{ checked:checkboxChecked(column) }">{{ checkboxChecked(column) ? '✓' : '' }}</span></span>
+                </button>
+                <div v-else-if="column.type === 'link'" class="database-row-link-editor">
+                  <div class="database-row-link-chips">
+                    <span v-for="link in fieldLinkEntries(column)" :key="link.rowId" class="database-row-link-entry">
+                      <button type="button" class="database-link-chip" @click="openRow(column.options.linkTargetSheetId || '', link.rowId)">↗ {{ link.label }}</button>
+                      <button type="button" class="database-row-link-remove" :aria-label="`Unlink ${link.label}`" title="Unlink" @click="unlinkFieldLink(column, link.rowId)">×</button>
+                    </span>
+                    <button type="button" class="database-row-link-add" @click="toggleFieldLinkPicker(column)">＋ Link</button>
+                  </div>
+                  <div v-if="openFieldLinkColumnId === column.id" class="database-field-link-picker">
+                    <input v-model="fieldLinkSearch" type="search" :aria-label="`Search ${column.name}`" placeholder="Search rows…" />
+                    <label v-for="option in fieldLinkOptions(column)" :key="option.rowId" class="database-field-link-option">
+                      <input type="checkbox" :checked="fieldLinkSelected(column, option.rowId)" @change="toggleFieldLink(column, option.rowId, $event)" />
+                      <span>{{ option.title }}</span>
+                    </label>
+                    <p v-if="fieldLinkOptions(column).length === 0">No matching rows.</p>
+                  </div>
+                </div>
                 <button v-else type="button" class="database-row-value-button" @click="editingColumnId = column.id">
                   <SheetDatabaseCellView :column="displayColumns.get(column.id) ?? column" :value="row?.values[column.id]" @open-row="openRow" />
                 </button>
@@ -55,7 +85,10 @@
             <div v-for="lookup in lookupFieldsFor(column.id)" :key="lookup.id" class="database-row-field database-row-lookup-field">
               <span class="database-row-field-label"><span><SheetDatabaseTypeIcon :type="lookup.column.type" :size="13" /></span>{{ lookup.column.name }}</span>
               <div class="database-row-field-value">
-                <SheetDatabaseCellView :column="lookup.column" :value="lookup.value" />
+                <span v-if="lookup.column.type === 'status' && lookup.value.type === 'status'" class="database-status-pill" :style="statusStyle(lookup.column, lookup.value)">
+                  <span class="database-status-dot" />{{ statusLabel(lookup.value) }}
+                </span>
+                <SheetDatabaseCellView v-else :column="lookup.column" :value="lookup.value" />
                 <small>From {{ lookup.sourceSheetName }}</small>
               </div>
             </div>
@@ -83,14 +116,14 @@
 
           <section v-if="detailsColumn" class="database-row-details">
             <h3>{{ detailsColumn.name }}</h3>
-            <div>{{ detailsText || '—' }}</div>
+            <textarea v-model="detailsDraft" :aria-label="detailsColumn.name" :placeholder="`Add ${detailsColumn.name.toLowerCase()}…`" :readonly="detailsColumn.readOnly" @blur="saveDetails" @keydown.meta.enter.prevent="saveDetails" @keydown.ctrl.enter.prevent="saveDetails" />
           </section>
 
           <section v-for="group in linkGroups" :key="`${group.sheetId}:${group.column.id}`" class="database-related-records">
-            <header class="database-related-heading">
+            <div class="database-related-heading">
               <div><b>{{ group.sheetName }}</b><small>{{ group.rows.length }} linked · from {{ group.sheetName }} › {{ group.column.name }}</small></div>
               <button type="button" class="database-related-add" @click="toggleLinkPicker(group)">＋ Link a row</button>
-            </header>
+            </div>
             <div v-if="openLinkGroupId === group.column.id" class="database-link-picker">
               <button v-for="candidate in linkCandidates(group)" :key="candidate.rowId" type="button" @click="linkRow(group, candidate)">
                 <span>{{ presenter.titleParts(candidate, sourceColumns(group.sheetId)).title }}</span>
@@ -99,7 +132,9 @@
               <p v-if="linkCandidates(group).length === 0">Every row is already linked.</p>
             </div>
             <button v-for="linkedRow in linkedRecords(group)" :key="linkedRow.row.rowId" type="button" class="database-related-row" @click="openRow(group.sheetId, linkedRow.row.rowId)">
-              <SheetDatabaseCellView v-if="linkedRow.statusColumn && linkedRow.statusValue" class="database-related-status" :column="linkedRow.statusColumn" :value="linkedRow.statusValue" />
+              <span v-if="linkedRow.statusColumn && linkedRow.statusValue?.type === 'status'" class="database-related-status database-status-pill" :style="statusStyle(linkedRow.statusColumn, linkedRow.statusValue)">
+                <span class="database-status-dot" />{{ statusLabel(linkedRow.statusValue) }}
+              </span>
               <span class="database-related-main">
                 <b><span v-if="linkedRow.identifier">{{ linkedRow.identifier }} · </span>{{ linkedRow.title }}</b>
                 <small>
@@ -113,7 +148,7 @@
             <div v-if="group.rows.length === 0" class="database-related-empty">No linked {{ group.sheetName.toLowerCase() }} yet.</div>
           </section>
 
-          <footer v-if="isDocked && activeSheetId !== sheetId" class="database-row-card-footer">
+          <footer v-if="isDocked && activeSheetId !== (props.sourceSheetId ?? props.sheetId)" class="database-row-card-footer">
             <button type="button" @click="openInSheet">▦ Open in {{ sheetName(activeSheetId) }} sheet</button>
           </footer>
         </div>
@@ -140,15 +175,24 @@
         </aside>
       </div>
     </section>
+    <SpreadsheetConfirmDialog
+      :open="deleteRowDialogOpen"
+      title="Delete this row?"
+      :message="`Delete “${rowTitle}” from this sheet?`"
+      confirm-label="Delete row"
+      @cancel="deleteRowDialogOpen = false"
+      @confirm="confirmDeleteRow"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, toRaw, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue';
 
 import SheetDatabaseCellEditor from './SheetDatabaseCellEditor.vue';
 import SheetDatabaseCellView from './SheetDatabaseCellView.vue';
 import SheetDatabaseTypeIcon from './SheetDatabaseTypeIcon.vue';
+import SpreadsheetConfirmDialog from '../SpreadsheetConfirmDialog.vue';
 import { SheetDatabaseActivityPresenter } from './SheetDatabaseActivityPresenter';
 import { SheetDatabaseCellPresenter } from './SheetDatabaseCellPresenter';
 import { SheetDatabaseUiController } from './SheetDatabaseUiController';
@@ -156,6 +200,7 @@ import { SheetDatabaseRowCardCommentController } from './rowcard/SheetDatabaseRo
 import { SheetDatabaseRowCardFilesProvider, type SheetDatabaseRowCardAttachment } from './rowcard/SheetDatabaseRowCardFilesProvider';
 import { SheetDatabaseRowCardLinkController } from './rowcard/SheetDatabaseRowCardLinkController';
 import { SheetDatabaseRowCardPresenter, type SheetDatabaseRowCardLinkGroup } from './rowcard/SheetDatabaseRowCardPresenter';
+import { SheetDatabaseStatusColorResolver } from '../chrome/SheetDatabaseStatusColorResolver';
 import type { FilesDataSource } from '../../types';
 import { SheetViewColumnPolicy } from '../views/SheetViewColumnPolicy';
 
@@ -173,6 +218,8 @@ const props = defineProps<{
   database:SheetDatabase;
   sheetId:string;
   rowId:string;
+  initialDocked?:boolean;
+  sourceSheetId?:string;
   sheets:readonly SheetSummary[];
   actor:SheetDbActor;
   revision:number;
@@ -185,6 +232,7 @@ const emit = defineEmits<{ close:[]; 'open-sheet':[sheetId:string, rowId:string]
 const rawDatabase = computed(() => toRaw(props.database));
 const presenterCell = new SheetDatabaseCellPresenter();
 const presenter = new SheetDatabaseRowCardPresenter(toRaw(props.database), props.sheets, presenterCell);
+const statusColorResolver = new SheetDatabaseStatusColorResolver();
 const activityPresenter = computed(() => new SheetDatabaseActivityPresenter(rawDatabase.value, presenterCell));
 const filesProvider = computed(() => props.filesDataSource ? new SheetDatabaseRowCardFilesProvider(props.filesDataSource) : null);
 const linkController = computed(() => new SheetDatabaseRowCardLinkController(props.applyOperations));
@@ -192,8 +240,13 @@ const columnPolicy = new SheetViewColumnPolicy();
 const activeSheetId = ref(props.sheetId);
 const activeRowId = ref(props.rowId);
 const editingColumnId = ref('');
-const dockedByLink = ref(false);
+const editingTitle = ref(false);
+const dockedByLink = ref(Boolean(props.initialDocked));
 const openLinkGroupId = ref('');
+const openFieldLinkColumnId = ref('');
+const fieldLinkSearch = ref('');
+const detailsDraft = ref('');
+const deleteRowDialogOpen = ref(false);
 const commentDraft = ref('');
 const commentError = ref('');
 const filesLoading = ref(false);
@@ -204,6 +257,11 @@ const row = computed(() => { void props.revision; return rawDatabase.value.getRo
 const table = computed(() => { void props.revision; return rawDatabase.value.schema().tables.find(candidate => candidate.sheetId === activeSheetId.value); });
 const columns = computed(() => columnPolicy.visible(table.value?.columns ?? []));
 const fields = computed(() => presenter.fieldColumns(columns.value));
+const titleColumn = computed(() => {
+  const identifier = columns.value.find(column => /^(?:row\s*)?(?:id|number|key|#)$/i.test(column.name.trim()));
+  const primary = columns.value.find(column => column.primary) ?? columns.value[0];
+  return primary?.id !== identifier?.id ? primary : columns.value.find(column => column.type === 'text' && column.id !== identifier?.id);
+});
 const displayColumns = computed(() => new Map(columns.value.map(column => [column.id, presenterCell.displayColumn(rawDatabase.value, column)] as const)));
 const titleParts = computed(() => presenter.titleParts(row.value, columns.value));
 const rowTitle = computed(() => titleParts.value.title);
@@ -212,7 +270,7 @@ const summaryColumns = computed(() => presenter.summaryColumns(columns.value));
 const neighbors = computed(() => { void props.revision; return presenter.neighbors(activeSheetId.value, activeRowId.value); });
 const lookups = computed(() => { void props.revision; return presenter.lookupFields(row.value, columns.value); });
 const linkGroups = computed(() => { void props.revision; return row.value ? presenter.linkGroups(activeSheetId.value, activeRowId.value) : []; });
-const isDocked = computed(() => dockedByLink.value || linkGroups.value.length > 0);
+const isDocked = computed(() => dockedByLink.value);
 const activity = computed(() => {
   void props.revision;
   return activityPresenter.value.visibleEntries(rawDatabase.value.activity(activeSheetId.value, activeRowId.value));
@@ -238,14 +296,20 @@ watch(() => [props.sheetId, props.rowId] as const, () => {
   activeSheetId.value = props.sheetId;
   activeRowId.value = props.rowId;
   editingColumnId.value = '';
-  dockedByLink.value = false;
+  editingTitle.value = false;
+  dockedByLink.value = Boolean(props.initialDocked);
   openLinkGroupId.value = '';
+  openFieldLinkColumnId.value = '';
   commentDraft.value = '';
 });
+watch(detailsText, value => { detailsDraft.value = value; }, { immediate:true });
 watch(() => `${activeSheetId.value}:${activeRowId.value}:${props.collectionId ?? ''}:${props.workbookPath ?? ''}:${Boolean(props.filesDataSource)}:${filesPaths.value.join('\u0000')}`, () => { void loadAttachments(); }, { immediate:true });
 watch(() => props.revision, () => {
   if (!rawDatabase.value.getRow(activeSheetId.value, activeRowId.value)) emit('close');
 });
+
+onMounted(() => document.addEventListener('keydown', onCardKeydown));
+onBeforeUnmount(() => document.removeEventListener('keydown', onCardKeydown));
 
 function lookupFieldsFor(sourceColumnId:string):ReturnType<SheetDatabaseRowCardPresenter['lookupFields']> {
   return lookups.value.filter(field => field.sourceColumnId === sourceColumnId);
@@ -272,12 +336,88 @@ function saveCell(column:SheetDbColumn, value:SheetDbCellValue):void {
   if (controller.value.updateCell(activeRowId.value, column, value)) editingColumnId.value = '';
 }
 
+function saveTitle(column:SheetDbColumn, value:SheetDbCellValue):void {
+  if (controller.value.updateCell(activeRowId.value, column, value)) editingTitle.value = false;
+}
+
+function toggleCheckbox(column:SheetDbColumn):void {
+  const value = row.value?.values[column.id];
+  const checked = value?.type === 'checkbox' && value.checked;
+  controller.value.updateCell(activeRowId.value, column, { type:'checkbox', checked:!checked });
+}
+
+function checkboxChecked(column:SheetDbColumn):boolean {
+  const value = row.value?.values[column.id];
+  return value?.type === 'checkbox' && value.checked;
+}
+
+function saveDetails():void {
+  const column = detailsColumn.value;
+  if (!column) return;
+  const current = row.value?.values[column.id];
+  const currentText = current?.type === 'text' ? current.text : '';
+  if (currentText === detailsDraft.value) return;
+  const value:SheetDbCellValue = detailsDraft.value ? { type:'text', text:detailsDraft.value } : { type:'empty' };
+  controller.value.updateCell(activeRowId.value, column, value);
+}
+
+function statusStyle(column:SheetDbColumn, value:SheetDbCellValue | undefined):Record<string, string> {
+  if (value?.type !== 'status') return {};
+  const option = column.options.statusOptions?.find(candidate => candidate.id === value.optionId);
+  return { '--database-status-color':statusColorResolver.resolve(option?.color) };
+}
+
+function statusLabel(value:SheetDbCellValue | undefined):string {
+  return value?.type === 'status' ? value.label : '';
+}
+
+function fieldLinkEntries(column:SheetDbColumn):{ rowId:string; label:string }[] {
+  const value = row.value?.values[column.id];
+  if (value?.type !== 'link') return [];
+  return value.rowIds.map((rowId, index) => ({ rowId, label:value.labels[index] || rowId }));
+}
+
+function fieldLinkOptions(column:SheetDbColumn):{ rowId:string; title:string }[] {
+  const targetSheetId = column.options.linkTargetSheetId;
+  if (!targetSheetId) return [];
+  const targetColumns = sourceColumns(targetSheetId);
+  const search = fieldLinkSearch.value.trim().toLocaleLowerCase('en-US');
+  return rawDatabase.value.listRows(targetSheetId).map(targetRow => ({
+    rowId:targetRow.rowId,
+    title:presenter.titleParts(targetRow, targetColumns).title,
+  })).filter(option => !search || option.title.toLocaleLowerCase('en-US').includes(search));
+}
+
+function fieldLinkSelected(column:SheetDbColumn, rowId:string):boolean {
+  return fieldLinkEntries(column).some(link => link.rowId === rowId);
+}
+
+function toggleFieldLinkPicker(column:SheetDbColumn):void {
+  openFieldLinkColumnId.value = openFieldLinkColumnId.value === column.id ? '' : column.id;
+  fieldLinkSearch.value = '';
+}
+
+function toggleFieldLink(column:SheetDbColumn, rowId:string, event:Event):void {
+  const selected = (event.target as HTMLInputElement).checked;
+  const current = fieldLinkEntries(column).map(link => link.rowId);
+  const next = selected
+    ? column.options.allowMultiple ? [...new Set([...current, rowId])] : [rowId]
+    : current.filter(id => id !== rowId);
+  controller.value.setLinks(activeRowId.value, column, next);
+}
+
+function unlinkFieldLink(column:SheetDbColumn, rowId:string):void {
+  controller.value.setLinks(activeRowId.value, column, fieldLinkEntries(column).map(link => link.rowId).filter(id => id !== rowId));
+}
+
 function openRow(sheetId:string, rowId:string):void {
   if (!sheetId || !rowId || !rawDatabase.value.getRow(sheetId, rowId)) return;
   activeSheetId.value = sheetId;
   activeRowId.value = rowId;
   editingColumnId.value = '';
+  editingTitle.value = false;
   openLinkGroupId.value = '';
+  openFieldLinkColumnId.value = '';
   dockedByLink.value = true;
 }
 
@@ -285,7 +425,27 @@ function navigate(nextRow:SheetDbRow | null):void {
   if (!nextRow) return;
   activeRowId.value = nextRow.rowId;
   editingColumnId.value = '';
+  editingTitle.value = false;
   commentDraft.value = '';
+}
+
+function confirmDeleteRow():void {
+  deleteRowDialogOpen.value = false;
+  if (controller.value.deleteRow(activeRowId.value)) emit('close');
+}
+
+function onCardKeydown(event:KeyboardEvent):void {
+  if (event.key !== 'Escape') return;
+  if (event.target instanceof Element && event.target.closest('.spreadsheet-confirm-dialog')) return;
+  if (deleteRowDialogOpen.value) deleteRowDialogOpen.value = false;
+  else if (openFieldLinkColumnId.value) {
+    openFieldLinkColumnId.value = '';
+    fieldLinkSearch.value = '';
+  }
+  else if (openLinkGroupId.value) openLinkGroupId.value = '';
+  else emit('close');
+  event.preventDefault();
+  event.stopPropagation();
 }
 
 function toggleLinkPicker(group:SheetDatabaseRowCardLinkGroup):void {
