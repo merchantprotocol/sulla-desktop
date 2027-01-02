@@ -56,16 +56,37 @@ class TransientCloudRetryPolicy {
     let name: unknown;
     let message: unknown;
     let status: unknown;
+    let statusCode: unknown;
+    let retryable: unknown;
+    let code: unknown;
     if (error && typeof error === 'object') {
-      const details = error as { name?: unknown; message?: unknown; status?: unknown };
+      const details = error as {
+        name?: unknown;
+        message?: unknown;
+        status?: unknown;
+        statusCode?: unknown;
+        retryable?: unknown;
+        code?: unknown;
+      };
       name = details.name;
       message = details.message;
       status = details.status;
+      statusCode = details.statusCode;
+      retryable = details.retryable;
+      code = details.code;
     } else if (typeof error === 'string') {
       message = error;
     }
 
-    if (name === 'VaultBrokerError' || (typeof status === 'number' && status !== 503)) return false;
+    if (name === 'AbortError' || name === 'TimeoutError') return false;
+    const httpStatus = typeof status === 'number'
+      ? status
+      : typeof statusCode === 'number' ? statusCode : undefined;
+    if (name === 'VaultBrokerError') {
+      return (retryable === true && (httpStatus === 502 || httpStatus === 503 || httpStatus === 504))
+        || (code === 'database_unavailable' && httpStatus === 503);
+    }
+    if (typeof httpStatus === 'number' && httpStatus !== 503) return false;
     if (typeof message === 'string' && [
       'Not signed in to Sulla Cloud',
       'Waiting for the vault to be unlocked.',
@@ -74,6 +95,13 @@ class TransientCloudRetryPolicy {
       'Desktop vault cloud service is unavailable',
       'Sulla Cloud path must be relative',
       'Slack credential injection requires the Vault broker',
+      'OS-protected vault service identity is unavailable',
+      'Vault service identity is empty',
+      'Vault TLS certificate pin verification failed',
+      'Vault control transport only accepts the local vault origin',
+      'OS-protected vault broker identity is unavailable',
+      'Vault broker endpoint must use HTTPS at the configured Desktop or tools service address',
+      'Vault approval service identity is not configured',
     ].some(permanentMessage => message.includes(permanentMessage))) return false;
     return true;
   }
@@ -87,6 +115,7 @@ class TransientCloudRetryPolicy {
         if (seconds === 0) return 0;
         if (seconds > 0) return this.clamp(seconds * 1000);
       } else {
+        if (/^[+-]\d+$/.test(value)) return this.fallbackDelay(retryNumber);
         const retryAt = Date.parse(value);
         const delay = retryAt - this.now();
         if (Number.isFinite(retryAt) && delay > 0) return this.clamp(delay);
