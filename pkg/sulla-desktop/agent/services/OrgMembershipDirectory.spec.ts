@@ -50,10 +50,10 @@ describe('CloudOrgMembershipSource', () => {
     expect(cappedHarness.waits).toEqual([3000]);
 
     const dateRequester = vi.fn()
-      .mockResolvedValueOnce(new Response('busy', { status: 503, headers: { 'Retry-After': new Date(cappedHarness.now + 2500).toUTCString() } }))
+      .mockResolvedValueOnce(new Response('busy', { status: 503, headers: { 'Retry-After': 'Sat, 02 Jan 2027 00:00:03 GMT' } }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ data: { organizations: [] } }), { status: 200 }));
     const dateHarness = new RetryHarness();
-    dateHarness.now = cappedHarness.now;
+    dateHarness.now = Date.parse('2027-01-02T00:00:00.500Z');
     await new CloudOrgMembershipSource(dateRequester, { sleep: dateHarness.sleep, now: dateHarness.clock }).organizations();
     expect(dateHarness.waits).toEqual([2500]);
   });
@@ -73,6 +73,13 @@ describe('CloudOrgMembershipSource', () => {
     const zeroHarness = new RetryHarness();
     await new CloudOrgMembershipSource(zeroRequester, { sleep: zeroHarness.sleep }).organizations();
     expect(zeroHarness.waits).toEqual([0]);
+
+    const negativeZeroRequester = vi.fn()
+      .mockResolvedValueOnce(new Response('busy', { status: 503, headers: { 'Retry-After': '-0' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: { organizations: [] } }), { status: 200 }));
+    const negativeZeroHarness = new RetryHarness();
+    await new CloudOrgMembershipSource(negativeZeroRequester, { sleep: negativeZeroHarness.sleep }).organizations();
+    expect(negativeZeroHarness.waits).toEqual([500]);
   });
 
   it('recovers from a transient requester network failure', async () => { // risk: availability — temporary transport failures should not lose org access
@@ -84,6 +91,38 @@ describe('CloudOrgMembershipSource', () => {
 
     expect(requester).toHaveBeenCalledTimes(2);
     expect(harness.waits).toEqual([500]);
+  });
+
+  it('fails fast on permanent local auth and vault errors', async () => { // risk: responsiveness — local account and vault gates are not transient network failures
+    for (const message of [
+      'Not signed in to Sulla Cloud',
+      'Waiting for the vault to be unlocked.',
+      'Sign in to Sulla Cloud again.',
+    ]) {
+      const requester = vi.fn(async () => { throw new Error(message); });
+      const harness = new RetryHarness();
+      const source = new CloudOrgMembershipSource(requester, { sleep: harness.sleep });
+
+      await expect(source.organizations()).rejects.toThrow(message);
+      expect(requester).toHaveBeenCalledTimes(1);
+      expect(harness.waits).toEqual([]);
+    }
+  });
+
+  it('fails fast on vault broker and non-503 status errors', async () => { // risk: responsiveness — permanent local service errors must not enter network backoff
+    const errors = [
+      Object.assign(new Error('vault broker unavailable'), { name: 'VaultBrokerError' }),
+      Object.assign(new Error('request rejected'), { status: 401 }),
+    ];
+    for (const error of errors) {
+      const requester = vi.fn(async () => { throw error; });
+      const harness = new RetryHarness();
+      const source = new CloudOrgMembershipSource(requester, { sleep: harness.sleep });
+
+      await expect(source.organizations()).rejects.toBe(error);
+      expect(requester).toHaveBeenCalledTimes(1);
+      expect(harness.waits).toEqual([]);
+    }
   });
 
   it('stops after three 503 attempts and reports the status', async () => { // risk: responsiveness — persistent overload must have a finite failure path

@@ -52,10 +52,36 @@ class TransientCloudRetryPolicy {
     await this.sleep(this.retryAfterDelay(response, retryNumber));
   }
 
+  isRetryableTransportError(error: unknown): boolean {
+    let name: unknown;
+    let message: unknown;
+    let status: unknown;
+    if (error && typeof error === 'object') {
+      const details = error as { name?: unknown; message?: unknown; status?: unknown };
+      name = details.name;
+      message = details.message;
+      status = details.status;
+    } else if (typeof error === 'string') {
+      message = error;
+    }
+
+    if (name === 'VaultBrokerError' || (typeof status === 'number' && status !== 503)) return false;
+    if (typeof message === 'string' && [
+      'Not signed in to Sulla Cloud',
+      'Waiting for the vault to be unlocked.',
+      'Sign in to Sulla Cloud again.',
+      'Update Sulla Vault to use Sulla Cloud features.',
+      'Desktop vault cloud service is unavailable',
+      'Sulla Cloud path must be relative',
+      'Slack credential injection requires the Vault broker',
+    ].some(permanentMessage => message.includes(permanentMessage))) return false;
+    return true;
+  }
+
   private retryAfterDelay(response: Response, retryNumber: number): number {
     const value = response.headers.get('Retry-After')?.trim();
     if (value) {
-      if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(value)) {
+      if (/^(?:\d+\.?\d*|\.\d+)$/.test(value)) {
         const seconds = Number(value);
         // An explicit Retry-After: 0 asks us to retry immediately; other invalid/non-positive hints use fallback backoff.
         if (seconds === 0) return 0;
@@ -99,7 +125,7 @@ export class CloudOrgMembershipSource implements OrgMembershipSource {
       try {
         response = await this.requester('GET', '/cloud-dashboard/v1/organizations');
       } catch (error) {
-        if (attempt >= this.retryPolicy.maxRetries) throw error;
+        if (!this.retryPolicy.isRetryableTransportError(error) || attempt >= this.retryPolicy.maxRetries) throw error;
         await this.retryPolicy.waitForNetworkRetry(attempt + 1);
         continue;
       }
