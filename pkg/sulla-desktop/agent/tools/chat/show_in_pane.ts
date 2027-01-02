@@ -41,6 +41,6 @@ export class ShowInPaneWorker extends BaseTool {
     if (result.status === 'recorded_not_visible') {
       return { shown: false, status: result.status, message: 'That chat is not open in a Sulla Desktop window, so nothing was opened. Nothing was focused or switched.' };
     }
-    return { shown: true, status: result.status, message: 'Shown in the chat pane. If the human had closed the pane it stays closed.' };
+    return { shown: true, status: result.status, message: 'Shown in the chat pane. This explicit show can reopen a pane the human closed, without focusing the OS window or switching tabs.' };
   }
 }

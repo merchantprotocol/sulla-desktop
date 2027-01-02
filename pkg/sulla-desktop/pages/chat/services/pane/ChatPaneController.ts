@@ -19,7 +19,7 @@ export interface ChatPaneViewState extends ChatPanePersistedState {
 export type ChatPaneShowOutcome =
   | 'shown'          // the item is now in an open pane
   | 'unchanged'      // the same item was already showing; nothing duplicated
-  | 'recorded'       // agent show while the user had closed the pane: remembered, still closed
+  | 'recorded'       // passive agent show after a user close: remembered, still closed
   | 'duplicate'      // this requestId was already applied
   | 'other-thread'   // the event belongs to another chat
   | 'invalid';       // malformed item
@@ -63,7 +63,7 @@ export class ChatPaneController {
     const shownAt = this.shownAt(event.shownAt);
 
     if (event.origin === 'user') return this.showForUser(item, shownAt);
-    return this.showForAgent(item, shownAt);
+    return this.showForAgent(item, shownAt, Boolean(event.reopenIfClosed));
   }
 
   /** Reopen the pane on its current item (e.g. a restore control). */
@@ -101,18 +101,18 @@ export class ChatPaneController {
     return 'shown';
   }
 
-  private showForAgent(item: ChatPaneItem, shownAt: string): ChatPaneShowOutcome {
+  private showForAgent(item: ChatPaneItem, shownAt: string, reopenIfClosed = false): ChatPaneShowOutcome {
     const sameItem = this.identity.same(this.state.item, item);
-    if (this.state.userClosed) {
-      // Never reopen uninvited; keep the newest item so a chip or restore control can bring it back.
+    if (this.state.userClosed && !reopenIfClosed) {
+      // Passive updates respect a user close; explicit shows can reopen the pane.
       this.update(sameItem ? { item } : { item, shownAt });
       return 'recorded';
     }
     if (sameItem && this.state.open) {
-      this.update({ item });
+      this.update({ item, ...(reopenIfClosed ? { userClosed: false } : {}) });
       return 'unchanged';
     }
-    this.update({ item, open: true, shownAt, showCount: this.state.showCount + 1 });
+    this.update({ item, open: true, ...(reopenIfClosed ? { userClosed: false } : {}), shownAt, showCount: this.state.showCount + 1 });
     return 'shown';
   }
 
