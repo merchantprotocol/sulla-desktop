@@ -81,6 +81,11 @@ export class SheetDatabaseUiController {
     return this.apply([{ op:'add-row', sheetId:this.sheetId, values:{} }]);
   }
 
+  deleteRow(rowId:string):boolean {
+    if (!rowId) return false;
+    return this.apply([{ op:'delete-row', sheetId:this.sheetId, rowId }]);
+  }
+
   backlinkRows(rowId:string):readonly { sheetId:string; columnId:string; columnName:string; rows:readonly SheetDbRow[] }[] {
     return this.database.backLinks(this.sheetId, rowId).map(link => {
       const table = this.database.schema().tables.find(candidate => candidate.sheetId === link.sheetId);

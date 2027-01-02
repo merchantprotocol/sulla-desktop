@@ -59,7 +59,21 @@ export interface SpreadsheetDocumentMenuState {
   selectedCellStyle:SpreadsheetSelectedCellStyleState;
 }
 
-/** Command surface exposed by SheetDatabaseGridPanel to SpreadsheetEditorShell. */
+export interface SpreadsheetDatabaseFindResult {
+  total:number;
+  activeIndex:number;
+}
+
+export interface SpreadsheetRowCardOpenOptions {
+  initialDocked?:boolean;
+  sourceSheetId?:string;
+}
+
+/**
+ * Command surface exposed by SheetDatabaseGridPanel to SpreadsheetEditorShell.
+ * Standard Grid props: `freezeHeader?:boolean`, `findQuery?:string`.
+ * Standard Grid emits: `create-sheet:[]`, `sort-column:[columnId:string, direction:'asc' | 'desc']`, `filter-column:[columnId:string]`.
+ */
 export interface SpreadsheetDatabaseGridCommandTarget {
   addRowAndFocus():boolean;
   openAddColumn():void;
@@ -68,5 +82,10 @@ export interface SpreadsheetDatabaseGridCommandTarget {
   deleteSelectedColumn():void;
   openSelectedColumnSettings():void;
   commitFormulaBarValue(rawValue:string):boolean;
+  copySelectedCell():string | null;
+  cutSelectedCell():string | null;
+  pasteText(text:string):boolean;
+  setFindQuery(query:string):SpreadsheetDatabaseFindResult;
+  stepFind(delta:1 | -1):SpreadsheetDatabaseFindResult;
   focusGrid():void;
 }

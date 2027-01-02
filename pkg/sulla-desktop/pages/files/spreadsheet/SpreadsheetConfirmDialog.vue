@@ -41,7 +41,9 @@ const dialog = ref<HTMLDialogElement | null>(null);
 watch(() => props.open, async open => {
   if (!open) return;
   await nextTick();
-  if (props.open && dialog.value && !dialog.value.open) dialog.value.showModal();
+  if (!props.open || !dialog.value || dialog.value.open) return;
+  if (typeof dialog.value.showModal === 'function') dialog.value.showModal();
+  else dialog.value.setAttribute('open', '');
 }, { immediate:true });
 
 function cancelOnBackdrop(event:MouseEvent):void {

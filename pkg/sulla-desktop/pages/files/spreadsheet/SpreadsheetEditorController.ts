@@ -49,6 +49,12 @@ export interface SpreadsheetDatabaseSelection {
   value:string;
   columnName:string;
   typeHint:string;
+  rowId?:string;
+  columnId?:string;
+  rowIndex?:number;
+  colIndex?:number;
+  readOnly?:boolean;
+  rawFormula?:string;
 }
 
 export interface SpreadsheetPlainCopy {
