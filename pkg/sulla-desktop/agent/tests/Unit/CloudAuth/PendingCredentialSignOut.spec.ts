@@ -214,6 +214,8 @@ describe('first-run credentials at sign-out', () => {
 // Catches: a stale session write signaling adoption after its queued entry has already been replaced.
 it('does not notify adoption when a pending session was replaced during the write', async() => {
   const { PendingSullaCloudSessionFlusher } = await freshModule();
+  const { signalSullaCloudStartupRestore } = await import('@pkg/main/sullaCloudAuth');
+  vi.mocked(signalSullaCloudStartupRestore).mockClear();
   const entry = cloudSession('synthetic-user');
   const notifications: string[] = [];
   const flusher = new PendingSullaCloudSessionFlusher({
@@ -226,6 +228,5 @@ it('does not notify adoption when a pending session was replaced during the writ
   });
   expect(await flusher.flushPendingSullaCloudSession()).toBe('none');
   expect(notifications).toEqual([]);
-  const { signalSullaCloudStartupRestore } = await import('@pkg/main/sullaCloudAuth');
   expect(signalSullaCloudStartupRestore).not.toHaveBeenCalled();
 });
