@@ -29,10 +29,9 @@ export interface DesktopVaultPullRefreshPorts {
 /** Serializes post-pull invalidation and model reconciliation without owning model-provider startup. */
 export class DesktopVaultPullRefreshCoordinator implements VaultPullObserver {
   private inFlight: Promise<void> | null = null;
-  private rerunNeeded = false;
+  private pullRefreshNeeded = false;
   private pendingModelRefresh = false;
-  private pendingRefreshInFlight: Promise<void> | null = null;
-  private pendingRefreshRerunRequested = false;
+  private pendingModelDrainNeeded = false;
   private lifecycleSubscriptionsInstalled = false;
 
   static createDefault(
@@ -57,31 +56,31 @@ export class DesktopVaultPullRefreshCoordinator implements VaultPullObserver {
 
   onRecordsApplied(appliedCount: number): Promise<void> {
     if (appliedCount <= 0) return Promise.resolve();
-    if (this.inFlight) {
-      this.rerunNeeded = true;
-      return this.inFlight;
-    }
+    this.pullRefreshNeeded = true;
+    return this.ensureWorkLoop();
+  }
+
+  private ensureWorkLoop(): Promise<void> {
+    if (this.inFlight) return this.inFlight;
     let wrapped!: Promise<void>;
     wrapped = (async() => {
       try {
-        const pendingRefresh = this.pendingRefreshInFlight;
-        if (pendingRefresh) await pendingRefresh.catch(error => {
-          this.ports.logger.warn('[VaultSyncV3] Pending model refresh failed before pull refresh:', error);
-        });
-        await this.runRefreshes();
+        while (this.pullRefreshNeeded || (this.pendingModelDrainNeeded && this.pendingModelRefresh)) {
+          if (this.pullRefreshNeeded) {
+            this.pullRefreshNeeded = false;
+            this.pendingModelDrainNeeded = false;
+            await this.refreshAfterPull();
+          } else {
+            this.pendingModelDrainNeeded = false;
+            await this.runPendingModelRefresh();
+          }
+        }
       } finally {
         if (this.inFlight === wrapped) this.inFlight = null;
       }
     })();
     this.inFlight = wrapped;
     return wrapped;
-  }
-
-  private async runRefreshes(): Promise<void> {
-    do {
-      this.rerunNeeded = false;
-      await this.refreshAfterPull();
-    } while (this.rerunNeeded);
   }
 
   private async refreshAfterPull(): Promise<void> {
@@ -126,10 +125,10 @@ export class DesktopVaultPullRefreshCoordinator implements VaultPullObserver {
     }
     this.pendingModelRefresh = !complete;
     this.invalidateAiStatus();
-    if (!complete) await this.ensureLifecycleSubscriptions();
+    if (!complete) await this.ensureLifecycleSubscriptions(false);
   }
 
-  private async ensureLifecycleSubscriptions(): Promise<void> {
+  private async ensureLifecycleSubscriptions(drainAfterInstall = true): Promise<void> {
     if (this.lifecycleSubscriptionsInstalled) return;
     this.lifecycleSubscriptionsInstalled = true;
     try {
@@ -138,7 +137,7 @@ export class DesktopVaultPullRefreshCoordinator implements VaultPullObserver {
         onVaultState: unlocked => { if (unlocked) void this.drainPendingModelRefresh(); },
       });
       // Cover initialization completing between the initial check and listener installation.
-      void this.drainPendingModelRefresh();
+      if (drainAfterInstall) void this.drainPendingModelRefresh();
     } catch (error) {
       this.lifecycleSubscriptionsInstalled = false;
       this.ports.logger.warn('[VaultSyncV3] Model-provider lifecycle refresh listener could not be installed:', error);
@@ -146,28 +145,9 @@ export class DesktopVaultPullRefreshCoordinator implements VaultPullObserver {
   }
 
   private drainPendingModelRefresh(): Promise<void> {
-    if (!this.pendingModelRefresh) return this.pendingRefreshInFlight ?? Promise.resolve();
-    if (this.pendingRefreshInFlight) {
-      this.pendingRefreshRerunRequested = true;
-      return this.pendingRefreshInFlight;
-    }
-    let work!: Promise<void>;
-    work = (async() => {
-      try {
-        do {
-          this.pendingRefreshRerunRequested = false;
-          const activeRefresh = this.inFlight;
-          if (activeRefresh) await activeRefresh.catch(error => {
-            this.ports.logger.warn('[VaultSyncV3] Pull refresh failed before pending model refresh:', error);
-          });
-          if (this.pendingModelRefresh) await this.runPendingModelRefresh();
-        } while (this.pendingRefreshRerunRequested && this.pendingModelRefresh);
-      } finally {
-        if (this.pendingRefreshInFlight === work) this.pendingRefreshInFlight = null;
-      }
-    })();
-    this.pendingRefreshInFlight = work;
-    return work;
+    if (!this.pendingModelRefresh) return this.inFlight ?? Promise.resolve();
+    this.pendingModelDrainNeeded = true;
+    return this.ensureWorkLoop();
   }
 
   private async runPendingModelRefresh(): Promise<void> {

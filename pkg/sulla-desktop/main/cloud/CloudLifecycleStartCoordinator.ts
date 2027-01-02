@@ -24,7 +24,8 @@ export class CloudLifecycleStartCoordinator {
         // A reset supersedes the old run, but keep its side effects serialized
         // before starting the next signed-in generation.
         if (previous) await previous.catch(() => undefined);
-        let alreadyStarted = generation === this.generation && this.started;
+        if (generation !== this.generation) return;
+        let alreadyStarted = this.started;
         let rerunRequestedBeforeFirstOperation = this.rerunRequested;
         do {
           this.rerunRequested = false;
