@@ -5,6 +5,7 @@
 
 import { decryptItemText } from '@sulla/vault-crypto';
 
+import { CloudSyncError } from '../CloudSyncError.js';
 import type { DomainVaultSyncCodec } from '../DomainVaultSyncCodec.js';
 import type { SyncRecord } from '../envelope.js';
 import { RemoteItemParser } from '../RemoteItemParser.js';
@@ -69,8 +70,18 @@ export class HeldRecordDrainService {
     held: PendingHeldRecordRow, known: Map<string, KnownRecordRow>, outcome: HeldRecordDrainOutcome,
   ): Promise<void> {
     const record = held.held_record!;
+    if (this.number(record.generation) !== this.number(held.generation) || record.mac !== held.record_mac) {
+      this.logger.warn('Cloud sync left a mismatched held record untouched', { itemId: held.record_id });
+      return;
+    }
     try {
       envelope.verifyRecord(record, userKey, { vaultId, scope: 'personal', id: held.record_id });
+      if (record.deleted !== true) {
+        if (!record.item) throw new CloudSyncError('remote_item_invalid', 422, 'A held Cloud record has no item body');
+        const decryptedText = envelope.decryptItem(record.item, userKey, userId, held.record_id);
+        const raw = this.parseRawObject(decryptedText);
+        if (!(raw && this.eligibility.isSealedItemType(raw.type))) this.parser.parse(decryptedText);
+      }
     } catch (error) {
       this.logger.warn('Cloud sync left an invalid held record untouched', { itemId: held.record_id, error });
       return;
@@ -115,16 +126,28 @@ export class HeldRecordDrainService {
       return;
     }
 
-    const decryptedText = await decryptItemText(
-      { version: 1, ciphertext: local.ciphertext as never, encryptedItemKey: local.encrypted_item_key as never }, userKey,
-      { itemId: held.record_id, ownerId: userId },
-    );
+    let decryptedText: string;
+    try {
+      decryptedText = await decryptItemText(
+        { version: 1, ciphertext: local.ciphertext as never, encryptedItemKey: local.encrypted_item_key as never }, userKey,
+        { itemId: held.record_id, ownerId: userId },
+      );
+    } catch (error) {
+      this.logger.warn('Cloud sync left an invalid legacy held record untouched', { itemId: held.record_id, error });
+      return;
+    }
     const raw = this.parseRawObject(decryptedText);
     if (raw && this.eligibility.isSealedItemType(raw.type)) {
       await this.clearHold(client, userId, held, null, known);
       return;
     }
-    const plaintext = this.parser.parse(decryptedText);
+    let plaintext: ReturnType<RemoteItemParser['parse']>;
+    try {
+      plaintext = this.parser.parse(decryptedText);
+    } catch (error) {
+      this.logger.warn('Cloud sync left an invalid legacy held record untouched', { itemId: held.record_id, error });
+      return;
+    }
     const classification = this.eligibility.classifyRemotePlaintext(plaintext);
     if (classification.excluded) {
       await this.clearHold(client, userId, held, null, known);
