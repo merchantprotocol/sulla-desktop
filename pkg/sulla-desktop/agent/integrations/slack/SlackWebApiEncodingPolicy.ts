@@ -44,9 +44,17 @@ export class SlackWebApiEncodingPolicy {
   ]);
 
   public validateMethod(method: string): string {
+    if (typeof method !== 'string') {
+      throw new Error('Slack Web API method must not be empty');
+    }
     const normalized = method.trim();
     if (!normalized) throw new Error('Slack Web API method must not be empty');
-    if (normalized.includes('..') || !/^[A-Za-z0-9._-]+$/.test(normalized)) {
+    if (
+      normalized.includes('..') ||
+      normalized.startsWith('.') ||
+      normalized.endsWith('.') ||
+      !/^[A-Za-z0-9._-]+$/.test(normalized)
+    ) {
       throw new Error(`Invalid Slack Web API method: ${ normalized }`);
     }
     return normalized;

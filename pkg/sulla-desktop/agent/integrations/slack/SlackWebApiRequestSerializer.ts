@@ -52,7 +52,10 @@ export class SlackWebApiRequestSerializer {
 
     const clean: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(source)) {
-      if (value !== undefined) clean[key] = value;
+      if (key === '__proto__' || value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+        continue;
+      }
+      clean[key] = value;
     }
     return {
       method: normalizedMethod,
