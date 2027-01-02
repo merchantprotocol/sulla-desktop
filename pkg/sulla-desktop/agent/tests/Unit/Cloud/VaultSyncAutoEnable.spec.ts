@@ -352,3 +352,17 @@ it('retains a readiness event arriving during an adoption pull', async() => {
   await Promise.all([adopting, readiness, duplicateReadiness]);
   expect(h.synced).toBe(true);
 });
+
+// Story: Jonathon can retry Cloud startup after a synchronous startup failure.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5; Opus EPIC-SF-1
+// Catches: a synchronously thrown operation permanently poisoning the in-flight startup slot.
+it('recovers from a synchronous startup throw with no previous run', async() => {
+  const coordinator = new CloudLifecycleStartCoordinator();
+  await expect(coordinator.start(() => { throw new Error('synthetic synchronous startup failure'); })).rejects.toThrow('synthetic synchronous startup failure');
+  let running = false;
+  await coordinator.start(async(alreadyStarted) => {
+    expect(alreadyStarted).toBe(false);
+    running = true;
+  });
+  expect(running).toBe(true);
+});

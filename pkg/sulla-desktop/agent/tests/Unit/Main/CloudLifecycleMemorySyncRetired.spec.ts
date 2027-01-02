@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => {
       deleteCloudCopy: vi.fn(async() => {}),
     },
     vaultSyncV3: {
+      setPullObserver: vi.fn(),
       getStatus:       vi.fn(() => [{ kind: 'vault', state: 'idle', health: null }]),
       start:           vi.fn(),
       stop:            vi.fn(),
@@ -94,6 +95,7 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({
   },
 }));
 
+vi.mock('../../../../main/sync/SullaSyncService', () => ({ SullaSync: { start: vi.fn(), stop: vi.fn() } }));
 vi.mock('../../../../main/desktopRelay', () => ({ getDesktopRelayClient: () => ({ handleRemoteCommand: vi.fn() }) }));
 vi.mock('../../../../main/devicesCloudApi', () => ({
   DevicesCloudApi: {
@@ -265,4 +267,21 @@ describe('cloudLifecycle after v7 memorySyncV1 removal', () => {
     ]);
     expect(status.objectSync.some(entry => String(entry.kind) === 'memory')).toBe(false);
   });
+});
+
+// Story: Jonathon's external Cloud startup wakes deferred adoption, but adoption-owned startup cannot wake itself.
+// Asked: 2027-01-01 · Source: FEATURE-vault-sync-auto-enable-models.md AC5; Opus EPIC-MF-1
+// Catches: suppressed internal startup still notifying adoption, or normal startup losing deferred adoption wakeup.
+it('notifies deferred adoption only for external Cloud startup', async() => {
+  const { vaultSyncAdoptionService } = await import('../../../../main/cloud/VaultSyncAdoptionService');
+  const notified = vi.spyOn(vaultSyncAdoptionService, 'onVaultUnlockedOrSessionReady').mockResolvedValue(undefined);
+  const lifecycle = await import('../../../../main/cloud/cloudLifecycle');
+  try {
+    const { getCloudPreferences } = await import('../../../../main/cloud/cloudSettings');
+    vi.mocked(getCloudPreferences).mockResolvedValue({ enabled: false } as Awaited<ReturnType<typeof getCloudPreferences>>);
+    await lifecycle.startCloudServices({ notifyAdoption: false });
+    expect(notified).not.toHaveBeenCalled();
+    await lifecycle.startCloudServices();
+    expect(notified).toHaveBeenCalledOnce();
+  } finally { notified.mockRestore(); }
 });
