@@ -408,6 +408,30 @@ describe('SessionTimelineService (T2, T4, MF-2)', () => {
     expect(fullPage.entries[0].argsPreview).toBe('secret-args-1');
   });
 
+  // risk: data accuracy — telemetry summaries must not count null or legacy stringified-null errors as failed tool calls.
+  it('classifies null-like tool errors as worked and preserves explicit telemetry failures', async() => {
+    const states = [
+      { callId: 'error-json-null', outcome: { error: null }, expected: 'worked' },
+      { callId: 'error-absent', outcome: {}, expected: 'worked' },
+      { callId: 'error-legacy-null', outcome: { error: 'null' }, expected: 'worked' },
+      { callId: 'error-real', outcome: { error: 'permission denied' }, expected: 'failed' },
+      { callId: 'error-is-error', outcome: { isError: true }, expected: 'failed' },
+      { callId: 'error-success-false', outcome: { success: false }, expected: 'failed' },
+    ] as const;
+    const transcriptRows: TranscriptTelemetryRow[] = states.map((state, index) => ({
+      rowId: String(200 + index), threadId: 'parent-thread', jobId: null, agentId: 'coding-manager', provider: 'codex',
+      eventType: 'tool_call', role: 'tool', at: `2026-12-16T17:${ String(20 + index).padStart(2, '0') }:00.000Z`,
+      toolName: 'sulla-native/browse_tools', callId: state.callId, argsPreview: null, hasResult: true, resultPreview: null,
+      outcome: state.outcome, durationMs: null, storage: null, errorText: null, statusText: null,
+    }));
+    const service = new SessionTimelineService(fakeTelemetryRepo({ transcriptRows }));
+
+    const page = await service.readTimeline(makeBoundary(), { limit: 10 });
+    const outcomes = new Map(page.entries.map(entry => [entry.callId, entry.outcome]));
+
+    for (const state of states) expect(outcomes.get(state.callId)).toBe(state.expected);
+  });
+
   // Story: Cross-page timeline pagination never re-emits chat-twin tool calls or chat messages already covered by transcript rows on an earlier page
   // Asked: 2026-12-16 · Source: TELEMETRY-SUMMARY-COST-BRIEF.md / PR #4092 (MF-2)
   // Catches: SQL cursor pushdown dropping earlier transcript rows needed to suppress duplicate chat twins on page 2

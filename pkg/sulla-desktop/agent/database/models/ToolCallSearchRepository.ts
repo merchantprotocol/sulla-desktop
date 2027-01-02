@@ -1366,7 +1366,10 @@ export class ToolCallSearchRepository {
       const field = `(${ column }->>${ quote(signal.field) })`;
       switch (signal.kind) {
       case 'equals': return `${ field } = ${ quote(signal.value) }`;
-      case 'present': return `(NULLIF(${ field }, '') IS NOT NULL AND ${ field } <> 'false')`;
+      case 'present': {
+        const ignored = (signal.ignore ?? []).map(value => ` AND ${ field } <> ${ quote(value) }`).join('');
+        return `(NULLIF(${ field }, '') IS NOT NULL AND ${ field } <> 'false'${ ignored })`;
+      }
       case 'oneOf': return `${ field } IN (${ signal.values.map(quote).join(', ') })`;
       case 'nonZeroNumber': return `(jsonb_typeof(${ column }->${ quote(signal.field) }) = 'number' AND ${ field }::numeric <> 0)`;
       default: return 'FALSE';

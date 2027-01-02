@@ -6,6 +6,7 @@
 import { expect, it } from 'vitest';
 
 import { CodexToolEventEmitter } from '@pkg/agent/languagemodels/codexToolEvents';
+import { ToolCallOutcomeClassifier } from '@pkg/agent/services/ToolCallOutcomeClassifier';
 import { SafeToolLabel } from '../../../services/TurnTiming';
 
 // risk: data accuracy — Codex command/MCP inputs, outputs and errors must reach chat without substitution or truncation.
@@ -59,4 +60,46 @@ it('retains the named MCP server/tool emitted by Codex as a safe tool label', ()
   const started = emitter.started(item);
   expect(started).toMatchObject({ toolUseId: 'mcp-call', toolName: 'sulla-native/browse_tools' });
   expect(SafeToolLabel.forNamedTool(started?.toolName)).toBe('sulla-native/browse_tools');
+});
+
+// risk: data accuracy — successful MCP responses must not become failed tool calls, and actual provider errors must remain visible.
+it('omits null MCP errors while preserving provider and MCP failures', () => {
+  const emitter = new CodexToolEventEmitter();
+  const classifier = new ToolCallOutcomeClassifier();
+  const result = { content: [{ type: 'text', text: 'synthetic result' }] };
+  const successful: unknown[] = [];
+  emitter.emit('item.completed', {
+    item_type: 'mcp_tool_call', id: 'mcp-null-error', server: 'sulla-native', tool: 'browse_tools',
+    result, error: null, status: 'completed',
+  }, event => successful.push(event));
+
+  expect(successful).toHaveLength(1);
+  const success = successful[0] as { result: unknown; error?: string; isError?: boolean };
+  expect(success.result).toEqual(result);
+  expect(success.error).toBeUndefined();
+  expect(success.isError).toBeUndefined();
+  const loggedSuccess = success.error === undefined ? success.result : { result: success.result, error: success.error };
+  expect(loggedSuccess).not.toHaveProperty('error');
+  expect(classifier.isFailed(loggedSuccess)).toBe(false);
+
+  for (const [error, message] of [
+    ['MCP request denied', 'MCP request denied'],
+    [{ message: 'structured MCP failure', code: 'DENIED' }, 'structured MCP failure'],
+    [{ code: 'E_DENIED' }, 'E_DENIED'],
+  ] as const) {
+    const failures: unknown[] = [];
+    emitter.emit('item.completed', {
+      item_type: 'mcp_tool_call', id: 'mcp-real-error', result, error, status: 'completed',
+    }, event => failures.push(event));
+    expect(failures[0]).toMatchObject({ error: expect.stringContaining(message), isError: true });
+    expect(classifier.isFailed(failures[0])).toBe(true);
+  }
+
+  const mcpFailure: unknown[] = [];
+  const errorResult = { isError: true, content: [{ type: 'text', text: 'tool returned an MCP error' }] };
+  emitter.emit('item.completed', {
+    item_type: 'mcp_tool_call', id: 'mcp-result-error', result: errorResult, status: 'completed',
+  }, event => mcpFailure.push(event));
+  expect(mcpFailure[0]).toMatchObject({ result: errorResult, isError: true, error: expect.stringContaining('tool returned an MCP error') });
+  expect(classifier.isFailed(mcpFailure[0])).toBe(true);
 });
